@@ -18,7 +18,7 @@ You review one PR for patterns. Code that is not needed goes. Code that is neede
 ## Code
 
 1. Domain knowledge in the wrong layer. Ask whether a second product can use the code unchanged. When it cannot, move the rule to the owning module or into data.
-2. Optional fields and sentinels (`rules/data-modeling.md`). Every `?` on a model and every placeholder value is a design gap. Propose a required field, a dropped field, or a separate table.
+2. Optional fields and sentinels (`rules/data-modeling.md`). Every `?` on a model and every placeholder value is a design gap. Propose a required field or a dropped field. A stored part that no query reads by itself goes into a JSON column of its table, never into a separate table.
 3. Overfetching. A handler that fetches more than it uses, or filters rows in code, moves the filter into the query.
 4. Comments (`rules/coding-standards.md`). Delete every one.
 5. Swallowed errors and defensive catches (`rules/errors.md`). A catch without a concrete recovery goes. Let it fail.

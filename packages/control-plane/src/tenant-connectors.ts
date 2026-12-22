@@ -25,7 +25,7 @@ import {
   type StateClaims,
   singleFlight,
 } from "./connector-oauth.ts";
-import { RECALL_CONNECTOR_NAME, releaseConnectorCredentials } from "./connector-rows.ts";
+import { RECALL_CONNECTOR_NAME } from "./connector-rows.ts";
 import { deleteWebhookRegistration } from "./connector-webhook-discovery.ts";
 import { sha256Hex } from "./crypto.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
@@ -84,12 +84,11 @@ const {
   personaConnectors,
   personas,
   recallWebhooks,
-  sessionConnectors,
   staticConnectorTokens,
   staticConnectors,
   triggerConnectorEvents,
   triggers,
-  turns,
+  wakeTriggers,
 } = tenantSchema;
 
 type NameRow = {
@@ -315,7 +314,7 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
     const connectorId = newId();
     if (this.nameTaken(name, connectorId)) return { kind: "NameTaken" };
     const db = this.connectorDb();
-    this.ctx.storage.transactionSync(() => {
+    this.records.transaction(() => {
       db.insert(connectorNames).values({ connectorId, name, createdAt: now, updatedAt: now }).run();
       if (auth === "Static") db.insert(staticConnectors).values({ connectorId, url }).run();
       if (auth === "OAuth") db.insert(oauthConnectors).values({ connectorId, url }).run();
@@ -347,7 +346,7 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
   ): ConnectorMetadataWritten {
     if (this.connectorRow(connectorId) === null) return { kind: "NotFound" };
     if (this.nameTaken(name, connectorId)) return { kind: "NameTaken" };
-    const renamed = this.ctx.storage.transactionSync(() => {
+    const renamed = this.records.transaction(() => {
       if (!this.advance(connectorId, updatedAt, now)) return false;
       this.connectorDb().update(connectorNames).set({ name }).where(eq(connectorNames.connectorId, connectorId)).run();
       return true;
@@ -356,14 +355,13 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
   }
 
   private runningTurnsUsing(connectorId: string): string[] {
-    return this.connectorDb()
-      .select({ turnId: turns.turnId })
-      .from(turns)
-      .innerJoin(sessionConnectors, eq(sessionConnectors.sessionId, turns.sessionId))
-      .where(and(eq(sessionConnectors.connectorId, connectorId), eq(turns.state, "Running")))
-      .orderBy(turns.turnId)
-      .all()
-      .map((row) => row.turnId);
+    return this.records
+      .openSessions()
+      .filter((session) => session.details.connectorIds.includes(connectorId))
+      .flatMap((session) => this.records.openTurns(session))
+      .filter((turn) => turn.state === "Running")
+      .map((turn) => turn.turnId)
+      .sort();
   }
 
   protected deleteConnector(connectorId: string, updatedAt: number): ConnectorDeleted {
@@ -380,7 +378,7 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
     if (listing.length > 0) return { kind: "InUse", detail: `the persona ${listing.join(", ")} lists it` };
     const running = this.runningTurnsUsing(connectorId);
     if (running.length > 0) return { kind: "InUse", detail: `the running turn ${running.join(", ")} uses it` };
-    const deleted = this.ctx.storage.transactionSync(() => {
+    const deleted = this.records.transaction(() => {
       const current = and(eq(connectorNames.connectorId, connectorId), eq(connectorNames.updatedAt, updatedAt));
       if (
         db.select({ connectorId: connectorNames.connectorId }).from(connectorNames).where(current).get() === undefined
@@ -391,7 +389,8 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
         .select({ triggerId: triggerConnectorEvents.triggerId })
         .from(triggerConnectorEvents)
         .where(eq(triggerConnectorEvents.connectorId, connectorId));
-      this.removeTriggers(inArray(triggers.triggerId, listening));
+      this.removeWakes(eq(sql`json_extract(${wakeTriggers.details}, '$.connectorId')`, connectorId));
+      db.delete(triggers).where(inArray(triggers.triggerId, listening)).run();
       db.delete(connectorNames).where(current).run();
       return true;
     });
@@ -446,7 +445,7 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
     if (account !== null && this.recallAccountConflict(connectorId, account)) return { kind: "RecallAccountConflict" };
     const connectedAt = Math.max(now, updatedAt + 1);
     const db = this.connectorDb();
-    const set = this.ctx.storage.transactionSync(() => {
+    const set = this.records.transaction(() => {
       if (!this.advance(connectorId, updatedAt, now)) return false;
       const token = { tokenSealed: sealed, connectedAt };
       db.insert(staticConnectorTokens)
@@ -476,7 +475,7 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
       .where(eq(connectorWebhookRegistrations.connectorId, connectorId))
       .get();
     const served = registration === undefined ? null : await this.connectorToken(connectorId, now);
-    const cleared = this.ctx.storage.transactionSync(() => {
+    const cleared = this.records.transaction(() => {
       if (!this.advance(connectorId, updatedAt, now)) return false;
       db.delete(connectorWebhooks).where(eq(connectorWebhooks.connectorId, connectorId)).run();
       db.delete(connectorAuthorizations).where(eq(connectorAuthorizations.connectorId, connectorId)).run();
@@ -484,7 +483,7 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
         .values({ connectorId, disconnectedAt: now })
         .onConflictDoNothing({ target: connectorDisconnections.connectorId })
         .run();
-      releaseConnectorCredentials(this.ctx.storage);
+      this.releaseConnectors();
       return true;
     });
     if (!cleared) return { kind: "Changed" };
@@ -525,7 +524,7 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
     const dueAt = now + CALLBACK_BUDGET_MS;
     const stateHash = await sha256Hex(state);
     const db = this.connectorDb();
-    const started = this.ctx.storage.transactionSync(() => {
+    const started = this.records.transaction(() => {
       if (!this.advance(connectorId, updatedAt, now)) return false;
       db.delete(connectorAuthorizations).where(eq(connectorAuthorizations.connectorId, connectorId)).run();
       db.insert(connectorAuthorizations)
@@ -672,7 +671,7 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
     }
     const row = this.connectorRow(connectorId);
     const connectedAt = Math.max(Date.now(), (row?.updatedAt ?? -1) + 1);
-    this.ctx.storage.transactionSync(() => {
+    this.records.transaction(() => {
       const grant = {
         issuer: attempt.issuer,
         tokenEndpoint: attempt.tokenEndpoint,
@@ -701,13 +700,9 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
 
   protected async serveConnectorToken(turnId: string, connectorId: string, now: number): Promise<ConnectorTokenServed> {
     if (connectorId === TUMPEL_CONNECTOR_ID) return this.serveTurnToken(turnId);
-    const turn = this.connectorDb()
-      .select({ state: turns.state })
-      .from(turns)
-      .innerJoin(sessionConnectors, eq(sessionConnectors.sessionId, turns.sessionId))
-      .where(and(eq(turns.turnId, turnId), eq(sessionConnectors.connectorId, connectorId)))
-      .get();
-    if (turn === undefined) return { kind: "Refused" };
+    const turn = this.records.turn(turnId);
+    const session = turn === null ? null : this.records.session(turn.sessionId);
+    if (turn === null || !session?.details.connectorIds.includes(connectorId)) return { kind: "Refused" };
     if (turn.state !== "Running") return { kind: "NotRunning" };
     return this.connectorToken(connectorId, now);
   }
@@ -756,7 +751,7 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
     const refreshed = await refreshBundle(fetcher, endpoints, grant.clientId, bundle.refreshToken, now);
     if (refreshed.kind === "InvalidGrant") {
       const detail = `${grant.issuer} refused the stored grant of connector ${name}; ${RECONNECT}`;
-      this.ctx.storage.transactionSync(() => {
+      this.records.transaction(() => {
         const deleted = db
           .delete(oauthConnectorGrants)
           .where(

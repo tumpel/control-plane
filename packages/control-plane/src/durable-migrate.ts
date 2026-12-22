@@ -3,23 +3,27 @@ export interface Migration {
   sql: string;
 }
 
+interface MigratedSql {
+  exec(query: string, ...bindings: (string | number)[]): { toArray(): Record<string, unknown>[] };
+}
+
 const MIGRATIONS_TABLE = "__migrations";
 
-const applied = (sql: SqlStorage): Set<string> => {
+const applied = (sql: MigratedSql): Set<string> => {
   const [table] = sql
-    .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", MIGRATIONS_TABLE)
+    .exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", MIGRATIONS_TABLE)
     .toArray();
   if (table === undefined) return new Set();
   return new Set(
     sql
-      .exec<{ name: string }>(`SELECT name FROM ${MIGRATIONS_TABLE}`)
+      .exec(`SELECT name FROM ${MIGRATIONS_TABLE}`)
       .toArray()
-      .map((row) => row.name),
+      .map((row) => String(row.name)),
   );
 };
 
 export const migrateDurableObject = async (
-  storage: { sql: SqlStorage; sync(): Promise<void> },
+  storage: { sql: MigratedSql; sync(): Promise<void> },
   migrations: readonly Migration[],
 ): Promise<void> => {
   const { sql } = storage;
