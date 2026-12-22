@@ -6,31 +6,35 @@ import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { listenAccessEdge } from "./access-edge.ts";
 
-test("the Access edge rejects request targets outside the Worker and makes no upstream request", async () => {
-  let upstreamRequests = 0;
-  const worker = createServer((_incoming, outgoing) => {
-    upstreamRequests += 1;
-    outgoing.end();
-  });
-  await new Promise<void>((resolve) => worker.listen(0, "127.0.0.1", resolve));
-  const edge = await listenAccessEdge(
-    Promise.resolve(new URL(`http://127.0.0.1:${(worker.address() as AddressInfo).port}`)),
-  );
+test("the Access edge rejects request targets outside the Worker and makes no upstream request", async (t) => {
+  let forwardedRequests = 0;
+  const listen = async (): Promise<URL> => {
+    const server = createServer((_incoming, outgoing) => {
+      forwardedRequests += 1;
+      outgoing.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => server.close());
+    return new URL(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
+  };
+  const worker = await listen();
+  const attacker = await listen();
+  const edge = await listenAccessEdge(Promise.resolve(worker));
+  t.after(() => edge.close());
   const { port } = new URL(edge.origin);
-  const statuses: Record<string, number | undefined> = {};
-  for (const path of ["http://attacker.example/steal", "//attacker.example/steal", "attacker.example:80"]) {
-    const sent = request({ hostname: "127.0.0.1", port, path, method: "GET", agent: false });
+  for (const path of [`${attacker.origin}/steal`, `//${attacker.host}/steal`, attacker.host]) {
+    const sent = request({
+      hostname: "127.0.0.1",
+      port,
+      path,
+      method: "GET",
+      headers: { "cf-access-client-id": edge.clientId, "cf-access-client-secret": edge.clientSecret },
+      agent: false,
+    });
     sent.end();
     const [answer] = await once(sent, "response");
     await text(answer);
-    statuses[path] = answer.statusCode;
+    assert.equal(answer.statusCode, 400, path);
   }
-  edge.close();
-  worker.close();
-  assert.deepEqual(statuses, {
-    "http://attacker.example/steal": 400,
-    "//attacker.example/steal": 400,
-    "attacker.example:80": 400,
-  });
-  assert.equal(upstreamRequests, 0);
+  assert.equal(forwardedRequests, 0);
 });
