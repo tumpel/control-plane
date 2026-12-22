@@ -15,19 +15,11 @@ const STARTUP_SECONDS = 120;
 
 const receiver = mkdtempSync(join(tmpdir(), "tumpel-receiver-"));
 const RECEIVER = { TUMPEL_RECEIVER_CERT: join(receiver, "cert.pem"), TUMPEL_RECEIVER_KEY: join(receiver, "key.pem") };
+const { TUMPEL_RECEIVER_CERT: cert, TUMPEL_RECEIVER_KEY: key } = RECEIVER;
+const OPENSSL = ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1"];
 const minted = spawnSync(
   "openssl",
-  [
-    ...["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1"],
-    ...[
-      "-addext",
-      "subjectAltName=IP:127.0.0.1",
-      "-keyout",
-      RECEIVER.TUMPEL_RECEIVER_KEY,
-      "-out",
-      RECEIVER.TUMPEL_RECEIVER_CERT,
-    ],
-  ],
+  [...OPENSSL, "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", key, "-out", cert],
   { stdio: ["ignore", "ignore", "pipe"], encoding: "utf8" },
 );
 if (minted.status !== 0) {
