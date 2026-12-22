@@ -294,7 +294,7 @@ export const hostOf = async (db: D1Database, tenantId: string, hostId: string): 
 
 export const withReportedHealth = <T extends HostEntry>(
   hosts: T[],
-  reports: ({ hostId: string; present: boolean } & Pick<HostRecord, "reportedHealth" | "reportedHealthDetail">)[],
+  reports: { hostId: string; reportedHealth: HostRecord["reportedHealth"]; present: boolean }[],
 ): (T & HostRecord)[] => {
   const byHost = new Map(reports.map((report) => [report.hostId, report]));
   return hosts.map((host) => {
@@ -303,7 +303,6 @@ export const withReportedHealth = <T extends HostEntry>(
       ...host,
       state: stateOf(host, report),
       reportedHealth: report?.reportedHealth ?? "Healthy",
-      reportedHealthDetail: report?.reportedHealthDetail,
     };
   });
 };

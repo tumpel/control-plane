@@ -211,11 +211,7 @@ export const why = (refused: Unplaceable): string => {
   if (refused.reason === "NotOnline" && refused.host.state === "Offline")
     return `${named} has not reported to the control plane within its heartbeat grace and counts as Degraded until it sends a heartbeat`;
   if (refused.reason === "NotOnline") return `${named} is ${refused.host.state}`;
-  if (refused.reason === "NotHealthy") {
-    const { reportedHealth, reportedHealthDetail } = refused.host;
-    const said = reportedHealthDetail === undefined ? "" : `: ${reportedHealthDetail}`;
-    return `${named} reports itself ${reportedHealth}${said}`;
-  }
+  if (refused.reason === "NotHealthy") return `${named} reports itself ${refused.host.reportedHealth}`;
   if (refused.reason === "NoImage") {
     const { harness, harnessVersion, architectures } = refused.image;
     const carried =
