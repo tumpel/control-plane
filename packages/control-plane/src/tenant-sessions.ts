@@ -58,6 +58,7 @@ import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
 import { HOLDS_CHANNEL_PROTOCOL, preparedOffer } from "./channel/control.ts";
+import { resendable } from "./channel/failure.ts";
 import type {
   BootImage,
   BoxHold,
@@ -3788,10 +3789,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private adopt(order: SnapshotRequest): void {
-    if (!this.askedByHostOnly(order)) return;
-    const { sessionId: _session, turnId, ...request } = order;
-    const { snapshotRequests } = this.records.presentTurn(turnId).details;
-    this.records.updateTurn(turnId, { details: { snapshotRequests: [...snapshotRequests, request] } });
+    if (this.askedByHostOnly(order)) this.recordSnapshotRequest(order);
   }
 
   private async adoptOrdersOut(hostId: string): Promise<void> {
@@ -3806,6 +3804,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (running === undefined || running.details.snapshotRequests.length > 0) return;
     const orders = await this.ordersOut(running.host_id);
     for (const order of orders) if (order.turnId === running.turn_id) this.adopt(order);
+  }
+
+  private async adoptOrderOfFailed({ turn_id: turnId, session_id: sessionId }: TurnRow): Promise<void> {
+    await this.adoptOrderOf(sessionId).catch((error: unknown) => {
+      if (resendable(error, "TurnFailed")) throw error;
+      console.error(
+        `SnapshotOrderUnread: turn ${turnId} ends with the reason its host sent: ${errorOf(error).message}`,
+      );
+    });
   }
 
   private settleSnapshotRequests(session: SessionRow, from: string, to: string, failedAt: string): void {
@@ -6594,6 +6601,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       message.reason === "CredentialRefused"
         ? this.refusedSetDetail(session, turn.turn_id, hostId, message.detail)
         : message.detail;
+    await this.adoptOrderOfFailed(turn);
     await this.failTurn(tenantId, turn.turn_id, message.reason, detail, message.failedAt, "Idle", message.resetsAt);
     return null;
   }
@@ -6658,8 +6666,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return this.failTurn(tenantId, turn.turn_id, "HarnessExitedWithoutResult", incomplete, iso(now));
     }
     if (this.snapshotAsked(turn.turn_id)) return;
+    if (message.warning !== undefined) return this.requestSnapshot(tenantId, session, turn.turn_id, message.warning);
 
-    await this.requestSnapshot(tenantId, session, turn.turn_id, message.warning);
+    await this.askSnapshot(tenantId, session, turn.turn_id);
   }
 
   private recordCheckout(
@@ -6953,11 +6962,28 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.sendSnapshotRequest(session.host_id, request);
   }
 
+  private async askSnapshot(tenantId: string, session: SessionRow, turnId: string): Promise<void> {
+    const request = this.newSnapshotRequest(tenantId, session.session_id, turnId);
+    let sent: OfferSent | undefined;
+    try {
+      const order = await this.snapshotOrder(request, request.createdAt);
+      sent = await this.host(session.host_id).askSnapshot(order, request);
+    } finally {
+      if (sent !== "Sent") this.adopt(request);
+    }
+  }
+
   private async sendSnapshotRequest(hostId: string, request: SnapshotRequest): Promise<void> {
     await this.host(hostId).send(await this.snapshotOrder(request, request.createdAt));
   }
 
   private addSnapshotRequest(tenantId: string, sessionId: string, turnId: string, warning?: string): SnapshotRequest {
+    const request = this.newSnapshotRequest(tenantId, sessionId, turnId);
+    this.recordSnapshotRequest(request, warning);
+    return request;
+  }
+
+  private newSnapshotRequest(tenantId: string, sessionId: string, turnId: string): SnapshotRequest {
     const session = this.records.presentSession(sessionId);
     const { snapshots, snapshotFailures } = session.details;
     const taken = [...snapshots, ...snapshotFailures, ...this.openRequests(session)];
@@ -6966,12 +6992,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const snapshotId = taken.some((snapshot) => snapshot.snapshotId === firstId) ? newId() : firstId;
     const capture = this.setupBuild(sessionId) === null ? "work" : "layer";
     const storageKey = `${tenantId}/${sessionId}/${capture}/${String(snapshotSeq).padStart(8, "0")}-${snapshotId}`;
-    const request = { snapshotId, boxId: session.boxId, snapshotSeq, storageKey, createdAt: Date.now() };
+    return { snapshotId, sessionId, turnId, boxId: session.boxId, snapshotSeq, storageKey, createdAt: Date.now() };
+  }
+
+  private recordSnapshotRequest({ sessionId: _session, turnId, ...request }: SnapshotRequest, warning?: string): void {
     const { snapshotRequests } = this.records.presentTurn(turnId).details;
     this.records.updateTurn(turnId, {
       details: { snapshotRequests: [...snapshotRequests, request], ...(warning === undefined ? {} : { warning }) },
     });
-    return { ...request, sessionId, turnId };
   }
 
   private async snapshotOrder(

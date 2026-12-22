@@ -251,7 +251,7 @@ for (const messageType of ["TurnLines", "TurnComplete", "SnapshotDone"] as const
   for (const when of ["Before", "After"] as const) {
     test(`a turn completes with every line when a release resets the tenant ${when.toLowerCase()} it handles ${messageType}`, async (t) => {
       const id = `ends-${messageType}-${when}`;
-      const { tenant, store, runTurn, connect, turnOf } = await openTenant(id, [id]);
+      const { tenant, runTurn, connect, turnOf } = await openTenant(id, [id]);
       await runTurn("ending", id, 64);
       let channel = await connect(id, ["ending"]);
       t.after(() => channel.close());
@@ -267,11 +267,8 @@ for (const messageType of ["TurnLines", "TurnComplete", "SnapshotDone"] as const
 
       await deliver({ type: "TurnLines", turnId: "ending", firstLineSeq: 1, lines: ["{}", RESULT] });
       await deliver({ type: "TurnComplete", turnId: "ending", lastLineSeq: 2, completedAt: new Date().toISOString() });
-      const { snapshotId } = await channel.next("SnapshotRequest");
-      const [asked] = await store(
-        "SELECT json_extract(details, '$.snapshotRequests[0].storageKey') AS key FROM turn_records WHERE turn_id = 'ending'",
-      );
-      await env.STORE.put((asked as { key: string }).key, "snapshot");
+      const { snapshotId, storageKey } = await channel.next("SnapshotRequest");
+      await env.STORE.put(storageKey, "snapshot");
       await deliver({ type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
 
       const { state, lineCount } = await turnOf("ending");
