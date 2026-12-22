@@ -89,7 +89,7 @@ import { accessTokenExpiry } from "./credential-file.ts";
 import { credentialProblem, type SecretMember } from "./credentials.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
-import { boundValue, inJsonList, rowId, singleRow } from "./db/values.ts";
+import { inJsonList, rowId, singleRow } from "./db/values.ts";
 import { deployDraining, type RunningTurns } from "./deploy-drain";
 import { generateDataKey, seal, unseal } from "./envelope.ts";
 import { EventAttachmentSchema, sendEvent } from "./event-sockets.ts";
@@ -4446,7 +4446,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     db.insert(sessionBoxMemory).values({ sessionId, boxMemoryMib: session.box_memory_mib }).run();
     db.insert(sessionBoxDisk).values({ sessionId, boxDiskMib: session.box_disk_mib }).run();
     db.insert(sessionBoxRetention).values({ sessionId, boxRetention: session.box_retention }).run();
-    this.writeTags(sessionId, tags);
+    this.writeTags([sessionId], tags);
     if (input.startedBy.kind === "Turn") {
       this.recordProgress(input.startedBy.sessionId);
       db.insert(sessionOrigins)
@@ -6049,15 +6049,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return tags;
   }
 
-  private writeTags(sessionId: string, tags: string[]): void {
+  private writeTags(sessionIds: string[], tags: string[]): void {
     const { sessionTags } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
-    db.delete(sessionTags).where(eq(sessionTags.sessionId, sessionId)).run();
+    db.delete(sessionTags).where(inJsonList(sessionTags.sessionId, sessionIds)).run();
     db.insert(sessionTags)
       .select(
         db
-          .select({ sessionId: boundValue("session_id", sessionId), tag: query<string>`value`.as("tag") })
-          .from(query`json_each(${JSON.stringify(tags)})`)
+          .select({ sessionId: query<string>`ids.value`.as("session_id"), tag: query<string>`tags.value`.as("tag") })
+          .from(query`json_each(${JSON.stringify(sessionIds)}) as ids`)
+          .crossJoin(query`json_each(${JSON.stringify(tags)}) as tags`)
           .where(query`true`),
       )
       .onConflictDoNothing()
@@ -6066,7 +6067,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private tagSession(tenantId: string, sessionId: string, tags: string[], now: number): Session {
     this.ctx.storage.transactionSync(() => {
-      this.writeTags(sessionId, tags);
+      this.writeTags([sessionId], tags);
       const { sessions } = tenantSchema;
       durableDb(this.ctx.storage, tenantSchema)
         .update(sessions)
