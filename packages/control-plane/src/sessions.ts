@@ -2,6 +2,7 @@ import {
   CredentialHandoverListQuerySchema,
   CredentialHandoverPageSchema,
   ExpiredCredentialRefusalSchema,
+  ProblemSchema,
   SessionBaseSchema,
   SessionListQuerySchema,
   SessionPageSchema,
@@ -398,7 +399,9 @@ type CheckFailure =
 
 type StartFailure =
   | CheckFailure
-  | (Refused & { kind: "ConnectorDisconnected" | "TagsOverLimit" | "Draining" | "ReleaseUnreadable" })
+  | (Refused & {
+      kind: "ConnectorDisconnected" | "TagsOverLimit" | "Draining" | "ReleaseUnreadable" | "PrebuildFailing" | "PrebuildFailed";
+    })
   | (Refused<PlacementRefusalCode> & { kind: "Unplaced" })
   | (Refused<"NoHostAvailable" | "ImageNotReleased"> & { kind: "NeverPlaceable" });
 
@@ -542,6 +545,27 @@ export const placed = <T>(
     };
   }
   if (started.kind === "Draining") return { kind: started.kind, ...refuse(503, deployInProgress("start again")) };
+  if (started.kind === "PrebuildFailing" || started.kind === "PrebuildFailed") {
+    const key =
+      started.failedKey === null
+        ? ""
+        : `; the failed key is input digest ${started.failedKey.inputDigest} on base image ${started.failedKey.guestImageDigest}`;
+    return {
+      kind: started.kind,
+      ...refuse(409, {
+        code: started.kind,
+        title: started.kind === "PrebuildFailing" ? "Prebuild failing" : "Prebuild failed",
+        detail: boundedTo(
+          ProblemSchema.shape.detail.maxLength,
+          `the prebuild configuration ${started.prebuildConfigurationId} of the repository is ${started.kind === "PrebuildFailing" ? `Failing (${started.reason})` : "Failed"}: ${started.detail}${key}`,
+        ),
+        fix:
+          started.kind === "PrebuildFailing"
+            ? "Start the session again with noPrebuild, or fix what the detail names so the next build succeeds"
+            : "Start the session again with noPrebuild, or fix what the detail names and set the prebuild configuration Active",
+      }),
+    };
+  }
   if (started.kind === "ReleaseUnreadable") {
     return { kind: started.kind, ...refuse(422, releaseUnreadable(started.detail, "start again")) };
   }
@@ -580,6 +604,8 @@ export const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof S
     case "SecretSetUnionRefused":
     case "ConnectorDisconnected":
     case "TagsOverLimit":
+    case "PrebuildFailing":
+    case "PrebuildFailed":
     case "Draining":
     case "ReleaseUnreadable":
     case "NotFound":
@@ -714,7 +740,14 @@ export const startSessionFromIssue = async (
   const input = await prepareStart(
     env,
     caller,
-    { personaId: start.personaId, repository: repositoryUrl(target), model: start.model, prompt, tags: start.tags },
+    {
+      personaId: start.personaId,
+      repository: repositoryUrl(target),
+      model: start.model,
+      prompt,
+      tags: start.tags,
+      ...(start.noPrebuild === undefined ? {} : { noPrebuild: start.noPrebuild }),
+    },
     endpoint,
     checked.value,
   );
