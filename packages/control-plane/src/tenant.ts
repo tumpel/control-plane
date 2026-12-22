@@ -812,6 +812,7 @@ export class Tenant extends TenantArbiters {
       triggers: this.allTriggers(tenantId),
       sessionLifecycle: tenantTimeouts(this.tenantDb),
       onboardedSecretSetIds: this.onboardedSecretSetIds(),
+      openSessions: this.openSessions(),
     }),
     readSessionLifecycle: () => ({ lifecycle: this.sessionLifecycleRead() }),
     setSessionLifecycle: ({ timeouts }) => ({ lifecycle: this.setSessionLifecycle(timeouts) }),
@@ -1987,6 +1988,23 @@ export class Tenant extends TenantArbiters {
     if (read.kind === "NotFound") return { kind: "SetNotFound" };
     if (read.kind === "Unreadable") return read;
     return outcome.removed ? { kind: "Removed", secretSet: read.secretSet } : { kind: "MemberNotFound" };
+  }
+
+  private openSessions(): { sessionId: string; personaId: string }[] {
+    const { sessions, queuedStarts } = tenantSchema;
+    return this.tenantDb
+      .select({ sessionId: sessions.sessionId, personaId: sessions.personaId })
+      .from(sessions)
+      .where(notInArray(sessions.state, ["Failed", "Archived"]))
+      .unionAll(
+        this.tenantDb
+          .select({
+            sessionId: queuedStarts.sessionId,
+            personaId: sql<string>`json_extract(${queuedStarts.input}, '$.input.start.personaId')`,
+          })
+          .from(queuedStarts),
+      )
+      .all();
   }
 
   private onboardedSecretSetIds(): string[] {

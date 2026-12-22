@@ -127,6 +127,50 @@ test("a session runs its turn on the test host, snapshots its box and ends archi
   await channel.send({ type: "BoxGone", sessionId, boxId: offer.boxId });
 });
 
+test("a config plan refuses to drop a persona with an open session, and drops it once the session is archived", async () => {
+  const persona = must(
+    await run.api.POST("/v1/personas", {
+      body: {
+        name: `${run.prefix}dropped`,
+        harness: "ClaudeCode",
+        secretSetId: secretSets.agent?.secretSetId ?? "",
+        connectorIds: [],
+      },
+    }),
+    "POST /v1/personas",
+  );
+  run.ledger.record("Persona", persona.personaId);
+  const started = must(
+    await run.api.POST("/v1/sessions", {
+      body: { personaId: persona.personaId, repository: "ct-owner/sandbox", model: "haiku", prompt: "Say hello" },
+    }),
+    "POST /v1/sessions",
+  );
+  const { sessionId } = started.session;
+  run.ledger.record("Session", sessionId);
+  const { boxId } = await runTurn();
+
+  const plan = () =>
+    run.api.POST("/v1/tenant-config/plan", {
+      body: { config: { personas: [], secretSets: [], hosts: [] }, files: [], expiryValues: [], secretValues: [] },
+    });
+  const refused = await plan();
+  assert.equal(refused.response.status, 422);
+  assert.match(
+    refused.error?.detail ?? "",
+    new RegExp(`delete persona ${persona.name} .* it is still used by session ${sessionId},`),
+  );
+
+  must(
+    await run.api.POST("/v1/sessions/{sessionId}/archive", { params: { path: { sessionId } } }),
+    "POST /v1/sessions/{sessionId}/archive",
+  );
+  await channel.next("BoxDiscard");
+  await channel.send({ type: "BoxGone", sessionId, boxId });
+  const { changes } = must(await plan(), "POST /v1/tenant-config/plan");
+  assert.ok(changes.some((change) => change.action === "Delete" && change.name === persona.name));
+});
+
 test("a stopped session takes its scheduled turn from its snapshot, and is archived after its last trigger goes", async () => {
   const persona = must(
     await run.api.POST("/v1/personas", {

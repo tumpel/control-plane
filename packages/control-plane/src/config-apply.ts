@@ -39,7 +39,6 @@ import { ownerRequired } from "./members.ts";
 import { everyPage } from "./paging.ts";
 import { type PersonaFileWrite, type StoredFile, sha256Hex } from "./persona-files.ts";
 import { keyPrefixMismatch, unreadableSecretSet } from "./secret-members.ts";
-import { everySession } from "./sessions.ts";
 import type { ConfigApplied } from "./tenant.ts";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
 import { dropRoute, projectRoute } from "./trigger-routes.ts";
@@ -311,8 +310,6 @@ const readLive = async (env: Env, tenantId: string, operation: string): Promise<
     secretSets.push(...read.secretSets);
     after = read.nextCursor;
   } while (after !== null);
-  const sessions = await everySession(env, tenantId, operation);
-  if (!sessions.ok) return sessions;
   return {
     ok: true,
     value: {
@@ -330,7 +327,7 @@ const readLive = async (env: Env, tenantId: string, operation: string): Promise<
       secretSets,
       pins: effectiveVersions((await api.call("listPins", {})).pins),
       hosts: await listHostRecords(env, tenantId),
-      sessions: sessions.value,
+      openSessions: resources.openSessions,
       triggers: resources.triggers,
       arbiters: resources.arbiters,
       crews: resources.crews,

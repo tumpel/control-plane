@@ -539,6 +539,7 @@ export const TENANT_OPERATIONS = {
       triggers: TriggerSchema.array(),
       sessionLifecycle: SessionLifecycleTimeoutsSchema,
       onboardedSecretSetIds: SecretSetSchema.shape.secretSetId.array(),
+      openSessions: z.object({ sessionId: z.string(), personaId: z.string() }).array(),
     }),
   },
   getPersona: { input: GetPersonaInputSchema, result: GetPersonaResultSchema },

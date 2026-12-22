@@ -1,4 +1,3 @@
-import type { SessionSummarySchema } from "@tumpel/schemas";
 import {
   type ArbiterSchema,
   BoxDiskLimit,
@@ -42,7 +41,6 @@ type SecretKey = SecretSet["keys"][number];
 export type SecretMember = z.infer<typeof SecretValueSchema>;
 export type Member = SecretKey | SecretMember;
 type Pin = z.infer<typeof EffectiveHarnessVersionSchema>;
-type SessionSummary = z.infer<typeof SessionSummarySchema>;
 export type ConfigWrite = TenantInput<"applyConfig">["writes"][number];
 
 export const configSetNames = (persona: ConfigPersona): string[] =>
@@ -54,7 +52,7 @@ export interface Live {
   secretSets: SecretSet[];
   pins: Pin[];
   hosts: HostRecord[];
-  sessions: SessionSummary[];
+  openSessions: { sessionId: string; personaId: string }[];
   triggers: Trigger[];
   arbiters: Arbiter[];
   crews: Crew[];
@@ -476,8 +474,8 @@ const planPersonas = (
 const planPersonaDeletes = (desired: ConfigPersona[], live: Live, steps: Step[], problems: string[]): void => {
   const wanted = new Set(desired.map((persona) => persona.name));
   for (const persona of live.personas.filter((each) => !wanted.has(each.name))) {
-    const held = live.sessions
-      .filter((session) => session.personaId === persona.personaId && !["Failed", "Archived"].includes(session.state))
+    const held = live.openSessions
+      .filter((session) => session.personaId === persona.personaId)
       .map((session) => session.sessionId);
     if (held.length > 0) {
       problems.push(
