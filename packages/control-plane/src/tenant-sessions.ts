@@ -6565,7 +6565,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .limit(1)
       .all();
     this.recordImage(turnId, guest.image, now);
-    if (boot !== null) this.recordBoot(session.session_id, boot, now);
+    if (boot !== null) this.recordBoot(session.session_id, guest.harnessVersion, boot, now);
     const credentialSeconds = turnCredentialSeconds(settings);
     const snapshots = await this.downloads(stored, credentialSeconds, now);
     const prebuildLayers =
@@ -6712,10 +6712,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  private recordBoot(sessionId: string, boot: Exclude<BootDecision, { kind: "BaseImageGone" }>, now: number): void {
-    const { sessionPrebuildBoots, sessionPrebuildAbsences } = tenantSchema;
+  private recordBoot(
+    sessionId: string,
+    harnessVersion: string,
+    boot: Exclude<BootDecision, { kind: "BaseImageGone" }>,
+    now: number,
+  ): void {
+    const { sessions, sessionPrebuildBoots, sessionPrebuildAbsences } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     this.ctx.storage.transactionSync(() => {
+      db.update(sessions).set({ harnessVersion }).where(eq(sessions.sessionId, sessionId)).run();
       db.delete(sessionPrebuildBoots).where(eq(sessionPrebuildBoots.sessionId, sessionId)).run();
       db.delete(sessionPrebuildAbsences).where(eq(sessionPrebuildAbsences.sessionId, sessionId)).run();
       if (boot.kind === "Layer") {
@@ -6971,24 +6977,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const matches = turn.host_id === hostId && turn.box_id === message.boxId;
     if (matches && turn.state === "Running") return { type: "TurnClaimed", turnId: turn.turn_id };
-    const session = this.sessionRow(turn.session_id);
     if (!matches || turn.state !== "Offered" || turn.offer_sent !== 1) {
+      const session = this.sessionRow(turn.session_id);
       if (session?.box_id !== message.boxId || session.state === "Stopped" || session.state === "Archived") {
         await this.host(hostId).send({ type: "BoxDiscard", sessionId: turn.session_id, boxId: message.boxId });
       }
       return { type: "TurnWithdrawn", turnId: turn.turn_id };
     }
     const now = Date.now();
-    const booted =
-      session !== null && this.boxUnborn(turn)
-        ? { harnessVersion: this.bootEntry(session.harness).harnessVersion }
-        : {};
     this.ctx.storage.transactionSync(() => {
       const { sessions } = tenantSchema;
       const db = durableDb(this.ctx.storage, tenantSchema);
       db.update(turns).set({ state: "Running", updatedAt: now }).where(eq(turns.turnId, turn.turn_id)).run();
       db.update(sessions)
-        .set({ state: "Running", updatedAt: now, ...booted })
+        .set({ state: "Running", updatedAt: now })
         .where(eq(sessions.sessionId, turn.session_id))
         .run();
       this.appendEvent({ event: "TurnStarted", turnId: turn.turn_id, sessionId: turn.session_id }, now);
