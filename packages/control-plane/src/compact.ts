@@ -221,8 +221,8 @@ const COMPACTORS: Record<Harness, Compactor | null> = {
 
 export const compactorOf = (harness: Harness): Compactor | null => COMPACTORS[harness];
 
-type HarnessResult = "Success" | "StoppedAtToolCall";
-type ReadHarnessResult = (line: unknown) => HarnessResult | null;
+export type HarnessResult = "Success" | "StoppedAtToolCall";
+export type ReadHarnessResult = (line: unknown) => HarnessResult | null;
 
 const ClaudeCodeSuccessSchema = z.object({
   type: z.literal("result"),

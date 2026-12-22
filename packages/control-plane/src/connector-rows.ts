@@ -1,8 +1,8 @@
-import { and, eq, inArray, notInArray } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import { type DurableStorage, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
-import { boundValue } from "./db/values.ts";
+import { inJsonList } from "./db/values.ts";
 
 export type ConnectorUse = {
   connector_id: string;
@@ -22,13 +22,11 @@ const {
   oauthConnectorGrants,
   oauthConnectors,
   personaConnectors,
-  sessionConnectors,
   staticConnectorTokens,
   staticConnectors,
-  turns,
 } = tenantSchema;
 
-export const sessionConnectorUses = (storage: DurableStorage, sessionId: string): ConnectorUse[] => {
+export const connectorUses = (storage: DurableStorage, connectorIds: readonly string[]): ConnectorUse[] => {
   const db = durableDb(storage, tenantSchema);
   const byId = (column: SQLiteColumn) => eq(column, connectorNames.connectorId);
   return db
@@ -50,15 +48,7 @@ export const sessionConnectorUses = (storage: DurableStorage, sessionId: string)
     .leftJoin(oauthConnectorGrants, byId(oauthConnectorGrants.connectorId))
     .leftJoin(connectorDisconnections, byId(connectorDisconnections.connectorId))
     .leftJoin(connectorAuthorizationFailures, byId(connectorAuthorizationFailures.connectorId))
-    .where(
-      inArray(
-        connectorNames.connectorId,
-        db
-          .select({ connectorId: sessionConnectors.connectorId })
-          .from(sessionConnectors)
-          .where(eq(sessionConnectors.sessionId, sessionId)),
-      ),
-    )
+    .where(inJsonList(connectorNames.connectorId, connectorIds))
     .orderBy(connectorNames.name)
     .all()
     .map(({ staticUrl, oauthUrl, disconnectedId, staticTokenId, grantId, ...use }) => {
@@ -69,37 +59,27 @@ export const sessionConnectorUses = (storage: DurableStorage, sessionId: string)
     });
 };
 
-export const copyPersonaConnectors = (storage: DurableStorage, sessionId: string, personaId: string): void => {
-  const db = durableDb(storage, tenantSchema);
-  db.insert(sessionConnectors)
-    .select(
-      db
-        .select({ sessionId: boundValue("session_id", sessionId), connectorId: personaConnectors.connectorId })
-        .from(personaConnectors)
-        .where(eq(personaConnectors.personaId, personaId)),
-    )
-    .run();
-};
+export const personaConnectorIds = (storage: DurableStorage, personaId: string): string[] =>
+  durableDb(storage, tenantSchema)
+    .select({ connectorId: personaConnectors.connectorId })
+    .from(personaConnectors)
+    .where(eq(personaConnectors.personaId, personaId))
+    .orderBy(personaConnectors.connectorId)
+    .all()
+    .map(({ connectorId }) => connectorId);
 
-export const releaseConnectorCredentials = (storage: DurableStorage): void => {
+export const releaseConnectorCredentials = (storage: DurableStorage, inUse: () => string[]): void => {
   const db = durableDb(storage, tenantSchema);
-  const released = (connectorId: SQLiteColumn) =>
-    and(
-      inArray(
-        connectorId,
-        db.select({ connectorId: connectorDisconnections.connectorId }).from(connectorDisconnections),
-      ),
-      notInArray(
-        connectorId,
-        db
-          .select({ connectorId: sessionConnectors.connectorId })
-          .from(sessionConnectors)
-          .innerJoin(turns, eq(turns.sessionId, sessionConnectors.sessionId))
-          .where(eq(turns.state, "Running")),
-      ),
-    );
-  db.delete(staticConnectorTokens).where(released(staticConnectorTokens.connectorId)).run();
-  db.delete(oauthConnectorGrants).where(released(oauthConnectorGrants.connectorId)).run();
+  const disconnected = db
+    .select({ connectorId: connectorDisconnections.connectorId })
+    .from(connectorDisconnections)
+    .all()
+    .map(({ connectorId }) => connectorId);
+  if (disconnected.length === 0) return;
+  const used = new Set(inUse());
+  const released = disconnected.filter((connectorId) => !used.has(connectorId));
+  db.delete(staticConnectorTokens).where(inJsonList(staticConnectorTokens.connectorId, released)).run();
+  db.delete(oauthConnectorGrants).where(inJsonList(oauthConnectorGrants.connectorId, released)).run();
 };
 
 export const disconnectedDetail = (names: readonly string[]): string =>

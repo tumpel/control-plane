@@ -200,6 +200,12 @@ SELECT
     )),
     'suspendingBoxId', (SELECT box_id FROM box_suspends WHERE session_id = s.session_id),
     'stoppedByPerson', json(CASE WHEN EXISTS (SELECT 1 FROM person_stops WHERE session_id = s.session_id) THEN 'true' ELSE 'false' END),
+    'staysAfterFailure', json(CASE
+      WHEN s.state IN ('Idle', 'Suspended')
+        AND NOT EXISTS (SELECT 1 FROM session_lifecycle_dues WHERE session_id = s.session_id)
+        AND NOT EXISTS (SELECT 1 FROM turns WHERE session_id = s.session_id AND state IN ('Offered', 'Running'))
+      THEN 'true' ELSE 'false'
+    END),
     'suspendedBox', CASE WHEN disk.box_id IS NOT NULL THEN
       json_object('boxId', disk.box_id, 'retainedAt', disk.retained_at, 'lastUsedAt', disk.last_used_at)
     END,

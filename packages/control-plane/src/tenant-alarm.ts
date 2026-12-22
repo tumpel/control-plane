@@ -7,7 +7,6 @@ import {
   inArray,
   isNull,
   lt,
-  ne,
   notExists,
   type SQL,
   type SQLWrapper,
@@ -20,14 +19,10 @@ import {
   prebuildKeyReads,
   pushDeliveries,
   pushEventDeliveries,
-  rateLimitWakeRetries,
-  rateLimitWakes,
-  sessionLifecycleDues,
   snapshotDeletions,
   subscriptionEnds,
   subscriptions,
   triggerScheduleDues,
-  turnResends,
 } from "./db/tenant-schema.ts";
 import { RUNNING_BUILD_STATES } from "./prebuild-rules.ts";
 
@@ -39,45 +34,18 @@ export const epochMillis = (column: Column): SQL<number> =>
 
 type AlarmStorage = Pick<DurableObjectStorage, "sql" | "transactionSync" | "getAlarm" | "setAlarm" | "deleteAlarm">;
 
-type DueBounds = { sendingTurnId?: string | undefined; pushRecoveryAt?: number | undefined; after?: number };
+type DueBounds = { sessionDueTimes: readonly number[]; pushRecoveryAt?: number | undefined; after?: number };
 
-const earliestDueAt = (storage: AlarmStorage, { sendingTurnId, pushRecoveryAt, after }: DueBounds): number | null => {
+const earliestDueAt = (storage: AlarmStorage, { sessionDueTimes, pushRecoveryAt, after }: DueBounds): number | null => {
   const db = durableDb(storage, {});
   const isLater = (dueAt: SQLWrapper): SQL | undefined => (after === undefined ? undefined : gt(dueAt, after));
   const isLaterText = (dueAt: SQLWrapper): SQL | undefined =>
     after === undefined ? undefined : gt(dueAt, new Date(after).toISOString());
-  const resend = db
-    .select({ resendAt: turnResends.resendAt })
-    .from(turnResends)
-    .where(
-      and(
-        sendingTurnId === undefined ? undefined : ne(turnResends.turnId, sendingTurnId),
-        isLaterText(turnResends.resendAt),
-      ),
-    )
-    .orderBy(turnResends.resendAt)
-    .limit(1)
-    .get();
   const due = db
     .select({ dueAt: triggerScheduleDues.dueAt })
     .from(triggerScheduleDues)
     .where(isLaterText(triggerScheduleDues.dueAt))
     .orderBy(triggerScheduleDues.dueAt)
-    .limit(1)
-    .get();
-  const wakeAt = sql<string>`coalesce(${rateLimitWakeRetries.dueAt}, ${rateLimitWakes.wakeAt})`;
-  const wake = db
-    .select({ wakeAt })
-    .from(rateLimitWakes)
-    .leftJoin(
-      rateLimitWakeRetries,
-      and(
-        eq(rateLimitWakeRetries.sessionId, rateLimitWakes.sessionId),
-        eq(rateLimitWakeRetries.wakeAt, rateLimitWakes.wakeAt),
-      ),
-    )
-    .where(isLaterText(wakeAt))
-    .orderBy(wakeAt)
     .limit(1)
     .get();
   const deletion = db
@@ -119,13 +87,6 @@ const earliestDueAt = (storage: AlarmStorage, { sendingTurnId, pushRecoveryAt, a
     .orderBy(hostDrains.revokeAt)
     .limit(1)
     .get();
-  const lifecycle = db
-    .select({ dueAt: sessionLifecycleDues.dueAt })
-    .from(sessionLifecycleDues)
-    .where(isLater(sessionLifecycleDues.dueAt))
-    .orderBy(sessionLifecycleDues.dueAt)
-    .limit(1)
-    .get();
   const keyRead = db
     .select({ dueAt: prebuildKeyReads.dueAt })
     .from(prebuildKeyReads)
@@ -150,11 +111,9 @@ const earliestDueAt = (storage: AlarmStorage, { sendingTurnId, pushRecoveryAt, a
     .get();
   const at = Math.min(
     keyRead === undefined ? Number.POSITIVE_INFINITY : keyRead.dueAt,
-    lifecycle === undefined ? Number.POSITIVE_INFINITY : lifecycle.dueAt,
+    ...sessionDueTimes.filter((dueAt) => after === undefined || dueAt > after),
     drain === undefined ? Number.POSITIVE_INFINITY : drain.revokeAt,
-    resend === undefined ? Number.POSITIVE_INFINITY : Date.parse(resend.resendAt),
     due === undefined ? Number.POSITIVE_INFINITY : Date.parse(due.dueAt),
-    wake === undefined ? Number.POSITIVE_INFINITY : Date.parse(wake.wakeAt),
     deletion === undefined ? Number.POSITIVE_INFINITY : deletion.retryAt,
     pushDue,
     expiry === undefined ? Number.POSITIVE_INFINITY : expiry.expiryAt,
@@ -164,17 +123,20 @@ const earliestDueAt = (storage: AlarmStorage, { sendingTurnId, pushRecoveryAt, a
 
 export const armTenantAlarm = async (
   storage: AlarmStorage,
-  sendingTurnId?: string,
+  sessionDueTimes: readonly number[],
   pushRecoveryAt?: number,
 ): Promise<void> => {
   const armed = await storage.getAlarm();
-  const target = earliestDueAt(storage, { sendingTurnId, pushRecoveryAt });
-  if (target === armed) return;
-  if (target === null) return storage.deleteAlarm();
+  const target = earliestDueAt(storage, { sessionDueTimes, pushRecoveryAt });
+  if (target === null || (armed !== null && armed <= target)) return;
   await storage.setAlarm(target);
 };
 
-export const armLaterTenantAlarm = async (storage: AlarmStorage, now: number): Promise<void> => {
-  const target = earliestDueAt(storage, { after: now });
+export const armLaterTenantAlarm = async (
+  storage: AlarmStorage,
+  sessionDueTimes: readonly number[],
+  now: number,
+): Promise<void> => {
+  const target = earliestDueAt(storage, { sessionDueTimes, after: now });
   if (target !== null) await storage.setAlarm(target);
 };

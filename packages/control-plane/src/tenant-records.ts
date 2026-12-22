@@ -1,0 +1,701 @@
+import {
+  BoxRetentionSchema,
+  RepositoryCredentialSourceSchema,
+  RequestCallerSchema,
+  SessionIssueSchema,
+  SessionStateSchema,
+  StopFailureSchema,
+  TurnFailureSchema,
+  TurnImageSchema,
+} from "@tumpel/schemas";
+import { and, asc, desc, eq, gt, lt, type SQL, sql } from "drizzle-orm";
+import { z } from "zod";
+import { type DurableStorage, durableDb } from "./db/client.ts";
+import * as tenantSchema from "./db/tenant-schema.ts";
+import { inJsonList } from "./db/values.ts";
+
+const { eventPages, sessionRecordNames, sessionRecords, sessionRecordTags, triggerFirings, turnRecords } = tenantSchema;
+
+const ModelSourceSchema = z.enum(["Call", "Persona", "Harness"]);
+const TriggerFiringSchema = z.strictObject({ triggerId: z.string(), deliveryId: z.string() });
+const FailureReasonSchema = TurnFailureSchema.shape.reason;
+
+const StoredSnapshotSchema = z.strictObject({
+  snapshotId: z.string(),
+  boxId: z.string(),
+  turnId: z.string(),
+  snapshotSeq: z.number(),
+  storageKey: z.string(),
+  sizeBytes: z.number(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+
+const FailedSnapshotSchema = z.strictObject({
+  snapshotId: z.string(),
+  boxId: z.string(),
+  turnId: z.string(),
+  snapshotSeq: z.number(),
+  storageKey: z.string(),
+  reason: z.string(),
+  detail: z.string(),
+  failedAt: z.string(),
+  createdAt: z.number(),
+});
+
+const SnapshotRequestSchema = z.strictObject({
+  snapshotId: z.string(),
+  boxId: z.string(),
+  snapshotSeq: z.number(),
+  storageKey: z.string(),
+  createdAt: z.number(),
+});
+
+const SessionDetailsSchema = z.strictObject({
+  name: z.string().optional(),
+  endpoint: z.string(),
+  modelSource: ModelSourceSchema,
+  boxRetention: BoxRetentionSchema,
+  tags: z.array(z.string()),
+  connectorIds: z.array(z.string()),
+  turnIds: z.array(z.string()),
+  openTurnIds: z.array(z.string()),
+  issue: z.strictObject(SessionIssueSchema.omit({ sessionId: true }).shape).optional(),
+  origin: z.strictObject({ sessionId: z.string(), turnId: z.string() }).optional(),
+  trigger: TriggerFiringSchema.optional(),
+  spineItem: z.string().optional(),
+  failure: z.strictObject({ reason: FailureReasonSchema, detail: z.string() }).optional(),
+  suspendingBoxId: z.string().optional(),
+  stoppedByPerson: z.boolean(),
+  staysAfterFailure: z.boolean(),
+  suspendedBox: z.strictObject({ boxId: z.string(), retainedAt: z.number(), lastUsedAt: z.number() }).optional(),
+  prebuildOptOut: z.boolean(),
+  prebuildAbsence: z.strictObject({ reason: z.string(), detail: z.string(), createdAt: z.number() }).optional(),
+  prebuildBoot: z
+    .strictObject({ prebuildId: z.string(), layerDigest: z.string(), keyInputDigest: z.string() })
+    .optional(),
+  checkoutDigest: z.string().optional(),
+  snapshots: z.array(StoredSnapshotSchema),
+  snapshotFailures: z.array(FailedSnapshotSchema),
+  stopFailures: z.array(
+    z.strictObject({
+      stopFailureId: z.string(),
+      reason: StopFailureSchema.shape.reason,
+      detail: z.string(),
+      failedAt: z.string(),
+      createdAt: z.number(),
+    }),
+  ),
+  resend: z.strictObject({ turnId: z.string(), resendAt: z.string(), attempts: z.number() }).optional(),
+  recallWakes: z.array(
+    z.strictObject({ connectorId: z.string(), seq: z.number(), refusal: z.record(z.string(), z.unknown()).optional() }),
+  ),
+  rateLimitWakes: z.array(
+    z.strictObject({
+      wakeAt: z.string(),
+      action: z.string(),
+      refusedAt: z.string(),
+      attempts: z.number(),
+      dueAt: z.string().optional(),
+    }),
+  ),
+});
+
+const TurnDetailsSchema = z.strictObject({
+  model: z.string(),
+  modelSource: ModelSourceSchema,
+  goal: z.string().optional(),
+  caller: RequestCallerSchema.optional(),
+  warning: z.string().optional(),
+  image: TurnImageSchema.optional(),
+  failure: z
+    .strictObject({
+      reason: FailureReasonSchema,
+      detail: z.string(),
+      failedAt: z.string(),
+      createdAt: z.number(),
+      offered: z.boolean(),
+    })
+    .optional(),
+  foldedInto: z.string().optional(),
+  foldedTurnIds: z.array(z.string()),
+  cancelRequested: z.boolean(),
+  trigger: TriggerFiringSchema.optional(),
+  subscription: z
+    .strictObject({ subscriptionId: z.string(), composed: z.boolean(), lastEventId: z.number() })
+    .optional(),
+  idleWakeSubscriptionId: z.string().optional(),
+  handovers: z.array(
+    z.strictObject({
+      credentialHandoverId: z.string(),
+      hostId: z.string(),
+      variableNames: z.array(z.string()),
+      createdAt: z.number(),
+      repositoryCredentialSource: RepositoryCredentialSourceSchema,
+      holder: z
+        .strictObject({
+          secretSetId: z.string(),
+          memberName: z.string(),
+          memberUpdatedAt: z.number(),
+          memberRevision: z.number(),
+        })
+        .optional(),
+    }),
+  ),
+  snapshotRequests: z.array(SnapshotRequestSchema),
+});
+
+const TurnStateSchema = z.enum(["Offered", "Running", "Completed", "Failed"]);
+const TurnPhaseSchema = z.enum(["Waiting", "Offered", "Working", "Snapshotting", "Ended"]);
+
+export type SessionDetails = z.infer<typeof SessionDetailsSchema>;
+export type TurnDetails = z.infer<typeof TurnDetailsSchema>;
+export type TriggerFiring = z.infer<typeof TriggerFiringSchema>;
+export type StoredSnapshot = z.infer<typeof StoredSnapshotSchema>;
+export type FailedSnapshot = z.infer<typeof FailedSnapshotSchema>;
+export type SnapshotRequest = z.infer<typeof SnapshotRequestSchema> & { sessionId: string; turnId: string };
+
+type SessionColumns = Omit<typeof sessionRecords.$inferSelect, "details" | "state">;
+type TurnColumns = Omit<typeof turnRecords.$inferSelect, "details" | "state" | "phase">;
+
+export type SessionRecord = SessionColumns & { state: z.infer<typeof SessionStateSchema>; details: SessionDetails };
+export type TurnRecord = TurnColumns & {
+  state: z.infer<typeof TurnStateSchema>;
+  phase: z.infer<typeof TurnPhaseSchema>;
+  details: TurnDetails;
+};
+
+type Patch<Row extends { details: object }> = {
+  [Column in Exclude<keyof Row, "details">]?: Row[Column];
+} & { details?: { [Field in keyof Row["details"]]?: Row["details"][Field] | undefined } };
+
+export type SessionPatch = Patch<Omit<SessionRecord, "sessionId" | "isOpen">>;
+export type TurnPatch = Patch<Omit<TurnRecord, "turnId" | "sessionId" | "isOpen">>;
+
+export type NewSessionRecord = Omit<
+  SessionRecord,
+  "isOpen" | "enteredAt" | "retainedDiskBytes" | "lastTurnId" | "lastTurnState" | "lastTurnAt"
+>;
+export type NewTurnRecord = Pick<
+  TurnRecord,
+  "turnId" | "sessionId" | "hostId" | "boxId" | "prompt" | "createdAt"
+> & { details: TurnDetails };
+
+export type StoredEvent = {
+  eventId: number;
+  createdAt: number;
+  payload: Record<string, unknown>;
+  sessionId?: string;
+  tags?: string[];
+};
+
+const EventPageSchema = z.array(
+  z.strictObject({
+    eventId: z.number(),
+    createdAt: z.number(),
+    payload: z.record(z.string(), z.unknown()),
+    sessionId: z.string().optional(),
+    tags: z.array(z.string()).optional(),
+  }),
+);
+
+const eventsIn = ({ events }: { events: string }): StoredEvent[] => EventPageSchema.parse(JSON.parse(events));
+
+export const EVENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const EVENTS_PER_PAGE = 100;
+const EVENT_PAGE_BYTES = 256 * 1024;
+
+const IN_FLIGHT: readonly string[] = ["Offered", "Running"];
+
+export const inFlight = (turn: Pick<TurnRecord, "state">): boolean => IN_FLIGHT.includes(turn.state);
+
+export const reachedHost = ({ phase, state, details }: TurnRecord): boolean =>
+  phase !== "Waiting" && (state !== "Failed" || details.failure?.offered === true);
+
+export const emptySessionDetails = {
+  tags: [],
+  connectorIds: [],
+  turnIds: [],
+  openTurnIds: [],
+  stoppedByPerson: false,
+  staysAfterFailure: false,
+  prebuildOptOut: false,
+  snapshots: [],
+  snapshotFailures: [],
+  stopFailures: [],
+  recallWakes: [],
+  rateLimitWakes: [],
+} satisfies Partial<SessionDetails>;
+
+export const emptyTurnDetails = {
+  foldedTurnIds: [],
+  cancelRequested: false,
+  handovers: [],
+  snapshotRequests: [],
+} satisfies Partial<TurnDetails>;
+
+const toSessionRecord = (row: typeof sessionRecords.$inferSelect): SessionRecord => ({
+  ...row,
+  state: SessionStateSchema.parse(row.state),
+  details: SessionDetailsSchema.parse(JSON.parse(row.details)),
+});
+
+const toTurnRecord = (row: typeof turnRecords.$inferSelect): TurnRecord => ({
+  ...row,
+  state: TurnStateSchema.parse(row.state),
+  phase: TurnPhaseSchema.parse(row.phase),
+  details: TurnDetailsSchema.parse(JSON.parse(row.details)),
+});
+
+const patched = <Row extends { details: object }>(row: Row, patch: { details?: object }): Row => ({
+  ...row,
+  ...patch,
+  details: { ...row.details, ...patch.details },
+});
+
+const changedColumns = <Row extends { details: object }>(before: Row, after: Row): Record<string, unknown> => {
+  const details = JSON.stringify(after.details);
+  return {
+    ...Object.fromEntries(
+      Object.entries(after).filter(
+        ([column, value]) => column !== "details" && value !== Reflect.get(before, column),
+      ),
+    ),
+    ...(details === JSON.stringify(before.details) ? {} : { details }),
+  };
+};
+
+const liveName = (session: SessionRecord | null): string | undefined =>
+  session === null || session.state === "Archived" ? undefined : session.details.name;
+
+export const isHead = (turn: TurnRecord): boolean => turn.details.foldedInto === undefined;
+
+const phaseOf = ({ state, phase, details }: TurnRecord): TurnRecord["phase"] => {
+  if (state === "Offered") return phase === "Offered" ? "Offered" : "Waiting";
+  if (state === "Running") return details.snapshotRequests.length > 0 ? "Snapshotting" : "Working";
+  return "Ended";
+};
+
+type EventPage = typeof eventPages.$inferSelect;
+
+const isFull = ({ firstEventId, lastEventId, events }: EventPage, entry: string): boolean =>
+  lastEventId - firstEventId + 1 >= EVENTS_PER_PAGE || events.length + entry.length > EVENT_PAGE_BYTES;
+
+type Held<Row> = { stored: Row | null; current: Row | null };
+
+class Unit {
+  readonly sessions = new Map<string, Held<SessionRecord>>();
+  readonly turns = new Map<string, Held<TurnRecord>>();
+  readonly events: StoredEvent[] = [];
+  lastEventId: number | null = null;
+}
+
+export class TenantRecords {
+  private readonly storage: DurableStorage;
+  private unit: Unit | null = null;
+
+  constructor(storage: DurableStorage) {
+    this.storage = storage;
+  }
+
+  private db() {
+    return durableDb(this.storage, tenantSchema);
+  }
+
+  transaction<Result>(run: () => Result): Result {
+    if (this.unit !== null) return run();
+    this.unit = new Unit();
+    try {
+      return this.storage.transactionSync(() => {
+        const result = run();
+        this.write();
+        return result;
+      });
+    } finally {
+      this.unit = null;
+    }
+  }
+
+  write(): void {
+    const { unit } = this;
+    if (unit === null) return;
+    for (const held of unit.sessions.values()) this.writeSession(held);
+    for (const held of unit.turns.values()) this.writeTurn(held);
+    this.writeEvents(unit);
+  }
+
+  private writeSession(held: Held<SessionRecord>): void {
+    const { stored, current } = held;
+    if (current === null || stored === current) return;
+    const db = this.db();
+    const { sessionId } = current;
+    if (stored === null) {
+      db.insert(sessionRecords)
+        .values({ ...current, details: JSON.stringify(current.details) })
+        .run();
+    } else {
+      const changed = changedColumns(stored, current);
+      if (Object.keys(changed).length > 0)
+        db.update(sessionRecords).set(changed).where(eq(sessionRecords.sessionId, sessionId)).run();
+    }
+    held.stored = current;
+    const before = liveName(stored);
+    const name = liveName(current);
+    if (before !== name) {
+      if (before !== undefined) db.delete(sessionRecordNames).where(eq(sessionRecordNames.name, before)).run();
+      if (name !== undefined) db.insert(sessionRecordNames).values({ name, sessionId }).run();
+    }
+    const tags = stored?.details.tags ?? [];
+    for (const tag of tags.filter((each) => !current.details.tags.includes(each)))
+      db.delete(sessionRecordTags)
+        .where(and(eq(sessionRecordTags.tag, tag), eq(sessionRecordTags.sessionId, sessionId)))
+        .run();
+    for (const tag of current.details.tags.filter((each) => !tags.includes(each)))
+      db.insert(sessionRecordTags).values({ tag, sessionId }).run();
+  }
+
+  private writeTurn(held: Held<TurnRecord>): void {
+    const { stored, current } = held;
+    if (current === null || stored === current) return;
+    const db = this.db();
+    if (stored === null) {
+      db.insert(turnRecords)
+        .values({ ...current, details: JSON.stringify(current.details) })
+        .run();
+    } else {
+      const changed = changedColumns(stored, current);
+      if (Object.keys(changed).length > 0)
+        db.update(turnRecords).set(changed).where(eq(turnRecords.turnId, current.turnId)).run();
+    }
+    held.stored = current;
+  }
+
+  private writeEvents(unit: Unit): void {
+    const events = unit.events.splice(0);
+    const last = events.at(-1);
+    if (last === undefined) return;
+    const db = this.db();
+    let page = this.newestPage();
+    const pages = new Map<number, EventPage>();
+    for (const event of events) {
+      const entry = JSON.stringify(event);
+      const { eventId, createdAt } = event;
+      if (page === undefined || isFull(page, entry))
+        page = { firstEventId: eventId, lastEventId: eventId, createdAt, events: "[]" };
+      const joined = page.events === "[]" ? `[${entry}]` : `${page.events.slice(0, -1)},${entry}]`;
+      page = { ...page, lastEventId: eventId, createdAt, events: joined };
+      pages.set(page.firstEventId, page);
+    }
+    for (const { firstEventId, ...grown } of pages.values())
+      db.insert(eventPages)
+        .values({ firstEventId, ...grown })
+        .onConflictDoUpdate({ target: eventPages.firstEventId, set: grown })
+        .run();
+    db.delete(eventPages)
+      .where(and(lt(eventPages.createdAt, last.createdAt - EVENT_RETENTION_MS), lt(eventPages.lastEventId, last.eventId)))
+      .run();
+  }
+
+  private newestPage(): EventPage | undefined {
+    return this.db().select().from(eventPages).orderBy(desc(eventPages.firstEventId)).limit(1).get();
+  }
+
+  lastEventId(): number {
+    if (this.unit !== null && this.unit.lastEventId !== null) return this.unit.lastEventId;
+    return (
+      this.db()
+        .select({ lastEventId: eventPages.lastEventId })
+        .from(eventPages)
+        .orderBy(desc(eventPages.firstEventId))
+        .limit(1)
+        .get()?.lastEventId ?? 0
+    );
+  }
+
+  oldestEventId(): number | undefined {
+    const pages = this.db().select({ events: eventPages.events }).from(eventPages);
+    const oldest = pages.orderBy(asc(eventPages.firstEventId)).limit(1).get();
+    return oldest === undefined ? undefined : eventsIn(oldest)[0]?.eventId;
+  }
+
+  *eventsAfter(eventId: number): Generator<StoredEvent> {
+    const db = this.db();
+    for (let after = eventId; ; ) {
+      const page = db
+        .select()
+        .from(eventPages)
+        .where(gt(eventPages.lastEventId, after))
+        .orderBy(asc(eventPages.firstEventId))
+        .limit(1)
+        .get();
+      if (page === undefined) return;
+      for (const event of eventsIn(page)) if (event.eventId > eventId) yield event;
+      after = page.lastEventId;
+    }
+  }
+
+  appendEvent(event: Omit<StoredEvent, "eventId">): number {
+    return this.transaction(() => {
+      const unit = this.held();
+      const eventId = this.lastEventId() + 1;
+      unit.lastEventId = eventId;
+      unit.events.push({ eventId, ...event });
+      return eventId;
+    });
+  }
+
+  private held(): Unit {
+    if (this.unit === null) throw new Error("a record changes outside a transaction");
+    return this.unit;
+  }
+
+  private heldSession(sessionId: string): Held<SessionRecord> {
+    const held = this.unit?.sessions.get(sessionId);
+    if (held !== undefined) return held;
+    const row = this.db().select().from(sessionRecords).where(eq(sessionRecords.sessionId, sessionId)).get();
+    return this.holdSession(sessionId, row === undefined ? null : toSessionRecord(row));
+  }
+
+  private holdSession(sessionId: string, stored: SessionRecord | null): Held<SessionRecord> {
+    const held = this.unit?.sessions.get(sessionId) ?? { stored, current: stored };
+    this.unit?.sessions.set(sessionId, held);
+    return held;
+  }
+
+  private heldTurn(turnId: string): Held<TurnRecord> {
+    const held = this.unit?.turns.get(turnId);
+    if (held !== undefined) return held;
+    const row = this.db().select().from(turnRecords).where(eq(turnRecords.turnId, turnId)).get();
+    return this.holdTurn(turnId, row === undefined ? null : toTurnRecord(row));
+  }
+
+  private holdTurn(turnId: string, stored: TurnRecord | null): Held<TurnRecord> {
+    const held = this.unit?.turns.get(turnId) ?? { stored, current: stored };
+    this.unit?.turns.set(turnId, held);
+    return held;
+  }
+
+  session(sessionId: string): SessionRecord | null {
+    return this.heldSession(sessionId).current;
+  }
+
+  presentSession(sessionId: string): SessionRecord {
+    const session = this.session(sessionId);
+    if (session === null) throw new Error(`session ${sessionId} has no row`);
+    return session;
+  }
+
+  turn(turnId: string): TurnRecord | null {
+    return this.heldTurn(turnId).current;
+  }
+
+  presentTurn(turnId: string): TurnRecord {
+    const turn = this.turn(turnId);
+    if (turn === null) throw new Error(`turn ${turnId} has no row`);
+    return turn;
+  }
+
+  sessions(sessionIds: readonly string[]): SessionRecord[] {
+    return this.db()
+      .select()
+      .from(sessionRecords)
+      .where(inJsonList(sessionRecords.sessionId, sessionIds))
+      .all()
+      .flatMap((row) => this.holdSession(row.sessionId, toSessionRecord(row)).current ?? []);
+  }
+
+  sessionNamed(name: string): SessionRecord | null {
+    const named = this.db()
+      .select({ sessionId: sessionRecordNames.sessionId })
+      .from(sessionRecordNames)
+      .where(eq(sessionRecordNames.name, name))
+      .get();
+    return named === undefined ? null : this.session(named.sessionId);
+  }
+
+  onBranch(repository: string, branch: string): SessionRecord[] {
+    return this.found(
+      and(
+        eq(sessionRecords.repository, repository),
+        eq(sql`json_extract(${sessionRecords.details}, '$.issue.branch')`, branch),
+      ),
+    );
+  }
+
+  startedBy({ triggerId, deliveryId }: TriggerFiring): string | null {
+    const [started] = this.found(
+      and(
+        eq(sql`json_extract(${sessionRecords.details}, '$.trigger.triggerId')`, triggerId),
+        eq(sql`json_extract(${sessionRecords.details}, '$.trigger.deliveryId')`, deliveryId),
+      ),
+    );
+    return started?.sessionId ?? null;
+  }
+
+  withSnapshot(snapshotId: string): SessionRecord | null {
+    const [session] = this.found(
+      sql`${snapshotId} IN (
+        SELECT json_extract(value, '$.snapshotId') FROM json_each(${sessionRecords.details}, '$.snapshots')
+        UNION ALL
+        SELECT json_extract(value, '$.snapshotId') FROM json_each(${sessionRecords.details}, '$.snapshotFailures')
+      )`,
+    );
+    return session ?? null;
+  }
+
+  private found(where: SQL | undefined): SessionRecord[] {
+    return this.db()
+      .select()
+      .from(sessionRecords)
+      .where(where)
+      .orderBy(asc(sessionRecords.createdAt), asc(sessionRecords.sessionId))
+      .all()
+      .map(toSessionRecord);
+  }
+
+  fired({ triggerId, deliveryId }: TriggerFiring): boolean {
+    const key = and(eq(triggerFirings.triggerId, triggerId), eq(triggerFirings.deliveryId, deliveryId));
+    return this.db().select().from(triggerFirings).where(key).get() !== undefined;
+  }
+
+  fire(firing: TriggerFiring): boolean {
+    return this.db().insert(triggerFirings).values(firing).onConflictDoNothing().returning().get() !== undefined;
+  }
+
+  openSessions(hostId?: string): SessionRecord[] {
+    const stored = this.db()
+      .select()
+      .from(sessionRecords)
+      .where(
+        and(sql`${sessionRecords.isOpen} = 1`, hostId === undefined ? undefined : eq(sessionRecords.hostId, hostId)),
+      )
+      .orderBy(sessionRecords.hostId, sessionRecords.sessionId)
+      .all()
+      .map((row) => this.holdSession(row.sessionId, toSessionRecord(row)));
+    const held = new Set([...stored, ...(this.unit?.sessions.values() ?? [])]);
+    return [...held].flatMap(({ current }) =>
+      current !== null && current.isOpen === 1 && (hostId === undefined || current.hostId === hostId) ? [current] : [],
+    );
+  }
+
+  turns(turnIds: readonly string[]): TurnRecord[] {
+    return turnIds.map((turnId) => this.presentTurn(turnId));
+  }
+
+  openTurns(session: SessionRecord): TurnRecord[] {
+    return this.turns(session.details.openTurnIds);
+  }
+
+  insertSession(session: NewSessionRecord): SessionRecord {
+    return this.transaction(() => {
+      const current: SessionRecord = {
+        ...session,
+        isOpen: 1,
+        enteredAt: session.updatedAt,
+        retainedDiskBytes: 0,
+        lastTurnId: "",
+        lastTurnState: "Open",
+        lastTurnAt: session.createdAt,
+      };
+      this.held().sessions.set(session.sessionId, { stored: null, current });
+      return current;
+    });
+  }
+
+  updateSession(sessionId: string, patch: SessionPatch): SessionRecord {
+    return this.transaction(() => {
+      const held = this.heldSession(sessionId);
+      if (held.current === null) throw new Error(`session ${sessionId} has no row to update`);
+      const next = patched(held.current, patch);
+      held.current = { ...next, isOpen: Number(next.state !== "Archived" || next.details.openTurnIds.length > 0) };
+      return held.current;
+    });
+  }
+
+  deleteSession(sessionId: string): void {
+    this.transaction(() => {
+      const session = this.session(sessionId);
+      if (session === null) return;
+      this.write();
+      const db = this.db();
+      db.delete(sessionRecords).where(eq(sessionRecords.sessionId, sessionId)).run();
+      const { sessions, turns } = this.held();
+      sessions.set(sessionId, { stored: null, current: null });
+      for (const turnId of session.details.turnIds) turns.set(turnId, { stored: null, current: null });
+    });
+  }
+
+  insertTurn(turn: NewTurnRecord): TurnRecord {
+    return this.transaction(() => {
+      const current: TurnRecord = {
+        ...turn,
+        isOpen: 1,
+        state: "Offered",
+        phase: "Waiting",
+        phaseAt: turn.createdAt,
+        unheldHeartbeats: 0,
+        lineCount: 0,
+        updatedAt: turn.createdAt,
+      };
+      this.held().turns.set(turn.turnId, { stored: null, current });
+      const { turnIds, openTurnIds } = this.presentSession(turn.sessionId).details;
+      this.updateSession(turn.sessionId, {
+        lastTurnId: turn.turnId,
+        lastTurnState: "Open",
+        lastTurnAt: turn.createdAt,
+        details: { turnIds: [...turnIds, turn.turnId], openTurnIds: [...openTurnIds, turn.turnId] },
+      });
+      return current;
+    });
+  }
+
+  updateTurn(turnId: string, patch: TurnPatch): TurnRecord {
+    return this.transaction(() => {
+      const held = this.heldTurn(turnId);
+      const before = held.current;
+      if (before === null) throw new Error(`turn ${turnId} has no row to update`);
+      const next = patched(before, patch);
+      const phase = phaseOf(next);
+      const { snapshotRequests, cancelRequested } = next.details;
+      const current: TurnRecord = {
+        ...next,
+        phase,
+        phaseAt: phase === before.phase ? next.phaseAt : (patch.phaseAt ?? Date.now()),
+        isOpen: Number(phase !== "Ended" || snapshotRequests.length > 0 || cancelRequested),
+      };
+      held.current = current;
+      this.followTurn(before, current);
+      return current;
+    });
+  }
+
+  private followTurn(before: TurnRecord, turn: TurnRecord): void {
+    const session = this.presentSession(turn.sessionId);
+    if (before.isOpen !== turn.isOpen) {
+      const open = new Set(session.details.openTurnIds);
+      if (turn.isOpen === 1) open.add(turn.turnId);
+      else open.delete(turn.turnId);
+      this.updateSession(turn.sessionId, {
+        details: { openTurnIds: session.details.turnIds.filter((turnId) => open.has(turnId)) },
+      });
+    }
+    if (session.lastTurnId !== turn.turnId || inFlight(turn)) return;
+    const last = turn.details.foldedInto === undefined ? turn : this.newestTurn(session, isHead);
+    if (last === null) throw new Error(`every turn of session ${turn.sessionId} was folded into another`);
+    this.updateSession(turn.sessionId, {
+      lastTurnId: last.turnId,
+      lastTurnState: inFlight(last) ? "Open" : last.state,
+      lastTurnAt: last.updatedAt,
+    });
+  }
+
+  *newestFirst({ details: { turnIds } }: SessionRecord, beforeTurnId?: string): Generator<TurnRecord> {
+    const end = beforeTurnId === undefined ? turnIds.length : turnIds.indexOf(beforeTurnId);
+    for (const turnId of turnIds.slice(0, end).toReversed()) yield this.presentTurn(turnId);
+  }
+
+  newestTurn(session: SessionRecord, matches: (turn: TurnRecord) => boolean): TurnRecord | null {
+    for (const turn of this.newestFirst(session)) if (matches(turn)) return turn;
+    return null;
+  }
+}
