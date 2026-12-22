@@ -277,9 +277,11 @@ export const transcriptPage = (
   };
 };
 
+export type ReadLine = { line: TranscriptLine; parts: CompactPart[] | null };
+
 export const transcriptBatchFrame = (
-  lines: TranscriptLine[],
-  compactParts: (CompactPart[] | null)[] | null,
+  lines: ReadLine[],
+  compact: boolean,
   {
     sessionId,
     turnId,
@@ -294,15 +296,17 @@ export const transcriptBatchFrame = (
     lastLineSeq: number;
   },
 ): z.infer<typeof TranscriptAppendedSchema> | z.infer<typeof TranscriptStoredSchema> => {
-  if (compactParts?.includes(null)) return { event: "TranscriptStored", sessionId, turnId, cursor: lastLineSeq };
-  const kept =
-    compactParts === null ? lines : lines.flatMap((line, at) => compactLine(line, compactParts[at] ?? [], true) ?? []);
-  const page = { ...emptyPage(lastLineSeq), lines: kept };
+  const page = emptyPage(lastLineSeq);
+  for (const { line, parts } of lines) {
+    if (compact && parts === null) return { event: "TranscriptStored", sessionId, turnId, cursor: lastLineSeq };
+    const kept = compact && parts !== null ? compactLine(line, parts, true) : line;
+    if (kept !== null) page.lines.push(kept);
+  }
   return {
     event: "TranscriptAppended",
     sessionId,
     turnId,
     after,
-    page: transcriptPage(page, compactParts !== null, { sessionState, lastLineSeq, inFlight: true }, sessionId),
+    page: transcriptPage(page, compact, { sessionState, lastLineSeq, inFlight: true }, sessionId),
   };
 };

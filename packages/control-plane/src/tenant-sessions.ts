@@ -6662,11 +6662,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const harness = HarnessSchema.parse(session.harness);
     const readResult = harnessResultOf(harness);
     const compactor = compactorOf(harness);
-    const printed = fresh.map(parsedJson);
-    const values = printed.flatMap((line) => (line.ok ? [line.value] : []));
+    const printed = lines.map((line) => ({ line, json: parsedJson(line.text) }));
+    const values = printed.flatMap(({ json }) => (json.ok ? [json.value] : []));
     const result = readResult === null ? null : lastResult(readResult, values);
-    const parts = compactor === null ? null : printed.map((line) => (line.ok ? compactor(line.value) : null));
-    const cost = reportedCost((parts ?? []).flatMap((each) => each ?? []));
+    const read = printed.map(({ line, json }) => ({
+      line,
+      parts: compactor !== null && json.ok ? compactor(json.value) : null,
+    }));
+    const cost = reportedCost(read.flatMap(({ parts }) => parts ?? []));
     await this.env.STORE.put(storageKey, encodeChunk(lines).body, {
       customMetadata: resultMetadata(result, cost),
     });
@@ -6701,8 +6704,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       [false, raw],
       [true, compact],
     ] as const) {
-      if (followers.size === 0 || (isCompact && parts === null)) continue;
-      const frame = transcriptBatchFrame(lines, isCompact ? parts : null, batch);
+      if (followers.size === 0 || (isCompact && compactor === null)) continue;
+      const frame = transcriptBatchFrame(read, isCompact, batch);
       const data = JSON.stringify(frame);
       for (const socket of followers) sendEvent(socket, data);
     }

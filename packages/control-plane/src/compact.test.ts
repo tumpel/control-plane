@@ -360,8 +360,10 @@ test("the costs a turn's lines report add up, and an unread or impossible cost l
     "None",
   );
   assert.equal(reportedCost([report(1), report(2)]), 3);
-  for (const impossible of [Infinity, Number.MAX_SAFE_INTEGER + 1, -1])
-    assert.equal(reportedCost([report(1), report(impossible)]), "Unknown");
+  for (const cost of [Number.MAX_VALUE, 1e10, -1]) {
+    const step = { type: "step_finish", part: { cost, tokens: openCodeTokens } };
+    assert.equal(reportedCost([report(1), ...compactorFor("OpenCode")(step)]), "Unknown");
+  }
   assert.equal(addCost(Number.MAX_SAFE_INTEGER, 1), "Unknown");
   assert.deepEqual(
     [addCost("Unknown", 1), addCost(1, "Unknown"), addCost("Unknown", "None"), addCost("None", 1)],

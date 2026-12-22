@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { type Channel, dial as dialHost } from "../../control-plane-test/test/channel.ts";
+import { tenantApi } from "../src/tenant-api.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { chunkKey } from "../src/transcript.ts";
 
@@ -18,11 +18,7 @@ type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown> } };
   STORE: { put(key: string, value: string): Promise<unknown> };
   HOST: { getByName(name: string): HostStub };
-  TENANT: {
-    getByName(name: string): {
-      handle(request: object): Promise<{ result?: { turn: { state: string; cost?: object } } }>;
-    };
-  };
+  TENANT: Parameters<typeof tenantApi>[0];
   TENANT_METRICS: { getByName(name: string): { recorded(count: number): Promise<unknown[]> } };
 };
 
@@ -236,12 +232,8 @@ test("a turn whose harness printed its result before a restart completes after i
     );
     await env.STORE.put(String(key), "snapshot");
     await send({ type: "SnapshotDone", snapshotId: request.snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
-    const { result } = await env.TENANT.getByName("tenant").handle({
-      tenantApiVersion: TenantApiProtocol.Version,
-      operation: "getTurn",
-      input: { tenantId: "tenant", turnId },
-    });
-    ended[turnId] = { state: result?.turn.state, cost: result?.turn.cost };
+    const { turn } = await tenantApi(env.TENANT, "tenant").call("getTurn", { tenantId: "tenant", turnId });
+    ended[turnId] = { state: turn?.state, cost: turn?.cost };
   }
   close();
   assert.deepEqual(ended, {
