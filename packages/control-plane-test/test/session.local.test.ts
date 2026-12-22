@@ -6,7 +6,7 @@ import { apiUrl, done, must } from "@tumpel/control-plane-seed/client";
 import { startRun } from "@tumpel/control-plane-seed/run";
 import { profile, seed } from "@tumpel/control-plane-seed/seed";
 import type { components, paths } from "@tumpel/openapi/paths";
-import { GuestProtocol } from "@tumpel/schemas";
+import { GuestProtocol, SessionPrebuildLayerSchema } from "@tumpel/schemas";
 import createClient from "openapi-fetch";
 import { type ControlMessage, enrolTestHost } from "./test-host.ts";
 
@@ -566,7 +566,8 @@ test("a woken session keeps its prebuild reading on its retained disk and reads 
   const session = { params: { path: { sessionId } } };
   const reading = async () => {
     const { prebuildLayer } = must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET session");
-    return prebuildLayer?.layer === "None" ? prebuildLayer.reason : prebuildLayer?.layer;
+    const read = SessionPrebuildLayerSchema.parse(prebuildLayer);
+    return read.layer === "None" ? read.reason : read.layer;
   };
   const suspendAndSend = async (offer: TurnOffer, prompt: string): Promise<TurnOffer> => {
     await finishTurn(offer);
