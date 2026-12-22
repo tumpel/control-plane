@@ -114,6 +114,7 @@ nothing: the server cannot read your environment, so they return the config entr
 | `SessionLifecycle_get`                   | `tumpel_session_lifecycle_get`        | `(none)`                              |
 | `SessionLifecycle_set`                   | `tumpel_session_lifecycle_set`        | `(none)`                              |
 | `Sessions_archive`                       | `tumpel_session_archive`              | `tumpel session archive`              |
+| `Sessions_bulkEdit`                      | `tumpel_session_bulk_edit`            | `tumpel session bulk-edit`            |
 | `Sessions_delete`                        | `tumpel_session_delete`               | `tumpel session delete`               |
 | `Sessions_get`                           | `tumpel_session_get`                  | `tumpel session get`                  |
 | `Sessions_list`                          | `tumpel_session_list`                 | `tumpel session list`                 |
