@@ -203,6 +203,7 @@ import {
   SecretSetDeletedSchema,
   SecretSetInUseSchema,
   SecretSetNotFoundSchema,
+  SecretSetOnboardedSchema,
   SecretSetSchema,
   SecretSetUnionRefusedSchema,
   SecretSetUnreadableSchema,
@@ -396,6 +397,7 @@ const DeleteSecretSetOrArbiterInUseResultSchema = z.object({
     SecretSetDeletedSchema,
     SecretSetNotFoundSchema,
     SecretSetInUseSchema,
+    SecretSetOnboardedSchema,
     z.object({ kind: z.literal("ArbiterInUse"), arbiters: ArbiterSchema.shape.name.array().min(1) }),
   ]),
 });
@@ -526,6 +528,7 @@ export const TENANT_OPERATIONS = {
       crews: CrewSchema.array(),
       triggers: TriggerSchema.array(),
       sessionLifecycle: SessionLifecycleTimeoutsSchema,
+      onboardedSecretSetIds: SecretSetSchema.shape.secretSetId.array(),
     }),
   },
   getPersona: { input: GetPersonaInputSchema, result: GetPersonaResultSchema },

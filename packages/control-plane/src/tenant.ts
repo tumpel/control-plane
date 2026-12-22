@@ -807,6 +807,7 @@ export class Tenant extends TenantArbiters {
       crews: this.allCrews(tenantId),
       triggers: this.allTriggers(tenantId),
       sessionLifecycle: tenantTimeouts(this.tenantDb),
+      onboardedSecretSetIds: this.onboardedSecretSetIds(),
     }),
     readSessionLifecycle: () => ({ lifecycle: this.sessionLifecycleRead() }),
     setSessionLifecycle: ({ timeouts }) => ({ lifecycle: this.setSessionLifecycle(timeouts) }),
@@ -1978,6 +1979,15 @@ export class Tenant extends TenantArbiters {
     return outcome.removed ? { kind: "Removed", secretSet: read.secretSet } : { kind: "MemberNotFound" };
   }
 
+  private onboardedSecretSetIds(): string[] {
+    const { prebuildConfigurationSecretSets } = tenantSchema;
+    return this.tenantDb
+      .selectDistinct({ secretSetId: prebuildConfigurationSecretSets.secretSetId })
+      .from(prebuildConfigurationSecretSets)
+      .all()
+      .map(({ secretSetId }) => secretSetId);
+  }
+
   protected deleteSecretSet(secretSetId: string): SecretSetDeleted {
     const { personas: persona, personaSecretSets: bindings } = tenantSchema;
     const personas = this.tenantDb
@@ -1991,6 +2001,14 @@ export class Tenant extends TenantArbiters {
     if (personas.length > 0) return { kind: "InUse", personas };
     const arbiters = this.arbitersNaming(secretSetId);
     if (arbiters.length > 0) return { kind: "ArbiterInUse", arbiters };
+    const { prebuildConfigurationSecretSets } = tenantSchema;
+    const prebuildConfigurationIds = this.tenantDb
+      .select({ id: prebuildConfigurationSecretSets.prebuildConfigurationId })
+      .from(prebuildConfigurationSecretSets)
+      .where(eq(prebuildConfigurationSecretSets.secretSetId, secretSetId))
+      .all()
+      .map(({ id }) => id);
+    if (prebuildConfigurationIds.length > 0) return { kind: "Onboarded", prebuildConfigurationIds };
     return this.deleteSecretSetRow(secretSetId) ? { kind: "Deleted" } : { kind: "NotFound" };
   }
 
