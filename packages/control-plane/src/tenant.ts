@@ -595,9 +595,7 @@ export class Tenant extends TenantArbiters {
     await this.opened;
     const held = this.heldRefusal();
     if (held !== null) throw held;
-    const { env, records } = this;
-    const db = durableDb(this.ctx.storage, tenantSchema);
-    return { tenantId: this.tenantName(), db, central: env.DB, store: env.STORE, records, now: Date.now() };
+    return { db: durableDb(this.ctx.storage, tenantSchema), records: this.records };
   }
 
   async tableCopyList(): Promise<TableCopyList> {

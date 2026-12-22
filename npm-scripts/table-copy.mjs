@@ -15,6 +15,7 @@ const { copiedAt, tables } = await get();
 console.log(`compared with the copy of ${new Date(copiedAt).toISOString()}`);
 
 let differences = 0;
+const missing = new Map();
 for (const { table, side, leftBehind } of tables) {
   let rows = 0;
   const later = new Map();
@@ -39,7 +40,18 @@ for (const { table, side, leftBehind } of tables) {
   const show = ({ row, id, fields }) => `${id} (row ${row}: ${fields.join(", ")})`;
   for (const [reason, findings] of later)
     console.log(`  ${reason}: ${findings.length}, such as ${findings.slice(0, SAMPLES).map(show).join("; ")}`);
-  for (const finding of different) console.log(`  DIFFERENT: ${show(finding)}`);
+  for (const finding of different) {
+    const { missingSession } = finding;
+    if (missingSession === undefined) console.log(`  DIFFERENT: ${show(finding)}`);
+    else missing.set(missingSession, (missing.get(missingSession) ?? 0) + 1);
+  }
+}
+if (missing.size > 0) {
+  console.log(
+    `\n${missing.size} sessions have no new row, and with them these DIFFERENT rows. A deleted session leaves no trace`,
+  );
+  console.log("in the tables, so look for its DELETE /v1/sessions/<id> in the Worker's request log after the copy:");
+  for (const [sessionId, rows] of missing) console.log(`  ${sessionId}: ${rows} rows`);
 }
 console.log(`\n${tables.length} tables compared, ${differences} differences without an explanation`);
 if (differences > 0) process.exitCode = 1;

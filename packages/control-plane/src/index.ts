@@ -304,6 +304,7 @@ export interface Env extends SignerEnv, MetricSinkEnv {
   TUMPEL_SETTINGS: unknown;
   TUMPEL_LIMITS: unknown;
   TUMPEL_RECOVERY?: unknown;
+  TUMPEL_TABLE_COPY?: boolean;
   TENANT_READ_RATE: RateLimit;
   TENANT_WRITE_RATE: RateLimit;
   WEBHOOK_RATE: RateLimit;
@@ -2272,7 +2273,16 @@ const handleRecovery = async (request: Request, _url: URL, env: Env): Promise<Re
   }
 };
 
+const noSuchRoute = (request: Request, url: URL): Response =>
+  problem(404, {
+    code: "NotFound",
+    title: "No such route",
+    detail: `No route for ${request.method} ${url.pathname}`,
+    fix: "Call /healthz or an operation of the tumpel contract in typespec",
+  });
+
 const handleTableCopy = async (request: Request, url: URL, env: Env): Promise<Response> => {
+  if (env.TUMPEL_TABLE_COPY !== true) return noSuchRoute(request, url);
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
   const refused = ownerRequired(caller, "ops.tableCopy");
@@ -2422,12 +2432,7 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
   if (wantsHtml(request)) {
     return htmlPage(env, url, 404, (links) => noSuchPage(links, url.pathname));
   }
-  return problem(404, {
-    code: "NotFound",
-    title: "No such route",
-    detail: `No route for ${request.method} ${url.pathname}`,
-    fix: "Call /healthz or an operation of the tumpel contract in typespec",
-  });
+  return noSuchRoute(request, url);
 };
 
 const dispatch = (request: Request, url: URL, env: Env): Promise<Response> =>

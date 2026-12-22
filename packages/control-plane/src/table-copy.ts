@@ -1,13 +1,12 @@
-import type { D1Database, R2Bucket } from "@cloudflare/workers-types/index.ts";
 import { and, asc, desc, eq, getTableColumns, getTableName, gt, gte, lte, type SQL, sql } from "drizzle-orm";
 import type { SQLiteColumn, SQLiteTable } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
-import { triggerRoutes } from "./db/central-schema.ts";
-import { centralDb, type DurableDb } from "./db/client.ts";
+import type { DurableDb } from "./db/client.ts";
 import * as schema from "./db/tenant-schema.ts";
 import { inJsonList, rowId } from "./db/values.ts";
 import {
   EVENT_RETENTION_MS,
+  inFlight,
   PrebuildDetailsSchema,
   type SessionRecord,
   StoredEventSchema,
@@ -18,7 +17,6 @@ import {
   toSubscriptionRecord,
   toTurnRecord,
 } from "./tenant-records.ts";
-import { transcriptPrefix } from "./transcript.ts";
 import { wakeSchedule, wakeTrigger } from "./wake-records.ts";
 
 const COPY_MIGRATION = "0165_tenant_records";
@@ -31,7 +29,7 @@ type Owner<Now> = {
   key: string;
   load: (ids: string[]) => [string, Now][];
   sessionOf?: (id: string) => string | null | undefined;
-  gone?: (id: string, was: Row) => string | undefined | Promise<string | undefined>;
+  gone?: (id: string) => string | undefined;
 };
 type Copy<Now, Was> = {
   place: (now: Now, was: Was) => object | undefined;
@@ -40,7 +38,7 @@ type Copy<Now, Was> = {
   where?: SQL;
   leftBehind?: Record<string, string>;
 };
-type Finding = { row: string; id: string; fields: string[] };
+type Finding = { row: string; id: string; fields: string[]; missingSession?: string };
 type Page = {
   rows: number;
   next: string | null;
@@ -51,7 +49,7 @@ type Compared = {
   table: SQLiteTable;
   side: "Old" | "New";
   leftBehind: Record<string, string>;
-  page: (after: string) => Page | Promise<Page>;
+  page: (after: string) => Page;
 };
 
 export type TableCopyList = {
@@ -61,12 +59,8 @@ export type TableCopyList = {
 export type TableCopyPage = Page & { table: string };
 
 export type TableCopySource = {
-  tenantId: string;
   db: DurableDb<typeof schema>;
-  central: D1Database;
-  store: Pick<R2Bucket, "list">;
   records: TenantRecords;
-  now: number;
 };
 
 const canonical = (value: unknown): string =>
@@ -96,37 +90,35 @@ const StoredLayerSchema = z.object({
 const UNREAD = { createdAt: "nothing ever read it, so it was not copied" };
 const WAKES = sql`trigger_id IN (SELECT trigger_id FROM trigger_session_targets UNION SELECT trigger_id FROM trigger_handovers)`;
 
+const WAS_OPEN = sql`(turns.state IN ('Offered', 'Running')
+  OR EXISTS (SELECT 1 FROM snapshot_requests WHERE turn_id = turns.turn_id)
+  OR (EXISTS (SELECT 1 FROM turn_cancels WHERE turn_id = turns.turn_id)
+    AND (SELECT state FROM sessions WHERE session_id = turns.session_id) != 'Archived'))`;
+
+const fills = (template: string, prompt: string): boolean => {
+  const literals = template.split(/\{\{[^{}]*\}\}/).map((literal) => literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  return (
+    literals.some((literal) => literal.trim() !== "") && new RegExp(`^${literals.join("[\\s\\S]*")}$`).test(prompt)
+  );
+};
+
 const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Compared[] } => {
-  const { tenantId, db, central, store, records } = source;
-  const now = new Date(source.now).toISOString();
+  const { db, records } = source;
   const { appliedAt: copiedAt } = db.get<{ appliedAt: number }>(
     sql`SELECT applied_at AS "appliedAt" FROM __migrations WHERE name = ${COPY_MIGRATION}`,
   );
-  const sessionWrote = ({ updatedAt, enteredAt, lastTurnAt }: SessionRecord): boolean =>
-    Math.max(updatedAt, enteredAt, lastTurnAt) > copiedAt;
-  const sessionIdWrote = (sessionId: string): boolean => {
-    const session = records.session(sessionId);
-    return session !== null && sessionWrote(session);
-  };
-  const turnWrote = ({ updatedAt, phaseAt }: TurnRecord): boolean => Math.max(updatedAt, phaseAt) > copiedAt;
+  const { lastEventId } = db.get<{ lastEventId: number }>(
+    sql`SELECT coalesce(max(event_id), 0) AS "lastEventId" FROM events`,
+  );
+  const since = (at: number | string | undefined): boolean => at !== undefined && new Date(at).getTime() > copiedAt;
   const oldSession = (sessionId: string) =>
     db.select().from(schema.sessions).where(eq(schema.sessions.sessionId, sessionId)).get();
-
-  const whyGone = async <Now>(owner: Owner<Now>, id: string, was: Row): Promise<string | undefined> => {
-    if (owner.sessionOf === undefined) return owner.gone?.(id, was);
-    const sessionId = owner.sessionOf(id) ?? "";
-    const session = oldSession(sessionId);
-    if (session === undefined) return "OwnerGoneBeforeCopy";
-    if (records.session(sessionId) !== null) return owner.gone?.(id, was);
-    const { objects } = await store.list({ prefix: transcriptPrefix(tenantId, sessionId), limit: 1 });
-    return session.lastLineSeq > 0 && objects.length === 0 ? "SessionDeleted" : undefined;
-  };
 
   const into =
     <Now>(owner: Owner<Now>) =>
     <Old extends SQLiteTable>(table: Old, copy: Copy<Now, Old["$inferSelect"] & Row>): Compared => {
       const { place, later = [], extra = {}, where, leftBehind = {} } = copy;
-      const page = async (after: string): Promise<Page> => {
+      const page = (after: string): Page => {
         const rows = db
           .select({ ...getTableColumns(table), ...extra, row: rowId(table) })
           .from(table)
@@ -136,13 +128,21 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
           .all() as (Old["$inferSelect"] & Row & { row: number })[];
         const owners = new Map(owner.load([...new Set(rows.map((was) => String(was[owner.key])))]));
         const result: Page = { rows: rows.length, next: nextOf(rows), later: [], different: [] };
-        const gone: { was: Row; finding: Finding }[] = [];
         for (const was of rows) {
           const id = String(was[owner.key]);
           const finding = { row: String(was.row), id, fields: [ROW] };
           const held = owners.get(id);
           if (held === undefined) {
-            gone.push({ was, finding });
+            const sessionId = owner.sessionOf?.(id) ?? undefined;
+            const lost = sessionId !== undefined && records.session(sessionId) === null;
+            if (owner.sessionOf !== undefined && (sessionId === undefined || oldSession(sessionId) === undefined))
+              result.later.push({ ...finding, reasons: ["OwnerGoneBeforeCopy"] });
+            else if (lost) result.different.push({ ...finding, missingSession: sessionId });
+            else {
+              const reason = owner.gone?.(id);
+              if (reason === undefined) result.different.push(finding);
+              else result.later.push({ ...finding, reasons: [reason] });
+            }
             continue;
           }
           const fields = differing(was, place(held, was), ["row", owner.key]);
@@ -157,11 +157,6 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
             result.later.push({ ...finding, fields, reasons: [...new Set(reasons.map(({ reason }) => reason))] });
           }
         }
-        for (const { was, finding } of gone) {
-          const reason = await whyGone(owner, finding.id, was);
-          if (reason === undefined) result.different.push(finding);
-          else result.later.push({ ...finding, reasons: [reason] });
-        }
         return result;
       };
       return { table, side: "Old", leftBehind, page };
@@ -170,7 +165,12 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
   const addedTo = (
     table: SQLiteTable,
     key: SQLiteColumn,
-    { writtenAt, old, oldKey }: { writtenAt: SQLiteColumn; old: SQLiteTable; oldKey: SQLiteColumn },
+    {
+      writtenAt,
+      old,
+      oldKey,
+      follows = () => true,
+    }: { writtenAt: SQLiteColumn; old: SQLiteTable; oldKey: SQLiteColumn; follows?: (row: string) => boolean },
   ): Compared => ({
     table,
     side: "New",
@@ -184,25 +184,19 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
         .limit(PAGE_ROWS)
         .all();
       const ids = rows.map(({ row }) => row);
-      const known = new Set(
-        db
-          .select({ id: sql<string>`${oldKey}` })
-          .from(old)
-          .where(inJsonList(oldKey, ids))
-          .all()
-          .map(({ id }) => id),
-      );
-      const added = rows
-        .filter(({ row }) => !known.has(row))
-        .map(({ row, writtenAt }) => ({ row, id: row, fields: [ROW], writtenAt }));
-      return {
-        rows: rows.length,
-        next: nextOf(rows),
-        later: added
-          .filter(({ writtenAt }) => writtenAt > copiedAt)
-          .map(({ writtenAt, ...finding }) => ({ ...finding, reasons: ["WrittenAfterCopy"] })),
-        different: added.filter(({ writtenAt }) => writtenAt <= copiedAt).map(({ writtenAt, ...finding }) => finding),
-      };
+      const known = db
+        .select({ id: sql<string>`${oldKey}` })
+        .from(old)
+        .where(inJsonList(oldKey, ids))
+        .all();
+      const heldBefore = new Set(known.map(({ id }) => id));
+      const result: Page = { rows: rows.length, next: nextOf(rows), later: [], different: [] };
+      for (const { row, writtenAt } of rows.filter(({ row }) => !heldBefore.has(row))) {
+        const finding = { row, id: row, fields: [ROW] };
+        if (since(writtenAt) && follows(row)) result.later.push({ ...finding, reasons: ["WrittenAfterCopy"] });
+        else result.different.push(finding);
+      }
+      return result;
     },
   });
 
@@ -286,10 +280,13 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
   });
 
   const { triggerAtSchedules, triggerFirings, triggerHandovers, triggers, triggerSessionTargets } = schema;
+  type Wake = { trigger: ReturnType<typeof wakeTrigger>; schedule: ReturnType<typeof wakeSchedule> };
+  const wakeOf = (id: string): Wake => ({ trigger: wakeTrigger(db, id), schedule: wakeSchedule(db, id) });
+  const isGone = ({ trigger, schedule }: Wake): boolean => trigger === null && schedule === null;
   const oldWake = (id: string) =>
     db
       .select({
-        source: triggers.source,
+        prompt: triggers.prompt,
         target: triggerSessionTargets.sessionId,
         handover: triggerHandovers.sessionId,
         at: triggerAtSchedules.at,
@@ -300,60 +297,111 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
       .leftJoin(triggerAtSchedules, eq(triggerAtSchedules.triggerId, triggers.triggerId))
       .where(eq(triggers.triggerId, id))
       .get();
-  type Wake = { trigger: ReturnType<typeof wakeTrigger>; schedule: ReturnType<typeof wakeSchedule> };
+  const promptsSince = (session: SessionRecord): string[] =>
+    db
+      .all<{ prompt: string }>(sql`
+        WITH RECURSIVE sent AS (
+          SELECT prompt, details FROM turn_records
+          WHERE turn_id = ${session.details.newestTurnId ?? null} AND created_at > ${copiedAt}
+          UNION ALL
+          SELECT earlier.prompt, earlier.details FROM sent
+          JOIN turn_records AS earlier ON earlier.turn_id = json_extract(sent.details, '$.previousTurnId')
+          WHERE earlier.created_at > ${copiedAt}
+        )
+        SELECT prompt FROM sent`)
+      .map(({ prompt }) => prompt);
+  const goneWith = (sessionId: string, prompt: string): number =>
+    db
+      .select({ triggerId: triggers.triggerId })
+      .from(triggers)
+      .innerJoin(triggerSessionTargets, eq(triggerSessionTargets.triggerId, triggers.triggerId))
+      .where(and(eq(triggerSessionTargets.sessionId, sessionId), eq(triggers.prompt, prompt)))
+      .all()
+      .filter(({ triggerId }) => isGone(wakeOf(triggerId))).length;
   const inWake = into<Wake>({
     key: "triggerId",
     load: (ids) =>
       ids.flatMap((id) => {
-        const wake = { trigger: wakeTrigger(db, id), schedule: wakeSchedule(db, id) };
-        return wake.trigger === null && wake.schedule === null ? [] : [[id, wake] satisfies [string, Wake]];
+        const wake = wakeOf(id);
+        return isGone(wake) ? [] : [[id, wake] satisfies [string, Wake]];
       }),
     sessionOf: (id) => {
       const wake = oldWake(id);
       return wake?.target ?? wake?.handover;
     },
-    gone: async (id) => {
+    gone: (id) => {
       const wake = oldWake(id);
       if (wake === undefined) return undefined;
-      if (wake.target !== null && records.session(wake.target)?.state === "Archived") return "SessionArchived";
-      if (wake.source === "Schedule") return wake.at !== null && wake.at <= now ? "ScheduleRan" : undefined;
-      if (db.select().from(triggerFirings).where(eq(triggerFirings.triggerId, id)).get() !== undefined)
-        return "WakeFired";
-      if (wake.source !== "GitHub") return undefined;
-      const route = await centralDb(central).select().from(triggerRoutes).where(eq(triggerRoutes.triggerId, id)).get();
-      return route === undefined ? "WakeDeleted" : undefined;
+      if (wake.target === null)
+        return wake.at !== null && fired({ triggerId: id, deliveryId: wake.at }) ? "WakeFired" : undefined;
+      const session = records.presentSession(wake.target);
+      if (archivedSince.holds(session)) return "SessionArchived";
+      const sent = promptsSince(session).filter((prompt) => fills(wake.prompt, prompt));
+      return sent.length >= goneWith(wake.target, wake.prompt) ? "WakeFired" : undefined;
     },
   });
 
-  const sessionWentOn = { reason: "SessionWentOn", holds: sessionWrote };
-  const turnWentOn = { reason: "TurnWentOn", holds: turnWrote };
-  const turnSessionWentOn = {
-    reason: "SessionWentOn",
-    holds: ({ sessionId }: TurnRecord) => sessionIdWrote(sessionId),
+  const { hostHeldBoxes, hostReports } = schema;
+  const hostHeard = (hostId: string): boolean =>
+    since(db.select().from(hostReports).where(eq(hostReports.hostId, hostId)).get()?.heardAt);
+  const boxGone = (hostId: string, sessionId: string): boolean => {
+    const held = and(eq(hostHeldBoxes.hostId, hostId), eq(hostHeldBoxes.holderId, sessionId));
+    return hostHeard(hostId) && db.select().from(hostHeldBoxes).where(held).get() === undefined;
   };
-  const subscriptionWentOn = {
-    reason: "SubscriptionWentOn",
-    holds: ({ updatedAt, sessionId }: SubscriptionRecord) => updatedAt > copiedAt || sessionIdWrote(sessionId),
+  const turnOf = (turnId: string | undefined): TurnRecord | null =>
+    turnId === undefined ? null : records.turn(turnId);
+  const oldTurn = (turnId: string) => db.select().from(turns).where(eq(turns.turnId, turnId)).get();
+  const placedSince = ({ hostId, details }: TurnRecord): boolean =>
+    details.handovers.some((handover) => handover.hostId === hostId && since(handover.createdAt));
+  const lastRuns = ({ details }: SessionRecord): TurnRecord[] => {
+    const newest = turnOf(details.newestTurnId);
+    return [newest, turnOf(newest?.details.previousHandoverTurnId)].filter((turn) => turn !== null);
   };
-  const buildWentOn = { reason: "BuildWentOn", holds: ({ updatedAt }: { updatedAt: number }) => updatedAt > copiedAt };
-  const scheduleWentOn = {
-    reason: "ScheduleWentOn",
-    holds: ({ schedule }: Wake) =>
-      schedule !== null &&
-      Math.max(schedule.updatedAt, schedule.details.lastRun?.firedAt ?? 0, schedule.details.failure?.updatedAt ?? 0) >
-        copiedAt,
+  const placedTurn = (session: SessionRecord): TurnRecord | undefined =>
+    lastRuns(session).find(
+      (turn) => placedSince(turn) && turn.hostId === session.hostId && turn.boxId === session.boxId,
+    );
+  const sentSince = ({ details }: SessionRecord): boolean => since(turnOf(details.newestTurnId)?.createdAt);
+  const isReplaced = ({ details }: SessionRecord, snapshotSeq: number): boolean =>
+    details.snapshots.some((newer) => newer.snapshotSeq > snapshotSeq && since(newer.createdAt));
+  const ranOn = ({ turnId, updatedAt }: TurnRecord): boolean => {
+    const was = oldTurn(turnId);
+    return was !== undefined && inFlight(was) && since(updatedAt);
   };
+
+  const stateChanged = { reason: "SessionStateChanged", holds: (session: SessionRecord) => since(session.enteredAt) };
+  const boxPlaced = { reason: "BoxPlaced", holds: (session: SessionRecord) => placedTurn(session) !== undefined };
+  const turnSent = { reason: "TurnSent", holds: sentSince };
   const archivedSince = {
     reason: "SessionArchived",
     fields: [ROW],
-    holds: (session: SessionRecord) => session.state === "Archived" && sessionWrote(session),
+    holds: (session: SessionRecord) => session.state === "Archived" && since(session.enteredAt),
   };
-  const dueHasPassed = (due: string | undefined): boolean => due !== undefined && due <= now;
+  const turnPlaced = { reason: "TurnPlaced", holds: placedSince };
+  const turnRanOn = { reason: "TurnRanOn", holds: ranOn };
+  const pausedSince = {
+    reason: "SubscriptionStateChanged",
+    holds: ({ state, updatedAt, details: { pause, end } }: SubscriptionRecord) =>
+      since(end?.endedAt) || since(pause?.pausedAt) || (state === "Active" && since(updatedAt)),
+  };
+  const signalRead = {
+    reason: "SignalRead",
+    holds: ({ cursorEventId, updatedAt }: SubscriptionRecord, was: { signalEventId: number }) =>
+      since(updatedAt) && cursorEventId >= was.signalEventId,
+  };
+  const roomSignalled = {
+    reason: "RoomSignalled",
+    holds: ({ details: { roomSignalEventId } }: SubscriptionRecord) => (roomSignalEventId ?? 0) > lastEventId,
+  };
+  const scheduleChanged = {
+    reason: "ScheduleChanged",
+    holds: ({ schedule }: Wake) => since(schedule?.updatedAt),
+  };
+  const scheduleRan = {
+    reason: "ScheduleRan",
+    holds: ({ schedule }: Wake) => since(schedule?.details.lastRun?.firedAt),
+  };
 
-  const newestAtCopy = (turnId: string | undefined): string | undefined => {
-    const turn = turnId === undefined ? null : records.turn(turnId);
-    return turn !== null && turn.createdAt > copiedAt ? newestAtCopy(turn.details.previousTurnId) : turnId;
-  };
   const fired = ({ triggerId, deliveryId }: TriggerFiring): boolean => {
     const key = and(eq(triggerFirings.triggerId, triggerId), eq(triggerFirings.deliveryId, deliveryId));
     return db.select().from(triggerFirings).where(key).get() !== undefined;
@@ -385,7 +433,7 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
     inSubscription(table, {
       place: ({ state, details: { pause } }) =>
         state === "Active" || pause?.reason.kind !== kind ? undefined : { ...pause.reason, pausedAt: pause.pausedAt },
-      later: [subscriptionWentOn],
+      later: [pausedSince],
     });
   const tables = [
     inSession(sessions, {
@@ -394,25 +442,75 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
         boxDiskMib: sql`coalesce((SELECT box_disk_mib FROM session_box_disk WHERE session_id = sessions.session_id), sessions.box_disk_mib)`,
         newestTurnId: sql`(SELECT turn_id FROM turns WHERE session_id = sessions.session_id ORDER BY created_at DESC, turns.rowid DESC LIMIT 1)`,
         liveName: sql`CASE WHEN sessions.state != 'Archived' THEN sessions.name END`,
+        openTurnIds: sql`(SELECT json_group_array(turn_id ORDER BY created_at, turns.rowid) FROM turns WHERE session_id = sessions.session_id AND ${WAS_OPEN})`,
+        isOpen: sql`(sessions.state != 'Archived' OR EXISTS (SELECT 1 FROM turns WHERE session_id = sessions.session_id AND ${WAS_OPEN}))`,
       },
-      place: ({ details, ...session }, was) => {
-        const { name, endpoint, modelSource } = details;
+      place: ({ details, ...session }) => {
+        const { name, endpoint, modelSource, newestTurnId, openTurnIds } = details;
         const live = name !== undefined && session.state !== "Archived" && holdsName(session.sessionId, name);
-        const unmoved = details.newestTurnId === was.newestTurnId;
-        const newestTurnId = unmoved ? was.newestTurnId : newestAtCopy(details.newestTurnId);
-        return { ...session, name, endpoint, modelSource, newestTurnId, liveName: live ? name : undefined };
+        return {
+          ...session,
+          name,
+          endpoint,
+          modelSource,
+          newestTurnId,
+          openTurnIds,
+          liveName: live ? name : undefined,
+        };
       },
       later: [
-        { ...sessionWentOn, fields: ["updatedAt"] },
+        { reason: "SessionWentOn", fields: ["updatedAt"], holds: ({ updatedAt }) => since(updatedAt) },
+        { ...stateChanged, fields: ["state"] },
         {
-          reason: "SessionWentOn",
-          fields: ["state", "hostId", "boxId", "model", "modelSource", "harnessVersion", "name", "liveName"],
-          holds: (session, was) => sessionWrote(session) && was.state !== "Archived",
+          reason: "SessionStateChanged",
+          fields: ["liveName"],
+          holds: ({ state, enteredAt }, was) =>
+            since(enteredAt) && (state === "Archived") !== (was.state === "Archived"),
+        },
+        { ...boxPlaced, fields: ["hostId", "boxId", "harnessVersion"] },
+        {
+          reason: "BoxPlaced",
+          fields: ["model", "modelSource"],
+          holds: (session) => {
+            const ran = placedTurn(session)?.details;
+            return ran?.model === session.model && ran.modelSource === session.details.modelSource;
+          },
         },
         {
-          reason: "SessionWentOn",
+          reason: "WokenFromArchive",
+          fields: ["name"],
+          holds: (session, was) => was.state === "Archived" && placedTurn(session) !== undefined,
+        },
+        {
+          reason: "TurnRanOn",
           fields: ["lastLineSeq"],
-          holds: (session, was) => sessionWrote(session) && session.lastLineSeq > was.lastLineSeq,
+          holds: (session, was) =>
+            lastRuns(session).some(
+              ({ updatedAt, lineCount }) =>
+                since(updatedAt) && lineCount > 0 && session.lastLineSeq - was.lastLineSeq >= lineCount,
+            ),
+        },
+        { ...turnSent, fields: ["newestTurnId"] },
+        {
+          reason: "TurnsOpenedOrClosed",
+          fields: ["openTurnIds"],
+          holds: ({ sessionId, details: { openTurnIds } }, was) => {
+            const before = z.array(z.string()).parse(JSON.parse(String(was.openTurnIds)));
+            return (
+              before.every((turnId) => openTurnIds.includes(turnId) || turnOf(turnId)?.isOpen === 0) &&
+              openTurnIds.every((turnId) => {
+                const turn = turnOf(turnId);
+                return turn?.sessionId === sessionId && (before.includes(turnId) || since(turn.createdAt));
+              })
+            );
+          },
+        },
+        {
+          reason: "TurnsOpenedOrClosed",
+          fields: ["isOpen"],
+          holds: ({ isOpen, enteredAt, state, lastTurnAt, details: { openTurnIds } }) =>
+            (since(enteredAt) || since(lastTurnAt)) &&
+            isOpen === Number(state !== "Archived" || openTurnIds.length > 0),
         },
       ],
       leftBehind: {
@@ -448,63 +546,77 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
     inSession(schema.suspendedDisks, {
       place: ({ details, retainedDiskBytes }) =>
         details.suspendedBox && { ...details.suspendedBox, diskBytes: retainedDiskBytes },
-      later: [sessionWentOn],
+      later: [
+        { ...stateChanged, fields: [ROW] },
+        { reason: "DiskKeptAgain", holds: ({ details }) => since(details.suspendedBox?.retainedAt) },
+      ],
     }),
     inSession(schema.boxSuspends, {
       place: ({ details: { suspendingBoxId } }) =>
         suspendingBoxId === undefined ? undefined : { boxId: suspendingBoxId },
-      later: [sessionWentOn],
+      later: [stateChanged],
     }),
     inSession(schema.personStops, {
       place: ({ details }) => (details.stoppedByPerson ? {} : undefined),
-      later: [sessionWentOn],
+      later: [turnSent],
     }),
     inSession(schema.sessionPrebuildAbsences, {
       place: ({ details }) => details.prebuildAbsence,
-      later: [sessionWentOn],
+      later: [boxPlaced],
     }),
-    inSession(schema.sessionPrebuildBoots, { place: ({ details }) => details.prebuildBoot, later: [sessionWentOn] }),
+    inSession(schema.sessionPrebuildBoots, { place: ({ details }) => details.prebuildBoot, later: [boxPlaced] }),
     inSession(schema.sessionPrebuildCheckouts, {
       place: ({ details }) => ({ inputDigest: details.checkoutDigest }),
-      later: [sessionWentOn],
+      later: [boxPlaced],
     }),
     inSession(schema.sessionTags, {
       place: ({ sessionId, details }, { tag }) =>
         details.tags.includes(tag) && ownTags(sessionId, tag) ? { tag } : undefined,
-      later: [sessionWentOn],
     }),
     inSession(schema.sessionLifecycleDues, {
       place: ({ details }) => details.due,
-      later: [
-        sessionWentOn,
-        {
-          reason: "TimerRestarted",
-          holds: ({ details: { due } }, was) => due !== undefined && due.dueAt > Math.max(was.dueAt, copiedAt),
-        },
-      ],
+      later: [stateChanged, { reason: "TurnRanOn", holds: ({ lastTurnAt }) => since(lastTurnAt) }],
     }),
     inSession(schema.rateLimitWakes, {
       place: ({ details }, was) => details.rateLimitWakes.find(({ wakeAt }) => wakeAt === was.wakeAt),
       later: [
-        sessionWentOn,
-        { reason: "WakeTimePassed", fields: [ROW, "attempts"], holds: (_session, { wakeAt }) => dueHasPassed(wakeAt) },
+        { ...stateChanged, fields: [ROW] },
+        { ...turnSent, fields: [ROW] },
+        {
+          reason: "WakeRetried",
+          fields: ["attempts"],
+          holds: ({ details }, was) =>
+            details.rateLimitWakes.some(
+              ({ wakeAt, attempts, dueAt }) => wakeAt === was.wakeAt && attempts > was.attempts && since(dueAt),
+            ),
+        },
       ],
     }),
     inSession(schema.rateLimitWakeRetries, {
       place: ({ details }, was) => details.rateLimitWakes.find(({ wakeAt }) => wakeAt === was.wakeAt),
       later: [
-        sessionWentOn,
-        { reason: "WakeTimePassed", fields: [ROW, "dueAt"], holds: (_session, { dueAt }) => dueHasPassed(dueAt) },
+        { ...stateChanged, fields: [ROW] },
+        { ...turnSent, fields: [ROW] },
+        {
+          reason: "WakeRetried",
+          fields: ["dueAt"],
+          holds: ({ details }, was) =>
+            details.rateLimitWakes.some(
+              ({ wakeAt, dueAt }) => wakeAt === was.wakeAt && dueAt !== undefined && dueAt > was.dueAt && since(dueAt),
+            ),
+        },
       ],
     }),
     inSession(schema.turnResends, {
       place: ({ details }) => details.resend,
       later: [
-        sessionWentOn,
+        { ...stateChanged, fields: [ROW] },
+        { ...turnSent, fields: [ROW] },
         {
-          reason: "ResendTimePassed",
-          fields: [ROW, "resendAt", "attempts"],
-          holds: (_session, { resendAt }) => dueHasPassed(resendAt),
+          reason: "ResendRetried",
+          fields: ["resendAt", "attempts"],
+          holds: ({ details: { resend } }, was) =>
+            resend !== undefined && resend.attempts > was.attempts && since(resend.resendAt),
         },
       ],
     }),
@@ -515,7 +627,7 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
         {
           reason: "SnapshotReplaced",
           fields: [ROW],
-          holds: ({ details }, was) => details.snapshots.some(({ snapshotSeq }) => snapshotSeq > was.snapshotSeq),
+          holds: (session, { snapshotSeq }) => isReplaced(session, snapshotSeq),
         },
       ],
     }),
@@ -533,56 +645,51 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
         );
         return db.select().from(boxDiscards).where(key).get();
       },
-      later: [
-        sessionWentOn,
-        {
-          reason: "BoxGone",
-          holds: ({ sessionId }, { hostId }) => {
-            const { hostHeldBoxes } = schema;
-            const key = and(eq(hostHeldBoxes.hostId, hostId), eq(hostHeldBoxes.holderId, sessionId));
-            return db.select().from(hostHeldBoxes).where(key).get() === undefined;
-          },
-        },
-      ],
+      later: [{ reason: "BoxGone", holds: ({ sessionId }, { hostId }) => boxGone(hostId, sessionId) }],
     }),
     inTurn(turns, {
       extra: {
         model: sql`coalesce((SELECT model FROM turn_models WHERE turn_id = turns.turn_id), (SELECT model FROM sessions WHERE session_id = turns.session_id))`,
         modelSource: sql`coalesce((SELECT model_source FROM turn_models WHERE turn_id = turns.turn_id), (SELECT model_source FROM sessions WHERE session_id = turns.session_id))`,
         previousTurnId: sql`(SELECT p.turn_id FROM turns p WHERE p.session_id = turns.session_id AND (p.created_at, p.rowid) < (turns.created_at, turns.rowid) ORDER BY p.created_at DESC, p.rowid DESC LIMIT 1)`,
+        previousHandoverTurnId: sql`(SELECT p.turn_id FROM turns p WHERE p.session_id = turns.session_id AND (p.created_at, p.rowid) < (turns.created_at, turns.rowid) AND (p.state IN ('Offered', 'Running') OR EXISTS (SELECT 1 FROM credential_handovers WHERE turn_id = p.turn_id)) ORDER BY p.created_at DESC, p.rowid DESC LIMIT 1)`,
+        isOpen: WAS_OPEN,
       },
       place: ({ details, ...turn }, was) => {
-        const { model, modelSource, previousTurnId, failure, result } = details;
+        const { model, modelSource, previousTurnId, previousHandoverTurnId, failure, result } = details;
         const printed = was.resultPrinted === 1 ? "Success" : undefined;
         const kept =
           was.state !== "Running" || result === (was.stoppedAtToolCall === 1 ? "StoppedAtToolCall" : printed);
         const { resultPrinted, stoppedAtToolCall } = kept ? was : {};
         const reached = turn.state === "Failed" ? failure?.offered === true : turn.phase !== "Waiting";
         const offerSent = was.state === "Completed" ? was.offerSent : reached;
-        return { ...turn, model, modelSource, previousTurnId, offerSent, resultPrinted, stoppedAtToolCall };
+        const runs = { model, modelSource, previousTurnId, previousHandoverTurnId };
+        return { ...turn, ...runs, offerSent, resultPrinted, stoppedAtToolCall };
       },
       later: [
         {
-          reason: "TurnWentOn",
-          fields: [
-            "state",
-            "hostId",
-            "boxId",
-            "prompt",
-            "updatedAt",
-            "offerSent",
-            "unheldHeartbeats",
-            "resultPrinted",
-            "stoppedAtToolCall",
-            "model",
-            "modelSource",
-          ],
-          holds: (turn, was) => turnWrote(turn) && (was.state === "Offered" || was.state === "Running"),
+          reason: "TurnRanOn",
+          fields: ["state", "updatedAt", "resultPrinted", "stoppedAtToolCall"],
+          holds: (turn, was) => inFlight(was) && since(turn.updatedAt),
         },
         {
-          reason: "TurnWentOn",
+          reason: "TurnRanOn",
           fields: ["lineCount"],
-          holds: (turn, was) => turnWrote(turn) && turn.lineCount > was.lineCount,
+          holds: (turn, was) => inFlight(was) && since(turn.updatedAt) && turn.lineCount > was.lineCount,
+        },
+        { ...turnPlaced, fields: ["hostId", "boxId", "model", "modelSource", "previousHandoverTurnId"] },
+        {
+          reason: "TurnPlaced",
+          fields: ["prompt"],
+          holds: (turn) => turn.details.subscription?.composed === true && placedSince(turn),
+        },
+        { reason: "TurnPhaseChanged", fields: ["offerSent"], holds: ({ phaseAt }) => since(phaseAt) },
+        { reason: "HostReported", fields: ["unheldHeartbeats"], holds: ({ hostId }) => hostHeard(hostId) },
+        {
+          reason: "TurnClosed",
+          fields: ["isOpen"],
+          holds: ({ isOpen, phase, details: { snapshotRequests, cancelRequested } }) =>
+            isOpen === 0 && phase === "Ended" && snapshotRequests.length === 0 && !cancelRequested,
         },
       ],
       leftBehind: {
@@ -607,19 +714,19 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
     }),
     inTurn(schema.turnWarnings, {
       place: ({ details: { warning } }, { createdAt }) => ({ warning, createdAt }),
-      later: [turnWentOn],
+      later: [turnRanOn],
       leftBehind: UNREAD,
     }),
-    inTurn(schema.turnModels, { place: ({ details }) => details, later: [turnWentOn] }),
+    inTurn(schema.turnModels, { place: ({ details }) => details, later: [turnPlaced] }),
     inTurn(schema.turnFullImages, {
       place: ({ details: { image } }, { createdAt }) => (image?.kind === "Full" ? { ...image, createdAt } : undefined),
-      later: [turnWentOn],
+      later: [turnPlaced],
       leftBehind: UNREAD,
     }),
     inTurn(schema.turnLayeredImages, {
       place: ({ details: { image } }, { createdAt }) =>
         image?.kind === "Layered" ? { ...image, createdAt } : undefined,
-      later: [turnWentOn],
+      later: [turnPlaced],
       leftBehind: UNREAD,
     }),
     inTurn(schema.sessionPrebuildOffers, {
@@ -628,14 +735,17 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
         const { storageKey, base } = StoredLayerSchema.parse(JSON.parse(choice)).layer ?? {};
         return { sessionId, choice: { ...offeredBoot, layer: { ...offeredBoot.layer, storageKey, base } } };
       },
-      later: [turnWentOn],
+      later: [{ reason: "TurnPhaseChanged", holds: ({ phaseAt }) => since(phaseAt) }],
       leftBehind: { choice: "the storage key and base of an offered layer were never read back from here" },
     }),
     inTurn(schema.turnCancels, {
       place: ({ details }) => (details.cancelRequested ? {} : undefined),
       later: [
-        turnWentOn,
-        turnSessionWentOn,
+        {
+          reason: "SessionStateChanged",
+          holds: ({ sessionId }) => since(records.session(sessionId)?.enteredAt),
+        },
+        { reason: "BoxGone", holds: ({ hostId, sessionId }) => boxGone(hostId, sessionId) },
         {
           reason: "ArchivedBeforeCopy",
           holds: ({ sessionId }) => oldSession(sessionId)?.state === "Archived",
@@ -664,16 +774,33 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
         const request = details.snapshotRequests.find(({ snapshotId }) => snapshotId === was.snapshotId);
         return request && { ...request, sessionId };
       },
-      later: [turnWentOn, turnSessionWentOn],
+      later: [
+        {
+          reason: "SnapshotAnswered",
+          fields: [ROW],
+          holds: ({ sessionId }, was) => {
+            const session = records.presentSession(sessionId);
+            const { snapshots, snapshotFailures } = session.details;
+            return (
+              [...snapshots, ...snapshotFailures].some(({ snapshotId }) => snapshotId === was.snapshotId) ||
+              isReplaced(session, was.snapshotSeq) ||
+              archivedSince.holds(session)
+            );
+          },
+        },
+      ],
     }),
     inTurn(schema.subscriptionTurns, {
       place: ({ details }) => details.subscription,
       later: [
-        turnWentOn,
+        { ...turnPlaced, fields: ["composed", "lastEventId"] },
         {
-          reason: "SubscriptionGone",
+          reason: "DeliveryCancelled",
           fields: [ROW],
-          holds: (_turn, { subscriptionId }) => records.subscription(subscriptionId) === null,
+          holds: ({ updatedAt }, { subscriptionId }) => {
+            const subscription = records.subscription(subscriptionId);
+            return since(updatedAt) && subscription !== null && pausedSince.holds(subscription);
+          },
         },
       ],
     }),
@@ -682,14 +809,26 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
     }),
     inTurn(schema.steers, {
       place: ({ turnId }, { steerId }) => steerOf(turnId, steerId),
-      later: [{ reason: "SteerDelivered", fields: ["delivered"], holds: (_turn, { delivered }) => delivered === 0 }],
+      later: [
+        {
+          reason: "SteerDelivered",
+          fields: ["delivered"],
+          holds: ({ turnId }, { delivered }) => delivered === 0 && inFlight(oldTurn(turnId) ?? { state: "" }),
+        },
+      ],
     }),
     inSubscription(subscriptions, {
       place: ({ details, ...subscription }) => ({ ...subscription, ...details }),
       later: [
         {
-          ...subscriptionWentOn,
-          fields: ["cursorEventId", "updatedAt", "crewFailuresInARow", "deliveryFailuresInARow", "startRefusalsInARow"],
+          reason: "SubscriptionWentOn",
+          fields: ["updatedAt", "crewFailuresInARow", "deliveryFailuresInARow", "startRefusalsInARow"],
+          holds: ({ updatedAt }) => since(updatedAt),
+        },
+        {
+          reason: "EventsDelivered",
+          fields: ["cursorEventId"],
+          holds: ({ updatedAt, cursorEventId }, was) => since(updatedAt) && cursorEventId > was.cursorEventId,
         },
       ],
     }),
@@ -705,7 +844,7 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
     }),
     inSubscription(schema.subscriptionActives, {
       place: ({ state }) => (state === "Active" ? {} : undefined),
-      later: [subscriptionWentOn],
+      later: [pausedSince],
     }),
     paused(schema.subscriptionRequestedPauses, "ByRequest"),
     paused(schema.subscriptionDeliveryFailedPauses, "DeliveryFailed"),
@@ -714,23 +853,34 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
     paused(schema.subscriptionStartsRefusedPauses, "StartsRefused"),
     inSubscription(schema.subscriptionIdleSignals, {
       place: ({ details }) => ({ signalEventId: details.idleSignalEventId }),
-      later: [subscriptionWentOn],
+      later: [
+        signalRead,
+        { reason: "SignalledAgain", holds: ({ details }) => (details.idleSignalEventId ?? 0) > lastEventId },
+      ],
     }),
     inSubscription(schema.subscriptionRoomSignals, {
       place: ({ details }) => ({ signalEventId: details.roomSignalEventId }),
-      later: [subscriptionWentOn],
+      later: [signalRead, roomSignalled],
     }),
     inSubscription(schema.subscriptionSessionFailures, {
       place: ({ details }) => details.sessionFailure,
-      later: [subscriptionWentOn],
+      later: [
+        { reason: "SessionFailedAgain", holds: ({ details }) => since(details.sessionFailure?.updatedAt) },
+        {
+          reason: "TurnRanOn",
+          fields: [ROW],
+          holds: ({ sessionId }) => since(records.presentSession(sessionId).lastTurnAt),
+        },
+        { ...pausedSince, fields: [ROW] },
+      ],
     }),
     inSubscription(schema.subscriptionRoomWaits, {
       place: ({ details }) => details.roomWait,
-      later: [subscriptionWentOn],
+      later: [roomSignalled],
     }),
     inSubscription(schema.subscriptionRoomWaitHosts, {
       place: ({ details }, { hostId }) => (details.roomWait?.hostIds.includes(hostId) ? { hostId } : undefined),
-      later: [subscriptionWentOn],
+      later: [roomSignalled],
     }),
     inSubscription(schema.subscriptionRoomWaitSizes, {
       place: ({ details }, was) =>
@@ -738,14 +888,14 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
           ({ architecture, boxMemoryMib, boxDiskMib }) =>
             architecture === was.architecture && boxMemoryMib === was.boxMemoryMib && boxDiskMib === was.boxDiskMib,
         ),
-      later: [subscriptionWentOn],
+      later: [roomSignalled],
     }),
     inPrebuild(configurationPrebuilds, {
       place: (build) => build,
-      later: [{ ...buildWentOn, fields: ["state", "updatedAt"] }],
+      later: [{ reason: "BuildWentOn", fields: ["state", "updatedAt"], holds: ({ updatedAt }) => since(updatedAt) }],
     }),
-    inPrebuild(schema.configurationPrebuildLayers, { place: ({ details }) => details.layer, later: [buildWentOn] }),
-    inPrebuild(schema.configurationPrebuildFailures, { place: ({ details }) => details.failure, later: [buildWentOn] }),
+    inPrebuild(schema.configurationPrebuildLayers, { place: ({ details }) => details.layer }),
+    inPrebuild(schema.configurationPrebuildFailures, { place: ({ details }) => details.failure }),
     inEvent(events, { place: (event) => event }),
     inEvent(schema.eventSessions, { place: (event) => event }),
     inWake(triggers, {
@@ -761,7 +911,7 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
           modelNamed: model !== undefined,
         };
       },
-      later: [{ ...scheduleWentOn, fields: ["updatedAt"] }],
+      later: [{ ...scheduleChanged, fields: ["updatedAt"] }],
       leftBehind: { model: "a placeholder when the wake names no model" },
     }),
     inWake(triggerSessionTargets, {
@@ -804,28 +954,26 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
     inWake(schema.triggerScheduleDues, {
       where: WAKES,
       place: ({ schedule }) => (schedule?.state === "Armed" ? schedule : undefined),
-      later: [
-        scheduleWentOn,
-        {
-          reason: "ScheduleWentOn",
-          holds: ({ schedule }, { dueAt }) => schedule !== null && dueHasPassed(dueAt) && schedule.dueAt > dueAt,
-        },
-      ],
+      later: [scheduleRan, scheduleChanged],
     }),
     inWake(schema.triggerSchedulePauses, {
       where: WAKES,
       place: ({ schedule }) => schedule?.details,
-      later: [scheduleWentOn],
+      later: [scheduleChanged],
     }),
     inWake(schema.triggerScheduleLastRuns, {
       where: WAKES,
       place: ({ schedule }) => schedule?.details.lastRun,
-      later: [scheduleWentOn],
+      later: [scheduleRan],
     }),
     inWake(schema.triggerScheduleFailures, {
       where: WAKES,
       place: ({ schedule }) => schedule?.details.failure,
-      later: [scheduleWentOn],
+      later: [
+        scheduleRan,
+        scheduleChanged,
+        { reason: "ScheduleFailedAgain", holds: ({ schedule }) => since(schedule?.details.failure?.updatedAt) },
+      ],
     }),
     addedTo(schema.sessionRecords, schema.sessionRecords.sessionId, {
       writtenAt: schema.sessionRecords.updatedAt,
@@ -834,6 +982,19 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
     }),
     addedTo(schema.turnRecords, schema.turnRecords.turnId, {
       writtenAt: schema.turnRecords.updatedAt,
+      follows: (turnId) => {
+        const turn = records.presentTurn(turnId);
+        const { previousTurnId } = turn.details;
+        if (previousTurnId !== undefined && oldTurn(previousTurnId) === undefined) return true;
+        const newestBefore = db
+          .select()
+          .from(turns)
+          .where(eq(turns.sessionId, turn.sessionId))
+          .orderBy(desc(turns.createdAt), desc(rowId(turns)))
+          .limit(1)
+          .get();
+        return previousTurnId === newestBefore?.turnId;
+      },
       old: turns,
       oldKey: turns.turnId,
     }),
@@ -874,11 +1035,7 @@ export const tableCopyList = (source: TableCopySource): TableCopyList => {
   };
 };
 
-export const tableCopyPage = async (
-  source: TableCopySource,
-  table: string,
-  after: string,
-): Promise<TableCopyPage | null> => {
+export const tableCopyPage = (source: TableCopySource, table: string, after: string): TableCopyPage | null => {
   const compared = comparedTables(source).tables.find((each) => getTableName(each.table) === table);
-  return compared === undefined ? null : { table, ...(await compared.page(after)) };
+  return compared === undefined ? null : { table, ...compared.page(after) };
 };
