@@ -1764,7 +1764,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const offering = this.offeringTurns.has(turn.turn_id) && this.records.turn(turn.turn_id)?.phase === "Waiting";
     if (sent === "Sent" && offering) this.markOffered(turn.turn_id);
-    if (sent !== null) await this.sendSettled(tenantId, turn.turn_id, session.host_id, sent);
+    if (sent !== null) await this.offerSettled(tenantId, turn.turn_id, session, sent);
     return false;
   }
 
@@ -1866,7 +1866,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async dispatchOffer(tenantId: string, turnId: string, hostId: string, offer: StoredTurnOffer): Promise<void> {
-    await this.sendSettled(tenantId, turnId, hostId, await this.sendOffer(turnId, hostId, offer));
+    const sent = await this.sendOffer(turnId, hostId, offer);
+    await this.offerSettled(tenantId, turnId, { host_id: hostId, box_id: offer.boxId }, sent);
   }
 
   private sendOffer(turnId: string, hostId: string, offer: StoredTurnOffer): Promise<OfferSent> {
@@ -1890,7 +1891,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const sent = await this.deliver(tenantId, session, turn, prompt);
     if (sent === null || sent === "Sent") return null;
     if (sent === "Incompatible") {
-      await this.sendSettled(tenantId, turn.turn_id, session.host_id, sent);
+      await this.offerSettled(tenantId, turn.turn_id, session, sent);
       return null;
     }
     drain.refused.add(session.host_id);
@@ -2492,6 +2493,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected stoppingOn(hostId: string): boolean {
     return this.records.openSessions(hostId).some((session) => session.state === "Stopping");
+  }
+
+  private async offerSettled(
+    tenantId: string,
+    turnId: string,
+    { host_id: hostId, box_id: boxId }: Placed,
+    sent: OfferSent,
+  ): Promise<void> {
+    const turn = this.turnRow(turnId);
+    if (turn?.offer_sent !== 1 || turn.host_id !== hostId || turn.box_id !== boxId) return;
+    await this.sendSettled(tenantId, turnId, hostId, sent);
   }
 
   private async sendSettled(tenantId: string, turnId: string, hostId: string, sent: OfferSent): Promise<void> {
@@ -3620,23 +3632,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async guestImage(
-    tenantId: string,
     session: SessionRow,
     bootVersion: string | null,
-    hostId: string,
+    host: HostEntry,
     offerSeconds: number,
     fetchSeconds: number,
     now: number,
-    disk: DiskImage | null = null,
+    disk: DiskImage | null,
   ): Promise<
-    | { kind: "Released"; image: BootImage; disk: DiskImage; harnessVersion: string; host: HostEntry }
+    | { kind: "Released"; image: BootImage; disk: DiskImage; harnessVersion: string }
     | { kind: "NotReleased"; detail: string }
   > {
-    const host = await hostOf(this.env.DB, tenantId, hostId);
-    if (host === null)
-      throw new Error(
-        `turn of session ${session.session_id} is offered to host ${hostId}, which tenant ${tenantId} does not list`,
-      );
     const release = await readRelease(this.env.RELEASES, now);
     if (release.kind === "Unreadable") {
       return {
@@ -3665,7 +3671,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       image: await bootImage(signer, boot, offerSeconds + fetchSeconds, fetchSeconds, now),
       disk: boot.kind === "Layered" ? { kind: "Layered", base: boot.base } : boot,
       harnessVersion: (boot.kind === "Layered" ? boot.layer : boot.image).harnessVersion,
-      host,
     };
   }
 
@@ -4446,9 +4451,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const requeued = this.records.transaction(() => {
       if (!this.requeue(turnId, session, "Stopped")) return false;
       this.releaseDisk(session.session_id);
+      this.storeDiscard(session.session_id, hostId, boxId);
       return true;
     });
-    if (requeued) await this.discardBox(session.session_id, hostId, boxId);
+    if (requeued) await this.host(hostId).send({ type: "BoxDiscard", sessionId: session.session_id, boxId });
     return { kind: "Withdrawn" };
   }
 
@@ -4457,12 +4463,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (kept !== undefined && kept.hostId !== movedTo) await this.discardBox(sessionId, kept.hostId, kept.boxId);
   }
 
-  private async discardBox(sessionId: string, hostId: string, boxId: string): Promise<void> {
+  private storeDiscard(sessionId: string, hostId: string, boxId: string): void {
     durableDb(this.ctx.storage, tenantSchema)
       .insert(tenantSchema.boxDiscards)
       .values({ sessionId, hostId, boxId })
       .onConflictDoNothing()
       .run();
+  }
+
+  private async discardBox(sessionId: string, hostId: string, boxId: string): Promise<void> {
+    this.storeDiscard(sessionId, hostId, boxId);
     await this.host(hostId).send({ type: "BoxDiscard", sessionId, boxId });
   }
 
@@ -5120,7 +5130,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
         )
         .returning({ sessionId: boxDiscards.sessionId })
         .all().length > 0;
-    if (discarded) await this.offerHeld(tenantId, [message.sessionId]);
+    if (discarded) {
+      if (this.records.session(message.sessionId)?.details.suspendedBox?.boxId === message.boxId)
+        this.releaseDisk(message.sessionId);
+      await this.offerHeld(tenantId, [message.sessionId]);
+    }
     const session = this.sessionRow(message.sessionId);
     const asked =
       session !== null &&
@@ -5865,21 +5879,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { kind: "Withdrawn" };
     }
     const settings = settingsOf(this.env);
-    const plain = await this.guestImage(
-      tenantId,
-      session,
-      bootVersion,
-      hostId,
-      settings.turnOfferTtlSeconds,
-      settings.turnImageFetchBudgetSeconds,
-      now,
-      disk,
-    );
-    if (plain.kind === "NotReleased") {
-      await this.failTurn(tenantId, turnId, "ImageNotReleased", plain.detail, iso(now));
-      return { kind: "Withdrawn" };
-    }
-    const boot = boots ? await this.chooseBoot(tenantId, session, build !== null, plain.host, disk) : null;
+    const host = await this.hostEntry(tenantId, hostId);
+    const boot = boots ? await this.chooseBoot(tenantId, session, build !== null, host, disk) : null;
     if (boot?.kind === "BaseImageGone") {
       this.records.transaction(() =>
         this.setPrebuildConfigurationFailing(boot.prebuildConfigurationId, "BaseImageGone", boot.detail, now),
@@ -5893,19 +5894,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { kind: "Withdrawn" };
     }
     const base = boot?.kind === "Layer" ? boot.layer.base : (build?.base ?? null);
-    const guest =
-      base === null
-        ? plain
-        : await this.guestImage(
-            tenantId,
-            session,
-            bootVersion,
-            hostId,
-            settings.turnOfferTtlSeconds,
-            settings.turnImageFetchBudgetSeconds,
-            now,
-            { kind: "Layered", base },
-          );
+    const guest = await this.guestImage(
+      session,
+      bootVersion,
+      host,
+      settings.turnOfferTtlSeconds,
+      settings.turnImageFetchBudgetSeconds,
+      now,
+      base === null ? disk : { kind: "Layered", base },
+    );
     if (guest.kind === "NotReleased") {
       await this.failTurn(tenantId, turnId, "ImageNotReleased", guest.detail, iso(now));
       return { kind: "Withdrawn" };
@@ -5973,7 +5970,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     variables.push({ name: "TUMPEL_SESSION_ID", value: session.session_id, secret: false });
     if (tumpelMcp) variables.push({ name: "TUMPEL_ENDPOINT", value: session.endpoint, secret: false });
     if (recall !== undefined) {
-      const hostName = guest.host.name.trim();
+      const hostName = host.name.trim();
       const sessionName = session.name?.trim();
       if (hostName) variables.push({ name: "RECALL_HOST", value: hostName, secret: false });
       if (sessionName) variables.push({ name: "RECALL_SESSION_NAME", value: sessionName, secret: false });
