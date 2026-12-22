@@ -513,6 +513,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
         .delete(subscriptions)
         .where(eq(subscriptions.subscriptionId, subscriptionId))
         .run();
+      this.lastActiveGone(row, now);
     });
     this.subscriptionAlarmDirty = true;
     return true;
@@ -1077,6 +1078,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
     for (const row of this.openSubscriptions(sessionId)) this.end(row, "SessionArchived", now);
   }
 
+  private lastActiveGone(row: SubscriptionRow, now: number): void {
+    if (row.state === "Active" && !this.subscribed(row.sessionId)) this.restartStoppedTimer(row.sessionId, now);
+  }
+
   private openSubscriptions(sessionId: string): SubscriptionRow[] {
     return selectSubscriptions(durableDb(this.ctx.storage, tenantSchema), { sessionId, open: true }).all();
   }
@@ -1172,6 +1177,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (reason.kind === "StartsRefused") {
       db.insert(subscriptionStartsRefusedPauses).values({ subscriptionId, pausedAt }).run();
     }
+    this.lastActiveGone(row, now);
     this.appendEvent({ event: "SubscriptionPaused", subscriptionId, sessionId, reason }, now);
   }
 
@@ -1195,6 +1201,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     db.insert(subscriptionEnds)
       .values({ subscriptionId, reason, endedAt: iso(now) })
       .run();
+    this.lastActiveGone(row, now);
     this.appendEvent({ event: "SubscriptionEnded", subscriptionId, sessionId, reason }, now);
   }
 
