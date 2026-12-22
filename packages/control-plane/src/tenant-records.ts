@@ -288,6 +288,8 @@ const IN_FLIGHT: readonly string[] = ["Offered", "Running"];
 
 const NO_LIMIT = -1;
 
+const HANDOVER_TURN_BATCH = 100;
+
 export const UNKNOWN_SESSION_STATES: readonly string[] = ["Starting", "Running", "Idle", "Stopping"];
 
 export const inFlight = ({ state }: { state: string }): boolean => IN_FLIGHT.includes(state);
@@ -366,15 +368,23 @@ type EventPage = typeof eventPages.$inferSelect;
 const isFull = ({ firstEventId, lastEventId, events }: EventPage, entry: string): boolean =>
   lastEventId - firstEventId + 1 >= EVENTS_PER_PAGE || events.length + entry.length > EVENT_PAGE_BYTES;
 
-const turnsBack = (db: DurableDb<typeof tenantSchema>, sessionId: string, from: string | undefined) =>
+type TurnLink = "previousTurnId" | "previousHandoverTurnId";
+
+const turnsBack = (
+  db: DurableDb<typeof tenantSchema>,
+  sessionId: string,
+  from: string | undefined,
+  link: TurnLink = "previousTurnId",
+) =>
   db.$with("back", getTableColumns(turnRecords)).as(sql`
     SELECT * FROM ${turnRecords} WHERE turn_id = ${from ?? null} AND session_id = ${sessionId}
     UNION ALL
     SELECT earlier.* FROM back
-    JOIN ${turnRecords} AS earlier ON earlier.turn_id = json_extract(back.details, '$.previousTurnId')`);
+    JOIN ${turnRecords} AS earlier ON earlier.turn_id = json_extract(back.details, ${`$.${link}`})`);
 
 export type TurnQuery = {
   from: string | undefined;
+  link?: TurnLink;
   where?: (turn: ReturnType<typeof turnsBack>) => SQL | undefined;
   orderBy?: (turn: ReturnType<typeof turnsBack>) => SQL[];
   limit: number;
@@ -761,9 +771,9 @@ export class TenantRecords {
     return turn?.sessionId === sessionId ? turn : null;
   }
 
-  turnHistory(sessionId: string, { from, where, orderBy, limit }: TurnQuery): TurnRecord[] {
+  turnHistory(sessionId: string, { from, link, where, orderBy, limit }: TurnQuery): TurnRecord[] {
     const db = this.db();
-    const turns = turnsBack(db, sessionId, from);
+    const turns = turnsBack(db, sessionId, from, link);
     return db
       .with(turns)
       .select()
@@ -913,8 +923,12 @@ export class TenantRecords {
   }
 
   newestHandoverTurn(from: string | undefined): string | undefined {
-    for (const { turnId, isOpen, details } of this.handoverTurns(from))
+    let turnId = from;
+    while (turnId !== undefined) {
+      const { isOpen, details } = this.presentTurn(turnId);
       if (isOpen === 1 || details.handovers.length > 0) return turnId;
+      turnId = details.previousHandoverTurnId;
+    }
     return undefined;
   }
 
@@ -980,11 +994,17 @@ export class TenantRecords {
     }
   }
 
-  *handoverTurns(from: string | undefined): Generator<TurnRecord> {
-    for (let turnId = from; turnId !== undefined; ) {
-      const turn = this.presentTurn(turnId);
-      yield turn;
-      turnId = turn.details.previousHandoverTurnId;
+  *handoverTurns({ sessionId, details }: SessionRecord, readByKey: number): Generator<TurnRecord> {
+    let from = details.newestTurnId;
+    let left = readByKey;
+    while (from !== undefined) {
+      const turns =
+        left > 0
+          ? [this.presentTurn(from)]
+          : this.turnHistory(sessionId, { from, link: "previousHandoverTurnId", limit: HANDOVER_TURN_BATCH });
+      yield* turns;
+      left -= turns.filter((turn) => turn.details.handovers.length > 0).length;
+      from = turns.at(-1)?.details.previousHandoverTurnId;
     }
   }
 

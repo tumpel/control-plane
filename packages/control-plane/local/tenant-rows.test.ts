@@ -753,6 +753,24 @@ test("the view of a session with 1,004 turns reads the newest and equals the fir
     [undefined, 20, 0, 20, HELD, 1],
   );
   assert.equal((await viewed("viewed-2")).credentialHandovers?.items.length, 10);
+
+  const handed = async (input: object): Promise<{ turnIds: string[]; after: unknown; read: number }> => {
+    points.length = 0;
+    const { handovers, nextCursor } = await call("listCredentialHandovers", { sessionId, limit: 100, ...input });
+    const { read } = await rowsOf("listCredentialHandovers");
+    return { turnIds: (handovers as { turnId: string }[]).map(({ turnId }) => turnId), after: nextCursor, read };
+  };
+  const oldestFirst = Array.from({ length: 1003 }, (_, index) => `${sessionId}-${index + 1}`);
+  const first = await handed({ limit: 20 });
+  assert.ok(first.read <= 26, `the first page of handovers read ${first.read} rows`);
+  const walked = [...first.turnIds];
+  for (let { after } = first; after !== null; ) {
+    const older = await handed({ after });
+    walked.push(...older.turnIds);
+    after = older.after;
+  }
+  assert.deepEqual(walked, oldestFirst.toReversed());
+  assert.deepEqual((await handed({ order: "CreatedAscending" })).turnIds, oldestFirst.slice(0, 100));
   points.length = 0;
 });
 

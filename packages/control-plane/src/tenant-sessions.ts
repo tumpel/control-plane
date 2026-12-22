@@ -5619,9 +5619,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const session = this.records.session(sessionId);
     if (session === null) return { handovers: null, nextCursor: null };
     const field = orderedBy(order, CREATED_ORDER);
+    const isNewestPage = order === "CreatedDescending" && after === undefined;
     const turns =
       turnId === undefined
-        ? this.records.handoverTurns(session.details.newestTurnId)
+        ? this.records.handoverTurns(session, isNewestPage ? limit + 2 : 0)
         : [this.records.turnIn(sessionId, turnId)].filter((turn) => turn !== null);
     const before = after === undefined ? Infinity : Number(cursorPosition(after, order)?.key);
     const listed: (TurnDetails["handovers"][number] & Pick<TurnRecord, "turnId" | "boxId">)[] = [];
