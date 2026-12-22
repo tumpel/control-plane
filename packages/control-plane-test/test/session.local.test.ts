@@ -689,106 +689,112 @@ test("a woken session keeps its Hit on its retained disk and reads the offered b
   await place("Open");
 });
 
-for (const reason of ["PoolExhausted", "HostUpdating"] as const) {
-  test(`a session whose wake was refused ${reason} finds the work of the other host when it returns`, async (t) => {
-    const enrol = async (name: string) => {
-      const { hostId, dial } = await enrolTestHost(run, "Paused", `${name}-${reason}`);
-      const on = dial();
-      after(() => on.close());
-      t.after(async () =>
-        must(
-          await run.api.POST("/v1/hosts/{hostId}/revoke", { params: { path: { hostId } } }),
-          "POST /v1/hosts/{hostId}/revoke",
-        ),
-      );
-      await on.welcome;
-      return { on, hostId };
-    };
-    const place = async (hostId: string, placement: "Open" | "Paused") =>
-      must(
-        await run.api.PATCH("/v1/hosts/{hostId}", { params: { path: { hostId } }, body: { placement } }),
-        "PATCH /v1/hosts/{hostId}",
-      );
-    const first = await enrol("first");
-    const second = await enrol("second");
-    t.after(() => place(host.hostId, "Open"));
-    await place(host.hostId, "Paused");
-    await place(first.hostId, "Open");
-
-    const persona = must(
-      await run.api.POST("/v1/personas", {
-        body: {
-          name: `${run.prefix}refused-${reason}`,
-          harness: "ClaudeCode",
-          secretSetId: secretSets.agent?.secretSetId ?? "",
-          connectorIds: [],
-          sessionLifecycle: { idleSeconds: 1, suspendedSeconds: 3600, stoppedSeconds: 3600 },
-        },
-      }),
-      "POST /v1/personas",
+test("a session finds its newest work on a host that refused its wake and lost the first discard", async (t) => {
+  const revoke = async (hostId: string) =>
+    must(
+      await run.api.POST("/v1/hosts/{hostId}/revoke", { params: { path: { hostId } } }),
+      "POST /v1/hosts/{hostId}/revoke",
     );
-    run.ledger.record("Persona", persona.personaId);
-    const { sessionId } = must(
-      await run.api.POST("/v1/sessions", {
-        body: {
-          personaId: persona.personaId,
-          repository: "ct-owner/sandbox",
-          model: "haiku",
-          prompt: "First",
-          tags: [run.prefix.slice(0, -1)],
-        },
-      }),
-      "POST /v1/sessions",
-    ).session;
-    run.ledger.record("Session", sessionId);
-    const session = { params: { path: { sessionId } } };
-    const send = async (prompt: string) =>
-      must(
-        await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt } }),
-        "POST /v1/sessions/{sessionId}/turns",
-      );
+  const place = async (hostId: string, placement: "Open" | "Paused") =>
+    must(
+      await run.api.PATCH("/v1/hosts/{hostId}", { params: { path: { hostId } }, body: { placement } }),
+      "PATCH /v1/hosts/{hostId}",
+    );
+  t.after(() => place(host.hostId, "Open"));
+  await place(host.hostId, "Paused");
+  const first = await enrolTestHost(run, "Open", "refusing-host");
+  t.after(() => revoke(first.hostId));
+  const second = await enrolTestHost(run, "Paused", "other-host");
+  t.after(() => revoke(second.hostId));
+  const before = first.dial();
+  after(() => before.close());
+  const other = second.dial();
+  after(() => other.close());
+  await Promise.all([before.welcome, other.welcome]);
 
-    const kept = await runTurn(first.on);
-    await first.on.next("BoxSuspend");
-    await first.on.send({ type: "BoxSuspended", sessionId, boxId: kept.boxId, diskBytes: 1 });
-    await send("Refused");
-    const refused = await first.on.next("TurnOffer");
-    await place(first.hostId, "Paused");
-    await place(second.hostId, "Open");
-    await first.on.send({
-      type: "TurnFailed",
-      turnId: refused.turnId,
-      reason,
-      detail: "this host took no turn",
-      failedAt: new Date().toISOString(),
-    });
-    if (reason === "PoolExhausted") await send("Newer");
-    const newer = await runTurn(second.on);
-    const suspend = second.on.next("BoxSuspend");
-    const before = await Promise.race([first.on.next("BoxDiscard"), suspend]);
-    assert.deepEqual({ type: before.type, boxId: before.boxId }, { type: "BoxDiscard", boxId: kept.boxId });
-    await first.on.send({ type: "BoxGone", sessionId, boxId: kept.boxId });
-    await suspend;
-    await second.on.send({ type: "BoxSuspended", sessionId, boxId: newer.boxId, diskBytes: 1 });
+  const persona = must(
+    await run.api.POST("/v1/personas", {
+      body: {
+        name: `${run.prefix}refused`,
+        harness: "ClaudeCode",
+        secretSetId: secretSets.agent?.secretSetId ?? "",
+        connectorIds: [],
+        sessionLifecycle: { idleSeconds: 1, suspendedSeconds: 3600, stoppedSeconds: 3600 },
+      },
+    }),
+    "POST /v1/personas",
+  );
+  run.ledger.record("Persona", persona.personaId);
+  const { sessionId } = must(
+    await run.api.POST("/v1/sessions", {
+      body: {
+        personaId: persona.personaId,
+        repository: "ct-owner/sandbox",
+        model: "haiku",
+        prompt: "First",
+        tags: [run.prefix.slice(0, -1)],
+      },
+    }),
+    "POST /v1/sessions",
+  ).session;
+  run.ledger.record("Session", sessionId);
+  const session = { params: { path: { sessionId } } };
+  const send = async (prompt: string) =>
+    must(
+      await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt } }),
+      "POST /v1/sessions/{sessionId}/turns",
+    );
+  const suspend = async (on: typeof channel, boxId: string) => {
+    await on.next("BoxSuspend");
+    await on.send({ type: "BoxSuspended", sessionId, boxId, diskBytes: 1 });
+  };
+  const refuse = async (on: typeof channel, reason: "PoolExhausted" | "HostUpdating") => {
+    const { turnId } = await on.next("TurnOffer");
+    const failedAt = new Date().toISOString();
+    await on.send({ type: "TurnFailed", turnId, reason, detail: "this host took no turn", failedAt });
+  };
 
-    await place(second.hostId, "Paused");
-    await place(first.hostId, "Open");
-    await send("Returned");
-    const back = await first.on.next("TurnOffer");
-    const [stored] = must(
-      await run.api.GET("/v1/sessions/{sessionId}/snapshots", {
-        params: { path: { sessionId }, query: { turnId: newer.turnId } },
-      }),
-      "GET /v1/sessions/{sessionId}/snapshots",
-    ).items;
-    assert.equal(back.snapshots.at(-1)?.snapshotId, stored?.snapshotId ?? "no snapshot of the newer turn");
+  const kept = await runTurn(before);
+  await suspend(before, kept.boxId);
+  await place(first.hostId, "Paused");
+  await place(second.hostId, "Open");
+  await send("Refused");
+  await refuse(before, "PoolExhausted");
+  await send("Newer");
+  const newer = await other.next("TurnOffer");
+  const lost = await before.next("BoxDiscard");
+  assert.equal(lost.boxId, kept.boxId);
 
-    await first.on.send({ type: "TurnClaim", turnId: back.turnId, boxId: back.boxId });
-    await finishTurn(back, first.on);
-    must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
-    await first.on.send({ type: "BoxGone", sessionId, boxId: back.boxId });
-  });
-}
+  before.beat({ sessionIds: [], turnIds: [] });
+  before.close();
+  const again = first.dial();
+  after(() => again.close());
+  const resent = await again.next("BoxDiscard");
+  assert.equal(resent.boxId, kept.boxId);
+  await again.send({ type: "BoxGone", sessionId, boxId: kept.boxId });
+
+  await other.send({ type: "TurnClaim", turnId: newer.turnId, boxId: newer.boxId });
+  await finishTurn(newer, other);
+  await suspend(other, newer.boxId);
+  const [stored] = must(
+    await run.api.GET("/v1/sessions/{sessionId}/snapshots", {
+      params: { path: { sessionId }, query: { turnId: newer.turnId } },
+    }),
+    "GET /v1/sessions/{sessionId}/snapshots",
+  ).items;
+
+  await place(first.hostId, "Open");
+  await send("Returned");
+  await refuse(other, "HostUpdating");
+  const left = await other.next("BoxDiscard");
+  assert.equal(left.boxId, newer.boxId);
+  const returned = await claimTurn(again);
+  assert.equal(returned.snapshots.at(-1)?.snapshotId, stored?.snapshotId ?? "no snapshot of the newer turn");
+
+  await finishTurn(returned, again);
+  must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
+  await again.send({ type: "BoxGone", sessionId, boxId: returned.boxId });
+});
 
 test("a host short of memory frees the next idle box when the oldest one cannot store its snapshot", async () => {
   const start = async (prompt: string) => {
