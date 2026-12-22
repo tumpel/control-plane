@@ -1,6 +1,6 @@
 import {
   type ArbiterChoiceSchema,
-  type ArbiterProviderSchema,
+  ArbiterProviderSchema,
   type ChoiceProbabilitySchema,
   type RulingCostSchema,
   RulingSchema,
@@ -14,9 +14,14 @@ type ArbiterChoice = z.infer<typeof ArbiterChoiceSchema>;
 type ChoiceProbability = z.infer<typeof ChoiceProbabilitySchema>;
 type RulingCost = z.infer<typeof RulingCostSchema>;
 
-export const SYSTEM_ONE_BASE: Record<ArbiterProvider, string> = {
-  TypeSafe: "https://api.typesafe.ai",
-  OpenRouter: "https://openrouter.ai/api",
+const SystemOneBaseSchema = z.record(ArbiterProviderSchema, z.url());
+
+export const systemOneBaseOf = (env: { SYSTEM_ONE_BASE: unknown }): Record<ArbiterProvider, string> => {
+  const parsed = SystemOneBaseSchema.safeParse(env.SYSTEM_ONE_BASE);
+  if (parsed.success) return parsed.data;
+  throw new Error(
+    `SYSTEM_ONE_BASE does not map every arbiter provider to a URL: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "SYSTEM_ONE_BASE"}: ${issue.message}`).join("; ")}; fix the vars in wrangler.jsonc`,
+  );
 };
 
 const QUESTION = "ruling";
@@ -50,6 +55,7 @@ const SystemOneResponseSchema = z.object({
 });
 
 export type SystemOneCall = {
+  base: string;
   provider: ArbiterProvider;
   model: string;
   key: string;
@@ -90,7 +96,7 @@ export const askSystemOne = async (
 };
 
 const ask = async (fetcher: Fetch, call: SystemOneCall, timeoutSeconds: number): Promise<SystemOneResult> => {
-  const url = `${SYSTEM_ONE_BASE[call.provider]}/v1/systemone`;
+  const url = `${call.base}/v1/systemone`;
   const asked = `${call.provider} model ${call.model}`;
   const response = await fetcher(url, {
     method: "POST",

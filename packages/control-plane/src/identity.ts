@@ -11,7 +11,7 @@ import { sha256Hex, TOKEN_PATTERN } from "./crypto";
 import { devices, memberships, principals, tenants } from "./db/central-schema.ts";
 import { type CentralDb, centralDb } from "./db/client.ts";
 import { boundValue, singleRow } from "./db/values.ts";
-import { newId } from "./id.ts";
+import { derivedId, newId } from "./id.ts";
 import type { TenantTier } from "./limits.ts";
 import { verifyTurnToken } from "./turn-token.ts";
 
@@ -220,11 +220,6 @@ export const bearerOf = (request: Request): string => {
 };
 
 const PROOF_TENANT_NAME = "Tumpel proof";
-
-const derivedId = async (purpose: string, commonName: string): Promise<string> => {
-  const hex = await sha256Hex(`${purpose}:${commonName}`);
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
-};
 
 export const proofCaller = async (
   binding: D1Database,
