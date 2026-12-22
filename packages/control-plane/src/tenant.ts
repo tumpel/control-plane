@@ -68,7 +68,7 @@ import {
   windowStart,
 } from "./limits.ts";
 import { meteredState } from "./metered-state.ts";
-import { reportingRows } from "./operation-rows.ts";
+import { labelRows, reportingRows } from "./operation-rows.ts";
 import { keyset, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import type { WriteRateRefusal } from "./rate-limit.ts";
@@ -740,26 +740,14 @@ export class Tenant extends TenantArbiters {
   }
 
   private serve(request: TenantRequest, operation: string | null): Promise<TenantResponse> {
-    const dimensions: Record<string, string> = { operation: request.operation };
-    const handlers: TenantHandlers = {
-      ...this.operations,
-      hostMessage: (input) => {
-        dimensions.message = input.message.type;
-        return this.operations.hostMessage(input);
-      },
-    };
-    return reportingRows(this.env, this.tenantName(), dimensions, () =>
-      this.runOperation(request, operation, handlers),
+    return reportingRows(this.env, this.tenantName(), { operation: request.operation }, () =>
+      this.runOperation(request, operation),
     );
   }
 
-  private async runOperation(
-    request: TenantRequest,
-    operation: string | null,
-    handlers: TenantHandlers,
-  ): Promise<TenantResponse> {
+  private async runOperation(request: TenantRequest, operation: string | null): Promise<TenantResponse> {
     this.expireSubscriptions(Date.now());
-    const response = await serveTenantRequest(request, handlers, () =>
+    const response = await serveTenantRequest(request, this.operations, () =>
       this.ctx.abort("Tenant API reset onto the deployed code"),
     );
     await this.meterUsage(operation);
@@ -1149,9 +1137,10 @@ export class Tenant extends TenantArbiters {
     prepareOffer: async ({ tenantId, turnId, hostId, boxId, now }) => ({
       prepared: await this.prepareOffer(tenantId, turnId, hostId, boxId, now),
     }),
-    hostMessage: async ({ tenantId, hostId, message }) => ({
-      reply: await this.hostMessage(tenantId, hostId, message),
-    }),
+    hostMessage: async ({ tenantId, hostId, message }) => {
+      labelRows({ message: message.type });
+      return { reply: await this.hostMessage(tenantId, hostId, message) };
+    },
   };
 
   protected supervisorUpdate(hostId: string, message: SupervisorUpdateMessage): void {

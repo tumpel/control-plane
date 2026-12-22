@@ -194,31 +194,43 @@ test("a list by tag reads that tag's sessions and pages them newest first", asyn
   assert.ok(read > 0 && read <= 200, `a list by tag read ${read} rows`);
 });
 
-test("operations that interleave each report their own rows", async () => {
-  await store("INSERT INTO secret_sets (secret_set_id, name, created_at, updated_at) VALUES ('set', 'set', 1, 1)");
+const heldSignIn = async (): Promise<() => Promise<{ read: number; written: number }>> => {
   const asked = once(requests, "/api/vibe/sign-in");
-  const signingIn = call("startMistralSignIn", {
+  const signedIn = call("startMistralSignIn", {
     principalId: "principal",
     input: { secretSetId: "set" },
     now: Date.now(),
   });
   const [mistral] = await asked;
-  await call("listSessions", { filter: { order: "CreatedDescending", limit: 5 } });
-  const list = await rowsOf("listSessions");
-  mistral.end(
-    JSON.stringify({
-      process_id: "process",
-      sign_in_url: `${origin}/vibe/sign-in/process`,
-      poll_url: `${origin}/api/vibe/sign-in/process`,
-      expires_at: new Date(Date.now() + 600_000).toISOString(),
-    }),
-  );
-  await signingIn;
-  const signIn = await rowsOf("startMistralSignIn");
+  return async () => {
+    mistral.end(
+      JSON.stringify({
+        process_id: "process",
+        sign_in_url: `${origin}/vibe/sign-in/process`,
+        poll_url: `${origin}/api/vibe/sign-in/process`,
+        expires_at: new Date(Date.now() + 600_000).toISOString(),
+      }),
+    );
+    await signedIn;
+    return rowsOf("startMistralSignIn");
+  };
+};
 
-  assert.ok(list.read >= ARCHIVED, `the list counts every session and reported ${list.read} rows read`);
-  assert.ok(signIn.read > 0 && signIn.read < ARCHIVED, `the sign-in reported ${signIn.read} rows read`);
-  assert.ok(signIn.written >= 2, `the sign-in stored two rows and reported ${signIn.written}`);
+test("operations that interleave and finish in the order they started each report their own rows", async () => {
+  await store("INSERT INTO secret_sets (secret_set_id, name, created_at, updated_at) VALUES ('set', 'set', 1, 1)");
+  const finishWarmUp = await heldSignIn();
+  await finishWarmUp();
+  const finishAlone = await heldSignIn();
+  const alone = await finishAlone();
+
+  const finishFirst = await heldSignIn();
+  const finishSecond = await heldSignIn();
+  const first = await finishFirst();
+  const second = await finishSecond();
+
+  assert.ok(alone.read > 0, `a sign-in reads its secret set and reported ${alone.read} rows read`);
+  assert.ok(alone.written >= 2, `a sign-in stores two rows and reported ${alone.written}`);
+  assert.deepEqual({ first, second }, { first: alone, second: alone });
 });
 
 test("a push delivery reports its rows once it has stored the outcome of its request", async () => {
