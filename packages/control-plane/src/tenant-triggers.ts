@@ -19,10 +19,10 @@ import * as tenantSchema from "./db/tenant-schema.ts";
 import { inJsonList } from "./db/values.ts";
 import type { HarnessCatalogEntry } from "./harness-catalog.ts";
 import type { Outcome } from "./hosts.ts";
-import type { Refused } from "./http.ts";
+import { type Refused, refuse } from "./http.ts";
 import { newId } from "./id.ts";
 import { keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
-import { UNNAMED_MODEL } from "./persona-model.ts";
+import { SettingsUnreadError, UNNAMED_MODEL } from "./persona-model.ts";
 import { placed, sendFailure, sessionNotFound } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
@@ -52,6 +52,14 @@ const refusalOf = ({ problem }: Refused): TriggerStartRefusal => {
   const detail = `${problem.detail}. ${problem.fix}`;
   return { code: problem.code, detail: boundedTo(TriggerStartRefusalSchema.shape.detail.maxLength, detail) };
 };
+
+const settingsUnread = (personaId: string, error: SettingsUnreadError): Refused =>
+  refuse(503, {
+    code: "StorageFailed",
+    title: "Persona settings unreadable",
+    detail: `the control plane could not read the harness settings file of persona ${personaId}: ${error.message}`,
+    fix: "Save that file in the persona again, or name a model on the trigger",
+  });
 
 type GitHubSource = Extract<TriggerCreate["source"], { kind: "GitHub" }>;
 type ConnectorSource = Extract<TriggerCreate["source"], { kind: "Connector" }>;
@@ -240,7 +248,6 @@ const toTrigger = (tenantId: string, row: TriggerRow, conditionRows: readonly Co
 const {
   personas,
   sessionTags,
-  sessionTriggerOrigins,
   sessions,
   triggerConditions,
   triggerScheduleDues,
@@ -248,8 +255,6 @@ const {
   triggerSessionTargets,
   triggers,
 } = tenantSchema;
-
-type TriggerCheck = (trigger: Trigger) => Promise<Outcome<HarnessCatalogEntry>>;
 
 export const TARGETS_PER_SESSION = 10;
 export const TARGETS_PER_TENANT = 50;
@@ -574,7 +579,11 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return current.source;
   }
 
-  protected async fireDueSchedules(tenantId: string, now: number, check: TriggerCheck): Promise<void> {
+  protected async fireDueSchedules(
+    tenantId: string,
+    now: number,
+    check: (trigger: Trigger) => Outcome<HarnessCatalogEntry>,
+  ): Promise<void> {
     const due = this.db()
       .select({ triggerId: triggerScheduleDues.triggerId, dueAt: triggerScheduleDues.dueAt })
       .from(triggerScheduleDues)
@@ -590,7 +599,10 @@ export abstract class TenantTriggers extends TenantWebhooks {
     }
   }
 
-  protected async triggerFired(input: TriggerFired, check: TriggerCheck): Promise<Fired> {
+  protected async triggerFired(
+    input: TriggerFired,
+    check: (trigger: Trigger) => Outcome<HarnessCatalogEntry>,
+  ): Promise<Fired> {
     const trigger = this.getTrigger(input.tenantId, input.triggerId);
     if (trigger === null) return { kind: "NotFound" };
     if (trigger.source.kind === "Schedule" && input.fired.kind !== "Refused") {
@@ -603,7 +615,12 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return this.dispatch(trigger, input.deliveryId, input.fired.prompt, input.fired.repository, input.now, check);
   }
 
-  private async fireSchedule(trigger: Trigger, deliveryId: string, now: number, check: TriggerCheck): Promise<Fired> {
+  private async fireSchedule(
+    trigger: Trigger,
+    deliveryId: string,
+    now: number,
+    check: (trigger: Trigger) => Outcome<HarnessCatalogEntry>,
+  ): Promise<Fired> {
     const { source } = trigger;
     if (source.kind !== "Schedule") throw new Error(`trigger ${trigger.triggerId} is not a schedule`);
     const repeated = this.repeatedFire(trigger, deliveryId, now);
@@ -611,7 +628,11 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (trigger.sessionId === undefined && source.repository === undefined) {
       throw new Error(`schedule trigger ${trigger.triggerId} starts a session without a repository`);
     }
-    return this.dispatch(trigger, deliveryId, trigger.prompt, source.repository, now, check);
+    return this.dispatch(trigger, deliveryId, trigger.prompt, source.repository, now, check).catch((error: unknown) => {
+      if (!(error instanceof SettingsUnreadError)) throw error;
+      const origin = { kind: "Trigger" as const, triggerId: trigger.triggerId, deliveryId };
+      return this.refuseFire(trigger, origin, refusalOf(settingsUnread(trigger.personaId, error)), now);
+    });
   }
 
   private repeatedFire(trigger: Trigger, deliveryId: string, now: number): Fired | null {
@@ -635,14 +656,14 @@ export abstract class TenantTriggers extends TenantWebhooks {
     basePrompt: string,
     repository: string | undefined,
     now: number,
-    check: TriggerCheck,
+    check: (trigger: Trigger) => Outcome<HarnessCatalogEntry>,
   ): Promise<Fired> {
     const origin = { kind: "Trigger" as const, triggerId: trigger.triggerId, deliveryId };
     const tenantId = trigger.tenantId;
     if (trigger.sessionId !== undefined) {
       return this.sendTargeted(tenantId, trigger, trigger.sessionId, origin, basePrompt, now);
     }
-    const checked = await check(trigger);
+    const checked = check(trigger);
     if (!checked.ok) return this.refuseFire(trigger, origin, refusalOf(checked), now);
     const entry = checked.value;
     if (repository === undefined) {
@@ -816,26 +837,6 @@ export abstract class TenantTriggers extends TenantWebhooks {
       .values({ triggerId, dueAt: nextScheduleDue(source.when, now) })
       .run();
     return true;
-  }
-
-  private startedFor(triggerId: string, deliveryId: string): string | null {
-    const row = this.db()
-      .select({ sessionId: sessionTriggerOrigins.sessionId })
-      .from(sessionTriggerOrigins)
-      .where(and(eq(sessionTriggerOrigins.triggerId, triggerId), eq(sessionTriggerOrigins.deliveryId, deliveryId)))
-      .get();
-    const { queuedStarts } = tenantSchema;
-    const queued = this.db()
-      .select({ sessionId: queuedStarts.sessionId })
-      .from(queuedStarts)
-      .where(
-        and(
-          eq(sql`json_extract(${queuedStarts.input}, '$.input.startedBy.triggerId')`, triggerId),
-          eq(sql`json_extract(${queuedStarts.input}, '$.input.startedBy.deliveryId')`, deliveryId),
-        ),
-      )
-      .get();
-    return row?.sessionId ?? queued?.sessionId ?? null;
   }
 
   private personaHeld(personaId: string): boolean {

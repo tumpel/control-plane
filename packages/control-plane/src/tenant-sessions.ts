@@ -62,6 +62,7 @@ import {
 } from "drizzle-orm";
 import { alias } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
+import { errorOf } from "./backoff.ts";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
 import { HOLDS_CHANNEL_PROTOCOL } from "./channel/control.ts";
 import type {
@@ -126,7 +127,14 @@ import {
   withOwnerTokens,
 } from "./github.ts";
 import { appKey, installationOn, installationsOf, storeBotUserId, storedApp } from "./github-store.ts";
-import { defaultEntry, GOAL_FOLDS, GOAL_TURN_CAP, type HarnessCatalogEntry, pinnedEntry } from "./harness-catalog";
+import {
+  defaultEntry,
+  GOAL_FOLDS,
+  GOAL_TURN_CAP,
+  type HarnessCatalogEntry,
+  MODEL_SETTINGS,
+  pinnedEntry,
+} from "./harness-catalog";
 import {
   type CredentialRefusal,
   dispatchVariables,
@@ -165,10 +173,11 @@ import { personaFileKey, sha256Hex } from "./persona-files";
 import {
   HARNESS_DEFAULT,
   type ModelSource,
+  modelIn,
   namedModel,
   type RunModel,
   runsAlike,
-  settingsModel,
+  SettingsUnreadError,
 } from "./persona-model.ts";
 import {
   type BoxSize,
@@ -318,7 +327,7 @@ export interface NewSession {
   start: SessionStart;
 }
 
-export type StartInput = Omit<NewSession, "hosts">;
+export type StartInput = Omit<NewSession, "hosts"> & { runs?: RunModel };
 
 export type SessionFilter = TenantInput<"listSessions">["filter"];
 type SessionStartedBy = Session["startedBy"];
@@ -382,7 +391,11 @@ export type Started<T> =
   | ReleaseUnreadable
   | StartPrebuildRefused;
 
-export type SessionStarted<T> = Started<T> | z.infer<typeof SessionTagsOverLimitSchema>;
+export type SessionStarted<T> =
+  | Started<T>
+  | z.infer<typeof SessionTagsOverLimitSchema>
+  | SecretSetUnionRefused
+  | { kind: "CredentialRefused"; personaId: string; refusal: CredentialRefusal | ModelRefusal };
 
 type ImageLookup = { kind: "Read"; image: ImageAvailability } | ReleaseUnreadable;
 
@@ -1974,26 +1987,48 @@ export abstract class TenantSessions extends DurableObject<Env> {
           ? session.state
           : "Stopped"
         : "Idle";
-      this.requeue(turn.turn_id, session, previous, from);
+      const requeued = this.requeue(turn.turn_id, session, previous, from);
+      if (requeued && offered.turn.model_source === "Harness") await this.runQueued(tenantId, turn.turn_id);
       return;
     }
     if (sent !== null) await this.sendSettled(tenantId, turn.turn_id, session.host_id, sent);
   }
 
   protected async followedModel(tenantId: string, personaId: string, harness: string): Promise<RunModel> {
+    const settings = MODEL_SETTINGS.get(harness);
+    if (settings === undefined) return HARNESS_DEFAULT;
     const { personaFiles } = tenantSchema;
-    const files = durableDb(this.ctx.storage, tenantSchema)
-      .select({ path: personaFiles.path, digest: personaFiles.digest })
+    const file = durableDb(this.ctx.storage, tenantSchema)
+      .select({ digest: personaFiles.digest })
       .from(personaFiles)
-      .where(eq(personaFiles.personaId, personaId))
-      .all();
-    const model = await settingsModel(this.env.STORE, tenantId, harness, files);
+      .where(and(eq(personaFiles.personaId, personaId), eq(personaFiles.path, settings.path)))
+      .get();
+    if (file === undefined) return HARNESS_DEFAULT;
+    const text = await this.env.STORE.get(personaFileKey(tenantId, file.digest))
+      .then((held) => held?.text())
+      .catch((error: unknown) => {
+        throw new SettingsUnreadError(errorOf(error).message, { cause: error });
+      });
+    if (text === undefined)
+      throw new SettingsUnreadError(`the store holds no bytes for ${settings.path} under digest ${file.digest}`);
+    const model = modelIn(settings, text);
     return model === null ? HARNESS_DEFAULT : { model, model_source: "Persona" };
   }
 
   protected calledModel(sessionId: string): string | undefined {
-    const session = this.sessionRow(sessionId) ?? this.queuedStartRow("session_id", sessionId)?.session;
-    return session?.model_source === "Call" ? session.model : undefined;
+    const runs = this.sessionRow(sessionId) ?? this.queuedModel(sessionId);
+    return runs?.model_source === "Call" ? runs.model : undefined;
+  }
+
+  private queuedModel(sessionId: string): RunModel | null {
+    const queued = this.queuedStartRow("session_id", sessionId);
+    if (queued === null) return null;
+    const named = this.queuedSends(sessionId).flatMap((send) => {
+      const { model }: TurnSend = JSON.parse(send.send);
+      return model === undefined ? [] : [model];
+    });
+    const model = named.at(-1);
+    return model === undefined ? queued.session : { model, model_source: "Call" };
   }
 
   private async offerModel(
@@ -2004,12 +2039,25 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): Promise<RunModel | null> {
     if (model_source === "Call") return { model, model_source };
     return this.followedModel(tenantId, session.persona_id, session.harness).catch(async (error: unknown) => {
-      if (!storageFailed(error)) throw error;
-      const detail = `object storage failed while the control plane read the persona's settings file: ${error.message}; send the turn again`;
+      const detail = `the control plane could not read the persona's harness settings file: ${errorOf(error).message}; send the turn again`;
       const now = Date.now();
       this.failQueued(turnId, "StorageFailed", detail, now);
+      const claimed = durableDb(this.ctx.storage, tenantSchema)
+        .update(turns)
+        .set({ offerSent: 1, unheldHeartbeats: 0 })
+        .where(
+          and(
+            eq(turns.turnId, turnId),
+            eq(turns.hostId, session.host_id),
+            eq(turns.boxId, session.box_id),
+            eq(turns.state, "Offered"),
+            eq(turns.offerSent, 0),
+          ),
+        )
+        .returning({ turnId: turns.turnId })
+        .get();
       const state = isCold(session.state) ? session.state : "Idle";
-      await this.failTurn(tenantId, turnId, "StorageFailed", detail, iso(now), state);
+      if (claimed !== undefined) await this.failTurn(tenantId, turnId, "StorageFailed", detail, iso(now), state);
       return null;
     });
   }
@@ -2346,7 +2394,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
           return null;
         }
       }
-      if (runs.model_source === "Harness" && !(await this.unnamedModelHost(session.host_id))) return null;
+      if (runs.model_source === "Harness" && !(await this.unnamedModelHost(session.host_id)))
+        return this.leaveHost(tenantId, session.session_id, runs, drain, now);
       return this.commitAttempt(tenantId, session, turnId, runs, { kind: "Warm" }, drain, now);
     }
     if (!isCold(session.state)) return null;
@@ -2398,6 +2447,28 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const boxId = queued?.session.box_id ?? newId();
     const target: AttemptTarget = { kind: "Placed", host: placement.host, boxId };
     return this.commitAttempt(tenantId, session, turnId, runs, target, drain, now, queued);
+  }
+
+  private async leaveHost(
+    tenantId: string,
+    sessionId: string,
+    runs: RunModel,
+    drain: Drain,
+    now: number,
+  ): Promise<null> {
+    const { hosts, usages } = await this.drainReads(tenantId, drain);
+    if (this.takingHosts(runs, hosts, usages).length === 0) return null;
+    const { sessions } = tenantSchema;
+    const stopFailed = durableDb(this.ctx.storage, tenantSchema)
+      .select({ sessionId: sessions.sessionId })
+      .from(sessions)
+      .where(and(eq(sessions.sessionId, sessionId), exists(this.unresolvedStopFailure())))
+      .get();
+    const session = this.sessionRow(sessionId);
+    if (session?.state !== "Idle" || stopFailed !== undefined) return null;
+    await this.startBoxEviction(tenantId, session, now);
+    this.drainCommitted(tenantId, drain);
+    return null;
   }
 
   private queuedStartRow(key: "session_id" | "turn_id", id: string): (QueuedStartView & QueuedAttempt) | null {
@@ -4318,6 +4389,44 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
+  protected startedFor(triggerId: string, deliveryId: string): string | null {
+    const { queuedStartDeliveries: queued, sessionTriggerOrigins: placed } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const row = db
+      .select({ sessionId: placed.sessionId })
+      .from(placed)
+      .where(and(eq(placed.triggerId, triggerId), eq(placed.deliveryId, deliveryId)))
+      .unionAll(
+        db
+          .select({ sessionId: queued.sessionId })
+          .from(queued)
+          .where(and(eq(queued.triggerId, triggerId), eq(queued.deliveryId, deliveryId))),
+      )
+      .get();
+    return row?.sessionId ?? null;
+  }
+
+  private deliveryStarted(startedBy: SessionStartedBy): boolean {
+    return startedBy.kind === "Trigger" && this.startedFor(startedBy.triggerId, startedBy.deliveryId) !== null;
+  }
+
+  private credentialRefusal(
+    personaId: string,
+    harness: string,
+    runs: RunModel,
+    checksModel: boolean,
+    now: number,
+  ): SecretSetUnionRefused | Extract<Sent, { kind: "CredentialRefused" }> | null {
+    const union = this.secretUnionKeys(this.personaSecretSets(personaId));
+    if (union.kind === "SecretSetUnionRefused") return union;
+    if (union.kind === "Unreadable") throw new Error(unreadableSecretSet("turns.send", union).detail);
+    const model = namedModel(runs);
+    const credential = harnessCredentialOf(this.bootEntry(harness), union.members, model, now);
+    if (credential?.kind === "Expired") return { kind: "CredentialRefused", personaId, refusal: credential };
+    const unsupported = model === null || !checksModel ? null : unsupportedModel(credential, model);
+    return unsupported === null ? null : { kind: "CredentialRefused", personaId, refusal: unsupported };
+  }
+
   private async admitStart(
     tenantId: string,
     input: StartInput & { hosts?: HostRecord[] },
@@ -4330,10 +4439,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const image = await this.imageAvailability(input.harness, input.harnessVersion, now);
     if (image.kind === "ReleaseUnreadable") return image;
     if (await deployDraining(this.env.RELEASES)) return { kind: "Draining" };
+    const { hosts: _hosts, runs: admittedRuns, ...rest } = input;
     const runs: RunModel =
-      start.model === undefined
+      admittedRuns ??
+      (start.model === undefined
         ? await this.followedModel(tenantId, start.personaId, input.harness)
-        : { model: start.model, model_source: "Call" };
+        : { model: start.model, model_source: "Call" });
+    if (runs.model_source !== "Call") {
+      const refused = this.credentialRefusal(start.personaId, input.harness, runs, true, now);
+      if (refused !== null) return refused;
+    }
     const persona = this.boxSize(start.personaId);
     const box = { boxMemoryMib: persona.boxMemoryMib, boxDiskMib: persona.boxDiskMib };
     const usages = this.listHostUsage(tenantId);
@@ -4351,7 +4466,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
     const cause = placement.kind === "Refused" ? neverPlaceable(hosts, usages, image.image, box) : null;
     if (cause !== null) return { kind: "NeverPlaceable", cause };
-    const { hosts: _hosts, ...rest } = input;
     return {
       kind: "Admitted",
       image: image.image,
@@ -4380,13 +4494,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (admitted.kind !== "Admitted") return admitted;
     const { start, placement } = admitted;
     if (placement.kind === "Refused" && start.modelSource === "Harness")
-      return this.queueStart(tenantId, input, null, now);
+      return this.queueStart(tenantId, { ...input, runs: HARNESS_DEFAULT }, null, now);
     if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
     const session = startRow(newId(), start, placement.host.hostId, newId(), now);
     const stored = this.ctx.storage.transactionSync(() => {
       const refused = this.prebuildStartRefusal(input.start.repository, input.start.noPrebuild === true);
       if (refused !== null) return { kind: "Refused" as const, refused };
-      if (!current()) return { kind: "Superseded" as const };
+      if (!current() || this.deliveryStarted(input.startedBy)) return { kind: "Superseded" as const };
       return { kind: "Stored" as const, turn: this.insertStart(session, newId(), start, record) };
     });
     if (stored.kind === "Refused") return stored.refused;
@@ -4430,6 +4544,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const inserted = this.ctx.storage.transactionSync(() => {
       const refused = this.prebuildStartRefusal(input.start.repository, input.start.noPrebuild === true);
       if (refused !== null) return refused;
+      if (this.deliveryStarted(input.startedBy)) return false;
       if (claim !== null && claim() !== null) return false;
       durableDb(this.ctx.storage, tenantSchema)
         .insert(tenantSchema.queuedStarts)
@@ -4442,6 +4557,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
           updatedAt: now,
         })
         .run();
+      if (input.startedBy.kind === "Trigger") {
+        const { triggerId, deliveryId } = input.startedBy;
+        durableDb(this.ctx.storage, tenantSchema)
+          .insert(tenantSchema.queuedStartDeliveries)
+          .values({ sessionId, triggerId, deliveryId })
+          .run();
+      }
       return true;
     });
     if (inserted === false) return { kind: "NotFound" };
@@ -4656,10 +4778,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const first = queuedTurn(row.turn_id, { prompt: input.start.prompt }, row.created_at);
     const queuedSends = this.queuedSends(sessionId);
     const sends = queuedSends.map((send) => queuedTurn(send.turn_id, JSON.parse(send.send), send.created_at));
-    const models = queuedSends.flatMap((send) => {
-      const { model }: TurnSend = JSON.parse(send.send);
-      return model === undefined ? [] : [model];
-    });
     const lastTurn = sends.at(-1) ?? first;
     const session = SessionSchema.parse({
       sessionId,
@@ -4672,7 +4790,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       origin: issue === null ? { kind: "Prompt" } : { kind: "Issue", ...issue },
       harness: input.harness,
       harnessVersion: input.harnessVersion,
-      model: models.at(-1) ?? namedModel(row.session) ?? undefined,
+      model: namedModel(this.queuedModel(sessionId) ?? row.session) ?? undefined,
       boxRetention,
       state: "Queued",
       lastTurnId: lastTurn.turnId,
@@ -4813,9 +4931,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async sendModel(tenantId: string, sessionId: string, send: TurnSend): Promise<RunModel | null> {
     if (send.model !== undefined) return { model: send.model, model_source: "Call" };
-    const session = this.sessionRow(sessionId) ?? this.queuedStartRow("session_id", sessionId)?.session;
+    const placed = this.sessionRow(sessionId);
+    const runs = placed ?? this.queuedModel(sessionId);
+    if (runs === null || runs.model_source === "Call") return runs;
+    const session = placed ?? this.queuedStartRow("session_id", sessionId)?.session;
     if (session === undefined) return null;
-    if (session.model_source === "Call") return session;
     return this.followedModel(tenantId, session.persona_id, session.harness);
   }
 
@@ -4836,21 +4956,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const session = placed ?? this.queuedStartRow("session_id", sessionId)?.session ?? null;
     if (session === null || runs === null || this.deleting.has(sessionId)) return { kind: "NotFound" };
     if (session.state === "Failed") return { kind: "Failed", ...this.sessionFailure(sessionId) };
-    const union = this.secretUnionKeys(this.personaSecretSets(session.persona_id));
-    if (union.kind === "SecretSetUnionRefused") return union;
-    if (union.kind === "Unreadable") throw new Error(unreadableSecretSet("turns.send", union).detail);
-    const model = namedModel(runs);
-    const credential = harnessCredentialOf(this.bootEntry(session.harness), union.members, model, now);
-    if (credential?.kind === "Expired") {
-      return {
-        kind: "CredentialRefused",
-        personaId: session.persona_id,
-        refusal: credential,
-      };
-    }
-    const checked = send.model ?? (runs.model_source === "Persona" ? runs.model : null);
-    const unsupported = checked === null ? null : unsupportedModel(credential, checked);
-    if (unsupported !== null) return { kind: "CredentialRefused", personaId: session.persona_id, refusal: unsupported };
+    const checksModel = send.model !== undefined || runs.model_source === "Persona";
+    const refused = this.credentialRefusal(session.persona_id, session.harness, runs, checksModel, now);
+    if (refused !== null) return refused;
     if (draining) return { kind: "Draining" };
     if (placed === null) return this.sendQueued(tenantId, sessionId, send, caller, now, claim);
     if (session.state === "Stopping" || this.inFlightTurns(sessionId).length > 0)
@@ -4888,7 +4996,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const current = this.sessionRow(sessionId);
     if (current === null) return { kind: "NotFound" };
     if (current.state === "Failed") return { kind: "Failed", ...this.sessionFailure(sessionId) };
-    if (current.state === "Stopping") return this.sendWaiting(tenantId, current, send, caller, now, claim, onCreated);
+    if (current.state === "Stopping" || this.inFlightTurns(sessionId).length > 0)
+      return this.sendWaiting(tenantId, current, send, caller, now, claim, onCreated);
     const stranded = isCold(current.state) ? [] : this.unsnapshottedTurns(sessionId);
     if (stranded.length > 0) {
       const refusal: Extract<Sent, { kind: "Stranded" }> = { kind: "Stranded", missingTurnIds: stranded };
@@ -4937,10 +5046,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (placement.kind === "Refused") {
       const waiting = this.sendWaiting(tenantId, current, send, caller, now, claim, onCreated);
       if (waiting.kind !== "Sent") return waiting;
-      if (!isCold(current.state)) {
-        this.setSessionState(sessionId, "Stopped", now);
-        await this.host(current.host_id).send({ type: "BoxDiscard", sessionId, boxId: current.box_id });
-      }
+      this.holdsTurn(current, waiting.turn.turnId, placement, undiscarded, usages, image.image, now);
       await this.wakeDiskShort(tenantId, [current.box_disk_mib]);
       return waiting;
     }
@@ -4949,8 +5055,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (waiting.kind === "Sent") await this.evictBoxes(tenantId, placement.evict, now);
       return waiting;
     }
-    if (this.inFlightTurns(sessionId).length > 0)
-      return this.sendWaiting(tenantId, current, send, caller, now, claim, onCreated);
     const hostId = placement.host.hostId;
     const boxId = newId();
     const turn = this.committed(sessionId, claim, () => {

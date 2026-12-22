@@ -1,8 +1,7 @@
 import { TurnSendSchema } from "@tumpel/schemas";
 import { parse as parseToml } from "smol-toml";
 import { isObject, parseJsonc } from "./devcontainer.ts";
-import { MODEL_SETTINGS, type ModelSettings } from "./harness-catalog.ts";
-import { type BlobStore, personaFileKey, type StoredFile } from "./persona-files.ts";
+import type { ModelSettings } from "./harness-catalog.ts";
 
 export type ModelSource = "Call" | "Persona" | "Harness";
 
@@ -42,16 +41,4 @@ export const modelIn = ({ path, keys }: ModelSettings, text: string): string | n
   return TurnSendSchema.shape.model.safeParse(parts.join("/")).data ?? null;
 };
 
-export const settingsModel = async (
-  store: BlobStore,
-  tenantId: string,
-  harness: string,
-  files: readonly Pick<StoredFile, "path" | "digest">[],
-): Promise<string | null> => {
-  const settings = MODEL_SETTINGS.get(harness);
-  const file = files.find(({ path }) => path === settings?.path);
-  if (settings === undefined || file === undefined) return null;
-  const held = await store.get(personaFileKey(tenantId, file.digest));
-  if (held === null) throw new Error(`the store holds no bytes for ${file.path} under digest ${file.digest}`);
-  return modelIn(settings, new TextDecoder().decode(await held.arrayBuffer()));
-};
+export class SettingsUnreadError extends Error {}

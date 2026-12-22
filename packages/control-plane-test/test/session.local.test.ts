@@ -229,86 +229,157 @@ test("turns that wait behind another each run on the model they were sent with",
   await channel.send({ type: "BoxGone", sessionId, boxId: fourth.boxId });
 });
 
-const setPersonaSettings = async (settings: object | null) => {
+test("a turn sent without a model runs the persona's model until a send names one", async () => {
   const { personaId = "", name = "" } = personas.agent ?? {};
-  const files =
-    settings === null
-      ? []
-      : [
-          {
-            source: "Inline" as const,
-            path: ".claude/settings.json",
-            mediaType: "application/json",
-            content: JSON.stringify(settings),
-          },
-        ];
   must(
     await run.api.PUT("/v1/personas/{personaId}", {
       params: { path: { personaId } },
-      body: { name, connectorIds: [], files },
+      body: {
+        name,
+        connectorIds: [],
+        files: [
+          {
+            source: "Inline",
+            path: ".claude/settings.json",
+            mediaType: "application/json",
+            content: JSON.stringify({ model: "sonnet" }),
+          },
+        ],
+      },
     }),
     "PUT /v1/personas/{personaId}",
   );
-};
-
-const startUnnamed = async () => {
-  const { session } = must(
+  const started = must(
     await run.api.POST("/v1/sessions", {
-      body: {
-        personaId: personas.agent?.personaId ?? "",
-        repository: "ct-owner/sandbox",
-        prompt: "First",
-        tags: [run.prefix.slice(0, -1)],
-      },
+      body: { personaId, repository: "ct-owner/sandbox", prompt: "First", tags: [run.prefix.slice(0, -1)] },
     }),
     "POST /v1/sessions",
+  ).session;
+  run.ledger.record("Session", started.sessionId);
+  const session = { params: { path: { sessionId: started.sessionId } } };
+  must(
+    await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt: "Second" } }),
+    "POST /v1/sessions/{sessionId}/turns",
   );
-  run.ledger.record("Session", session.sessionId);
-  return session;
-};
-
-test("a turn sent without a model runs the persona's model until a send names one", async () => {
-  await setPersonaSettings({ model: "sonnet" });
-  const { sessionId, model } = await startUnnamed();
-  const session = { params: { path: { sessionId } } };
-  const send = async (body: { prompt: string; model?: string }) =>
-    must(
-      await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body }),
-      "POST /v1/sessions/{sessionId}/turns",
-    );
-  await send({ prompt: "Second" });
-  await setPersonaSettings({ model: "opus" });
+  must(
+    await run.api.PUT("/v1/personas/{personaId}", {
+      params: { path: { personaId } },
+      body: {
+        name,
+        connectorIds: [],
+        files: [
+          {
+            source: "Inline",
+            path: ".claude/settings.json",
+            mediaType: "application/json",
+            content: JSON.stringify({ model: "opus" }),
+          },
+        ],
+      },
+    }),
+    "PUT /v1/personas/{personaId}",
+  );
   const first = await runTurn();
   const second = await runTurn();
-  await send({ prompt: "Third", model: "haiku" });
+  must(
+    await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt: "Third", model: "haiku" } }),
+    "POST /v1/sessions/{sessionId}/turns",
+  );
   const third = await runTurn();
-  await send({ prompt: "Fourth" });
+  must(
+    await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt: "Fourth" } }),
+    "POST /v1/sessions/{sessionId}/turns",
+  );
   const fourth = await runTurn();
   assert.deepEqual(
-    [model, first.model, second.model, third.model, fourth.model],
+    [started.model, first.model, second.model, third.model, fourth.model],
     ["sonnet", "sonnet", "opus", "haiku", "haiku"],
   );
 
   must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
   await channel.next("BoxDiscard");
-  await channel.send({ type: "BoxGone", sessionId, boxId: fourth.boxId });
+  await channel.send({ type: "BoxGone", sessionId: started.sessionId, boxId: fourth.boxId });
 });
 
-test("a start nobody names a model for waits for a host that takes a turn without one", async () => {
-  await setPersonaSettings(null);
-  const { sessionId, state, model } = await startUnnamed();
-  assert.deepEqual({ state, model }, { state: "Queued", model: undefined });
+test("a start and a warm session that nobody names a model for both wait for a newer host and run there", async () => {
+  const { personaId = "", name = "" } = personas.agent ?? {};
+  must(
+    await run.api.PUT("/v1/personas/{personaId}", {
+      params: { path: { personaId } },
+      body: {
+        name,
+        connectorIds: [],
+        files: [
+          {
+            source: "Inline",
+            path: ".claude/settings.json",
+            mediaType: "application/json",
+            content: JSON.stringify({ model: "sonnet" }),
+          },
+        ],
+      },
+    }),
+    "PUT /v1/personas/{personaId}",
+  );
+  const warm = must(
+    await run.api.POST("/v1/sessions", {
+      body: { personaId, repository: "ct-owner/sandbox", prompt: "First", tags: [run.prefix.slice(0, -1)] },
+    }),
+    "POST /v1/sessions",
+  ).session;
+  run.ledger.record("Session", warm.sessionId);
+  const before = await runTurn();
+  assert.equal(before.model, "sonnet");
+  must(
+    await run.api.PUT("/v1/personas/{personaId}", {
+      params: { path: { personaId } },
+      body: { name, connectorIds: [], files: [] },
+    }),
+    "PUT /v1/personas/{personaId}",
+  );
+  must(
+    await run.api.POST("/v1/sessions/{sessionId}/turns", {
+      params: { path: { sessionId: warm.sessionId } },
+      body: { prompt: "Second" },
+    }),
+    "POST /v1/sessions/{sessionId}/turns",
+  );
+  const queued = must(
+    await run.api.POST("/v1/sessions", {
+      body: { personaId, repository: "ct-owner/sandbox", prompt: "Only", tags: [run.prefix.slice(0, -1)] },
+    }),
+    "POST /v1/sessions",
+  ).session;
+  run.ledger.record("Session", queued.sessionId);
+  assert.deepEqual({ state: queued.state, model: queued.model }, { state: "Queued", model: undefined });
+
   const newer = await enrolTestHost(run, "Open", "newer-host");
   const newest = newer.dial(undefined, {
     guestProtocolOldest: GuestProtocol.Oldest,
     guestProtocolVersion: GuestProtocol.Version,
   });
   after(() => newest.close());
-  const offer = await runTurn(newest);
-  assert.deepEqual({ sessionId: offer.sessionId, named: "model" in offer }, { sessionId, named: false });
+  const suspend = await channel.next("BoxSuspend");
+  assert.deepEqual(
+    { sessionId: suspend.sessionId, boxId: suspend.boxId },
+    { sessionId: warm.sessionId, boxId: before.boxId },
+  );
+  await channel.send({ type: "BoxSuspended", sessionId: suspend.sessionId, boxId: suspend.boxId, diskBytes: 1024 });
+  const offers = [await runTurn(newest), await runTurn(newest)];
+  assert.deepEqual(
+    new Map(offers.map((offer) => [offer.sessionId, "model" in offer])),
+    new Map([
+      [queued.sessionId, false],
+      [warm.sessionId, false],
+    ]),
+  );
 
-  const session = { params: { path: { sessionId } } };
-  must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
-  await newest.next("BoxDiscard");
-  await newest.send({ type: "BoxGone", sessionId, boxId: offer.boxId });
+  for (const { sessionId, boxId } of offers) {
+    must(
+      await run.api.POST("/v1/sessions/{sessionId}/archive", { params: { path: { sessionId } } }),
+      "POST /v1/sessions/{sessionId}/archive",
+    );
+    await newest.next("BoxDiscard");
+    await newest.send({ type: "BoxGone", sessionId, boxId });
+  }
 });

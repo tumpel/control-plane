@@ -70,7 +70,6 @@ import {
 import { meteredState } from "./metered-state.ts";
 import { keyset, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
-import { namedModel } from "./persona-model.ts";
 import type { WriteRateRefusal } from "./rate-limit.ts";
 import { dueWakes, type RateLimitWaker, retryWake, storeWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
 import {
@@ -299,22 +298,12 @@ export class Tenant extends TenantArbiters {
     if (!(await this.flushSnapshotDeletions(tenantId, now))) await this.armAlarm();
   }
 
-  private async checkTriggerStart(
-    tenantId: string,
-    trigger: Trigger,
-    now: number,
-  ): Promise<Outcome<HarnessCatalogEntry>> {
-    const { personaId } = trigger;
-    const union = this.#readPersonaSecretKeys({ tenantId, personaId });
-    const followed =
-      trigger.model === undefined && "persona" in union
-        ? namedModel(await this.followedModel(tenantId, personaId, union.persona.harness))
-        : null;
+  private checkTriggerStart(tenantId: string, trigger: Trigger, now: number): Outcome<HarnessCatalogEntry> {
     return checkStart({
-      personaId,
+      personaId: trigger.personaId,
       pins: this.listPins(),
-      union,
-      model: trigger.model ?? followed,
+      union: this.#readPersonaSecretKeys({ tenantId, personaId: trigger.personaId }),
+      model: trigger.model ?? null,
       operation: "triggers.fire",
       now,
     });

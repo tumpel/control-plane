@@ -36,7 +36,9 @@ export const appendEvent = (storage: DurableStorage, event: NewTenantEvent, now:
     .insert(events)
     .values({
       payload: JSON.stringify(
-        event.event === "StartRefused" ? { ...event, model: event.model ?? UNNAMED_MODEL } : event,
+        event.event === "StartRefused" && event.model === undefined
+          ? { ...event, model: UNNAMED_MODEL, modelNamed: false }
+          : event,
       ),
       createdAt: now,
     })
