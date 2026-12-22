@@ -49,7 +49,6 @@ import {
   max,
   ne,
   notExists,
-  notInArray,
   or,
   sql as query,
   type SQL,
@@ -227,6 +226,7 @@ import {
   tenantTimeouts,
 } from "./session-lifecycle.ts";
 import { drawSessionName } from "./session-names.ts";
+import { placedStatuses, queuedStartIds, queuedStatus } from "./session-statuses.ts";
 import { why } from "./sessions.ts";
 import { presenceGraceMs, settingsOf, turnCredentialSeconds } from "./settings";
 import {
@@ -263,6 +263,7 @@ import {
   type TriggerFiring,
   type TurnDetails,
   type TurnRecord,
+  UNKNOWN_SESSION_STATES,
 } from "./tenant-records.ts";
 import {
   chunkKey,
@@ -673,7 +674,6 @@ type Handoff = { hostId: string; offer: StoredTurnOffer };
 type TurnHandoff = Handoff & { type: "TurnHandoff" };
 type StaleHosts = ReadonlyMap<string, number>;
 const NONE_STALE: StaleHosts = new Map();
-const UNKNOWN_SESSION_STATES: readonly string[] = ["Starting", "Running", "Idle", "Stopping"];
 type ColdSessionState = "Stopped" | "Suspended" | "Archived";
 type Placed = Pick<SessionRow, "host_id" | "box_id">;
 const lastResult = (readResult: ReadHarnessResult, texts: readonly string[]): HarnessResult | null => {
@@ -712,7 +712,11 @@ const startedByOf = ({ principalId, details: { trigger, origin } }: SessionRecor
   return { kind: "Person", principalId };
 };
 
+type Listed = Pick<Session, "sessionId" | "name" | "createdAt" | "updatedAt"> & { read: () => Session };
 type SessionView = { session: SessionRecord; lastTurn: TurnRow; updatedAt: number };
+
+const shownName = ({ state, details }: SessionRecord): string | undefined =>
+  state === "Archived" ? undefined : details.name;
 
 const toSession = (
   tenantId: string,
@@ -720,11 +724,12 @@ const toSession = (
   stale: StaleHosts,
 ): Session => {
   const { details, state } = session;
+  const name = shownName(session);
   const lastTurn = toTurn(tenantId, last, stale);
   const heardAt = UNKNOWN_SESSION_STATES.includes(state) ? stale.get(session.hostId) : undefined;
   return SessionSchema.parse({
     sessionId: session.sessionId,
-    ...(details.name === undefined || state === "Archived" ? {} : { name: details.name }),
+    ...(name === undefined ? {} : { name }),
     tenantId,
     principalId: session.principalId,
     startedBy: startedByOf(session),
@@ -5199,10 +5204,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return found;
   }
 
-  private sessionView(session: SessionRecord): SessionView {
-    const lastTurn = this.presentTurnRow(session.lastTurnId);
+  private sessionView(session: SessionRecord, updatedAt = this.updatedAtOf(session)): SessionView {
+    return { session, lastTurn: this.presentTurnRow(session.lastTurnId), updatedAt };
+  }
+
+  private updatedAtOf(session: SessionRecord): number {
     const running = this.inFlightOf(session).find((turn) => turn.state === "Running");
-    return { session, lastTurn, updatedAt: Math.max(session.updatedAt, running?.updated_at ?? 0) };
+    return Math.max(session.updatedAt, running?.updated_at ?? 0);
   }
 
   private getSession(tenantId: string, sessionId: string, stale: StaleHosts = NONE_STALE): Session | null {
@@ -5212,6 +5220,27 @@ export abstract class TenantSessions extends DurableObject<Env> {
       : toSession(tenantId, this.sessionView(session), stale);
   }
 
+  protected listSessionStatuses({
+    tenantId,
+    ...filter
+  }: TenantInput<"listSessionStatuses">): TenantResult<"listSessionStatuses"> {
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const queued = queuedStartIds(db, filter).map((sessionId) => {
+      const read = this.queuedRead(tenantId, sessionId);
+      if (read === null) throw new Error(`queued start ${sessionId} vanished while its status was read`);
+      return queuedStatus(read);
+    });
+    const listed = [...placedStatuses(db, filter, this.staleHosts()), ...queued].sort(
+      (a, b) => b.createdAt - a.createdAt || (a.status.sessionId < b.status.sessionId ? 1 : -1),
+    );
+    const items = listed.slice(0, filter.limit);
+    const last = listed.length > filter.limit ? items.at(-1) : undefined;
+    return {
+      items: items.map(({ status }) => status),
+      nextCursor: last === undefined ? null : `${last.createdAt}:${last.status.sessionId}`,
+    };
+  }
+
   protected listSessions(tenantId: string, filter: SessionFilter): TenantResult<"listSessions"> {
     const order = filter.order ?? "UpdatedDescending";
     const byName = order.startsWith("Name");
@@ -5219,7 +5248,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const ascending = order.endsWith("Ascending");
     const queuedStarts = alias(tenantSchema.queuedStarts, "q");
     const { sessionRecords } = tenantSchema;
-    const column = byName ? query<string>`'~'` : byCreated ? sessionRecords.createdAt : sessionRecords.updatedAt;
+    const column = byCreated ? sessionRecords.createdAt : sessionRecords.updatedAt;
+    const placedOrder = byName ? [sessionRecords.sessionId] : [column, sessionRecords.sessionId];
+    const none = query`0`;
     const queuedColumn = byName ? query<string>`'~'` : byCreated ? queuedStarts.createdAt : queuedStarts.updatedAt;
     const orderBy = ascending ? asc : desc;
     const cursor =
@@ -5229,10 +5260,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const cursorKey = cursor === null ? null : byName ? cursor[1] : Number(cursor[1]);
     const seek = ascending ? gt : lt;
+    const namedSeek = (name: string, sessionId: string): SQL | undefined => {
+      if (name === "~") return seek(sessionRecords.sessionId, sessionId);
+      return ascending ? undefined : none;
+    };
     const placedSeek =
       cursor === null
         ? undefined
-        : seek(query`(${column}, ${sessionRecords.sessionId})`, query`(${cursorKey}, ${cursor[2]})`);
+        : byName
+          ? namedSeek(cursor[1] ?? "", cursor[2] ?? "")
+          : seek(query`(${column}, ${sessionRecords.sessionId})`, query`(${cursorKey}, ${cursor[2]})`);
     const queuedSeek =
       cursor === null
         ? undefined
@@ -5250,8 +5287,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const harness = filter.harness;
     const search = filter.search?.toLowerCase();
     const { prebuildRecords } = tenantSchema;
-    const buildSessions = db.select({ sessionId: prebuildRecords.sessionId }).from(prebuildRecords);
-    const builds = new Set(buildSessions.all().map(({ sessionId }) => sessionId));
+    const unbuilt = notExists(
+      db
+        .select({ sessionId: prebuildRecords.sessionId })
+        .from(prebuildRecords)
+        .where(eq(prebuildRecords.sessionId, sessionRecords.sessionId)),
+    );
     const stale = this.staleHosts();
     const matches = (session: SessionRecord): boolean => {
       const { details } = session;
@@ -5270,8 +5311,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         (startedBefore === undefined || session.createdAt <= startedBefore) &&
         (title === undefined || titled(title)) &&
         (harness === undefined || session.harness === harness) &&
-        (search === undefined || titled(search)) &&
-        !builds.has(session.sessionId)
+        (search === undefined || titled(search))
       );
     };
     const inDetails = (path: string): SQL => query`json_extract(${sessionRecords.details}, ${path})`;
@@ -5289,11 +5329,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
     const closedWhere = and(
       query`${sessionRecords.isOpen} = 0`,
-      state === undefined ? undefined : eq(sessionRecords.state, state),
+      state === undefined || state === "Archived" ? undefined : none,
       host === undefined ? undefined : eq(sessionRecords.hostId, host),
       lastTurn === undefined ? undefined : lte(sessionRecords.lastTurnAt, lastTurn),
       ...tagged,
-      notInArray(sessionRecords.sessionId, buildSessions),
+      unbuilt,
       trigger === undefined ? undefined : eq(inDetails("$.trigger.triggerId"), trigger),
       persona === undefined ? undefined : eq(sessionRecords.personaId, persona),
       startedAfter === undefined ? undefined : gte(sessionRecords.createdAt, startedAfter),
@@ -5323,18 +5363,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       search === undefined ? undefined : query`instr(${queuedTitle}, ${search}) > 0`,
     );
 
-    const open = this.records
-      .openSessions()
-      .filter(matches)
-      .map((session) => this.sessionView(session));
-    const closedIds = db
-      .select({ sessionId: sessionRecords.sessionId })
-      .from(sessionRecords)
-      .where(and(closedWhere, placedSeek))
-      .orderBy(orderBy(column), orderBy(sessionRecords.sessionId))
-      .limit(filter.limit + 1)
-      .all()
-      .map(({ sessionId }) => sessionId);
+    const open = this.records.found(and(query`${sessionRecords.isOpen} = 1`, unbuilt)).filter(matches);
+    const closed = this.records.found(
+      and(closedWhere, placedSeek),
+      placedOrder.map((each) => orderBy(each)),
+      filter.limit + 1,
+    );
     const queued = includeQueued
       ? db
           .select({ sessionId: queuedStarts.sessionId })
@@ -5346,19 +5380,23 @@ export abstract class TenantSessions extends DurableObject<Env> {
           .map(({ sessionId }) => {
             const queued = this.queuedRead(tenantId, sessionId);
             if (queued === null) throw new Error(`queued start ${sessionId} vanished while it was listed`);
-            return queued.session;
+            const { session } = queued;
+            return { ...session, read: () => session };
           })
       : [];
-    const closedCount = db.select({ total: count() }).from(sessionRecords).where(closedWhere);
-    const queuedCount = db.select({ total: count() }).from(queuedStarts).where(queuedWhere);
-    const counted = db
-      .select({ total: query<number>`${closedCount} + ${includeQueued ? queuedCount : 0}` })
-      .from(singleRow)
-      .get();
-    if (counted === undefined) throw new Error("session count query returned no result");
-    const total = counted.total + open.length;
+    const countAll = (): number => {
+      const closedCount = db.select({ total: count() }).from(sessionRecords).where(closedWhere);
+      const queuedCount = db.select({ total: count() }).from(queuedStarts).where(queuedWhere);
+      const counted = db
+        .select({ total: query<number>`${closedCount} + ${includeQueued ? queuedCount : 0}` })
+        .from(singleRow)
+        .get();
+      if (counted === undefined) throw new Error("session count query returned no result");
+      return counted.total + open.length;
+    };
+    const total = filter.withTotal === false ? null : countAll();
 
-    const key = (session: Session): string | number =>
+    const key = (session: Listed): string | number =>
       byName ? (session.name ?? "~") : byCreated ? session.createdAt : session.updatedAt;
     const compare = (left: [string | number, string], right: [string | number, string]): number => {
       const [leftKey, leftId] = left;
@@ -5367,8 +5405,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const comparison = leftKey === rightKey ? (leftId < rightId ? -1 : 1) : leftKey < rightKey ? -1 : 1;
       return ascending ? comparison : -comparison;
     };
-    const closed = this.records.sessions(closedIds).map((session) => this.sessionView(session));
-    const placed = [...open, ...closed].map((view) => toSession(tenantId, view, stale));
+    const placed = [...open, ...closed].map((session): Listed => {
+      const { sessionId, createdAt } = session;
+      const updatedAt = this.updatedAtOf(session);
+      const read = () => toSession(tenantId, this.sessionView(session, updatedAt), stale);
+      return { sessionId, name: shownName(session), createdAt, updatedAt, read };
+    });
     const page = [...placed, ...queued]
       .filter(
         (session) =>
@@ -5381,7 +5423,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const boundary = rows.at(-1);
     const nextCursor =
       page.length > filter.limit && boundary !== undefined ? `${key(boundary)}:${boundary.sessionId}` : null;
-    return { sessions: rows.map((row) => SessionSummarySchema.parse(row)), nextCursor, total };
+    return { sessions: rows.map(({ read }) => SessionSummarySchema.parse(read())), nextCursor, total };
   }
 
   protected startTags(_startedBy: SessionStartedBy, tags: string[]): string[] {
@@ -5433,7 +5475,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     state,
   }: TenantInput<"listTurns">): Promise<TenantResult<"listTurns">> {
     const field = orderedBy(order, TIMESTAMP_ORDER);
-    if (this.sessionRow(sessionId) === null) {
+    const session = this.records.session(sessionId);
+    if (session === null) {
       const queued = this.queuedRead(tenantId, sessionId);
       if (queued === null) return { turns: null, nextCursor: null };
       const listed = queued.turns.filter(
@@ -5585,26 +5628,36 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const session = this.records.session(sessionId);
     if (session === null) return { handovers: null, nextCursor: null };
     const field = orderedBy(order, CREATED_ORDER);
-    const listed = this.records.handoverHistory(sessionId, {
-      from: turnId ?? session.details.newestTurnId,
-      alone: turnId !== undefined,
-      where: (handover) =>
-        and(
-          searched(search, query`json_extract(${handover.details}, '$.variableNames')`),
-          keyset(order, query`${handover[field]}`, query`${handover.credentialHandoverId}`, after).where,
-        ),
-      orderBy: (handover) =>
-        order === "CreatedDescending"
-          ? []
-          : keyset(order, query`${handover[field]}`, query`${handover.credentialHandoverId}`, after).orderBy,
-      limit: limit + 1,
+    const position = (handover: { credentialHandoverId: string; createdAt: number }) => ({
+      id: handover.credentialHandoverId,
+      key: handover[field],
     });
-    const { items: handovers, nextCursor } = pageOf(
-      listed,
-      limit,
-      order,
-      (handover) => ({ id: handover.credentialHandoverId, key: handover[field] }),
-      ({ holder: _holder, ...handover }) => CredentialHandoverSchema.parse({ ...handover, sessionId, tenantId }),
+    const isNewestPage =
+      order === "CreatedDescending" && after === undefined && search === undefined && turnId === undefined;
+    const { items, nextCursor } = isNewestPage
+      ? pageItems(this.records.newestHandovers(session, limit), { order, limit }, position)
+      : pageOf(
+          this.records.handoverHistory(sessionId, {
+            from: turnId ?? session.details.newestTurnId,
+            alone: turnId !== undefined,
+            where: (handover) =>
+              and(
+                searched(search, query`json_extract(${handover.details}, '$.variableNames')`),
+                keyset(order, query`${handover[field]}`, query`${handover.credentialHandoverId}`, after).where,
+              ),
+            orderBy: (handover) =>
+              order === "CreatedDescending"
+                ? []
+                : keyset(order, query`${handover[field]}`, query`${handover.credentialHandoverId}`, after).orderBy,
+            limit: limit + 1,
+          }),
+          limit,
+          order,
+          position,
+          (handover) => handover,
+        );
+    const handovers = items.map(({ holder: _holder, ...handover }) =>
+      CredentialHandoverSchema.parse({ ...handover, sessionId, tenantId }),
     );
     return { handovers, nextCursor };
   }
@@ -5893,13 +5946,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const credentialHandoverId = newId();
     const handedOver = this.records.transaction(() => {
       if (!this.awaitsClaim(this.turnRow(turnId), hostId, turn.box_id)) return false;
-      const { handovers } = this.records.presentTurn(turnId).details;
+      const { handovers, previousHandoverTurnId } = this.records.presentTurn(turnId).details;
       this.records.updateTurn(turnId, {
         phase: "Offered",
         unheldHeartbeats: 0,
         details: {
           image: bootedImage(guest.image),
           offeredBoot: boot === null ? undefined : offeredBoot(boot),
+          previousHandoverTurnId: this.records.newestHandoverTurn(previousHandoverTurnId),
           handovers: [
             ...handovers,
             {

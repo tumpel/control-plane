@@ -24,6 +24,9 @@ const NOUNS = {
   SecretSets: "secret-set",
   GitHubConnections: "github",
   Sessions: "session",
+  SessionStatuses: "session",
+  SessionViews: "session",
+  WakeTriggers: "session",
   Turns: "turn",
   Transcripts: "transcript",
   Snapshots: "snapshot",
@@ -52,6 +55,9 @@ const NOUNS = {
   Rulings: "ruling",
 };
 const VERBS = {
+  SessionStatuses_list: "statuses",
+  SessionViews_read: "view",
+  WakeTriggers_set: "set-wake-triggers",
   Identity_listTenants: "tenants",
   EnrolmentTokens_mint: "mint-token",
   EnrolmentTokens_list: "list-tokens",
@@ -100,8 +106,6 @@ const DEVICE_WIRE = "device-code wire the CLI signs in with before it holds a to
 const RELEASE_DOWNLOAD = "release download the installer and the supervisor fetch without sign-in";
 const DELIVERY_CHANNEL = "delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19";
 const TOOLS_LATER = "tool management of #236: served from task 4, CLI in task 7";
-const NEW_TABLES_LATER =
-  "session contract of tumpel/protocol#286: its build order serves it, with a tool and a command, after the copy release";
 
 const ALLOWLIST = {
   DeviceFlow_approve: BROWSER_ONLY,
@@ -140,9 +144,6 @@ const ALLOWLIST = {
   PushSubscriptions_create: DELIVERY_CHANNEL,
   PushSubscriptions_delete: DELIVERY_CHANNEL,
   PushSubscriptions_list: DELIVERY_CHANNEL,
-  SessionStatuses_list: NEW_TABLES_LATER,
-  SessionViews_read: NEW_TABLES_LATER,
-  WakeTriggers_set: NEW_TABLES_LATER,
   Tools_create: TOOLS_LATER,
   Tools_createVersion: TOOLS_LATER,
   Tools_get: TOOLS_LATER,
@@ -189,6 +190,19 @@ const MCP_ONLY = {
   Personas_listMetadata: {
     tool: "tumpel_persona_list",
     reason: "MCP lists persona and file metadata through GET /v2/personas; the pinned CLI keeps the full v1 list",
+  },
+  SessionStatuses_list: {
+    tool: "tumpel_session_statuses",
+    reason: "the pinned CLI has no tumpel session statuses yet; it leaves this list when the CLI ships the command",
+  },
+  SessionViews_read: {
+    tool: "tumpel_session_view",
+    reason: "the pinned CLI has no tumpel session view yet; it leaves this list when the CLI ships the command",
+  },
+  WakeTriggers_set: {
+    tool: "tumpel_session_set_wake_triggers",
+    reason:
+      "the pinned CLI has no tumpel session set-wake-triggers yet; it leaves this list when the CLI ships the command",
   },
   Triggers_pause: {
     tool: "tumpel_trigger_pause",

@@ -6,17 +6,19 @@ import type { AddressInfo } from "node:net";
 import { text } from "node:stream/consumers";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import type { D1Database, D1PreparedStatement, D1Result } from "@cloudflare/workers-types/index.ts";
 import { TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { sha256Hex } from "../src/crypto.ts";
 import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
+import { dropRoutes } from "../src/trigger-routes.ts";
 import { localRelease } from "./release.ts";
 
 type TenantAnswer = { result: Record<string, unknown> };
 type TenantStub = { handle(request: object): Promise<TenantAnswer>; refuseNextDelete(): Promise<void> };
 type LocalEnv = {
-  DB: { prepare(query: string): { run(): Promise<unknown> } };
+  DB: D1Database;
   STORE: {
     put(key: string, value: string): Promise<unknown>;
     list(options: { prefix: string }): Promise<{ objects: { key: string }[] }>;
@@ -219,7 +221,7 @@ after(async () => {
   server.close();
 });
 
-test("a suspend writes its session twice and one event, and an archive writes its session, one event, the box to discard and the snapshots to delete", async () => {
+test("a suspend writes its session twice and one event, and an archive writes its session, its place in the two closed orders, one event, the box to discard and the snapshots to delete", async () => {
   await storeSessions("suspending", 1, "Idle", "Completed");
   const snapshot = {
     snapshotId: "kept",
@@ -246,11 +248,12 @@ test("a suspend writes its session twice and one event, and an archive writes it
   const archived = await rowsOf("archiveSession");
   const event = 1;
   const suspend = 1 + 1 + event;
-  const session = 2;
+  const session = 1;
+  const closedOrders = 2;
   const discard = 1;
   const queuedDeletion = 3;
   assert.equal(due.written + suspended.written, suspend);
-  assert.equal(archived.written, session + event + discard + queuedDeletion);
+  assert.equal(archived.written, session + closedOrders + event + discard + queuedDeletion);
   await rowsOf("alarm");
   points.length = 0;
 });
@@ -288,6 +291,92 @@ test("a list by tag reads that tag's sessions and pages them newest first", asyn
   ]);
   assert.deepEqual([first.total, second.total, second.nextCursor], [8, 8, null]);
   assert.ok(read > 0 && read <= 200, `a list by tag read ${read} rows`);
+});
+
+test("a list without its total reads the open sessions and its page, and answers the page of the list with it", async () => {
+  const { total, ...counted } = await call("listSessions", { filter: { limit: 20 } });
+  const { read: all } = await rowsOf("listSessions");
+  const { total: left, ...page } = await call("listSessions", { filter: { limit: 20, withTotal: false } });
+  const { read } = await rowsOf("listSessions");
+  assert.deepEqual([page, left, typeof total], [counted, null, "number"]);
+  assert.ok(read <= 200 && all > ARCHIVED, `a list without its total read ${read} rows, with it ${all}`);
+});
+
+test("a list without its total reads no archived session for another state, and one page of them by creation time or name", async () => {
+  for (const filter of [
+    { state: "Idle" },
+    { order: "CreatedAscending" },
+    { order: "CreatedDescending" },
+    { order: "NameAscending" },
+    { order: "NameDescending" },
+  ]) {
+    await call("listSessions", { filter: { ...filter, limit: 20, withTotal: false } });
+    const { read } = await rowsOf("listSessions");
+    assert.ok(read > 0 && read <= 250, `a list by ${JSON.stringify(filter)} read ${read} rows`);
+  }
+});
+
+test("a list by name pages through named and archived sessions in both directions and repeats none", async () => {
+  await storeSessions("named", 6, "Idle", "Completed");
+  await store(`
+    UPDATE session_records SET details = json_set(details, '$.name', 'calm ' || substr('fedcba', created_at, 1), '$.tags', json_array('named'))
+    WHERE session_id LIKE 'named-%'`);
+  await store(
+    "UPDATE session_records SET is_open = 0, state = 'Archived' WHERE session_id IN ('named-2', 'named-4', 'named-6')",
+  );
+  await store(
+    "INSERT INTO session_record_tags (tag, session_id) SELECT 'named', session_id FROM session_records WHERE session_id LIKE 'named-%'",
+  );
+  const listed = async (order: string): Promise<string[]> => {
+    const ids: string[] = [];
+    let after: unknown;
+    do {
+      const filter = { tags: ["named"], order, limit: 1, withTotal: false, after };
+      const { sessions, nextCursor } = await call("listSessions", { filter });
+      await rowsOf("listSessions");
+      ids.push(...(sessions as { sessionId: string }[]).map(({ sessionId }) => sessionId));
+      after = nextCursor ?? undefined;
+    } while (after !== undefined);
+    return ids;
+  };
+  const ascending = ["named-5", "named-3", "named-1", "named-2", "named-4", "named-6"];
+  assert.deepEqual(await listed("NameAscending"), ascending);
+  assert.deepEqual(await listed("NameDescending"), ascending.toReversed());
+  await store("DELETE FROM session_records WHERE session_id LIKE 'named-%'");
+});
+
+test("statuses by tag read four rows per open session, not the archived sessions with that tag", async () => {
+  await store("INSERT INTO session_record_tags (tag, session_id) SELECT 'shared', session_id FROM session_records");
+  const pages = [await call("listSessionStatuses", { tag: ["shared", "running-crew-1"], limit: 5 })];
+  const { read, written } = await rowsOf("listSessionStatuses");
+  pages.push(
+    await call("listSessionStatuses", { tag: ["shared", "running-crew-1"], limit: 5, after: pages[0]?.nextCursor }),
+  );
+  await rowsOf("listSessionStatuses");
+
+  const filter = { tags: ["running-crew-1"], order: "CreatedDescending", limit: 7 };
+  const { sessions } = await call("listSessions", { filter });
+  await rowsOf("listSessions");
+  assert.deepEqual(
+    pages.map(({ items }) => (items as unknown[]).length),
+    [5, 2],
+  );
+  assert.deepEqual(
+    pages
+      .flatMap(
+        ({ items }) => items as { sessionId: string; state: string; lastTurn: { turnId: string; state: string } }[],
+      )
+      .map(({ sessionId, state, lastTurn }) => [sessionId, state, lastTurn.turnId, lastTurn.state]),
+    (sessions as { sessionId: string; state: string; lastTurnId: string; lastTurnState: string }[]).map((session) => [
+      session.sessionId,
+      session.state,
+      session.lastTurnId,
+      session.lastTurnState,
+    ]),
+  );
+  assert.equal(pages[1]?.nextCursor, null);
+  assert.equal(written, 0);
+  assert.ok(read <= 4 * (HELD + ELSEWHERE), `statuses read ${read} rows`);
 });
 
 test("a list in ascending order pages through the open sessions and repeats none", async () => {
@@ -593,6 +682,151 @@ test("a wake trigger writes two rows when it is created and one more than a send
   assert.deepEqual(await fire("second"), { kind: "NotFound", written: 0 });
 });
 
+test("a set of wake triggers writes two rows per new one and one per dropped one, a repeat writes none and a refused one changes nothing", async () => {
+  const sessionId = "running-4";
+  const wake = (field: string) => ({
+    source: {
+      kind: "GitHub",
+      event: "status",
+      conditions: [
+        { field, values: ["one", "two"] },
+        { field: "state", values: ["success"] },
+      ],
+    },
+    prompt: `read ${field}`,
+  });
+  let sets = 0;
+  const set = async (wakeName: string, triggers: object[]) => {
+    sets += 1;
+    const answer = await call("setWakeTriggers", {
+      sessionId,
+      wakeName,
+      triggers: triggers.map((trigger, index) => ({ ...trigger, triggerId: `wake-${sets}-${index + 1}` })),
+      principalId: "principal",
+      caller: { kind: "Turn", principalId: "principal", sessionId, turnId: "turn" },
+      now: Date.now(),
+    });
+    const { read, written } = await rowsOf("setWakeTriggers");
+    return { set: answer.set as { kind: string; triggers: { triggerId: string; name: string }[] }, read, written };
+  };
+  const first = await set("pr-1", ["sha", "context", "branch"].map(wake));
+  assert.deepEqual(
+    first.set.triggers.map(({ name }) => name),
+    [1, 2, 3].map((place) => `wake-${sessionId}-pr-1-${place}`),
+  );
+  assert.equal(first.written, 6);
+  assert.ok(first.read <= 47, `a set of three read ${first.read} rows`);
+
+  const repeated = await set("pr-1", ["sha", "context", "branch"].map(wake));
+  assert.deepEqual([repeated.set.triggers, repeated.written], [first.set.triggers, 0]);
+
+  const refused = await set(
+    "pr-2",
+    Array.from({ length: 8 }, (_, index) => wake(`field-${index}`)),
+  );
+  assert.deepEqual([refused.set, refused.written], [{ kind: "LimitReached", scope: "Session", place: 8 }, 0]);
+
+  const replaced = await set("pr-1", ["sha", "label", "author"].map(wake));
+  assert.deepEqual(replaced.set.triggers[0], first.set.triggers[0]);
+  assert.equal(replaced.written, 6);
+  assert.deepEqual((await call("listTriggers", { sessionId, order: "NameAscending" })).triggers, replaced.set.triggers);
+  await rowsOf("listTriggers");
+
+  await store(`
+    UPDATE session_records SET details = json_set(details, '$.connectorIds', json_array('connector'))
+    WHERE session_id = '${sessionId}'`);
+  const connectorWake = (connectorId: string) => ({
+    source: { kind: "Connector", connectorId, event: "issue.created", conditions: [] },
+    prompt: "read it",
+  });
+  const unattached = await set("pr-3", [connectorWake("connector"), connectorWake("other")]);
+  assert.deepEqual([unattached.set, unattached.written], [{ kind: "ConnectorNotAttached", place: 2 }, 0]);
+
+  await store(`UPDATE wake_triggers SET name = 'wake-${sessionId}-pr-4-2' WHERE name = 'wake-${sessionId}-pr-1-3'`);
+  const taken = await set("pr-4", ["sha", "label"].map(wake));
+  assert.deepEqual([taken.set, taken.written], [{ kind: "NameTaken", place: 2 }, 0]);
+
+  const emptied = await set("pr-1", []);
+  assert.deepEqual([emptied.set.triggers, emptied.written], [[], 3]);
+});
+
+test("the view of a session with 1,004 turns reads the newest and equals the first page of each list, however few carried credentials", async () => {
+  await storeSessions("viewed", 2, "Idle", "Completed");
+  for (const [sessionId, carriesEach] of [
+    ["viewed-1", 1],
+    ["viewed-2", 100],
+  ] as const) {
+    await store(`
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1003)
+      INSERT INTO turn_records
+      SELECT '${sessionId}-' || i, session_id, 0, 'Completed', 'Ended', i, 0, host_id, box_id, 0, i, i, 'prompt',
+        json_patch('${TURN_DETAILS}', json_object(
+          'previousTurnId', iif(i > 1, '${sessionId}-' || (i - 1), NULL),
+          'previousHandoverTurnId', iif(i > ${carriesEach}, '${sessionId}-' || ((i - 1) / ${carriesEach} * ${carriesEach}), NULL),
+          'handovers', iif(i % ${carriesEach} = 0, json_array(json_object(
+            'credentialHandoverId', '${sessionId}-handover-' || i, 'hostId', host_id, 'variableNames', json_array('TOKEN'),
+            'createdAt', i, 'repositoryCredentialSource', 'None')), json_array())))
+      FROM n, session_records WHERE session_id = '${sessionId}'`);
+    await store(`
+      UPDATE turn_records SET created_at = 1004, details = json_set(details, '$.previousTurnId', '${sessionId}-1003',
+        '$.previousHandoverTurnId', '${sessionId}-' || (1003 / ${carriesEach} * ${carriesEach}))
+      WHERE turn_id = 'turn-${sessionId}'`);
+  }
+  await store(`
+    UPDATE session_records SET details = json_set(details,
+      '$.stopFailures', (SELECT json_group_array(json_object('stopFailureId', 'failure-' || session_id, 'reason', 'NotAnswered',
+        'detail', 'detail', 'failedAt', '2026-12-22T00:00:00.000Z', 'createdAt', created_at)) FROM session_records WHERE session_id LIKE 'running-%'))
+    WHERE session_id = 'viewed-1'`);
+  await store(`
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+    INSERT INTO wake_schedules
+    SELECT 'schedule-' || i, iif(i > 2, 'archived-' || i, 'viewed-1'), 'schedule-' || i, 'Armed', '2030-01-01T00:00:00Z', i, i, json_object(
+      'prompt', 'prompt', 'principalId', 'principal', 'personaId', 'persona', 'wakes', iif(i = 2, 'Handover', 'Session'),
+      'when', json_object('kind', 'Cron', 'expression', '0 0 1 1 *', 'timeZone', 'UTC'))
+    FROM n`);
+  const viewed = async (sessionId: string) => {
+    points.length = 0;
+    const { view } = (await call("readSessionView", { sessionId })) as { view: Record<string, { items: unknown[] }> };
+    const { read } = await rowsOf("readSessionView");
+    assert.ok(read <= 150, `the view of ${sessionId} read ${read} rows`);
+    return view;
+  };
+  const sessionId = "viewed-1";
+  const view = await viewed(sessionId);
+  const pages = {
+    turns: await call("listTurns", { sessionId, limit: 20 }),
+    snapshots: await call("listSnapshots", { sessionId, limit: 20 }),
+    credentialHandovers: await call("listCredentialHandovers", { sessionId, limit: 20 }),
+    stopFailures: await call("listStopFailures", { sessionId, limit: 20 }),
+    triggers: await call("listTriggers", { sessionId, limit: 20 }),
+  };
+  for (const [name, { nextCursor, ...items }] of Object.entries(pages))
+    assert.deepEqual(view[name], { items: Object.values(items)[0], nextCursor });
+  assert.deepEqual(
+    Object.values(view).map(({ items }) => items?.length),
+    [undefined, 20, 0, 20, HELD, 1],
+  );
+  assert.equal((await viewed("viewed-2")).credentialHandovers?.items.length, 10);
+  points.length = 0;
+});
+
+test("replacing trigger routes reads the dropped ones, not every route of the tenant", async () => {
+  await env.DB.prepare(`
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
+    INSERT INTO trigger_routes (trigger_id, tenant_id, source, event, updated_at) SELECT 'route-' || i, 'tenant', 'GitHub', 'status', 1 FROM n`).run();
+  const results: D1Result[] = [];
+  const batch = async (statements: D1PreparedStatement[]): Promise<D1Result[]> => {
+    results.push(...(await env.DB.batch(statements)));
+    return results;
+  };
+  const counted = { prepare: (query: string) => env.DB.prepare(query), batch } as D1Database;
+  await dropRoutes(counted, "tenant", ["route-1", "route-2", "route-3"]);
+  const left = await env.DB.prepare("SELECT count(*) AS routes FROM trigger_routes").first("routes");
+  const read = results.reduce((rows, { meta }) => rows + meta.rows_read, 0);
+  assert.equal(left, 97);
+  assert.ok(read > 0 && read <= 40, `dropping three routes read ${read} rows`);
+});
+
 test("a trigger that starts sessions cannot take a name the old table holds for a wake that is gone, and a new wake can", async () => {
   const create = async (trigger: object): Promise<{ kind: string; trigger?: { triggerId: string } }> => {
     const caller = { kind: "Person", principalId: "principal" };
@@ -810,23 +1044,33 @@ test("a page of a long session's turns or handovers reads about its own rows, an
   const oldest = await page("listTurns", { limit: 2, order: "CreatedAscending" });
   const handed = await page("listCredentialHandovers", { limit: 3 });
   const last = await page("listCredentialHandovers", { limit: 3, after: handed.after });
+  const newestHanded = await page("listCredentialHandovers", { limit: 1 });
+  const ascending = { limit: 3, order: "CreatedAscending" };
+  const oldestHanded = await page("listCredentialHandovers", ascending);
+  const lastAscending = await page("listCredentialHandovers", { ...ascending, after: oldestHanded.after });
   const ofOne = await page("listCredentialHandovers", { turnId: "long-200" });
   assert.deepEqual(
-    [newest, next, oldest, handed, last, ofOne].map(({ turnIds }) => turnIds),
+    [newest, next, oldest, handed, last, newestHanded, oldestHanded, lastAscending, ofOne].map(
+      ({ turnIds }) => turnIds,
+    ),
     [
       ["turn-long-1", "long-400", "long-399"],
       ["long-398", "long-397", "long-396"],
       ["long-1", "long-2"],
       ["long-400", "long-100", "long-200"],
       ["long-300"],
+      ["long-400"],
+      ["long-300", "long-200", "long-100"],
+      ["long-400"],
       ["long-200"],
     ],
   );
-  const reads = [newest, next, handed, last, ofOne].map(({ read }) => read);
+  assert.equal(handed.read - newestHanded.read, 2);
+  const reads = [newest, next, handed, last, oldestHanded, lastAscending, ofOne].map(({ read }) => read);
   assert.ok(Math.max(...reads) <= 100, `pages of a session of 401 turns read ${reads.join(", ")} rows`);
 });
 
-test("a turn names the newest earlier turn that carries credentials or still can, past one that ended without any", async () => {
+test("a turn names the newest earlier turn that carries credentials or still can, past any that ended without", async () => {
   await storeSessions("handing", 1, "Running", "Running");
   const send = async (): Promise<string> => {
     const { sent } = await call("sendTurn", {
@@ -838,13 +1082,13 @@ test("a turn names the newest earlier turn that carries credentials or still can
     });
     return (sent as { turn: { turnId: string } }).turn.turnId;
   };
-  const cancelled = await send();
-  await call("cancelTurn", { turnId: cancelled, cancelledBy: "principal", now: Date.now() });
+  const cancelled = [await send(), await send()];
+  for (const turnId of cancelled) await call("cancelTurn", { turnId, cancelledBy: "principal", now: Date.now() });
   const waiting = await send();
   assert.deepEqual(
     await store(`
       SELECT json_extract(details, '$.previousTurnId') AS previous, json_extract(details, '$.previousHandoverTurnId') AS handover
       FROM turn_records WHERE turn_id = '${waiting}'`),
-    [{ previous: cancelled, handover: "turn-handing-1" }],
+    [{ previous: cancelled[1], handover: "turn-handing-1" }],
   );
 });

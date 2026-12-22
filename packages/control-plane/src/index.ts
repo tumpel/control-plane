@@ -251,7 +251,7 @@ import { admitCaller, type RateLimit, rateLimited } from "./rate-limit.ts";
 import { handleRecallWebhook, isRecallWebhook } from "./recall-webhooks.ts";
 import { RecoveryRequestSchema } from "./recovery.ts";
 import { noticeRelease } from "./release-notices.ts";
-import { readRelease } from "./releases";
+import { readPublishedRelease } from "./releases";
 import { handleRulings } from "./rulings.ts";
 import {
   keyPrefixMismatch,
@@ -416,7 +416,7 @@ const PERSONA_ROUTE = /^\/v1\/personas\/[^/]+$/;
 const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
   ["POST", /^\/v1\/sessions(?:\/(?:from-issue|bulk-edit))?$/],
   ["POST", /^\/v1\/sessions\/[^/]+\/(?:turns|stop|archive)$/],
-  ["PUT", /^\/v1\/sessions\/[^/]+\/tags$/],
+  ["PUT", /^\/v1\/sessions\/[^/]+\/(?:tags|wake-triggers\/[^/]+)$/],
   ["PATCH", /^\/v1\/sessions\/[^/]+\/tags$/],
   ["POST", /^\/v1\/turns\/[^/]+\/(?:cancel|steers)$/],
   ["POST", /^\/v1\/subscriptions$/],
@@ -1620,18 +1620,21 @@ const unreadableRelease = (detail: string): Response =>
   });
 
 const handleCurrentRelease = async (_request: Request, _url: URL, env: Env): Promise<Response> => {
-  const release = await readRelease(env.RELEASES, Date.now());
+  const release = await readPublishedRelease(env.RELEASES);
   if (release.kind === "Unpublished") return noRelease();
   if (release.kind === "Unreadable") return unreadableRelease(release.detail);
   return storedJson(release.stored);
 };
 
 const handleInstallScript = async (_request: Request, url: URL, env: Env): Promise<Response> => {
-  const release = await readRelease(env.RELEASES, Date.now());
+  const release = await readPublishedRelease(env.RELEASES);
   if (release.kind === "Unpublished") return noRelease();
   if (release.kind === "Unreadable") return unreadableRelease(release.detail);
-  const checksums = release.manifest.clis.map(({ architecture, sha256 }) => `${architecture} ${sha256}`).join("\n");
-  const script = installScript.replaceAll("@TUMPEL_ORIGIN@", url.origin).replaceAll("@TUMPEL_CLI_SHA256S@", checksums);
+  const clis = release.manifest.clis
+    .map(({ architecture, sha256, downloadUrl }) => `${architecture} ${sha256} ${downloadUrl}`)
+    .join("\n");
+  const quotedClis = `'${clis.replaceAll("'", "'\\''")}'`;
+  const script = installScript.replaceAll("@TUMPEL_ORIGIN@", url.origin).replaceAll("@TUMPEL_CLIS@", () => quotedClis);
   return new Response(script, {
     headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
   });
@@ -1659,7 +1662,7 @@ const handleReleaseDownload = async (request: Request, url: URL, env: Env): Prom
     });
   }
   const { architecture } = parsed.data;
-  const release = await readRelease(env.RELEASES, Date.now());
+  const release = await readPublishedRelease(env.RELEASES);
   if (release.kind === "Unpublished") {
     if (!browser) return noRelease();
     return htmlPage(env, url, 404, (links) => noReleasePage(links, url.href));
