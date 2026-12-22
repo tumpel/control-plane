@@ -35,12 +35,19 @@ export type Channel = {
 
 export type GuestRange = { guestProtocolOldest: number; guestProtocolVersion: number };
 
-type Dialled = { origin: string; hostId: string; key: KeyObject; guestProtocol?: GuestRange; received?: number };
+type Dialled = {
+  origin: string;
+  hostId: string;
+  key: KeyObject;
+  guestProtocol?: GuestRange;
+  received?: number;
+  boxCapacity?: number;
+};
 
 const helloBytes = (nonce: string, hostId: string): Buffer =>
   Buffer.concat([Buffer.from(HELLO_CONTEXT), Buffer.of(0), Buffer.from(nonce), Buffer.of(0), Buffer.from(hostId)]);
 
-export const dial = ({ origin, hostId, key, guestProtocol, received = 0 }: Dialled): Channel => {
+export const dial = ({ origin, hostId, key, guestProtocol, received = 0, boxCapacity = 2 }: Dialled): Channel => {
   const url = new URL(`/v1/hosts/${hostId}/channel`, origin);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   const socket = new WebSocket(url);
@@ -63,7 +70,7 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0 }: Diall
         protocolVersion: ChannelProtocol.Version,
         supervisorVersion: "ct-test-host",
         signature: sign(null, helloBytes(envelope.nonce, hostId), key).toString("base64"),
-        boxCapacity: 2,
+        boxCapacity,
         usage: USAGE,
         heldTurnIds: [],
         resendFrom: 1,
