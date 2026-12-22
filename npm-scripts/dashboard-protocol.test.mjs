@@ -97,11 +97,11 @@ test("an optional field the served protocol removes is a break on every response
   const served = spec("@tumpel/openapi");
   delete served.components.schemas.Persona.properties.boxDiskMib;
   assert.deepEqual(protocolBreaks(pinned, served), [
-    "POST /v1/personas 200: boxDiskMib removed",
-    "GET /v1/personas/{personaId} 200: boxDiskMib removed",
-    "PUT /v1/personas/{personaId} 200: boxDiskMib removed",
-    "PATCH /v1/personas/{personaId} 200: boxDiskMib removed",
-    "POST /v1/personas/{personaId}/file-patches 200: boxDiskMib removed",
+    "POST /v1/personas 200: the body has a union member the pinned union lacks",
+    "GET /v1/personas/{personaId} 200: the body has a union member the pinned union lacks",
+    "PUT /v1/personas/{personaId} 200: the body has a union member the pinned union lacks",
+    "PATCH /v1/personas/{personaId} 200: the body has a union member the pinned union lacks",
+    "POST /v1/personas/{personaId}/file-patches 200: the body has a union member the pinned union lacks",
   ]);
 });
 

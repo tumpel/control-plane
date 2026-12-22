@@ -59,6 +59,7 @@ export interface Live {
   arbiters: Arbiter[];
   crews: Crew[];
   sessionLifecycle: LifecycleTimeouts;
+  onboardedSecretSetIds: string[];
 }
 
 export interface LocalFile {
@@ -485,9 +486,21 @@ const planPersonaDeletes = (desired: ConfigPersona[], live: Live, steps: Step[],
   }
 };
 
-const planSecretSetDeletes = (desired: ResolvedSet[], live: SecretSet[], steps: Step[]): void => {
+const planSecretSetDeletes = (
+  desired: ResolvedSet[],
+  live: SecretSet[],
+  onboarded: readonly string[],
+  steps: Step[],
+  problems: string[],
+): void => {
   const wanted = new Set(desired.map((set) => set.name));
   for (const secretSet of live.filter((set) => !wanted.has(set.name))) {
+    if (onboarded.includes(secretSet.secretSetId)) {
+      problems.push(
+        `delete secret set ${secretSet.name} (${secretSet.secretSetId}) will be refused: a prebuild configuration lists it; remove it from the configuration, or keep the secret set in the config`,
+      );
+      continue;
+    }
     steps.push({ kind: "DeleteSecretSet", secretSetId: secretSet.secretSetId, name: secretSet.name });
   }
 };
@@ -872,7 +885,7 @@ export const planOf = (desired: Desired, live: Live, now: number = Date.now()): 
   planCrews(config, live, steps, problems);
   planPersonaDeletes(config.personas, live, steps, problems);
   planArbiterDeletes(config, live, steps);
-  planSecretSetDeletes(sets, live.secretSets, steps);
+  planSecretSetDeletes(sets, live.secretSets, live.onboardedSecretSetIds, steps, problems);
   planPins(config.harnessPins, live.pins, steps);
   planHosts(config.hosts, live.hosts, steps, problems);
   planTriggers(config, live, steps, problems, now);

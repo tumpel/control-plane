@@ -5,9 +5,12 @@ import {
   ArbiterListQuerySchema,
   ArbiterPageSchema,
   ArbiterSchema,
+  ArchiveBulkSessionsInputSchema,
+  ArchiveBulkSessionsResultSchema,
   ArchiveSessionInputSchema,
   ArchiveSessionResultSchema,
-  BulkSessionIdsSchema,
+  BaseImageReleasedInputSchema,
+  BaseImageReleasedResultSchema,
   CancelTurnInputSchema,
   CancelTurnResultSchema,
   ChangeMergedEventSchema,
@@ -25,6 +28,8 @@ import {
   CreateConnectorResultSchema,
   CreatePersonaInputSchema,
   CreatePersonaResultSchema,
+  CreatePrebuildConfigurationInputSchema,
+  CreatePrebuildConfigurationResultSchema,
   CreatePushSubscriptionInputSchema,
   CreatePushSubscriptionResultSchema,
   CreateSecretSetInputSchema,
@@ -44,6 +49,8 @@ import {
   DeleteConnectorResultSchema,
   DeletePersonaInputSchema,
   DeletePersonaResultSchema,
+  DeletePrebuildConfigurationInputSchema,
+  DeletePrebuildConfigurationResultSchema,
   DeletePushSubscriptionInputSchema,
   DeletePushSubscriptionResultSchema,
   DeleteSecretSetInputSchema,
@@ -60,6 +67,8 @@ import {
   FollowEventsResultSchema,
   ForgetHostUsageInputSchema,
   ForgetHostUsageResultSchema,
+  GetBulkSessionsInputSchema,
+  GetBulkSessionsResultSchema,
   GetClaudeSetupInputSchema,
   GetClaudeSetupResultSchema,
   GetConnectorInputSchema,
@@ -70,6 +79,14 @@ import {
   GetOpenRouterAuthorizationResultSchema,
   GetPersonaInputSchema,
   GetPersonaResultSchema,
+  GetPrebuildConfigurationInputSchema,
+  GetPrebuildConfigurationResultSchema,
+  GetPrebuildFailureInputSchema,
+  GetPrebuildFailureResultSchema,
+  GetPrebuildInputSchema,
+  GetPrebuildResultSchema,
+  GetPrebuildSettingsInputSchema,
+  GetPrebuildSettingsResultSchema,
   GetSecretSetInputSchema,
   GetSecretSetResultSchema,
   GetSessionInputSchema,
@@ -110,6 +127,10 @@ import {
   ListPersonasResultSchema,
   ListPinsInputSchema,
   ListPinsResultSchema,
+  ListPrebuildConfigurationsInputSchema,
+  ListPrebuildConfigurationsResultSchema,
+  ListPrebuildsInputSchema,
+  ListPrebuildsResultSchema,
   ListPushSubscriptionsInputSchema,
   ListPushSubscriptionsResultSchema,
   ListSecretSetsResultSchema,
@@ -150,6 +171,10 @@ import {
   PersonaSecretLimit,
   PinInputSchema,
   PinResultSchema,
+  PrebuildConfigurationListQuerySchema,
+  PrebuildListQuerySchema,
+  PrebuildPushedInputSchema,
+  PrebuildPushedResultSchema,
   PrepareClaudeSetupInputSchema,
   PrepareClaudeSetupResultSchema,
   PrepareOfferInputSchema as PrepareTurnOfferInputSchema,
@@ -182,6 +207,7 @@ import {
   SecretSetDeletedSchema,
   SecretSetInUseSchema,
   SecretSetNotFoundSchema,
+  SecretSetOnboardedSchema,
   SecretSetSchema,
   SecretSetUnionRefusedSchema,
   SecretSetUnreadableSchema,
@@ -191,17 +217,16 @@ import {
   ServeConnectorTokenResultSchema,
   SessionFilterSchema,
   SessionLifecycleTimeoutsSchema,
-  SessionSchema,
   SetBulkSessionTagsInputSchema,
   SetBulkSessionTagsResultSchema,
   SetLimitsInputSchema,
   SetLimitsResultSchema,
+  SetPrebuildConfigurationStatusInputSchema,
+  SetPrebuildConfigurationStatusResultSchema,
   SetSecretMemberInputSchema,
   SetSecretMemberResultSchema,
   SetSessionLifecycleInputSchema,
   SetSessionLifecycleResultSchema,
-  SetSessionTagsInputSchema,
-  SetSessionTagsResultSchema,
   SetStaticTokenInputSchema,
   SetStaticTokenResultSchema,
   SetWebhookEndpointStatusInputSchema,
@@ -246,6 +271,10 @@ import {
   UnpinResultSchema,
   UpdatePersonaInputSchema,
   UpdatePersonaResultSchema,
+  UpdatePrebuildConfigurationInputSchema,
+  UpdatePrebuildConfigurationResultSchema,
+  UpdatePrebuildSettingsInputSchema,
+  UpdatePrebuildSettingsResultSchema,
   UpdateSecretSetInputSchema,
   UpdateSecretSetResultSchema,
   UpdateTriggerInputSchema,
@@ -261,7 +290,10 @@ import { ListSecretSetsInput } from "./secret-set-list.ts";
 const PrepareOfferInputSchema = PrepareTurnOfferInputSchema.extend({ boxId: StoredTurnOfferSchema.shape.boxId });
 export const PrepareOfferResultSchema = z.object({
   prepared: z.union([
-    OfferReadySchema.omit({ prebuildLayers: true }).extend({ credential: DispatchGrantSchema }),
+    OfferReadySchema.extend({
+      credential: DispatchGrantSchema,
+      harnessVersion: StoredTurnOfferSchema.shape.harnessVersion,
+    }),
     OfferWithdrawnSchema,
   ]),
 });
@@ -271,16 +303,18 @@ const SessionFilterInput = SessionFilterSchema.extend({
   title: z.string().min(1).max(128).optional(),
 });
 const ListSessionsInput = ListSessionsInputSchema.extend({ filter: SessionFilterInput });
-const ArchiveBulkSessionsInputSchema = ArchiveSessionInputSchema.omit({ sessionId: true }).extend(
-  BulkSessionIdsSchema.shape,
-);
-const ArchiveBulkSessionsResultSchema = z.object({
-  results: ArchiveSessionResultSchema.extend({ sessionId: ArchiveSessionInputSchema.shape.sessionId }).array().max(50),
+const listAfter = PrebuildListQuerySchema.shape.after
+  .unwrap()
+  .regex(/^\d{1,15}:[\s\S]{1,64}$/, "use the nextCursor from the previous page")
+  .optional();
+export const PagedPrebuildListQuerySchema = PrebuildListQuerySchema.extend({ after: listAfter });
+export const PagedPrebuildConfigurationListQuerySchema = PrebuildConfigurationListQuerySchema.extend({
+  after: listAfter,
 });
-const GetBulkSessionsInputSchema = ArchiveSessionInputSchema.pick({ tenantId: true }).extend(
-  BulkSessionIdsSchema.shape,
-);
-const GetBulkSessionsResultSchema = z.object({ sessions: SessionSchema.array().max(50) });
+const ListPrebuildsInput = ListPrebuildsInputSchema.extend({ after: listAfter });
+const ListPrebuildConfigurationsInput = ListPrebuildConfigurationsInputSchema.extend({ after: listAfter });
+const StartSessionInput = StartSessionInputSchema;
+const StartSessionFromIssueInput = StartSessionFromIssueInputSchema;
 const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
 const ReadSecretSetKeysInputSchema = ReadPersonaSecretKeysInputSchema.pick({ tenantId: true }).extend({
   secretSetIds: StoredPersonaSchema.shape.secretSetIds,
@@ -373,6 +407,7 @@ const DeleteSecretSetOrArbiterInUseResultSchema = z.object({
     SecretSetDeletedSchema,
     SecretSetNotFoundSchema,
     SecretSetInUseSchema,
+    SecretSetOnboardedSchema,
     z.object({ kind: z.literal("ArbiterInUse"), arbiters: ArbiterSchema.shape.name.array().min(1) }),
   ]),
 });
@@ -503,6 +538,7 @@ export const TENANT_OPERATIONS = {
       crews: CrewSchema.array(),
       triggers: TriggerSchema.array(),
       sessionLifecycle: SessionLifecycleTimeoutsSchema,
+      onboardedSecretSetIds: SecretSetSchema.shape.secretSetId.array(),
     }),
   },
   getPersona: { input: GetPersonaInputSchema, result: GetPersonaResultSchema },
@@ -583,9 +619,40 @@ export const TENANT_OPERATIONS = {
   submitClaudeSetupCode: { input: SubmitClaudeSetupCodeInputSchema, result: SubmitClaudeSetupCodeResultSchema },
   writeClaudeSetupToken: { input: WriteClaudeSetupTokenInputSchema, result: WriteClaudeSetupTokenResultSchema },
   prepareClaudeSetup: { input: PrepareClaudeSetupInputSchema, result: PrepareClaudeSetupResultSchema },
+  listPrebuilds: { input: ListPrebuildsInput, result: ListPrebuildsResultSchema },
+  getPrebuild: { input: GetPrebuildInputSchema, result: GetPrebuildResultSchema },
+  getPrebuildFailure: { input: GetPrebuildFailureInputSchema, result: GetPrebuildFailureResultSchema },
+  createPrebuildConfiguration: {
+    input: CreatePrebuildConfigurationInputSchema,
+    result: CreatePrebuildConfigurationResultSchema,
+  },
+  listPrebuildConfigurations: {
+    input: ListPrebuildConfigurationsInput,
+    result: ListPrebuildConfigurationsResultSchema,
+  },
+  getPrebuildConfiguration: {
+    input: GetPrebuildConfigurationInputSchema,
+    result: GetPrebuildConfigurationResultSchema,
+  },
+  updatePrebuildConfiguration: {
+    input: UpdatePrebuildConfigurationInputSchema,
+    result: UpdatePrebuildConfigurationResultSchema,
+  },
+  setPrebuildConfigurationStatus: {
+    input: SetPrebuildConfigurationStatusInputSchema,
+    result: SetPrebuildConfigurationStatusResultSchema,
+  },
+  deletePrebuildConfiguration: {
+    input: DeletePrebuildConfigurationInputSchema,
+    result: DeletePrebuildConfigurationResultSchema,
+  },
+  getPrebuildSettings: { input: GetPrebuildSettingsInputSchema, result: GetPrebuildSettingsResultSchema },
+  updatePrebuildSettings: { input: UpdatePrebuildSettingsInputSchema, result: UpdatePrebuildSettingsResultSchema },
+  prebuildPushed: { input: PrebuildPushedInputSchema, result: PrebuildPushedResultSchema },
+  baseImageReleased: { input: BaseImageReleasedInputSchema, result: BaseImageReleasedResultSchema },
   repositoryReadToken: { input: RepositoryReadTokenInputSchema, result: RepositoryReadTokenResultSchema },
-  startSession: { input: StartSessionInputSchema, result: StartSessionResultSchema },
-  startSessionFromIssue: { input: StartSessionFromIssueInputSchema, result: StartSessionFromIssueResultSchema },
+  startSession: { input: StartSessionInput, result: StartSessionResultSchema },
+  startSessionFromIssue: { input: StartSessionFromIssueInput, result: StartSessionFromIssueResultSchema },
   sendTurn: { input: SendTurnInputSchema, result: SendTurnSentSchema },
   stopSession: { input: StopSessionInputSchema, result: StopSessionResultSchema },
   cancelTurn: { input: CancelTurnInputSchema, result: CancelTurnResultSchema },
@@ -631,7 +698,6 @@ export const TENANT_OPERATIONS = {
       ]),
     }),
   },
-  setSessionTags: { input: SetSessionTagsInputSchema, result: SetSessionTagsResultSchema },
   setBulkSessionTags: { input: SetBulkSessionTagsInputSchema, result: SetBulkSessionTagsResultSchema },
   patchSessionTags: { input: PatchSessionTagsInputSchema, result: PatchSessionTagsResultSchema },
   deleteSession: { input: DeleteSessionInputSchema, result: DeleteSessionResultSchema },

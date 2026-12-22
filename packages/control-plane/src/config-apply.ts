@@ -335,6 +335,7 @@ const readLive = async (env: Env, tenantId: string, operation: string): Promise<
       arbiters: resources.arbiters,
       crews: resources.crews,
       sessionLifecycle: resources.sessionLifecycle,
+      onboardedSecretSetIds: resources.onboardedSecretSetIds,
     },
   };
 };

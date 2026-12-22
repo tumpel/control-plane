@@ -27,6 +27,10 @@ const NOUNS = {
   Turns: "turn",
   Transcripts: "transcript",
   Snapshots: "snapshot",
+  Prebuilds: "prebuild",
+  PrebuildTemplates: "prebuild-template",
+  PrebuildConfigurations: "prebuild-configuration",
+  PrebuildSettingsOperations: "prebuild-settings",
   Connections: "connection",
   GitHubActionsConnections: "github-actions",
   CircleCIConnections: "circleci",
@@ -54,6 +58,8 @@ const VERBS = {
   Turns_getFailure: "failure",
   Sessions_listCredentialHandovers: "handovers",
   Sessions_listStopFailures: "stop-failures",
+  Prebuilds_getFailure: "failure",
+  PrebuildSettingsOperations_update: "set",
   StaticConnectors_create: "create-static",
   OAuthConnectors_create: "create-oauth",
 };
@@ -93,7 +99,6 @@ const DEVICE_WIRE = "device-code wire the CLI signs in with before it holds a to
 const RELEASE_DOWNLOAD = "release download the installer and the supervisor fetch without sign-in";
 const DELIVERY_CHANNEL = "delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19";
 const TOOLS_LATER = "tool management of #236: served from task 4, CLI in task 7";
-const PREBUILDS_LATER = "prebuild contract the control plane does not serve yet; #636 serves it with its MCP tools";
 
 const ALLOWLIST = {
   DeviceFlow_approve: BROWSER_ONLY,
@@ -138,22 +143,6 @@ const ALLOWLIST = {
   Tools_list: TOOLS_LATER,
   Tools_listVersions: TOOLS_LATER,
   Tools_patch: TOOLS_LATER,
-  PrebuildConfigurations_create: PREBUILDS_LATER,
-  PrebuildConfigurations_delete: PREBUILDS_LATER,
-  PrebuildConfigurations_get: PREBUILDS_LATER,
-  PrebuildConfigurations_list: PREBUILDS_LATER,
-  PrebuildConfigurations_setStatus: PREBUILDS_LATER,
-  PrebuildConfigurations_update: PREBUILDS_LATER,
-  PrebuildSettingsOperations_get: PREBUILDS_LATER,
-  PrebuildSettingsOperations_update: PREBUILDS_LATER,
-  PrebuildTemplates_get: PREBUILDS_LATER,
-  PrebuildTemplates_getPullRequest: PREBUILDS_LATER,
-  PrebuildTemplates_list: PREBUILDS_LATER,
-  PrebuildTemplates_openPullRequest: PREBUILDS_LATER,
-  Prebuilds_get: PREBUILDS_LATER,
-  Prebuilds_getFailure: PREBUILDS_LATER,
-  Prebuilds_list: PREBUILDS_LATER,
-  Prebuilds_preview: PREBUILDS_LATER,
 };
 
 const CLI_ONLY = {
@@ -256,8 +245,47 @@ const MCP_ONLY = {
   },
   Sessions_bulkEdit: {
     tool: "tumpel_session_bulk_edit",
+    reason: "the pinned CLI has no tumpel session bulk-edit yet; it leaves this list when the CLI ships the command",
+  },
+  PrebuildConfigurations_create: {
+    tool: "tumpel_prebuild_configuration_create",
     reason:
-      "the pinned CLI has no tumpel session bulk-edit yet; tumpel/cli#116 adds it, and it leaves this list when the CLI ships the command",
+      "the pinned CLI has no tumpel prebuild-configuration create yet; it leaves this list when the CLI ships the command",
+  },
+  PrebuildConfigurations_list: {
+    tool: "tumpel_prebuild_configuration_list",
+    reason:
+      "the pinned CLI has no tumpel prebuild-configuration list yet; it leaves this list when the CLI ships the command",
+  },
+  PrebuildConfigurations_get: {
+    tool: "tumpel_prebuild_configuration_get",
+    reason:
+      "the pinned CLI has no tumpel prebuild-configuration get yet; it leaves this list when the CLI ships the command",
+  },
+  PrebuildConfigurations_update: {
+    tool: "tumpel_prebuild_configuration_update",
+    reason:
+      "the pinned CLI has no tumpel prebuild-configuration update yet; it leaves this list when the CLI ships the command",
+  },
+  PrebuildConfigurations_setStatus: {
+    tool: "tumpel_prebuild_configuration_set_status",
+    reason:
+      "the pinned CLI has no tumpel prebuild-configuration set-status yet; it leaves this list when the CLI ships the command",
+  },
+  PrebuildConfigurations_delete: {
+    tool: "tumpel_prebuild_configuration_delete",
+    reason:
+      "the pinned CLI has no tumpel prebuild-configuration delete yet; it leaves this list when the CLI ships the command",
+  },
+  PrebuildSettingsOperations_get: {
+    tool: "tumpel_prebuild_settings_get",
+    reason:
+      "the pinned CLI has no tumpel prebuild-settings get yet; it leaves this list when the CLI ships the command",
+  },
+  PrebuildSettingsOperations_update: {
+    tool: "tumpel_prebuild_settings_set",
+    reason:
+      "the pinned CLI has no tumpel prebuild-settings set yet; it leaves this list when the CLI ships the command",
   },
   MistralConnections_getSignIn: {
     tool: "tumpel_mistral_get_sign_in",
@@ -315,7 +343,8 @@ const render = (rows) =>
       .map(([group, noun]) => `${group} \`${noun || "(none)"}\``)
       .join(", ")}.`,
     "`EnrolmentTokens_mint`, `_list` and `_revoke` take the verbs `mint-token`, `list-tokens` and `revoke-token`,",
-    "`Turns_getFailure` the verb `failure`, `StaticConnectors_create` and `OAuthConnectors_create`",
+    "`Turns_getFailure` and `Prebuilds_getFailure` the verb `failure`, `PrebuildSettingsOperations_update` the verb `set`,",
+    "`StaticConnectors_create` and `OAuthConnectors_create`",
     "the verbs `create-static` and `create-oauth`,",
     "`Sessions_listCredentialHandovers` the verb `handovers` and `Sessions_listStopFailures` the verb",
     "`stop-failures`. `Releases_current` needs no sign-in over REST and is listed because a signed-in",

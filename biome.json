@@ -7,7 +7,7 @@
   },
   "files": {
     "ignoreUnknown": true,
-    "includes": ["**"]
+    "includes": ["**", "!packages/control-plane/templates/**/devcontainer.jsonc"]
   },
   "plugins": [
     {
@@ -88,7 +88,7 @@
       }
     },
     {
-      "includes": ["packages/control-plane-test/**"],
+      "includes": ["packages/control-plane-test/**", "packages/control-plane-seed/**"],
       "linter": {
         "rules": {
           "style": {

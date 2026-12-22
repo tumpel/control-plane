@@ -1,0 +1,58 @@
+import { createHash } from "node:crypto";
+import { ChannelProtocol, GuestProtocol } from "@tumpel/schemas";
+import { HARNESS_CATALOG } from "../src/harness-catalog.ts";
+import type { ReleaseManifest } from "../src/releases.ts";
+
+const digest = (of: string): string => createHash("sha256").update(of).digest("hex");
+const DOWNLOADS = "https://github.com/tumpel/supervisor/releases/download/local";
+
+export const localRelease = (): ReleaseManifest => ({
+  releaseVersion: "0.0.0-local",
+  commit: "0".repeat(40),
+  channelProtocolVersion: ChannelProtocol.Version,
+  supervisors: [
+    {
+      architecture: "Amd64",
+      sha256: digest("supervisor"),
+      sizeBytes: 1,
+      supervisorVersion: "ct-test-host",
+      downloadUrl: `${DOWNLOADS}/tumpel-supervisor`,
+      guestProtocolVersion: GuestProtocol.Version,
+    },
+  ],
+  clis: [
+    {
+      architecture: "Amd64",
+      sha256: digest("cli"),
+      sizeBytes: 1,
+      cliVersion: "0.0.0-local",
+      downloadUrl: `${DOWNLOADS}/tumpel`,
+    },
+  ],
+  images: HARNESS_CATALOG.map(({ harness, harnessVersion }) => ({
+    harness,
+    harnessVersion,
+    architecture: "Amd64",
+    imageDigest: digest(`${harness} image`),
+    kernelDigest: digest("kernel"),
+    manifestDigest: digest(`${harness} manifest`),
+    ociDigest: digest(`${harness} oci`),
+    rootfsDigest: digest(`${harness} rootfs`),
+  })),
+  harnessLayers: HARNESS_CATALOG.map(({ harness, harnessVersion }) => ({
+    harness,
+    harnessVersion,
+    architecture: "Amd64",
+    layerDigest: digest(`${harness} layer`),
+    manifestDigest: digest(`${harness} layer manifest`),
+    sizeBytes: 1,
+  })),
+  bases: [
+    {
+      architecture: "Amd64",
+      imageDigest: digest("base image"),
+      kernelDigest: digest("kernel"),
+      manifestDigest: digest("base manifest"),
+    },
+  ],
+});

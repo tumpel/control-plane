@@ -5,7 +5,7 @@ import { compactorOf } from "./compact.ts";
 export type HarnessCatalogEntry = z.infer<typeof HarnessCatalogEntrySchema>;
 export type EffectiveHarnessVersion = z.infer<typeof EffectiveHarnessVersionSchema>;
 
-export const CLAUDE_CODE_VERSION = "2.1.325";
+export const CLAUDE_CODE_VERSION = "2.1.355";
 export const CODEX_VERSION = "0.169.1";
 const CODEX_SIBLING_BINARY_PATHS = ["codex-code-mode-host", "codex-exec-server"];
 const OPENCODE_VERSION = "1.19.5";
@@ -46,7 +46,7 @@ const ANTHROPIC_MODELS = [
   "claude-haiku-5-5",
   "claude-haiku-4-5",
 ];
-const CLAUDE_CODE_MODELS = ["opus", "sonnet", "haiku", ...ANTHROPIC_MODELS];
+const CLAUDE_CODE_MODELS = ["opus", "sonnet", "haiku", "claude-opus-5-6", "claude-sonnet-5-6", ...ANTHROPIC_MODELS];
 const ANTHROPIC_PROVIDER_MODELS = ANTHROPIC_MODELS.map((model) => `anthropic/${model}`);
 const GEMINI_MODELS = ["auto", "pro", "flash", "flash-lite"];
 const MISTRAL_VIBE_MODELS = ["mistral-large-4-0"];

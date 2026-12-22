@@ -247,6 +247,8 @@ export const GitHubMergedPullRequestSchema = z.object({
   }),
 });
 
+export const GitHubPushSchema = z.object({ ref: z.string().min(1) });
+
 export const GitHubTriggerDeliverySchema = z.object({
   installation: z.object({ id: GitHubIdSchema }),
   repository: z.object({ html_url: z.string().url() }),

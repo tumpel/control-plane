@@ -70,6 +70,18 @@ import {
   PersonaPatchSchema,
   PersonaPathSchema,
   PersonaUpdateSchema,
+  PrebuildConfigurationCreateSchema,
+  PrebuildConfigurationPatchSchema,
+  PrebuildConfigurationPathSchema,
+  PrebuildConfigurationStatusSetSchema,
+  PrebuildPathSchema,
+  PrebuildPreviewOfSuppliedSchema,
+  PrebuildPreviewSourceSchema,
+  PrebuildSettingsPatchSchema,
+  PrebuildTemplateListQuerySchema,
+  PrebuildTemplatePullRequestOpenSchema,
+  PrebuildTemplatePullRequestQuerySchema,
+  PrebuildTemplateVersionPathSchema,
   PrincipalListQuerySchema,
   ProblemSchema,
   PutPersonaFilePatchSchema,
@@ -98,8 +110,6 @@ import {
   SteerListQuerySchema,
   StopFailureListQuerySchema,
   StoredTriggerTestSchema,
-  SubscriptionCreateSchema,
-  SubscriptionListQuerySchema,
   SubscriptionPathSchema,
   SubscriptionPauseSchema,
   SubscriptionTokenMemberSchema,
@@ -120,6 +130,8 @@ import { z } from "zod";
 import manifest from "../package.json";
 import { issues, type Problem, readBoundedJson } from "./http";
 import { SessionListQueryWithLegacyFilters } from "./sessions";
+import { ServedSubscriptionCreate, ServedSubscriptionListQuery } from "./subscriptions.ts";
+import { PagedPrebuildConfigurationListQuerySchema, PagedPrebuildListQuerySchema } from "./tenant-api.ts";
 
 const MODERN_VERSION = "2026-07-28";
 const LATEST_LEGACY = "2025-11-25";
@@ -132,7 +144,7 @@ const BASE64_SENTINEL = /^=\?base64\?(.*)\?=$/;
 const SERVER_INFO = { name: "tumpel", version: manifest.version };
 
 const INSTRUCTIONS =
-  "tumpel runs coding harness sessions on machines your tenant owns. Start here:\n1. tumpel_whoami: check the endpoint, tenant and caller you act as.\n2. tumpel_persona_list: pick the persona a session runs, its harness and secret sets. tumpel_persona_create takes a secretSetId from tumpel_secret_set_list. Send secretSetIds to attach several sets.\n3. tumpel_session_start: start a session with a persona, a model, a first prompt and the repository as https://github.com/owner/name.\n4. tumpel_transcript_read with compact true follows the turn, and tumpel_turn_get reads its state; tumpel_turn_send sends the next prompt, tumpel_session_stop frees the box. Never wait for a turn inside your own turn: end your turn and let a subscription event wake you when it ends.\n5. For a long job, such as working through a list of issues, start a session, then give it a subscription with tumpel_subscription_create: the plan, the goal, the events to react to, the crew tags and an expiry. Each event of its crew, the sessions that carry those tags, then becomes a new turn of that session.\n6. To start a session whenever something happens on GitHub, such as a pull request leaving draft, a push, a commit status or a label on an issue, create a trigger with tumpel_trigger_create: the event type, conditions on the webhook payload, a persona, a model and a prompt with {{field}} placeholders. Check it first on a sample payload with tumpel_trigger_test. Tumpel only listens, so the prompt tells the session how to report back. Only an Owner creates a GitHub trigger that starts sessions. A session may create a trigger targeting itself with sessionId, which sends it one turn and then deletes itself.\nA session with a subscription gives heavy work to crew sessions it starts with tumpel_session_start, which inherit its crew tags, then ends its turn: crew events wake it, so it never sleeps or polls inside a turn. It keeps each crew task small enough to finish well inside the turn limit, and when a crew turn ends TurnTimedOut it splits the work and resends it. It arms auto-merge on a crew pull request only after the review has passed, unless the repository ruleset requires the review check. It pauses with tumpel_subscription_pause and a short message when it needs a decision, and calls tumpel_subscription_complete once the goal holds. An agent inside a tumpel box never creates or resumes a subscription; it tells its person, who sets it up.\nA Foreman waiting on a crew pull request creates targeted triggers after the pull request is pushed: one per thing it waits on, such as a status with context agent-review and state success, failure or error on the head sha, a check_suite completed by github-actions on the head sha or a pull_request_review submitted on the pull request, plus a pull_request trigger for synchronize and closed, so pushes, merge and close wake it too. Each trigger's prompt names the pull request and the {{field}} values the Foreman needs. It then reads the current state once with gh. It ends its turn and never polls. When it wakes, it reads the pull request before acting. On a push, it replaces its triggers for the old head with triggers for the new one. It creates a new trigger if it still waits, and deletes its other triggers for that pull request once it is done. When a session arms a trigger from a turn, its active subscription receives a refused send. Read other trigger refusals with tumpel_events_list. Archiving the target ends its subscriptions and deletes its triggers. Stopping it keeps its open subscriptions and its triggers, and deletes the triggers once no subscription is open. It gives each trigger a unique name, such as wake-<session>-pr-<n>-<event>.\nA turn that must run again later never waits inside its turn: it schedules a wake-up with tumpel_trigger_create, a Schedule trigger that sends its own session the prompt at the time, and ends its turn. A turn whose work outlives its box hands the work over instead: a handover starts a fresh session that reads the old transcript with tumpel_transcript_read. Leave what the next run must know in the prompt: it goes as written, and nothing reads the old transcript for you.\nAn Owner can give a wake-up call persona a Cron trigger to check which sessions can resume after a usage limit resets.\nIf a turn fails, tumpel_turn_failure says why and what to do. Secret values and sign-in codes never pass through MCP; a person enters them in the dashboard or on the CLI, and a turn in a box with tumpel on PATH creates its own secret set and writes or removes its members with tumpel secret-set set-member --stdin using TUMPEL_ENDPOINT and TUMPEL_TOKEN_URL. A turn attaches only secret sets its own session owns.\nThe turn token cannot create gists: publish reports as committed repository files or as issue or pull request comments.\n\nIf a start or send is refused, use the problem code. For HarnessNotInCatalog, start a fresh session so it uses the current catalog version. For ImageNotReleased, tell the person. For CredentialExpired, ask the person to renew the credential. If no host can take the box now, the start returns a Queued session that runs once one can. While every host that fits the box is paused, the start stays Queued until a person resumes one. If no host can ever take the box, the start is refused NoHostAvailable. Tell the person. For a send refused PoolExhausted, NoHostAvailable, HostDegraded or HostOffline, end the turn. A CapacityAvailable event wakes the session only if its active subscription lists CapacityAvailable. If the session has no such subscription, tell the person why the send was refused before ending the turn. Never retry the start or send in a loop.";
+  "tumpel runs coding harness sessions on machines your tenant owns. Start here:\n1. tumpel_whoami: check the endpoint, tenant and caller you act as.\n2. tumpel_persona_list: pick the persona a session runs, its harness and secret sets. tumpel_persona_create takes a secretSetId from tumpel_secret_set_list. Send secretSetIds to attach several sets.\n3. tumpel_session_start: start a session with a persona, a model, a first prompt and the repository as https://github.com/owner/name.\n4. tumpel_transcript_read with compact true follows the turn, and tumpel_turn_get reads its state; tumpel_turn_send sends the next prompt, tumpel_session_stop frees the box. Never wait for a turn inside your own turn: end your turn and let a subscription event wake you when it ends.\n5. For a long job, such as working through a list of issues, start a session, then give it a subscription with tumpel_subscription_create: the plan, the goal, the events to react to, the crew tags and an expiry. Each event of its crew, the sessions that carry those tags, then becomes a new turn of that session.\n6. To start a session whenever something happens on GitHub, such as a pull request leaving draft, a push, a commit status or a label on an issue, create a trigger with tumpel_trigger_create: the event type, conditions on the webhook payload, a persona, a model and a prompt with {{field}} placeholders. Check it first on a sample payload with tumpel_trigger_test. Tumpel only listens, so the prompt tells the session how to report back. Only an Owner creates a GitHub trigger that starts sessions. A session may create a trigger targeting itself with sessionId, which sends it one turn and then deletes itself.\nA session with a subscription gives heavy work to crew sessions it starts with tumpel_session_start, which inherit its crew tags, then ends its turn: crew events wake it, so it never sleeps or polls inside a turn. It keeps each crew task small enough to finish well inside the turn limit, and when a crew turn ends TurnTimedOut it splits the work and resends it. It arms auto-merge on a crew pull request only after the review has passed, unless the repository ruleset requires the review check. It pauses with tumpel_subscription_pause and a short message when it needs a decision, and calls tumpel_subscription_complete once the goal holds. An agent inside a tumpel box never creates or resumes a subscription; it tells its person, who sets it up.\nA Foreman waiting on a crew pull request creates targeted triggers after the pull request is pushed: one per thing it waits on, such as a status with context agent-review and state success, failure or error on the head sha, a check_suite completed by github-actions on the head sha or a pull_request_review submitted on the pull request, plus a pull_request trigger for synchronize and closed, so pushes, merge and close wake it too. Each trigger's prompt names the pull request and the {{field}} values the Foreman needs. It then reads the current state once with gh. It ends its turn and never polls. When it wakes, it reads the pull request before acting. On a push, it replaces its triggers for the old head with triggers for the new one. It creates a new trigger if it still waits, and deletes its other triggers for that pull request once it is done. When a session arms a trigger from a turn, its active subscription receives a refused send. Read other trigger refusals with tumpel_events_list. Archiving the target ends its subscriptions and deletes its triggers. Stopping it keeps its open subscriptions and its triggers, and deletes the triggers once no subscription is open. It gives each trigger a unique name, such as wake-<session>-pr-<n>-<event>.\nA turn that must run again later never waits inside its turn: it schedules a wake-up with tumpel_trigger_create, a Schedule trigger that sends its own session the prompt at the time, and ends its turn. A turn whose work outlives its box hands the work over instead: a handover starts a fresh session that reads the old transcript with tumpel_transcript_read. Leave what the next run must know in the prompt: it goes as written, and nothing reads the old transcript for you.\nAn Owner can give a wake-up call persona a Cron trigger to check which sessions can resume after a usage limit resets.\nIf a turn fails, tumpel_turn_failure says why and what to do. Secret values and sign-in codes never pass through MCP; a person enters them in the dashboard or on the CLI, and a turn in a box with tumpel on PATH creates its own secret set and writes or removes its members with tumpel secret-set set-member --stdin using TUMPEL_ENDPOINT and TUMPEL_TOKEN_URL. A turn attaches only secret sets its own session owns.\nThe turn token cannot create gists: publish reports as committed repository files or as issue or pull request comments.\n\nIf a start or send is refused, use the problem code. For ImageNotReleased, tell the person. For CredentialExpired, ask the person to renew the credential. If no host can take the box now, the start returns a Queued session that runs once one can. While every host that fits the box is paused, the start stays Queued until a person resumes one. If no host can ever take the box, the start is refused NoHostAvailable. Tell the person. For a send refused PoolExhausted, NoHostAvailable, HostDegraded or HostOffline, end the turn. A CapacityAvailable event wakes the session only if its active subscription lists CapacityAvailable. If the session has no such subscription, tell the person why the send was refused before ending the turn. Never retry the start or send in a loop.";
 
 const PARSE_ERROR = -32700;
 const INVALID_REQUEST = -32600;
@@ -409,7 +421,7 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/harnesses/pins",
     HarnessPinListQuerySchema,
-    "List every harness of the catalog with the version new sessions of it run and whether the tenant pins it.",
+    "List every harness of the catalog with its pinned or default version and whether the tenant pins it.",
   ),
   rest(
     "tumpel_harness_pin",
@@ -686,6 +698,128 @@ export const TOOLS: ToolDefinition[] = [
     "Replace the tenant config with this one, all of it or nothing: every change of tumpel_config_plan is checked first, then written in one transaction, so a refused change leaves the tenant as it was; whatever the config leaves out is deleted, and host labels are written after that commit. Secret values never pass through MCP, so secretValues must be empty: a secret set the config keeps keeps its values, and a config that creates or updates a secret set is refused for the missing values, which arrive through the dashboard, the OAuth connections or tumpel config apply on the CLI. Send each persona file Inline (base64 content) or Stored by digest.",
   ),
   rest(
+    "tumpel_prebuild_configuration_create",
+    "POST",
+    "/v1/prebuild-configurations",
+    PrebuildConfigurationCreateSchema.extend({
+      repository: PrebuildConfigurationCreateSchema.shape.repository.describe(REPOSITORY_FORMAT),
+    }),
+    "Onboard a repository for prebuilds, Owner only, and start its first build. branch defaults to the default branch. The branch's devcontainer.json must set customizations.tumpel.prebuild.cacheKey.files. Returns the configuration Pending. Refused PrebuildConfigurationExists with the stored configuration, BranchNotFound, DevcontainerMissing, CacheKeyMissing, PrebuildConfigInvalid naming each blocker, RepositoryTreeTruncated or RepositoryUnreadable, and nothing is stored.",
+  ),
+  rest(
+    "tumpel_prebuild_configuration_list",
+    "GET",
+    "/v1/prebuild-configurations",
+    PagedPrebuildConfigurationListQuerySchema,
+    "List the tenant's prebuild configurations, newest first, each with its status. Pass repository to find one repository's configuration: the page holds it or nothing. Pass nextCursor as after with the same filters and order. A null cursor marks the final page.",
+  ),
+  rest(
+    "tumpel_prebuild_configuration_get",
+    "GET",
+    "/v1/prebuild-configurations/{prebuildConfigurationId}",
+    PrebuildConfigurationPathSchema,
+    "Read one prebuild configuration; status.state is Pending, Active, Inactive, Failing with its reason and failed key, or Failed.",
+  ),
+  rest(
+    "tumpel_prebuild_configuration_update",
+    "PATCH",
+    "/v1/prebuild-configurations/{prebuildConfigurationId}",
+    PrebuildConfigurationPathSchema.extend(PrebuildConfigurationPatchSchema.shape),
+    "Change a prebuild configuration's branch, secret sets, automaticBuilds or rebuildOnBaseImageChange, Owner only. A field left out keeps its value. Refused BranchNotFound, NotFound for an unknown secret set and InvalidRequest above the tenant's maxSecretSets.",
+  ),
+  rest(
+    "tumpel_prebuild_configuration_set_status",
+    "PUT",
+    "/v1/prebuild-configurations/{prebuildConfigurationId}/status",
+    PrebuildConfigurationPathSchema.extend(PrebuildConfigurationStatusSetSchema.shape),
+    "Set a prebuild configuration Active, which resets its failure run and builds the branch head now, or Inactive, which stops any running build and keeps the newest prebuild. Owner only.",
+  ),
+  rest(
+    "tumpel_prebuild_configuration_delete",
+    "DELETE",
+    "/v1/prebuild-configurations/{prebuildConfigurationId}",
+    PrebuildConfigurationPathSchema,
+    "Offboard a repository, Owner only: stop any running build and delete its configuration, its prebuilds and their layers.",
+  ),
+  rest(
+    "tumpel_prebuild_settings_get",
+    "GET",
+    "/v1/prebuild-settings",
+    NO_ARGUMENTS,
+    "Read the tenant's prebuild limits: failureLimit, keptBaseImages and maxSecretSets.",
+  ),
+  rest(
+    "tumpel_prebuild_settings_set",
+    "PATCH",
+    "/v1/prebuild-settings",
+    PrebuildSettingsPatchSchema,
+    "Change the tenant's prebuild limits, Owner only. A field left out keeps its value. A lower keptBaseImages takes effect at the next release. Returns all three limits.",
+  ),
+  rest(
+    "tumpel_prebuild_list",
+    "GET",
+    "/v1/prebuilds",
+    PagedPrebuildListQuerySchema,
+    "List prebuilds newest first: each configuration's running build, its newest successful one and the Failed builds since. Filter by repository or state. Pass nextCursor as after with the same filters and order. A null cursor marks the final page.",
+  ),
+  rest(
+    "tumpel_prebuild_get",
+    "GET",
+    "/v1/prebuilds/{prebuildId}",
+    PrebuildPathSchema,
+    "Read one prebuild; status.state is Dispatched, Building, Converting, Done with the layer, or Failed with the phase. logUrl is its build log.",
+  ),
+  rest(
+    "tumpel_prebuild_failure",
+    "GET",
+    "/v1/prebuilds/{prebuildId}/failure",
+    PrebuildPathSchema,
+    "Read why a Failed prebuild failed. Returns {phase, detail, fix}.",
+  ),
+  rest(
+    "tumpel_prebuild_preview",
+    "POST",
+    "/v1/prebuilds/preview",
+    PrebuildPreviewOfSuppliedSchema.extend({
+      source: PrebuildPreviewSourceSchema,
+      repository: PrebuildPreviewOfSuppliedSchema.shape.repository.describe(REPOSITORY_FORMAT),
+      devcontainer: PrebuildPreviewOfSuppliedSchema.shape.devcontainer.optional(),
+    }),
+    "Show what a prebuild of a repository's branch would run, without starting one: the commands in run order, containerEnv, the key files, the input digest and findings, each a problem a build would refuse or fail on with its fix. branch defaults to the default branch. source RepositoryFile reads the branch's devcontainer.json; source Supplied reads devcontainer, the text of a devcontainer.json such as a template's, as if the branch held it.",
+  ),
+  rest(
+    "tumpel_prebuild_template_list",
+    "GET",
+    "/v1/prebuild-templates",
+    PrebuildTemplateListQuerySchema,
+    "List the devcontainer.json templates a prebuild can start from, such as npm, rust and python, each with its versions newest first, what each version installs and the toolchain versions it pins.",
+  ),
+  rest(
+    "tumpel_prebuild_template_get",
+    "GET",
+    "/v1/prebuild-templates/{prebuildTemplateId}/versions/{prebuildTemplateVersion}",
+    PrebuildTemplateVersionPathSchema,
+    "Read one template version with its devcontainer.json text and the sha256 of that text. Refused PrebuildTemplateNotFound, listing the valid ids or versions.",
+  ),
+  rest(
+    "tumpel_prebuild_template_open_pull_request",
+    "POST",
+    "/v1/prebuild-templates/pull-request",
+    PrebuildTemplatePullRequestOpenSchema.extend({
+      repository: PrebuildTemplatePullRequestOpenSchema.shape.repository.describe(REPOSITORY_FORMAT),
+    }),
+    "Open a pull request, through the tenant's GitHub App installation, that adds a template version as .devcontainer/devcontainer.json to a branch, the default branch when branch is left out; an open pull request for that branch is updated and returned. Refused DevcontainerExists, naming the file, when the branch already holds a devcontainer.json and replace is false. Returns the pull request's url, number and state.",
+  ),
+  rest(
+    "tumpel_prebuild_template_get_pull_request",
+    "GET",
+    "/v1/prebuild-templates/pull-request",
+    PrebuildTemplatePullRequestQuerySchema.extend({
+      repository: PrebuildTemplatePullRequestQuerySchema.shape.repository.describe(REPOSITORY_FORMAT),
+    }),
+    "Read the newest template pull request to a branch, the default branch when branch is left out: its url, number and state Open, Merged or Closed. Once it reads Merged, onboard the repository. Refused NotFound when there is none.",
+  ),
+  rest(
     "tumpel_connection_list",
     "GET",
     "/v1/connections",
@@ -864,7 +998,7 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/sessions",
     SessionStartSchema.extend({ repository: SessionStartSchema.shape.repository.describe(REPOSITORY_FORMAT) }),
-    "Start a session with its first prompt. If no host can take the box now, the start returns a Queued session that runs once one can. If no host can ever take the box, the start is refused NoHostAvailable. The session runs its persona's harness at the pinned version with the persona's files and secret set. The harness list suggests models. The harness resolves the model and authenticates with the environment it receives. boxRetention, Off, Warm or Auto, decides what happens to the session's box after each turn and defaults to the persona's. tags, up to 16, group the session for tumpel_session_list. Returns {session, turn}. The turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. For a long job that needs many sessions, give a session a goal and a subscription with tumpel_subscription_create.",
+    "Start a session with its first prompt. noPrebuild boots the plain base image on every box the session boots; without it a start is refused PrebuildFailing or PrebuildFailed while the repository's prebuild configuration is Failing or Failed. If no host can take the box now, the start returns a Queued session that runs once one can. If no host can ever take the box, the start is refused NoHostAvailable. The session runs its persona's harness at the pinned version with the persona's files and secret set. The harness list suggests models. The harness resolves the model and authenticates with the environment it receives. boxRetention, Off, Warm or Auto, decides what happens to the session's box after each turn and defaults to the persona's. tags, up to 16, group the session for tumpel_session_list. Returns {session, turn}. The turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. For a long job that needs many sessions, give a session a goal and a subscription with tumpel_subscription_create.",
   ),
   rest(
     "tumpel_session_start_from_issue",
@@ -913,14 +1047,14 @@ export const TOOLS: ToolDefinition[] = [
     "tumpel_subscription_create",
     "POST",
     "/v1/subscriptions",
-    SubscriptionCreateSchema,
+    ServedSubscriptionCreate,
     "Give a session a subscription for a long job: prompt is the plan, goal the condition that ends the work, events the session event types to react to, crewTags the tags a session must carry to count as its crew, and expiresAt (an ISO 8601 time with offset) the time it ends at the latest. Each matching event of a crew session becomes a new turn of the session, with the plan, the events and the goal; sessions that this session starts inherit the crew tags. Only a person creates one: a call from inside a tumpel session is refused, so an agent in a box tells its person instead. Returns the Active subscription.",
   ),
   rest(
     "tumpel_subscription_list",
     "GET",
     "/v1/subscriptions",
-    SubscriptionListQuerySchema,
+    ServedSubscriptionListQuery,
     "List the tenant's subscriptions, optionally only those of one session or in one state: Active, Paused or Ended.",
   ),
   rest(
@@ -1041,7 +1175,7 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/sessions/{sessionId}/turns",
     SessionPathSchema.extend(TurnSendSchema.shape),
-    "Send a session its next prompt. A send adds only its own prompt and goal, never a subscription's plan and goal, so put what the session needs to know in the prompt; a subscription delivery that waits behind the send and folds into its turn still brings its own plan and goal. Pass goal to name when the work is done: the harness keeps working toward it until it holds. Only a harness that tumpel_harness_list shows with goals true takes a goal. Returns the turn, with its goal; the turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. A turn sent while another turn of the session is in flight waits Offered. A turn sent while the session is Stopping also waits Offered. It becomes eligible to start when the stop finishes, whether the session then reads Stopped, Suspended or Idle, and it can still wait for a host with room. When the next waiting turn goes to a host, it carries the prompts waiting behind it, in send order and as many as fit in one turn's prompt, each under a header that names its source and turn id; the rest wait for the turn after. A folded turn ends Failed Cancelled at once, sends no event of its own and names the turn that runs its prompt: read that turn for the outcome. A turn's time budget starts when it starts. A turn sent to a session whose box was freed while no host has room for a new box also waits Offered, and starts when room frees.",
+    "Send a session its next prompt. A send adds only its own prompt and goal, never a subscription's plan and goal, so put what the session needs to know in the prompt; a subscription delivery that waits behind the send and folds into its turn still brings its own plan and goal. Pass goal to name when the work is done: the harness keeps working toward it until it holds. Only a harness that tumpel_harness_list shows with goals true takes a goal. Pass model to move the session to another model its persona's harness runs: this turn and the later turns run it, and turns already sent keep theirs. Returns the turn, with its goal; the turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. A turn sent while another turn of the session is in flight waits Offered. A turn sent while the session is Stopping also waits Offered. It becomes eligible to start when the stop finishes, whether the session then reads Stopped, Suspended or Idle, and it can still wait for a host with room. When the next waiting turn goes to a host, it carries the prompts waiting behind it, in send order and as many of the same model as fit in one turn's prompt, each under a header that names its source and turn id; the rest wait for the turn after. A folded turn ends Failed Cancelled at once, sends no event of its own and names the turn that runs its prompt: read that turn for the outcome. A turn's time budget starts when it starts. A turn sent to a session whose box was freed while no host has room for a new box also waits Offered, and starts when room frees.",
   ),
   rest(
     "tumpel_turn_list",

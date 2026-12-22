@@ -70,6 +70,7 @@
       "dispatchGrantTtlSeconds": 300,
       "snapshotDeadlineSeconds": 900,
       "sessionLifecycleDefaults": { "idleSeconds": 300, "suspendedSeconds": 300, "stoppedSeconds": 300 },
+      "prebuildDefaults": { "failureLimit": 10, "keptBaseImages": 3, "maxSecretSets": 100 },
       "arbiterCallSeconds": 30,
       "turnOfferTtlSeconds": 60,
       "turnImageFetchBudgetSeconds": 900,
@@ -108,7 +109,7 @@
     { "tag": "v6", "new_sqlite_classes": ["WebhookSender"] },
     { "tag": "v7", "deleted_classes": ["SessionTimer"] }
   ],
-  "rules": [{ "type": "Text", "globs": ["**/*.sql", "**/*.css", "**/*.sh"], "fallthrough": true }],
+  "rules": [{ "type": "Text", "globs": ["**/*.sql", "**/*.css", "**/*.sh", "**/*.jsonc"], "fallthrough": true }],
   "env": {
     "dev": {
       "limits": { "cpu_ms": 30 },
@@ -176,6 +177,7 @@
           "dispatchGrantTtlSeconds": 300,
           "snapshotDeadlineSeconds": 900,
           "sessionLifecycleDefaults": { "idleSeconds": 300, "suspendedSeconds": 300, "stoppedSeconds": 300 },
+          "prebuildDefaults": { "failureLimit": 10, "keptBaseImages": 3, "maxSecretSets": 100 },
           "arbiterCallSeconds": 30,
           "turnOfferTtlSeconds": 60,
           "turnImageFetchBudgetSeconds": 900,

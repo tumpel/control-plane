@@ -4,6 +4,7 @@ import {
   CredentialHandoverListQuerySchema,
   CredentialHandoverPageSchema,
   ExpiredCredentialRefusalSchema,
+  ProblemSchema,
   SessionBaseSchema,
   SessionListQuerySchema,
   SessionPageSchema,
@@ -45,7 +46,7 @@ import {
   type HarnessCatalogEntry,
   pinnedEntry,
 } from "./harness-catalog.ts";
-import { type CredentialRefusal, harnessCredentialOf } from "./harness-credentials.ts";
+import { type CredentialRefusal, harnessCredentialOf, unsupportedModel } from "./harness-credentials.ts";
 import { type HostRecord, hostOf, listHostRecords, type Outcome } from "./hosts.ts";
 import { issues, json, noContent, type Parsed, parseBody, problem, queryOf, type Refused, refuse } from "./http.ts";
 import { type Caller, whoamiOf } from "./identity.ts";
@@ -446,14 +447,14 @@ export const checkStart = (check: StartCheck): Accepted<HarnessCatalogEntry> | C
       ),
     };
   }
-  const support = credential?.credential.modelSupport;
-  if (credential !== undefined && support?.kind === "Listed" && !support.models.includes(check.model)) {
+  const unsupported = unsupportedModel(credential, check.model);
+  if (unsupported !== null) {
     return {
       kind: "ModelUnsupported",
       ...refuse(422, {
         code: "InvalidRequest",
         title: "Model not listed for the credential",
-        detail: `persona ${persona.name} runs ${persona.harness} with ${credential.member.name}, which takes only ${support.models.join(", ")}; ${check.model} is not one of them`,
+        detail: `persona ${persona.name} runs ${persona.harness} with ${unsupported.name}, which takes only ${unsupported.allowed.join(", ")}; ${check.model} is not one of them`,
         fix: "Start again with one of the listed models",
       }),
     };
@@ -517,23 +518,11 @@ export const secretUnionConflict = (refusal: SecretSetUnionRefused): Refused & {
 export const placed = <T>(
   started:
     | Exclude<SessionStarted<T>, { kind: "Unplaced" }>
-    | Extract<TenantResult<"startSession">["started"], { kind: "PrebuildFailing" | "PrebuildFailed" }>
     | SecretSetUnionRefused
     | { kind: "Unplaced"; hosts: Parameters<typeof placementRefusals>[0] }
     | z.infer<typeof TurnCredentialRefusedSchema>,
   harness: string,
 ): StartReply<T> => {
-  if (started.kind === "PrebuildFailing" || started.kind === "PrebuildFailed") {
-    return {
-      kind: started.kind,
-      ...refuse(409, {
-        code: started.kind,
-        title: "Prebuild failed",
-        detail: started.detail,
-        fix: "Repair the prebuild or start the session without it",
-      }),
-    };
-  }
   if (started.kind === "SecretSetUnionRefused") return secretUnionConflict(started);
   if (started.kind === "CredentialRefused") {
     return {
@@ -564,6 +553,27 @@ export const placed = <T>(
     };
   }
   if (started.kind === "Draining") return { kind: started.kind, ...refuse(503, deployInProgress("start again")) };
+  if (started.kind === "PrebuildFailing" || started.kind === "PrebuildFailed") {
+    const key =
+      started.failedKey === null
+        ? ""
+        : `; the failed key is input digest ${started.failedKey.inputDigest} on base image ${started.failedKey.guestImageDigest}`;
+    return {
+      kind: started.kind,
+      ...refuse(409, {
+        code: started.kind,
+        title: started.kind === "PrebuildFailing" ? "Prebuild failing" : "Prebuild failed",
+        detail: boundedTo(
+          ProblemSchema.shape.detail.maxLength,
+          `the prebuild configuration ${started.prebuildConfigurationId} of the repository is ${started.kind === "PrebuildFailing" ? `Failing (${started.reason})` : "Failed"}: ${started.detail}${key}`,
+        ),
+        fix:
+          started.kind === "PrebuildFailing"
+            ? "Start the session again with noPrebuild, or fix what the detail names so the next build succeeds"
+            : "Start the session again with noPrebuild, or fix what the detail names and set the prebuild configuration Active",
+      }),
+    };
+  }
   if (started.kind === "ReleaseUnreadable") {
     return { kind: started.kind, ...refuse(422, releaseUnreadable(started.detail, "start again")) };
   }
@@ -583,7 +593,7 @@ export type SendFailure =
         | "ConnectorDisconnected";
     })
   | (Refused<PlacementRefusalCode> & { kind: "Unplaced" })
-  | (Refused & { kind: "CredentialRefused" })
+  | (Refused & { kind: "CredentialRefused" | "ModelUnsupported" })
   | (Refused & { kind: "SecretSetUnionRefused" });
 
 export const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof StartRefusalSchema>["code"] | null => {
@@ -602,10 +612,10 @@ export const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof S
     case "SecretSetUnionRefused":
     case "ConnectorDisconnected":
     case "TagsOverLimit":
-    case "Draining":
-    case "ReleaseUnreadable":
     case "PrebuildFailing":
     case "PrebuildFailed":
+    case "Draining":
+    case "ReleaseUnreadable":
     case "NotFound":
     case "Archived":
     case "GoalRefused":
@@ -738,7 +748,14 @@ export const startSessionFromIssue = async (
   const input = await prepareStart(
     env,
     caller,
-    { personaId: start.personaId, repository: repositoryUrl(target), model: start.model, prompt, tags: start.tags },
+    {
+      personaId: start.personaId,
+      repository: repositoryUrl(target),
+      model: start.model,
+      prompt,
+      tags: start.tags,
+      ...(start.noPrebuild === undefined ? {} : { noPrebuild: start.noPrebuild }),
+    },
     endpoint,
     checked.value,
   );
@@ -912,14 +929,16 @@ export const sendFailure = (
   if (sent.kind === "ConnectorDisconnected") return { kind: sent.kind, ...connectorDisconnected(sent.names) };
   if (sent.kind === "SecretSetUnionRefused") return secretUnionConflict(sent);
   if (sent.kind === "Stopping") throw new Error(`session ${sessionId} refused a send as Stopping, which waits instead`);
+  const owner = `the secret set of persona ${sent.personaId}`;
+  if (sent.refusal.kind === "ModelUnsupported") {
+    return {
+      kind: sent.refusal.kind,
+      ...refuse(422, credentialProblem(sent.refusal, owner, session.harness, "send again")),
+    };
+  }
   return {
     kind: sent.kind,
-    ...credentialRefused(
-      ExpiredCredentialRefusalSchema.parse(sent.refusal),
-      `the secret set of persona ${sent.personaId}`,
-      session.harness,
-      "send again",
-    ),
+    ...credentialRefused(ExpiredCredentialRefusalSchema.parse(sent.refusal), owner, session.harness, "send again"),
   };
 };
 
@@ -1090,6 +1109,14 @@ export const deleteSession = async (env: Env, caller: Caller, sessionId: string)
     return ok(null);
   }
   if (deleted.kind === "NotFound") return sessionNotFound(sessionId);
+  if (deleted.state === "Archived") {
+    return refuse(409, {
+      code: "SessionNotStopped",
+      title: "Session builds a prebuild",
+      detail: `session ${sessionId} is the setup session of a prebuild, and the prebuild's build log reads its transcript, so it stays while the prebuild does`,
+      fix: "Offboard the repository's prebuild configuration, or wait until a newer prebuild replaces this one, then delete the session again",
+    });
+  }
   return refuse(409, {
     code: "SessionNotStopped",
     title: "Session not stopped",

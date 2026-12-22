@@ -147,6 +147,7 @@ const steady = (parts: Partial<Live> = {}): Live => ({
   arbiters: [],
   crews: [],
   sessionLifecycle: {},
+  onboardedSecretSetIds: [],
   ...parts,
 });
 

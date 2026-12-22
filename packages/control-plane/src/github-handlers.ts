@@ -65,6 +65,7 @@ import {
   type RecordedInstaller,
   readInstallation,
   readState,
+  repositoryUrl,
   STATE_KEY_PURPOSE,
   STATE_TTL_MS,
   signState,
@@ -84,6 +85,7 @@ import {
   GitHubManifestStateSchema,
   GitHubMergedCandidateSchema,
   GitHubMergedPullRequestSchema,
+  GitHubPushSchema,
   GitHubReleaseCandidateSchema,
   GitHubReleaseRunSchema,
   GitHubSetupActionSchema,
@@ -946,6 +948,37 @@ export const handleGitHubPage = async (
   return handleInstalled(env, url, person.email);
 };
 
+const BRANCH_REF = "refs/heads/";
+
+const pushed = async (
+  env: Env,
+  tenantId: string,
+  repository: string,
+  deliveryId: string,
+  payload: unknown,
+  noContent: Response,
+): Promise<Response> => {
+  const push = GitHubPushSchema.safeParse(payload);
+  if (!push.success) {
+    return problem(400, {
+      code: "InvalidRequest",
+      title: "Not a push event",
+      detail: `the push delivery does not parse: ${issues(push.error)}`,
+      fix: "Send push events as GitHub does, with the pushed ref",
+    });
+  }
+  const target = githubRepository(repository);
+  if (target === null || !push.data.ref.startsWith(BRANCH_REF)) return noContent;
+  await tenantApi(env.TENANT, tenantId).call("prebuildPushed", {
+    tenantId,
+    repository: repositoryUrl(target),
+    branch: push.data.ref.slice(BRANCH_REF.length),
+    deliveryId,
+    now: Date.now(),
+  });
+  return noContent;
+};
+
 const handleTriggerEvent = async (
   env: Env,
   event: string,
@@ -969,6 +1002,7 @@ const handleTriggerEvent = async (
   if (tenantId === null) return noContent;
   const repository = delivery.data.repository.html_url;
   await fireTriggers(env, { tenantId, event, deliveryId, repository, payload });
+  if (event === "push") return pushed(env, tenantId, repository, deliveryId, payload, noContent);
   if (event !== "pull_request" || !GitHubMergedCandidateSchema.safeParse(payload).success) return noContent;
   const merged = GitHubMergedPullRequestSchema.safeParse(payload);
   if (!merged.success) {

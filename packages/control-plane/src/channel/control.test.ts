@@ -100,6 +100,7 @@ const setup = (revoked = false, newer: Partial<control.MessageVersions> = {}) =>
     minted += 1;
     return {
       kind: "Ready",
+      harnessVersion: "1.0.0",
       credential: {
         credentialHandoverId: `grant-${minted}`,
         expiresAt: "2026-11-14T12:00:00+01:00",
@@ -108,6 +109,7 @@ const setup = (revoked = false, newer: Partial<control.MessageVersions> = {}) =>
       },
       lastLineSeq: 0,
       snapshots: [],
+      prebuildLayers: [],
       personaFiles: [],
       tools: [],
       image: {

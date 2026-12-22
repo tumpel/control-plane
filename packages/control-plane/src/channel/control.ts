@@ -177,9 +177,11 @@ export const prepare = async (stored: StoredControlMessage, context: ControlCont
   const prepared = await context.prepareOffer(stored);
   if (prepared.kind === "Withdrawn") return { type: "TurnWithdrawn", turnId: stored.turnId };
   const {
+    harnessVersion,
     credential,
     lastLineSeq,
     snapshots,
+    prebuildLayers,
     personaFiles,
     tools,
     image,
@@ -190,10 +192,11 @@ export const prepare = async (stored: StoredControlMessage, context: ControlCont
   } = prepared;
   return {
     ...stored,
+    harnessVersion,
     credential,
     lastLineSeq,
     snapshots,
-    prebuildLayers: [],
+    prebuildLayers,
     personaFiles,
     tools,
     image,

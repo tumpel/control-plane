@@ -246,6 +246,9 @@ import {
 } from "./paging.ts";
 import { patchFiles, personaFileKey, readPersona, type StoredPersona, UPLOAD_TTL_SECONDS } from "./persona-files";
 import { freeSlots } from "./placement.ts";
+import { handlePrebuildConfigurations } from "./prebuild-configurations.ts";
+import { handlePrebuildTemplates } from "./prebuild-templates.ts";
+import { handlePrebuilds } from "./prebuilds";
 import { type SignerEnv, signerOf } from "./presign";
 import { requestFailed } from "./problems.ts";
 import { handlePushSubscriptions } from "./push-subscriptions.ts";
@@ -444,6 +447,7 @@ const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
   ["POST", /^\/v1\/arbiters\/[^/]+\/rulings$/],
   ["PUT", /^\/v1\/rulings\/[^/]+\/outcome$/],
   ["POST", /^\/v1\/tenant-config\/plan$/],
+  ["POST", /^\/v1\/prebuilds\/preview$/],
 ];
 
 const PERSON_READS =
@@ -462,7 +466,7 @@ const turnAllowed = (request: Request, pathname: string): boolean =>
     ? !PERSON_READS.test(pathname) && request.headers.get("upgrade")?.toLowerCase() !== "websocket"
     : TURN_WRITES.some(([method, route]) => method === request.method && route.test(pathname));
 
-export const turnRefusal = (caller: Caller, request: Request): Response | null => {
+const turnRefusal = (caller: Caller, request: Request): Response | null => {
   if (caller.origin.kind !== "Turn") return null;
   const { pathname } = new URL(request.url);
   if (turnAllowed(request, pathname)) return null;
@@ -1200,6 +1204,14 @@ const handleSecretSet = async (request: Request, url: URL, env: Env): Promise<Re
         title: "Secret set in use",
         detail: `secret set ${secretSetId} is named by arbiter ${deleted.arbiters.join(", ")}`,
         fix: "Point each of those arbiters at another secret set, or delete them, then delete the secret set",
+      });
+    }
+    if (deleted.kind === "Onboarded") {
+      return problem(409, {
+        code: "Conflict",
+        title: "Secret set in use",
+        detail: `secret set ${secretSetId} is listed by prebuild configuration ${deleted.prebuildConfigurationIds.join(", ")}`,
+        fix: "Remove the secret set from each of those prebuild configurations, or offboard them, then delete the secret set",
       });
     }
     return problem(409, {
@@ -2416,6 +2428,11 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
     (await handleCrews(request, url, env, deviceCaller)) ??
     (await handleEvents(request, url, env, deviceCaller));
   if (sessions) return sessions;
+  const prebuilds =
+    (await handlePrebuilds(request, url, env, deviceCaller)) ??
+    (await handlePrebuildTemplates(request, url, env, deviceCaller)) ??
+    (await handlePrebuildConfigurations(request, url, env, deviceCaller));
+  if (prebuilds) return prebuilds;
   const metrics = await handleMetrics(request, url, env, deviceCaller);
   if (metrics) return metrics;
   const claudeSetups = await handleClaudeSetups(request, url, env, deviceCaller);
