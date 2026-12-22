@@ -8,15 +8,16 @@ import type { Migration } from "../src/durable-migrate.ts";
 type Row = Record<string, unknown>;
 
 const COPY = "0165_tenant_records.sql";
-const DROP = "0170_drop_old_tenant_tables.sql";
+const LEAVE = "0171_leave_old_tenant_tables.sql";
 const directory = new URL("../migrations/tenant/", import.meta.url);
 const local = (file: string): string => readFileSync(new URL(file, import.meta.url), "utf8");
-const dropRelease = readdirSync(directory)
+const leaveRelease = readdirSync(directory)
   .filter((name) => name.endsWith(".sql"))
   .sort()
   .map((name) => ({ name, sql: readFileSync(new URL(name, directory), "utf8") }));
-const copyRelease = dropRelease.filter(({ name }) => name < DROP);
-const beforeCopy = dropRelease.filter(({ name }) => name < COPY);
+const dropRelease = [...leaveRelease, { name: "drop.sql", sql: local("tenant-records-drop.sql") }];
+const copyRelease = leaveRelease.filter(({ name }) => name < LEAVE);
+const beforeCopy = leaveRelease.filter(({ name }) => name < COPY);
 const NEWEST_ROWS = local("tenant-rows.sql");
 
 const OLDER_ROWS = `
@@ -91,7 +92,7 @@ before(async () => {
 
 after(() => harness.close());
 
-test("an upgrade that skips the copy release ends with the schema and rows of one that does not", async () => {
+test("an upgrade that skips releases ends with the schema and rows of one that skips none", async () => {
   await migrate("empty", dropRelease);
   const schema = await schemaOf("empty");
 
@@ -114,7 +115,7 @@ test("an upgrade that skips the copy release ends with the schema and rows of on
     };
     const [together, apart] = await Promise.all([
       upgrade(`together ${start}`, dropRelease),
-      upgrade(`apart ${start}`, copyRelease, dropRelease),
+      upgrade(`apart ${start}`, copyRelease, leaveRelease, dropRelease),
     ]);
 
     assert.deepEqual(await schemaOf(together), schema, start);

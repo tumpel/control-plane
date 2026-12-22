@@ -731,7 +731,8 @@ test("a delivery starts one session while its trigger lives, none once it is del
     ["Started", "Repeated", "Started", "Started"],
   );
   await env.TENANT.getByName("tenant").deleteTriggerInNextStart(deleted);
-  assert.equal(await fire(deleted, "three", Date.now()), "NotFound");
+  const releaseReadAgain = Date.parse(at) + 3_600_000;
+  assert.equal(await fire(deleted, "three", releaseReadAgain), "NotFound");
   await call("deleteTrigger", { triggerId: status, now: Date.now() });
   assert.deepEqual(await store("SELECT * FROM trigger_firings"), [{ trigger_id: push, delivery_id: "one" }]);
 });

@@ -17,12 +17,14 @@ export class Tenant extends LiveTenant {
 
   deleteTriggerInNextStart(triggerId: string): void {
     const { env } = this;
-    const RELEASES = new Proxy(env.RELEASES, {
-      get: (releases, name) => {
-        this.env = env;
-        this.deleteTrigger(triggerId);
-        return Reflect.get(releases, name).bind(releases);
-      },
+    const { RELEASES: releases } = env;
+    const get = async (key: string): Promise<R2ObjectBody | null> => {
+      this.env = env;
+      this.deleteTrigger(triggerId);
+      return releases.get(key);
+    };
+    const RELEASES = new Proxy(releases, {
+      get: (bucket, name) => (name === "get" ? get : Reflect.get(bucket, name).bind(bucket)),
     });
     this.env = { ...env, RELEASES };
   }

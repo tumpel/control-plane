@@ -775,7 +775,7 @@ export class TenantRecords {
     return this.db().select().from(triggerFirings).where(key).get() !== undefined;
   }
 
-  fire({ triggerId, deliveryId }: TriggerFiring): void {
+  fire({ triggerId, deliveryId }: TriggerFiring): boolean {
     const db = this.db();
     const held = db
       .select({ triggerId: triggers.triggerId })
@@ -788,7 +788,9 @@ export class TenantRecords {
           .where(eq(wakeSchedules.triggerId, triggerId)),
       )
       .get();
-    if (held !== undefined) db.insert(triggerFirings).values({ triggerId, deliveryId }).run();
+    if (held === undefined) return false;
+    db.insert(triggerFirings).values({ triggerId, deliveryId }).run();
+    return true;
   }
 
   openSessions(hostId?: string): SessionRecord[] {

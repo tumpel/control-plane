@@ -1,0 +1,201 @@
+import { HostChannel as LiveHostChannel, Tenant as LiveTenant } from "../src/index.ts";
+
+export * from "../src/index.ts";
+export { default } from "../src/index.ts";
+
+const CALL_DEPTH_LIMIT = 16;
+const HOST_LOOKUP_MS = 20;
+const HOST_LOOKUP = '"hosts"."host_id" = ?';
+const DEPTH_REACHED = "Subrequest depth limit exceeded.";
+const READ_DEPTH_REACHED = "get: The request exceeded the maximum Workers subrequest depth. (10034)";
+
+type Failure = "Depth" | "Read" | "Lookup";
+type Reset = { messageType: string; when: "Before" | "After" };
+
+class Gate {
+  open: () => void = () => undefined;
+  readonly opened = new Promise<void>((resolve) => {
+    this.open = resolve;
+  });
+}
+
+type Request = { callDepth: number };
+type Stub = Record<string, (...input: unknown[]) => Promise<unknown>>;
+
+const isRequest = (value: unknown): value is Request =>
+  typeof value === "object" && value !== null && "callDepth" in value;
+
+class OpenRequests {
+  private readonly open: Request[] = [];
+
+  async run<Input extends unknown[], Output>(
+    input: Input,
+    handle: (...input: Input) => Output | Promise<Output>,
+  ): Promise<Output> {
+    const last = input.at(-1);
+    const request = isRequest(last) ? last : { callDepth: 0 };
+    this.open.push(request);
+    try {
+      return await handle(...((isRequest(last) ? input.slice(0, -1) : input) as Input));
+    } finally {
+      this.open.splice(this.open.indexOf(request), 1);
+    }
+  }
+
+  callsTo<Namespace extends object>(namespace: Namespace): Namespace {
+    const counted = (stub: Stub): Stub =>
+      new Proxy(stub, {
+        get:
+          (_, method) =>
+          async (...input: unknown[]) =>
+            stub[String(method)]?.(...input, this.next()),
+      });
+    return new Proxy(namespace, {
+      get: (target, name) => {
+        const own = Reflect.get<object, string | symbol>(target, name).bind(target);
+        return name === "get" || name === "getByName" ? (id: unknown) => counted(own(id)) : own;
+      },
+    });
+  }
+
+  private next(): Request {
+    const callDepth = (this.open.at(-1)?.callDepth ?? 0) + 1;
+    if (callDepth > CALL_DEPTH_LIMIT) throw new Error(DEPTH_REACHED);
+    return { callDepth };
+  }
+}
+
+export class HostChannel extends LiveHostChannel {
+  private readonly requests = new OpenRequests();
+  private readonly hungUp = new Gate();
+
+  constructor(...[ctx, env]: ConstructorParameters<typeof LiveHostChannel>) {
+    super(ctx, env);
+    this.env = { ...env, TENANT: this.requests.callsTo(env.TENANT) };
+  }
+
+  override webSocketMessage(...input: Parameters<LiveHostChannel["webSocketMessage"]>): Promise<void> {
+    return this.requests.run(input, (...own) => super.webSocketMessage(...own));
+  }
+
+  override webSocketClose(...input: Parameters<LiveHostChannel["webSocketClose"]>): Promise<void> {
+    this.hungUp.open();
+    return super.webSocketClose(...input);
+  }
+
+  untilClosed(): Promise<void> {
+    return this.hungUp.opened;
+  }
+
+  override send(...input: Parameters<LiveHostChannel["send"]>): ReturnType<LiveHostChannel["send"]> {
+    return this.requests.run(input, (...own) => super.send(...own));
+  }
+
+  override welcome(...input: Parameters<LiveHostChannel["welcome"]>): Promise<void> {
+    return this.requests.run(input, (...own) => super.welcome(...own));
+  }
+}
+
+export class Tenant extends LiveTenant {
+  private readonly requests = new OpenRequests();
+  private readonly handling = new Set<Promise<unknown>>();
+  private failure: Failure | null = null;
+  private failures = 0;
+  private resets: Reset | null = null;
+  private holds = false;
+  private readonly lookupStarts = new Gate();
+  private readonly lookupEnds = new Gate();
+
+  constructor(...[ctx, env]: ConstructorParameters<typeof LiveTenant>) {
+    super(ctx, env);
+    const DB = new Proxy(env.DB, {
+      get: (db, name) => {
+        if (name !== "prepare") return Reflect.get(db, name).bind(db);
+        return (query: string) => this.slowed(query, db.prepare(query));
+      },
+    });
+    const STORE = new Proxy(env.STORE, {
+      get: (store, name) => {
+        if (name === "get" && this.fails("Read")) return () => Promise.reject(new Error(READ_DEPTH_REACHED));
+        return Reflect.get(store, name).bind(store);
+      },
+    });
+    this.env = { ...env, DB, STORE, HOST: this.requests.callsTo(env.HOST) };
+  }
+
+  private slowed(query: string, statement: D1PreparedStatement): D1PreparedStatement {
+    if (!query.includes(HOST_LOOKUP)) return statement;
+    return new Proxy(statement, {
+      get: (target, name) => {
+        if (name === "bind") return (...values: unknown[]) => this.slowed(query, target.bind(...values));
+        const read = Reflect.get(target, name);
+        return typeof read !== "function"
+          ? read
+          : async (...input: unknown[]) => {
+              await this.lookUp();
+              return Reflect.apply(read, target, input);
+            };
+      },
+    });
+  }
+
+  private async lookUp(): Promise<void> {
+    if (this.fails("Lookup")) throw new Error(DEPTH_REACHED);
+    if (!this.holds) return scheduler.wait(HOST_LOOKUP_MS);
+    this.holds = false;
+    this.lookupStarts.open();
+    await this.lookupEnds.opened;
+  }
+
+  private fails(failure: Failure): boolean {
+    if (this.failure !== failure || this.failures === 0) return false;
+    this.failures -= 1;
+    return true;
+  }
+
+  failNext(failure: Failure, failures = 1): void {
+    this.failure = failure;
+    this.failures = failures;
+  }
+
+  resetOn(reset: Reset): void {
+    this.resets = reset;
+  }
+
+  holdLookup(): void {
+    this.holds = true;
+  }
+
+  lookupStarted(): Promise<void> {
+    return this.lookupStarts.opened;
+  }
+
+  async finishLookup(): Promise<void> {
+    this.lookupEnds.open();
+    await Promise.allSettled(this.handling);
+  }
+
+  reset(): never {
+    this.ctx.abort("Tenant API reset onto the deployed code");
+    throw new Error("the tenant was reset");
+  }
+
+  override handle(...input: Parameters<LiveTenant["handle"]>): ReturnType<LiveTenant["handle"]> {
+    const handled = this.requests.run(input, async (...own) => {
+      const request = JSON.stringify(own);
+      if (request.includes('"TurnLines"') && this.fails("Depth")) throw new Error(DEPTH_REACHED);
+      const { resets } = this;
+      if (resets === null || !request.includes(`"${resets.messageType}"`)) return super.handle(...own);
+      this.resets = null;
+      if (resets.when === "After") {
+        await super.handle(...own);
+        await this.ctx.storage.sync();
+      }
+      return this.reset();
+    });
+    this.handling.add(handled);
+    const settled = (): boolean => this.handling.delete(handled);
+    handled.then(settled, settled);
+    return handled;
+  }
+}

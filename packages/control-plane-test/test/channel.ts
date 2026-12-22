@@ -30,17 +30,25 @@ export type Channel = {
   send(message: HostMessage): Promise<void>;
   beat(held: Held, memoryAvailableMib?: number, telemetry?: Schemas["MetricBatch"], health?: Health): Promise<void>;
   received(): number;
+  unacked(): HostMessage[];
   close(): void;
 };
 
 export type GuestRange = { guestProtocolOldest: number; guestProtocolVersion: number };
 
-type Dialled = { origin: string; hostId: string; key: KeyObject; guestProtocol?: GuestRange; received?: number };
+type Dialled = {
+  origin: string;
+  hostId: string;
+  key: KeyObject;
+  guestProtocol?: GuestRange;
+  received?: number;
+  boxCapacity?: number;
+};
 
 const helloBytes = (nonce: string, hostId: string): Buffer =>
   Buffer.concat([Buffer.from(HELLO_CONTEXT), Buffer.of(0), Buffer.from(nonce), Buffer.of(0), Buffer.from(hostId)]);
 
-export const dial = ({ origin, hostId, key, guestProtocol, received = 0 }: Dialled): Channel => {
+export const dial = ({ origin, hostId, key, guestProtocol, received = 0, boxCapacity = 2 }: Dialled): Channel => {
   const url = new URL(`/v1/hosts/${hostId}/channel`, origin);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   const socket = new WebSocket(url);
@@ -51,7 +59,7 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0 }: Diall
   const beats: PromiseWithResolvers<void>[] = [];
   let cursor = received;
   let sent = 0;
-  const unacked = new Map<number, PromiseWithResolvers<void>>();
+  const unacked = new Map<number, { message: HostMessage; frame: PromiseWithResolvers<void> }>();
   const write = (envelope: HostEnvelope): void => socket.send(JSON.stringify(envelope));
 
   socket.addEventListener("message", (event) => {
@@ -63,7 +71,7 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0 }: Diall
         protocolVersion: ChannelProtocol.Version,
         supervisorVersion: "ct-test-host",
         signature: sign(null, helloBytes(envelope.nonce, hostId), key).toString("base64"),
-        boxCapacity: 2,
+        boxCapacity,
         usage: USAGE,
         heldTurnIds: [],
         resendFrom: 1,
@@ -76,7 +84,7 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0 }: Diall
     if (envelope.type === "Welcome") welcome.resolve(envelope);
     if (envelope.type === "Heartbeat") beats.shift()?.resolve();
     if (envelope.type === "Ack") {
-      for (const [seq, frame] of unacked) {
+      for (const [seq, { frame }] of unacked) {
         if (seq > envelope.seq) continue;
         frame.resolve();
         unacked.delete(seq);
@@ -85,7 +93,7 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0 }: Diall
     if (envelope.type === "FrameRefused" || envelope.type === "FrameRateLimited") {
       unacked
         .get(envelope.seq)
-        ?.reject(new Error(`the control plane refused frame ${envelope.seq}: ${envelope.reason}`));
+        ?.frame.reject(new Error(`the control plane refused frame ${envelope.seq}: ${envelope.reason}`));
     }
     if (envelope.type !== "Frame") return;
     cursor = envelope.seq;
@@ -110,7 +118,7 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0 }: Diall
     send: (message) => {
       sent += 1;
       const frame = Promise.withResolvers<void>();
-      unacked.set(sent, frame);
+      unacked.set(sent, { message, frame });
       write({ type: "Frame", seq: sent, ack: cursor, message });
       return frame.promise;
     },
@@ -137,6 +145,7 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0 }: Diall
       return answered.promise;
     },
     received: () => cursor,
+    unacked: () => [...unacked.values()].map(({ message }) => message),
     close: () => socket.close(),
   };
 };
