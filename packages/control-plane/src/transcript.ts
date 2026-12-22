@@ -7,7 +7,15 @@ import {
   type TranscriptStoredSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
-import { type Compactor, type CompactPart, compactText, type HarnessResult, HarnessResultSchema } from "./compact.ts";
+import {
+  type Compactor,
+  type CompactPart,
+  compactText,
+  type HarnessResult,
+  HarnessResultSchema,
+  type ReportedCost,
+  ReportedCostSchema,
+} from "./compact.ts";
 
 export type TranscriptLine = z.infer<typeof TranscriptLineSchema>;
 export type TranscriptPage = z.infer<typeof TranscriptPageSchema>;
@@ -39,10 +47,12 @@ export type StoredChunk = {
   size: number;
 };
 
-export type ResultChunk = StoredChunk & { result: HarnessResult | undefined };
+export type ResultChunk = StoredChunk & { result: HarnessResult | undefined; cost: ReportedCost };
 
-export const resultMetadata = (harnessResult: HarnessResult | null): Record<string, string> =>
-  harnessResult === null ? {} : { harnessResult };
+export const resultMetadata = (harnessResult: HarnessResult | null, cost: ReportedCost): Record<string, string> => ({
+  ...(harnessResult === null ? {} : { harnessResult }),
+  cost: String(cost),
+});
 
 const STORED_CHUNK = /^(\d+)-(\d+)-(.+)\.jsonl$/;
 
@@ -61,6 +71,7 @@ export const chunksAfter = async (store: R2Bucket, prefix: string, after: number
       ...listed.objects.map((object) => ({
         ...storedChunk(prefix, object),
         result: HarnessResultSchema.optional().parse(object.customMetadata?.harnessResult),
+        cost: ReportedCostSchema.parse(object.customMetadata?.cost ?? "Unknown"),
       })),
     );
     const last = listed.objects.at(-1);
@@ -154,7 +165,7 @@ export type PageRead = { ok: true; page: Page } | { ok: false; lineSeq: number }
 
 type Compacted = { ok: true; line: PageLine | null } | { ok: false };
 
-const parsedJson = (text: string): { ok: true; value: unknown } | { ok: false } => {
+export const parsedJson = (text: string): { ok: true; value: unknown } | { ok: false } => {
   try {
     return { ok: true, value: JSON.parse(text) };
   } catch {
@@ -164,13 +175,16 @@ const parsedJson = (text: string): { ok: true; value: unknown } | { ok: false } 
 
 const PARTS_PER_LINE = 1000;
 
+const compactLine = (line: TranscriptLine, parts: CompactPart[], withParts: boolean): PageLine | null => {
+  if (parts.length === 0) return null;
+  const kept = { ...line, text: compactText(parts) };
+  return withParts && parts.length <= PARTS_PER_LINE ? { ...kept, parts } : kept;
+};
+
 const compacted = (compact: Compactor, line: TranscriptLine, withParts: boolean): Compacted => {
   const parsed = parsedJson(line.text);
   if (!parsed.ok) return parsed;
-  const parts = compact(parsed.value);
-  if (parts.length === 0) return { ok: true, line: null };
-  const kept = { ...line, text: compactText(parts) };
-  return { ok: true, line: withParts && parts.length <= PARTS_PER_LINE ? { ...kept, parts } : kept };
+  return { ok: true, line: compactLine(line, compact(parsed.value), withParts) };
 };
 
 export const pageOf = (
@@ -183,7 +197,6 @@ export const pageOf = (
 ): PageRead => {
   const encoder = new TextEncoder();
   const bytesOf = (line: PageLine): number => {
-    if (maxBytes === Infinity) return 0;
     if (compact === null) return encodeLine(line).byteLength;
     return encoder.encode(line.text).byteLength;
   };
@@ -264,9 +277,11 @@ export const transcriptPage = (
   };
 };
 
+export type ReadLine = { line: TranscriptLine; parts: CompactPart[] | null };
+
 export const transcriptBatchFrame = (
-  lines: TranscriptLine[],
-  compactor: Compactor | null,
+  lines: ReadLine[],
+  compact: boolean,
   {
     sessionId,
     turnId,
@@ -281,13 +296,17 @@ export const transcriptBatchFrame = (
     lastLineSeq: number;
   },
 ): z.infer<typeof TranscriptAppendedSchema> | z.infer<typeof TranscriptStoredSchema> => {
-  const projected = pageOf(emptyPage(after), lines, compactor, null, Infinity);
-  if (!projected.ok) return { event: "TranscriptStored", sessionId, turnId, cursor: lastLineSeq };
+  const page = emptyPage(lastLineSeq);
+  for (const { line, parts } of lines) {
+    if (compact && parts === null) return { event: "TranscriptStored", sessionId, turnId, cursor: lastLineSeq };
+    const kept = compact && parts !== null ? compactLine(line, parts, true) : line;
+    if (kept !== null) page.lines.push(kept);
+  }
   return {
     event: "TranscriptAppended",
     sessionId,
     turnId,
     after,
-    page: transcriptPage(projected.page, compactor !== null, { sessionState, lastLineSeq, inFlight: true }, sessionId),
+    page: transcriptPage(page, compact, { sessionState, lastLineSeq, inFlight: true }, sessionId),
   };
 };

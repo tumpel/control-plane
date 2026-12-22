@@ -979,6 +979,8 @@ export class TenantRecords {
         phaseAt: turn.createdAt,
         unheldHeartbeats: 0,
         lineCount: 0,
+        costBasis: "NotReported",
+        costMicroUsd: 0,
         updatedAt: turn.createdAt,
       };
       this.held().turns.set(turn.turnId, { stored: null, current });

@@ -84,7 +84,8 @@ const missing = (id: string, record: string) => ({ different: [{ id, fields: ["r
 const session = (id: string, set: string): string => `UPDATE session_records SET ${set} WHERE session_id = '${id}';`;
 const turn = (id: string, set: string): string => `UPDATE turn_records SET ${set} WHERE turn_id = '${id}';`;
 const sent = (id: string, after: string, prompt: string): string => `
-  INSERT INTO turn_records SELECT '${id}', session_id, 1, 'Offered', 'Waiting', ${LATER}, 0, host_id, box_id, 0, ${LATER}, ${LATER},
+  INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, unheld_heartbeats, host_id, box_id, line_count, created_at, updated_at, prompt, details)
+  SELECT '${id}', session_id, 1, 'Offered', 'Waiting', ${LATER}, 0, host_id, box_id, 0, ${LATER}, ${LATER},
     '${prompt}', json_set(details, '$.previousTurnId', '${after}', '$.handovers', json('[]')) FROM turn_records WHERE turn_id = '${after}';
   UPDATE session_records SET last_turn_at = ${LATER}, details = json_set(details, '$.newestTurnId', '${id}')
     WHERE session_id = (SELECT session_id FROM turn_records WHERE turn_id = '${id}');`;
