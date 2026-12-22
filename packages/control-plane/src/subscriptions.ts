@@ -17,6 +17,9 @@ import type { Subscription } from "./tenant-subscriptions.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 
+export const ServedSubscriptionCreate = SubscriptionCreateSchema.omit({ crewId: true, spineItem: true });
+export const ServedSubscriptionListQuery = SubscriptionListQuerySchema.omit({ crewId: true });
+
 const SUBSCRIPTION_PATH = /^\/v1\/subscriptions\/([^/]+)(\/pause|\/resume|\/complete)?$/;
 
 const refused = (status: ProblemStatus, body: Problem): Response => problem(status, body);
@@ -73,7 +76,7 @@ const personaLacksTumpelMcp = (outcome: z.infer<typeof SubscriptionPersonaLacksT
 
 const create = async (request: Request, env: Env, caller: Caller): Promise<Response> => {
   if (caller.origin.kind === "Turn") return personOnly("subscriptions.create");
-  const body = await parseBody(request, SubscriptionCreateSchema, "subscriptions.create");
+  const body = await parseBody(request, ServedSubscriptionCreate, "subscriptions.create");
   if (!body.ok) return body.response;
   const subscription = body.value;
   const now = Date.now();
@@ -115,7 +118,7 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
 };
 
 const list = async (url: URL, env: Env, caller: Caller): Promise<Response> => {
-  const query = listQuery(url, pagedQuery(SubscriptionListQuerySchema, "CreatedDescending"), "subscriptions.list");
+  const query = listQuery(url, pagedQuery(ServedSubscriptionListQuery, "CreatedDescending"), "subscriptions.list");
   if (!query.ok) return query.response;
   const { sessionId, state, ...page } = query.value;
   const { subscriptions, nextCursor } = await tenantApi(env.TENANT, caller.tenantId).call("listSubscriptions", {

@@ -109,8 +109,6 @@ import {
   SteerListQuerySchema,
   StopFailureListQuerySchema,
   StoredTriggerTestSchema,
-  SubscriptionCreateSchema,
-  SubscriptionListQuerySchema,
   SubscriptionPathSchema,
   SubscriptionPauseSchema,
   SubscriptionTokenMemberSchema,
@@ -131,6 +129,7 @@ import { z } from "zod";
 import manifest from "../package.json";
 import { issues, type Problem, readBoundedJson } from "./http";
 import { SessionListQueryWithLegacyFilters } from "./sessions";
+import { ServedSubscriptionCreate, ServedSubscriptionListQuery } from "./subscriptions.ts";
 import { PagedPrebuildConfigurationListQuerySchema, PagedPrebuildListQuerySchema } from "./tenant-api.ts";
 
 const MODERN_VERSION = "2026-07-28";
@@ -1040,14 +1039,14 @@ export const TOOLS: ToolDefinition[] = [
     "tumpel_subscription_create",
     "POST",
     "/v1/subscriptions",
-    SubscriptionCreateSchema,
+    ServedSubscriptionCreate,
     "Give a session a subscription for a long job: prompt is the plan, goal the condition that ends the work, events the session event types to react to, crewTags the tags a session must carry to count as its crew, and expiresAt (an ISO 8601 time with offset) the time it ends at the latest. Each matching event of a crew session becomes a new turn of the session, with the plan, the events and the goal; sessions that this session starts inherit the crew tags. Only a person creates one: a call from inside a tumpel session is refused, so an agent in a box tells its person instead. Returns the Active subscription.",
   ),
   rest(
     "tumpel_subscription_list",
     "GET",
     "/v1/subscriptions",
-    SubscriptionListQuerySchema,
+    ServedSubscriptionListQuery,
     "List the tenant's subscriptions, optionally only those of one session or in one state: Active, Paused or Ended.",
   ),
   rest(
@@ -1168,7 +1167,7 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/sessions/{sessionId}/turns",
     SessionPathSchema.extend(TurnSendSchema.shape),
-    "Send a session its next prompt. A send adds only its own prompt and goal, never a subscription's plan and goal, so put what the session needs to know in the prompt; a subscription delivery that waits behind the send and folds into its turn still brings its own plan and goal. Pass goal to name when the work is done: the harness keeps working toward it until it holds. Only a harness that tumpel_harness_list shows with goals true takes a goal. Returns the turn, with its goal; the turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. A turn sent while another turn of the session is in flight waits Offered. A turn sent while the session is Stopping also waits Offered. It becomes eligible to start when the stop finishes, whether the session then reads Stopped, Suspended or Idle, and it can still wait for a host with room. When the next waiting turn goes to a host, it carries the prompts waiting behind it, in send order and as many as fit in one turn's prompt, each under a header that names its source and turn id; the rest wait for the turn after. A folded turn ends Failed Cancelled at once, sends no event of its own and names the turn that runs its prompt: read that turn for the outcome. A turn's time budget starts when it starts. A turn sent to a session whose box was freed while no host has room for a new box also waits Offered, and starts when room frees.",
+    "Send a session its next prompt. A send adds only its own prompt and goal, never a subscription's plan and goal, so put what the session needs to know in the prompt; a subscription delivery that waits behind the send and folds into its turn still brings its own plan and goal. Pass goal to name when the work is done: the harness keeps working toward it until it holds. Only a harness that tumpel_harness_list shows with goals true takes a goal. Pass model to move the session to another model its persona's harness runs: this turn and the later turns run it, and turns already sent keep theirs. Returns the turn, with its goal; the turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. A turn sent while another turn of the session is in flight waits Offered. A turn sent while the session is Stopping also waits Offered. It becomes eligible to start when the stop finishes, whether the session then reads Stopped, Suspended or Idle, and it can still wait for a host with room. When the next waiting turn goes to a host, it carries the prompts waiting behind it, in send order and as many of the same model as fit in one turn's prompt, each under a header that names its source and turn id; the rest wait for the turn after. A folded turn ends Failed Cancelled at once, sends no event of its own and names the turn that runs its prompt: read that turn for the outcome. A turn's time budget starts when it starts. A turn sent to a session whose box was freed while no host has room for a new box also waits Offered, and starts when room frees.",
   ),
   rest(
     "tumpel_turn_list",

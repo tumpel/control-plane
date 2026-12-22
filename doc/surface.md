@@ -246,6 +246,7 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `PushSubscriptions_create`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
 - `PushSubscriptions_delete`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
 - `PushSubscriptions_list`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
+- `Sessions_bulkEdit`: bulk session edits of #621, which the control plane does not serve yet; #632 serves them.
 - `Tools_create`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_createVersion`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_get`: tool management of #236: served from task 4, CLI in task 7.
