@@ -17,6 +17,7 @@ import { HarnessResultSchema } from "./compact.ts";
 import { type DurableDb, type DurableStorage, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { inJsonList } from "./db/values.ts";
+import { DiskImageSchema } from "./releases.ts";
 
 const {
   eventPages,
@@ -175,6 +176,12 @@ export const TurnDetailsSchema = z.strictObject({
   result: HarnessResultSchema.optional(),
 });
 
+const BootSchema = z.strictObject({
+  boxId: z.string().optional(),
+  disk: DiskImageSchema.optional(),
+  checkoutDigest: z.string().optional(),
+});
+
 export const SubscriptionDetailsSchema = z.strictObject({
   events: z.array(z.string()),
   crewTags: z.array(z.string()),
@@ -218,6 +225,7 @@ const SubscriptionStateSchema = z.enum(SubscriptionSchema.options.map((option) =
 const TurnStateSchema = z.enum(["Offered", "Running", "Completed", "Failed"]);
 const TurnPhaseSchema = z.enum(["Waiting", "Offered", "Working", "Snapshotting", "Ended"]);
 
+type Boot = z.infer<typeof BootSchema>;
 export type SessionDetails = z.infer<typeof SessionDetailsSchema>;
 export type TurnDetails = z.infer<typeof TurnDetailsSchema>;
 export type PrebuildDetails = z.infer<typeof PrebuildDetailsSchema>;
@@ -254,7 +262,7 @@ export type SubscriptionPatch = Patch<Omit<SubscriptionRecord, "subscriptionId" 
 
 export type NewSessionRecord = Omit<
   SessionRecord,
-  "isOpen" | "enteredAt" | "retainedDiskBytes" | "lastTurnId" | "lastTurnState" | "lastTurnAt"
+  "isOpen" | "enteredAt" | "retainedDiskBytes" | "boot" | "lastTurnId" | "lastTurnState" | "lastTurnAt"
 >;
 export type NewTurnRecord = Pick<TurnRecord, "turnId" | "sessionId" | "hostId" | "boxId" | "prompt" | "createdAt"> & {
   details: TurnDetails;
@@ -354,6 +362,33 @@ const changedColumns = <Row extends { details: object }>(before: Row, after: Row
 
 export const liveName = (session: SessionRecord | null): string | undefined =>
   session === null || session.state === "Archived" ? undefined : session.details.name;
+
+export const bootOf = ({ boot }: { boot: string }): Boot => BootSchema.parse(JSON.parse(boot));
+
+export const toBoot = (boot: Boot): string => JSON.stringify(boot);
+
+const bootedBy = (turn: TurnRecord): SessionPatch => {
+  const { disk, checkoutDigest } = bootOf(turn);
+  const { offeredBoot } = turn.details;
+  return {
+    ...(disk === undefined ? {} : { boot: toBoot({ disk, boxId: turn.boxId }) }),
+    ...(offeredBoot === undefined
+      ? {}
+      : {
+          details: {
+            prebuildBoot: offeredBoot.kind === "Layer" ? offeredBoot.layer : undefined,
+            prebuildAbsence:
+              offeredBoot.kind === "Plain"
+                ? { reason: offeredBoot.reason, detail: offeredBoot.detail, createdAt: turn.updatedAt }
+                : undefined,
+            checkoutDigest,
+          },
+        }),
+  };
+};
+
+export const withBoot = (session: SessionRecord, running: TurnRecord | null): SessionRecord =>
+  running === null ? session : patched(session, bootedBy(running));
 
 export const isHead = (turn: TurnRecord): boolean => turn.details.foldedInto === undefined;
 
@@ -835,6 +870,10 @@ export class TenantRecords {
     return this.turns(session.details.openTurnIds);
   }
 
+  runningTurn(session: SessionRecord): TurnRecord | null {
+    return this.openTurns(session).find(({ state }) => state === "Running") ?? null;
+  }
+
   turnIn(sessionId: string, turnId: string): TurnRecord | null {
     const turn = this.turn(turnId);
     return turn?.sessionId === sessionId ? turn : null;
@@ -952,6 +991,7 @@ export class TenantRecords {
         isOpen: 1,
         enteredAt: session.updatedAt,
         retainedDiskBytes: 0,
+        boot: toBoot({}),
         lastTurnId: "",
         lastTurnState: "Open",
         lastTurnAt: session.createdAt,
@@ -1005,6 +1045,7 @@ export class TenantRecords {
         lineCount: 0,
         costBasis: "NotReported",
         costMicroUsd: 0,
+        boot: toBoot({}),
         updatedAt: turn.createdAt,
       };
       this.held().turns.set(turn.turnId, { stored: null, current });
@@ -1029,7 +1070,10 @@ export class TenantRecords {
       const held = this.heldTurn(turnId);
       const before = held.current;
       if (before === null) throw new Error(`turn ${turnId} has no row to update`);
-      const next = patched(before, patch);
+      const stopsRunning = before.state === "Running" && patch.state !== undefined && patch.state !== "Running";
+      if (stopsRunning) this.updateSession(before.sessionId, bootedBy(before));
+      const settled = stopsRunning ? { boot: toBoot({}), details: { offeredBoot: undefined } } : {};
+      const next = patched(patched(before, settled), patch);
       const phase = phaseOf(next);
       const { snapshotRequests, cancelRequested } = next.details;
       const current: TurnRecord = {

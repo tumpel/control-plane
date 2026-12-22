@@ -171,7 +171,7 @@ const storeSessions = async (
       '1', 'model', '${hostId}', 'box-' || session_id, 4096, 20480, 0, 0, 'turn-' || session_id, '${last}', i, i, i,
       json_set('${DETAILS}', '$.newestTurnId', 'turn-' || session_id,
         '$.openTurnIds', ${isOpen === 1 ? "json_array('turn-' || session_id)" : "json_array()"},
-        '$.tags', json_array('${prefix}-crew-' || (i / 8)))
+        '$.tags', json_array('${prefix}-crew-' || (i / 8))), '{}'
     FROM named`);
   await store(`
     INSERT INTO session_record_tags (tag, session_id)
@@ -315,6 +315,14 @@ test("a list without its total reads no archived session for another state, and 
     const { read } = await rowsOf("listSessions");
     assert.ok(read > 0 && read <= 250, `a list by ${JSON.stringify(filter)} read ${read} rows`);
   }
+});
+
+test("a read of one session and a list read the running turn of each once", async () => {
+  await call("getSession", { sessionId: "running-1" });
+  const { read: one } = await rowsOf("getSession");
+  await call("listSessions", { filter: { tags: ["running-crew-0"], limit: 20, withTotal: false } });
+  const { read: listed } = await rowsOf("listSessions");
+  assert.ok(one <= 6 && listed <= 129, `one session read ${one} rows, a list of 7 running ones ${listed}`);
 });
 
 test("a list by name pages through named and archived sessions in both directions and repeats none", async () => {
