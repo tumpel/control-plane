@@ -7,6 +7,11 @@ const DOC = /\.md$|^docs?\/.*\.(png|svg)$/;
 const MAINTAINER = ["OWNER", "MEMBER", "COLLABORATOR"];
 const VERDICT = { APPROVED: "success", CHANGES_REQUESTED: "failure" };
 
+export const touchedFiles = (range, cwd) => {
+  const args = ["log", "--format=", "--name-only", "--no-renames", "--remerge-diff", "-z", range];
+  return execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: Infinity }).split("\0").filter(Boolean);
+};
+
 export const docsOnly = (files) => files.every((file) => DOC.test(file));
 
 export const humanVerdict = (review) =>
@@ -34,8 +39,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const list = (path) => gh("--paginate", "--slurp", `repos/${repository}/${path}`).flat();
   const judge = (pull) => {
     run("git", "fetch", "--quiet", "origin", "main", sha);
-    const diff = run("git", "diff", "--name-only", "--no-renames", "-z", `origin/main...${sha}`);
-    const docs = docsOnly(diff.split("\0").filter(Boolean));
+    const docs = docsOnly(touchedFiles(`origin/main..${sha}`));
     const verdict = docs ? humanVerdict : agentVerdict;
     const review = latestVerdict(list(`pulls/${pull.number}/reviews`), sha, verdict);
     if (!review) return ["pending", `Waiting for ${docs ? "a maintainer's approval" : "agent review"}`, pull.html_url];
