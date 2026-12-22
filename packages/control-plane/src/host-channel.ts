@@ -7,7 +7,6 @@ import * as control from "./channel/control.ts";
 import { durableObjectReset, refusal, resendable } from "./channel/failure.ts";
 import { admit, type FrameWindow, openWindow, rateLimitDetail } from "./channel/frame-rate.ts";
 import { HostLedger } from "./channel/ledger.ts";
-import { nextAlarm } from "./channel/presence.ts";
 import type {
   BoxHold,
   BoxOrder,
@@ -346,9 +345,7 @@ export class HostChannel extends DurableObject<Env> {
       heardAt: new Date(await this.heardAt()).toISOString(),
     });
     for (const socket of this.ctx.getWebSockets()) {
-      const attachment = this.attachment(socket);
-      attachment.forwarded = null;
-      socket.serializeAttachment(attachment);
+      socket.serializeAttachment({ ...this.attachment(socket), forwarded: null, heardAt: null });
     }
   }
 
@@ -367,8 +364,9 @@ export class HostChannel extends DurableObject<Env> {
 
   private async heard(socket: WebSocket, now: number): Promise<void> {
     socket.serializeAttachment({ ...this.attachment(socket), heardAt: now });
-    const alarm = nextAlarm(now, presenceGraceMs(settingsOf(this.env)), await this.ctx.storage.getAlarm());
-    if (alarm !== null) await this.arm(now, alarm);
+    const graceMs = presenceGraceMs(settingsOf(this.env));
+    const alarm = await this.ctx.storage.getAlarm();
+    if (alarm === null || alarm < now + graceMs) await this.arm(now, now + 2 * graceMs);
   }
 
   private async closed(socket: WebSocket): Promise<void> {

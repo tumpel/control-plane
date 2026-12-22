@@ -13,6 +13,6 @@
     "types": ["@cloudflare/workers-types"],
     "allowImportingTsExtensions": true
   },
-  "include": ["src"],
+  "include": ["src", "local/clocked-worker.ts"],
   "exclude": ["src/**/*.test.ts"]
 }
