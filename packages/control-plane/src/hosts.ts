@@ -347,6 +347,7 @@ export const hostReads = async (env: Env, tenantId: string, hosts: HostEntry[]):
     const read = {
       ...host,
       reportedHealth: report?.reportedHealth ?? "Healthy",
+      reportedHealthDetail: report?.reportedHealthDetail,
       ...(updates[host.hostId] ?? NO_SUPERVISOR_UPDATES),
       ...(protocols[host.hostId] ?? NO_PROTOCOLS),
     };
