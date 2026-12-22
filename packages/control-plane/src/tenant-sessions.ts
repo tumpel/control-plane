@@ -1993,7 +1993,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     error: Error,
   ): Promise<void> {
     if (this.countFailedTry(turnId, error) < OFFER_TRIES) return;
-    const reason = storageFailed(error) || error instanceof SettingsUnreadError ? "StorageFailed" : "Undelivered";
+    const reason = error instanceof SettingsUnreadError || storageFailed(error) ? "StorageFailed" : "Undelivered";
     const detail = `the control plane could not prepare the turn's offer in ${OFFER_TRIES} tries: ${error.message}; send the turn again`;
     await this.failUnprepared(tenantId, turnId, hostId, boxId, { kind: "Failed", reason, detail });
   }
