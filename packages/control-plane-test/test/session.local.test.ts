@@ -981,7 +981,8 @@ test("a turn that boots a prebuild or a retained disk writes 10 rows, and its se
   };
 
   const first = await on.next("TurnOffer");
-  await rowsOf(sessionId);
+  const named = ["session_record_names", "session_record_tags"];
+  assert.deepEqual(await rowsOf(sessionId), ["session_records", ...named, "turn_records", ...offered]);
   await on.send({ type: "TurnClaim", turnId: first.turnId, boxId: first.boxId });
   await on.next("TurnClaimed");
   assert.deepEqual(await rowsOf(sessionId), claimed);
@@ -1022,9 +1023,8 @@ test("a turn that boots a prebuild or a retained disk writes 10 rows, and its se
   assert.equal(absent.layer === "None" ? absent.reason : absent.layer, "Inactive");
 
   await finishTurn(fresh, on);
-  await on.next("BoxSuspend");
-  assert.deepEqual(await reading(), absent);
   must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
+  assert.deepEqual(await reading(), absent);
   for (const boxId of [woken.boxId, fresh.boxId]) {
     const discard = await on.next("BoxDiscard");
     assert.deepEqual({ sessionId: discard.sessionId, boxId: discard.boxId }, { sessionId, boxId });
