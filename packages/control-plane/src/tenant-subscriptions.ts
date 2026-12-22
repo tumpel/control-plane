@@ -1,7 +1,6 @@
 import {
   type CompleteSubscriptionResultSchema,
   type CreateSubscriptionInputSchema,
-  type CreateSubscriptionResultSchema,
   HostArchitectureSchema,
   type PauseSubscriptionResultSchema,
   type ResumeSubscriptionResultSchema,
@@ -59,7 +58,7 @@ type SubscriptionCreate = z.infer<typeof CreateSubscriptionInputSchema>["subscri
 type SubscriptionFilter = z.infer<typeof SubscriptionFilterSchema>;
 type PauseReason = z.infer<typeof SubscriptionPauseReasonSchema>;
 type EndReason = Extract<Subscription, { state: "Ended" }>["reason"];
-type Created = z.infer<typeof CreateSubscriptionResultSchema>["created"];
+type Created = TenantResult<"createSubscription">["created"];
 type Paused = z.infer<typeof PauseSubscriptionResultSchema>["paused"];
 type Resumed = z.infer<typeof ResumeSubscriptionResultSchema>["resumed"];
 type Completed = z.infer<typeof CompleteSubscriptionResultSchema>["completed"];
@@ -454,7 +453,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (session.state === "Failed") return { kind: "Failed" };
     if (create.crewId !== undefined) {
       const crew = db.select({ present }).from(crews).where(eq(crews.crewId, create.crewId)).get();
-      if (crew === undefined) return { kind: "NotFound" };
+      if (crew === undefined) return { kind: "CrewNotFound", crewId: create.crewId };
     }
     if (create.crewTags.length > 0) {
       const persona = this.sessionPersona(create.sessionId);

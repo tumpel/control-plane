@@ -94,7 +94,7 @@ test("a compact cut leaves the dropped lines before the cut line behind the curs
   assert.equal(page.cursor, 2);
 });
 
-test("a page's byte cap counts the parts it returns, and a line over 1,000 parts returns its text alone", () => {
+test("a page's byte cap counts the JSON of the text and parts it returns, and a line over 1,000 parts returns its text alone", () => {
   const lines = [1, 2].map((lineSeq) => line(lineSeq, assistant({ type: "tool_use", name: "Read", input: {} })));
   assert.equal(read(pageOf(emptyPage(0), lines, claudeCode(), null, 100, true)).lines.length, 1);
   assert.deepEqual(
@@ -104,6 +104,8 @@ test("a page's byte cap counts the parts it returns, and a line over 1,000 parts
       { text: "[Read]", parts: undefined },
     ],
   );
+  const quoted = [1, 2].map((lineSeq) => line(lineSeq, assistant({ type: "text", text: '"'.repeat(40) })));
+  assert.equal(read(pageOf(emptyPage(0), quoted, claudeCode(), null, 300, true)).lines.length, 1);
   const blocks = Array.from({ length: 1001 }, () => ({ type: "text", text: "x" }));
   const [long] = read(pageOf(emptyPage(0), [line(1, assistant(...blocks))], claudeCode(), null, 32768)).lines;
   assert.deepEqual([long?.text.length, long?.parts], [2001, undefined]);

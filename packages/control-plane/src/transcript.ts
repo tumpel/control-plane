@@ -172,8 +172,12 @@ export const pageOf = (
   withParts = true,
 ): PageRead => {
   const encoder = new TextEncoder();
-  const compactBytes = ({ text, parts }: PageLine): number =>
-    encoder.encode(parts === undefined ? text : text + JSON.stringify(parts)).byteLength;
+  const bytesOf = (line: PageLine): number => {
+    if (maxBytes === Infinity) return 0;
+    if (compact === null) return encodeLine(line).byteLength;
+    const { text, parts } = line;
+    return encoder.encode(withParts ? JSON.stringify({ text, parts }) : text).byteLength;
+  };
   const lines = [...page.lines];
   let { bytes, cursor } = page;
   const done = (full: boolean): PageRead => ({ ok: true, page: { lines, cursor, bytes, full } });
@@ -181,7 +185,7 @@ export const pageOf = (
     const kept = compact === null ? { ok: true as const, line } : compacted(compact, line, withParts);
     if (!kept.ok) return { ok: false, lineSeq: line.lineSeq };
     if (kept.line !== null) {
-      const size = compact === null ? encodeLine(line).byteLength : compactBytes(kept.line);
+      const size = bytesOf(kept.line);
       if (lines.length > 0 && bytes + size > maxBytes) return done(true);
       bytes += size;
       lines.push(kept.line);

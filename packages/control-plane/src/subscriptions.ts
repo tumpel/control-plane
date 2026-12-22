@@ -105,12 +105,8 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
   const { created } = await tenant.call("createSubscription", { tenantId: caller.tenantId, subscription, now });
   if (created.kind === "Created") return json(created.subscription);
   if (created.kind === "PersonaLacksTumpelMcp") return personaLacksTumpelMcp(created);
-  if (created.kind === "NotFound") {
-    const { crewId } = subscription;
-    if (crewId === undefined) return sessionNotFound(subscription.sessionId);
-    const { crew } = await tenant.call("getCrew", { tenantId: caller.tenantId, crewId });
-    return crew === null ? crewNotFound(crewId) : sessionNotFound(subscription.sessionId);
-  }
+  if (created.kind === "NotFound") return sessionNotFound(subscription.sessionId);
+  if (created.kind === "CrewNotFound") return crewNotFound(created.crewId);
   if (created.kind === "Archived") {
     return refused(409, {
       code: "SessionArchived",
