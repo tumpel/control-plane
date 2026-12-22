@@ -464,12 +464,12 @@ const withDrop = [
 ];
 
 const migrate = async (db: DatabaseSync, list: typeof withDrop): Promise<void> => {
-  const exec = (query: string, ...values: (string | number)[]): { toArray(): unknown[] } => {
+  const exec = (query: string, ...values: (string | number)[]): { toArray(): Record<string, unknown>[] } => {
     if (values.length === 0 && !query.startsWith("SELECT")) db.exec(query);
     const rows = values.length > 0 || query.startsWith("SELECT") ? db.prepare(query).all(...values) : [];
     return { toArray: () => rows };
   };
-  await migrateDurableObject({ sql: { exec } as unknown as SqlStorage, sync: () => Promise.resolve() }, list);
+  await migrateDurableObject({ sql: { exec }, sync: () => Promise.resolve() }, list);
 };
 
 const schemaOf = (db: DatabaseSync): string[] => read(db, "SELECT type, name, sql FROM sqlite_master");
