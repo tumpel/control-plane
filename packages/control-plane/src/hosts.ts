@@ -224,6 +224,7 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
             hostsTable.diskOversubscriptionPercent,
           ),
           placement: columnDefault("placement", hostsTable.placement),
+          weight: columnDefault("weight", hostsTable.weight),
           runtime: columnDefault("runtime", hostsTable.runtime),
         })
         .from(enrolmentTokens)
@@ -474,6 +475,7 @@ export const patchHost = async (
       memoryOversubscriptionPercent: patch.memoryOversubscriptionPercent,
       diskOversubscriptionPercent: patch.diskOversubscriptionPercent,
       placement: patch.placement,
+      weight: patch.weight,
       runtime: patch.runtime === undefined ? undefined : JSON.stringify({ ...host.runtime, ...patch.runtime }),
       updatedAt: laterThan(now),
     })

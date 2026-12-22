@@ -380,7 +380,7 @@ export const TOOLS: ToolDefinition[] = [
     "PATCH",
     "/v1/hosts/{hostId}",
     HostPathSchema.extend(HostPatchSchema.shape).strict(),
-    "Change a host's name, its memoryOversubscriptionPercent (0 to 100: how far past its memory budget later admissions may reserve), its diskOversubscriptionPercent (0 to 300: the same for its disk budget), its placement (Paused: the host takes no new boxes while its running boxes finish; Open: it takes new boxes again and waiting work wakes), or the fields you name in its runtime overrides.",
+    "Change a host's name, its memoryOversubscriptionPercent (0 to 100: how far past its memory budget later admissions may reserve), its diskOversubscriptionPercent (0 to 300: the same for its disk budget), its placement (Paused: the host takes no new boxes while its running boxes finish; Open: it takes new boxes again and waiting work wakes), its weight (a whole number, 1 by default: a host with weight 2 counts as half as busy as it is, so it takes more of the new sessions), or the fields you name in its runtime overrides.",
   ),
   rest(
     "tumpel_host_revoke",

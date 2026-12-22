@@ -116,6 +116,17 @@ test("a loaded host with much free box memory loses to an idle host with little"
   );
 });
 
+test("the busier of two hosts loses, and wins once its weight is 2", () => {
+  const fast: Host = { ...HOST, hostId: "fast", name: "fast", cpuCount: 14 };
+  const slow: Host = { ...HOST, hostId: "slow", name: "slow" };
+  const usages = [
+    usageOf("fast", { loadAverage: 7, memoryHeldMib: 5120, memoryAvailableMib: 4096 }),
+    usageOf("slow", { loadAverage: 1, memoryHeldMib: 4096, memoryAvailableMib: 6144 }),
+  ];
+  assert.equal(placed(placeSession([fast, slow], usages, AMD64_IMAGES, () => BOX, [])), "slow");
+  assert.equal(placed(placeSession([{ ...fast, weight: 2 }, slow], usages, AMD64_IMAGES, () => BOX, [])), "fast");
+});
+
 test("a tenant whose hosts' box memory is all held is refused with each host's reason", () => {
   const hosts: Host[] = [
     { ...HOST, hostId: "full", name: "full" },
