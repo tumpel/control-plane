@@ -364,11 +364,10 @@ export const bootOf = ({ boot }: { boot: string }): Boot => BootSchema.parse(JSO
 
 export const toBoot = (boot: Boot): string => JSON.stringify(boot);
 
-const changedByClaim = ({ state }: SessionRecord, turn: TurnRecord): SessionPatch => {
+const bootedBy = (turn: TurnRecord): SessionPatch => {
   const { disk, checkoutDigest } = bootOf(turn);
   const { offeredBoot } = turn.details;
   return {
-    ...(state === "Starting" ? { state: "Running", updatedAt: turn.updatedAt } : {}),
     ...(disk === undefined ? {} : { boot: toBoot({ disk }) }),
     ...(offeredBoot === undefined
       ? {}
@@ -843,13 +842,9 @@ export class TenantRecords {
     return this.turns(session.details.openTurnIds);
   }
 
-  asClaimed(session: SessionRecord): SessionRecord {
+  withBoot(session: SessionRecord): SessionRecord {
     const running = this.openTurns(session).find(({ state }) => state === "Running");
-    return running === undefined ? session : patched(session, changedByClaim(session, running));
-  }
-
-  stateOf(session: SessionRecord): SessionRecord["state"] {
-    return session.state === "Starting" ? this.asClaimed(session).state : session.state;
+    return running === undefined ? session : patched(session, bootedBy(running));
   }
 
   turnIn(sessionId: string, turnId: string): TurnRecord | null {
@@ -1049,10 +1044,9 @@ export class TenantRecords {
       const before = held.current;
       if (before === null) throw new Error(`turn ${turnId} has no row to update`);
       const stopsRunning = before.state === "Running" && patch.state !== undefined && patch.state !== "Running";
-      if (stopsRunning)
-        this.updateSession(before.sessionId, changedByClaim(this.presentSession(before.sessionId), before));
-      const handedOver = stopsRunning ? { boot: toBoot({}), details: { offeredBoot: undefined } } : {};
-      const next = patched(patched(before, handedOver), patch);
+      if (stopsRunning) this.updateSession(before.sessionId, bootedBy(before));
+      const settled = stopsRunning ? { boot: toBoot({}), details: { offeredBoot: undefined } } : {};
+      const next = patched(patched(before, settled), patch);
       const phase = phaseOf(next);
       const { snapshotRequests, cancelRequested } = next.details;
       const current: TurnRecord = {

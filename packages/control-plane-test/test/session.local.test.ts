@@ -110,7 +110,7 @@ const rowsOf = async (sessionId: string): Promise<string[]> => {
   return (await fetch(counter)).json();
 };
 
-test("a start writes one row per name and tag, a warm turn writes 9 rows, and a repeated claim writes none", async () => {
+test("a start writes one row per name and tag, a first turn without a prebuild and a warm turn write 9 rows, and a repeated claim writes none", async () => {
   const personaId = personas.agent?.personaId ?? "";
   await rowsOf(run.prefix);
   const started = must(
@@ -136,8 +136,8 @@ test("a start writes one row per name and tag, a warm turn writes 9 rows, and a 
   ]);
   await channel.send({ type: "TurnClaim", turnId: first.turnId, boxId: first.boxId });
   await channel.next("TurnClaimed");
+  await channel.send({ type: "TurnRepositoryReady", turnId: first.turnId });
   await finishTurn(first, channel);
-  await rowsOf(sessionId);
 
   must(
     await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt: "Second" } }),
@@ -146,20 +146,21 @@ test("a start writes one row per name and tag, a warm turn writes 9 rows, and a 
   const offer = await channel.next("TurnOffer");
   const send = ["session_records", "turn_records"];
   const offered = ["turn_records"];
-  assert.deepEqual(await rowsOf(sessionId), [...send, ...offered]);
+  const claimed = ["turn_records", "event_pages"];
+  const harnessDone = ["turn_records"];
+  const ended = ["session_records", "turn_records", "event_pages"];
+  assert.deepEqual(await rowsOf(sessionId), [...claimed, ...harnessDone, ...ended, ...send, ...offered]);
 
   const claim = { type: "TurnClaim", turnId: offer.turnId, boxId: offer.boxId } as const;
   await channel.send(claim);
   await channel.next("TurnClaimed");
-  assert.deepEqual(await rowsOf(sessionId), ["turn_records", "event_pages"]);
+  assert.deepEqual(await rowsOf(sessionId), claimed);
   await channel.send(claim);
   await channel.next("TurnClaimed");
   assert.deepEqual(await rowsOf(sessionId), []);
 
   await completeTurn(offer, channel);
   await storeSnapshot(channel);
-  const harnessDone = ["turn_records"];
-  const ended = ["session_records", "turn_records", "event_pages"];
   assert.deepEqual(await rowsOf(sessionId), [...harnessDone, ...ended]);
 
   must(
@@ -897,7 +898,7 @@ test("an Owner installs the GitHub App, and an event that fires a trigger while 
   await channel.send({ type: "BoxGone", sessionId: queued.sessionId, boxId: offer.boxId });
 });
 
-test("a cold turn writes 10 rows when its checkout is stored and 9 otherwise, and its session reads what the box booted", async () => {
+test("a turn that boots a prebuild or a retained disk writes 10 rows, and its session reads what the box booted", async () => {
   const layerHost = async (name: string) => {
     const { hostId, dial } = await enrolTestHost(run, "Open", name);
     const on = dial(undefined, {
@@ -979,34 +980,11 @@ test("a cold turn writes 10 rows when its checkout is stored and 9 otherwise, an
     return on.next("TurnOffer");
   };
 
-  const states = async () => {
-    const query = { tag: [run.prefix.slice(0, -1)], state: "Running" as const };
-    const { items } = must(await run.api.GET("/v1/sessions", { params: { query } }), "GET /v1/sessions");
-    const read = must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET /v1/sessions/{sessionId}");
-    return [read.state, (await statusOf(sessionId)).state, items.some((each) => each.sessionId === sessionId)];
-  };
-
-  const starting = await on.next("TurnOffer");
-  assert.deepEqual(await states(), ["Starting", "Starting", false]);
-  await rowsOf(sessionId);
-  await on.send({ type: "TurnClaim", turnId: starting.turnId, boxId: starting.boxId });
-  await on.next("TurnClaimed");
-  assert.deepEqual(await rowsOf(sessionId), claimed);
-  assert.deepEqual(await states(), ["Running", "Running", true]);
-
-  const failedAt = new Date().toISOString();
-  await on.send({
-    type: "TurnFailed",
-    turnId: starting.turnId,
-    reason: "NotClaimed",
-    detail: "no answer to the claim",
-    failedAt,
-  });
   const first = await on.next("TurnOffer");
-  assert.deepEqual(await states(), ["Running", "Running", true]);
+  await rowsOf(sessionId);
   await on.send({ type: "TurnClaim", turnId: first.turnId, boxId: first.boxId });
   await on.next("TurnClaimed");
-  await rowsOf(sessionId);
+  assert.deepEqual(await rowsOf(sessionId), claimed);
   await on.send({
     type: "TurnRepositoryReady",
     turnId: first.turnId,
@@ -1042,11 +1020,9 @@ test("a cold turn writes 10 rows when its checkout is stored and 9 otherwise, an
   await on.next("TurnClaimed");
   const absent = await reading();
   assert.equal(absent.layer === "None" ? absent.reason : absent.layer, "Inactive");
-  await on.send({ type: "TurnRepositoryReady", turnId: fresh.turnId });
+
   await finishTurn(fresh, on);
   await on.next("BoxSuspend");
-  const plain = (await rowsOf(sessionId)).slice(0, 9);
-  assert.deepEqual(plain, [...sent, ...offered, ...claimed, ...ended]);
   assert.deepEqual(await reading(), absent);
   must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
   for (const boxId of [woken.boxId, fresh.boxId]) {

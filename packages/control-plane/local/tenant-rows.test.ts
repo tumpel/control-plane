@@ -165,7 +165,7 @@ const storeSessions = async (
       '1', 'model', '${hostId}', 'box-' || session_id, 4096, 20480, 0, 0, 'turn-' || session_id, '${last}', i, i, i,
       json_set('${DETAILS}', '$.newestTurnId', 'turn-' || session_id,
         '$.openTurnIds', ${isOpen === 1 ? "json_array('turn-' || session_id)" : "json_array()"},
-        '$.tags', json_array('${prefix}-crew-' || (i / 8)))
+        '$.tags', json_array('${prefix}-crew-' || (i / 8))), '{}'
     FROM named`);
   await store(`
     INSERT INTO session_record_tags (tag, session_id)

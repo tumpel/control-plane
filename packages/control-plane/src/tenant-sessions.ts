@@ -1110,7 +1110,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private sessionRow(sessionId: string): SessionRow | null {
     const session = this.records.session(sessionId);
-    return session === null ? null : { ...toSessionRow(session), state: this.records.stateOf(session) };
+    return session === null ? null : toSessionRow(session);
   }
 
   private turnOf(turn: TurnRecord): TurnRow {
@@ -2108,7 +2108,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private async evictRunning(tenantId: string, hostId: string, memoryAvailableMib: number, now: number): Promise<void> {
     const [youngest] = this.records
       .openSessions(hostId)
-      .filter((session) => this.records.stateOf(session) === "Running")
+      .filter((session) => session.state === "Running")
       .flatMap((session) => this.runningTurn(session) ?? [])
       .sort((a, b) => b.updated_at - a.updated_at || (a.turn_id < b.turn_id ? 1 : -1));
     if (youngest === undefined) return;
@@ -5440,7 +5440,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private sessionView(session: SessionRecord, updatedAt = this.updatedAtOf(session)): SessionView {
-    return { session: this.records.asClaimed(session), lastTurn: this.presentTurnRow(session.lastTurnId), updatedAt };
+    return { session: this.records.withBoot(session), lastTurn: this.presentTurnRow(session.lastTurnId), updatedAt };
   }
 
   private updatedAtOf(session: SessionRecord): number {
@@ -5536,8 +5536,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const stale = this.staleHosts();
     const matches = (session: SessionRecord): boolean => {
       const { details } = session;
-      const held = this.records.stateOf(session);
-      const shown = UNKNOWN_SESSION_STATES.includes(held) && stale.has(session.hostId) ? "Unknown" : held;
+      const shown =
+        UNKNOWN_SESSION_STATES.includes(session.state) && stale.has(session.hostId) ? "Unknown" : session.state;
       const titled = (text: string): boolean =>
         [details.name, details.issue?.title].some((held) => held?.toLowerCase().includes(text));
       return (
@@ -6608,7 +6608,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         updatedAt: now,
         details: message.retainedDisk === true ? { offeredBoot: undefined } : {},
       });
-      if (this.sessionRow(turn.session_id)?.state !== "Running")
+      if (this.records.presentSession(turn.session_id).state !== "Running")
         this.records.updateSession(turn.session_id, { state: "Running", updatedAt: now });
       this.appendEvent({ event: "TurnStarted", turnId: turn.turn_id, sessionId: turn.session_id }, now);
       this.prebuildBuilding(turn.session_id, now);
