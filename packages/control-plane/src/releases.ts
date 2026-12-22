@@ -40,6 +40,8 @@ export const basePrefix = (base: ReleaseBaseImage): string => `images/base/${arc
 
 export const rootfsKey = (base: ReleaseBaseImage): string => `${basePrefix(base)}/${base.imageDigest}`;
 
+export const baseManifestKey = (base: ReleaseBaseImage): string => `${basePrefix(base)}/${base.manifestDigest}`;
+
 export const layerPrefix = (layer: ReleaseHarnessLayer): string =>
   `layers/${layer.harness}/${layer.harnessVersion}/${arch(layer.architecture)}`;
 
@@ -185,7 +187,7 @@ export const bootImage = async (
       manifestDigest: base.manifestDigest,
       imageUrl: await get(`${basePrefix(base)}/${base.imageDigest}`),
       kernelUrl: await get(kernelKey(base)),
-      manifestUrl: await get(`${basePrefix(base)}/${base.manifestDigest}`),
+      manifestUrl: await get(baseManifestKey(base)),
     },
     layer: {
       layer,
