@@ -50,12 +50,14 @@ console.log(`TUMPEL_PROOF_CLIENT_SECRET=${edge.clientSecret}`);
 console.log(`TUMPEL_PROOF_TENANT_ID=${await derivedId("tenant", edge.clientId)}`);
 console.log(`TUMPEL_API_URL=${edge.origin}`);
 
-const stop = (): void => {
-  const logs = harness.getLogs();
-  writeSync(2, `the local Worker logged ${logs.length} lines\n`);
-  for (const { level, message } of logs) {
+setInterval(() => {
+  for (const { level, message } of harness.getLogs()) {
     if (level === "error" || level === "warn") writeSync(2, `[worker ${level}] ${message}\n`);
   }
+  harness.clearLogs();
+}, 1000).unref();
+
+const stop = (): void => {
   harness.close().then(() => process.exit(0));
 };
 process.once("SIGTERM", stop);
