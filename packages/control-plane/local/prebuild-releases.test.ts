@@ -168,3 +168,24 @@ test("a release keeps the rebuild an Owner asked for while it waits", async () =
   const running = await store("SELECT started_by FROM configuration_prebuilds WHERE state <> 'Done'");
   assert.deepEqual(running, [{ started_by: '{"kind":"Person","principalId":"principal"}' }]);
 });
+
+test("a release rebuilds what a full host refused, on a base image an earlier release brought", async () => {
+  await finishBuild();
+  const third = "c".repeat(64);
+  const onThird = async () => (await builds()).filter((build) => (build as { base: string }).base === third);
+
+  await store("UPDATE host_reports SET memory_held_mib = memory_budget_mib * 2");
+  await release("0.0.6", third);
+  assert.deepEqual(await onThird(), []);
+  const refused = await store(
+    "SELECT payload FROM events WHERE payload LIKE '%PrebuildStartRefused%' AND payload LIKE '%: Unplaced%'",
+  );
+  assert.equal(refused.length, 2);
+
+  await store("UPDATE host_reports SET memory_held_mib = 0");
+  await release("0.0.7", third);
+  assert.deepEqual(await onThird(), [
+    { repository: "local-user/sandbox", base: third, startedBy: "BaseImageRelease" },
+    { repository: "local-user/workshop", base: third, startedBy: "BaseImageRelease" },
+  ]);
+});
