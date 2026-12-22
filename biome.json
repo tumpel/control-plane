@@ -7,7 +7,7 @@
   },
   "files": {
     "ignoreUnknown": true,
-    "includes": ["**", "!packages/control-plane/templates/**/devcontainer.jsonc"]
+    "includes": ["**"]
   },
   "plugins": [
     {

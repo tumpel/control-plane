@@ -49,7 +49,7 @@ import { bootFor, bootImage, readRelease } from "./releases";
 import { why } from "./sessions.ts";
 import { settingsOf } from "./settings";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
-import { TenantPrebuilds } from "./tenant-prebuilds";
+import { TenantPushSubscriptions } from "./tenant-push-subscriptions.ts";
 import { type HostReply, sealContext, type TenantHostMessage } from "./tenant-sessions";
 
 type ClaudeSetupDiscard = Extract<HostReply, { type: "ClaudeSetupBoxDiscard" }>;
@@ -122,7 +122,7 @@ const codeContext = (claudeSetupId: string): string => `claude-setup/${claudeSet
 
 type SetupPlacementInputs = { kind: "Read"; image: ImageAvailability; hosts: HostRecord[] };
 
-export abstract class TenantClaudeSetups extends TenantPrebuilds {
+export abstract class TenantClaudeSetups extends TenantPushSubscriptions {
   private setupDb(): DurableDb<typeof tenantSchema> {
     return durableDb(this.ctx.storage, tenantSchema);
   }

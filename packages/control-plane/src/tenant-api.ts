@@ -69,10 +69,6 @@ import {
   GetOpenRouterAuthorizationResultSchema,
   GetPersonaInputSchema,
   GetPersonaResultSchema,
-  GetPrebuildFailureInputSchema,
-  GetPrebuildFailureResultSchema,
-  GetPrebuildInputSchema,
-  GetPrebuildResultSchema,
   GetSecretSetInputSchema,
   GetSecretSetResultSchema,
   GetSessionInputSchema,
@@ -89,8 +85,6 @@ import {
   GetTurnResultSchema,
   GetWebhookEndpointInputSchema,
   GetWebhookEndpointResultSchema,
-  HeldPrebuildInputSchema,
-  HeldPrebuildResultSchema,
   HostAdmissionRaisedInputSchema,
   HostAdmissionRaisedResultSchema,
   HostGoneInputSchema,
@@ -111,14 +105,10 @@ import {
   ListEventsResultSchema,
   ListHostUsageInputSchema,
   ListHostUsageResultSchema,
-  ListLatestPrebuildsInputSchema,
-  ListLatestPrebuildsResultSchema,
   ListPersonasInputSchema,
   ListPersonasResultSchema,
   ListPinsInputSchema,
   ListPinsResultSchema,
-  ListPrebuildsInputSchema,
-  ListPrebuildsResultSchema,
   ListPushSubscriptionsInputSchema,
   ListPushSubscriptionsResultSchema,
   ListSecretSetsResultSchema,
@@ -159,8 +149,6 @@ import {
   PersonaSecretLimit,
   PinInputSchema,
   PinResultSchema,
-  PrebuildLatestListQuerySchema,
-  PrebuildListQuerySchema,
   PrepareClaudeSetupInputSchema,
   PrepareClaudeSetupResultSchema,
   PrepareOfferInputSchema as PrepareTurnOfferInputSchema,
@@ -218,8 +206,6 @@ import {
   StartClaudeSetupResultSchema,
   StartConnectorAuthorizationInputSchema,
   StartConnectorAuthorizationResultSchema,
-  StartHostPrebuildInputSchema,
-  StartHostPrebuildResultSchema,
   StartMistralSignInInputSchema,
   StartMistralSignInResultSchema,
   StartOpenRouterAuthorizationInputSchema,
@@ -270,7 +256,10 @@ import { ListSecretSetsInput } from "./secret-set-list.ts";
 
 const PrepareOfferInputSchema = PrepareTurnOfferInputSchema.extend({ boxId: StoredTurnOfferSchema.shape.boxId });
 export const PrepareOfferResultSchema = z.object({
-  prepared: z.union([OfferReadySchema.extend({ credential: DispatchGrantSchema }), OfferWithdrawnSchema]),
+  prepared: z.union([
+    OfferReadySchema.omit({ prebuildLayers: true }).extend({ credential: DispatchGrantSchema }),
+    OfferWithdrawnSchema,
+  ]),
 });
 const SessionFilterInput = SessionFilterSchema.extend({
   startedAfter: z.int().optional(),
@@ -278,20 +267,6 @@ const SessionFilterInput = SessionFilterSchema.extend({
   title: z.string().min(1).max(128).optional(),
 });
 const ListSessionsInput = ListSessionsInputSchema.extend({ filter: SessionFilterInput });
-const prebuildAfter = PrebuildListQuerySchema.shape.after
-  .unwrap()
-  .regex(/^\d{1,15}:[\s\S]{1,64}$/, "use the nextCursor from the previous page")
-  .optional();
-export const PagedPrebuildListQuerySchema = PrebuildListQuerySchema.extend({ after: prebuildAfter });
-export const PagedPrebuildLatestListQuerySchema = PrebuildLatestListQuerySchema.extend({ after: prebuildAfter });
-const ListPrebuildsInput = ListPrebuildsInputSchema.extend({ after: prebuildAfter });
-const ListLatestPrebuildsInput = ListLatestPrebuildsInputSchema.extend({ after: prebuildAfter });
-const StartHostPrebuildInput = StartHostPrebuildInputSchema.extend({
-  commit: StartHostPrebuildInputSchema.shape.commit
-    .omit({ committedAt: true })
-    .extend({ personaId: StoredPersonaSchema.shape.personaId }),
-  input: StartSessionInputSchema.shape.input,
-});
 const StartSessionInput = StartSessionInputSchema.omit({ cache: true });
 const StartSessionFromIssueInput = StartSessionFromIssueInputSchema.omit({ cache: true });
 const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
@@ -596,12 +571,6 @@ export const TENANT_OPERATIONS = {
   submitClaudeSetupCode: { input: SubmitClaudeSetupCodeInputSchema, result: SubmitClaudeSetupCodeResultSchema },
   writeClaudeSetupToken: { input: WriteClaudeSetupTokenInputSchema, result: WriteClaudeSetupTokenResultSchema },
   prepareClaudeSetup: { input: PrepareClaudeSetupInputSchema, result: PrepareClaudeSetupResultSchema },
-  listPrebuilds: { input: ListPrebuildsInput, result: ListPrebuildsResultSchema },
-  listLatestPrebuilds: { input: ListLatestPrebuildsInput, result: ListLatestPrebuildsResultSchema },
-  getPrebuild: { input: GetPrebuildInputSchema, result: GetPrebuildResultSchema },
-  heldPrebuild: { input: HeldPrebuildInputSchema, result: HeldPrebuildResultSchema },
-  startHostPrebuild: { input: StartHostPrebuildInput, result: StartHostPrebuildResultSchema },
-  getPrebuildFailure: { input: GetPrebuildFailureInputSchema, result: GetPrebuildFailureResultSchema },
   repositoryReadToken: { input: RepositoryReadTokenInputSchema, result: RepositoryReadTokenResultSchema },
   startSession: { input: StartSessionInput, result: StartSessionResultSchema },
   startSessionFromIssue: { input: StartSessionFromIssueInput, result: StartSessionFromIssueResultSchema },

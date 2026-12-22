@@ -69,14 +69,6 @@ import {
   PersonaPatchSchema,
   PersonaPathSchema,
   PersonaUpdateSchema,
-  PrebuildPathSchema,
-  PrebuildPreviewOfSuppliedSchema,
-  PrebuildPreviewSourceSchema,
-  PrebuildStartSchema,
-  PrebuildTemplateListQuerySchema,
-  PrebuildTemplatePullRequestOpenSchema,
-  PrebuildTemplatePullRequestQuerySchema,
-  PrebuildTemplateVersionPathSchema,
   PrincipalListQuerySchema,
   ProblemSchema,
   PutPersonaFilePatchSchema,
@@ -127,7 +119,6 @@ import { z } from "zod";
 import manifest from "../package.json";
 import { issues, type Problem, readBoundedJson } from "./http";
 import { SessionListQueryWithLegacyFilters } from "./sessions";
-import { PagedPrebuildLatestListQuerySchema, PagedPrebuildListQuerySchema } from "./tenant-api.ts";
 
 const MODERN_VERSION = "2026-07-28";
 const LATEST_LEGACY = "2025-11-25";
@@ -701,27 +692,6 @@ export const TOOLS: ToolDefinition[] = [
     "List one row per connection kind: GitHub and OpenRouter, each NotConfigured, NotConnected or Connected with what it is connected as: GitHub logins or the secret sets that hold an OpenRouter key.",
   ),
   rest(
-    "tumpel_prebuild_start",
-    "POST",
-    "/v1/prebuilds",
-    PrebuildStartSchema.extend({ repository: PrebuildStartSchema.shape.repository.describe(REPOSITORY_FORMAT) }),
-    "Start a prebuild of a repository's default branch on one of the tenant's online Amd64 hosts that builds no other prebuild. personaId names the persona whose secret set's GITHUB_TOKEN reads the repository when the GitHub App installation does not cover it, and whose harness version picks the guest image; the host clones with an installation token that reads the repository's contents. Returns the prebuild; a stored or running prebuild with the same key comes back unless rebuild is true. Refused DevcontainerMissing, naming the templates, when the repository holds no devcontainer.json; open a template pull request first. Refused NoHostAvailable when no such host is free.",
-  ),
-  rest(
-    "tumpel_prebuild_list",
-    "GET",
-    "/v1/prebuilds",
-    PagedPrebuildListQuerySchema,
-    "List prebuilds newest first by default. Filter by repository, personaId or state, or search for text in the repository. Set limit to 1 through 100. The page returns items and nextCursor. Pass nextCursor as after with the same filters and order. A null cursor marks the final page.",
-  ),
-  rest(
-    "tumpel_prebuild_list_latest",
-    "GET",
-    "/v1/prebuilds/latest",
-    PagedPrebuildLatestListQuerySchema,
-    "List one row per repository. The tool selects the newest prebuild in each repository, then applies the personaId, state and repository search filters. The default order is newest first. Set limit to 1 through 100. The page returns items and nextCursor. Pass nextCursor as after with the same filters and order. A null cursor marks the final page.",
-  ),
-  rest(
     "tumpel_claude_setup_start",
     "POST",
     "/v1/claude-setups",
@@ -837,63 +807,6 @@ export const TOOLS: ToolDefinition[] = [
     "/v1/mistral-connection/sign-ins/{mistralSignInId}",
     MistralSignInPathSchema,
     "Read one Mistral sign-in you started; each read moves it forward. Returns the sign-in; status.state is AwaitingSignIn with signInUrl and expiresAt while the person has not approved, Exchanging while the control plane fetches the key, Completed once the set holds MISTRAL_API_KEY, or Failed with reason Expired, Denied, KeyNotStored or Failed and a detail naming the fix. Read it again every few seconds until it is Completed or Failed. It never carries the key.",
-  ),
-  rest(
-    "tumpel_prebuild_get",
-    "GET",
-    "/v1/prebuilds/{prebuildId}",
-    PrebuildPathSchema,
-    "Read one prebuild; status.state is Dispatched, Building, Converting, Done with the layer, or Failed with the phase.",
-  ),
-  rest(
-    "tumpel_prebuild_failure",
-    "GET",
-    "/v1/prebuilds/{prebuildId}/failure",
-    PrebuildPathSchema,
-    "Read why a Failed prebuild failed. Returns {phase, detail, fix}.",
-  ),
-  rest(
-    "tumpel_prebuild_preview",
-    "POST",
-    "/v1/prebuilds/preview",
-    PrebuildPreviewOfSuppliedSchema.extend({
-      source: PrebuildPreviewSourceSchema,
-      repository: PrebuildPreviewOfSuppliedSchema.shape.repository.describe(REPOSITORY_FORMAT),
-      devcontainer: PrebuildPreviewOfSuppliedSchema.shape.devcontainer.optional(),
-    }),
-    "Show what a prebuild of a repository's default branch would run, without starting one: the commands in run order, containerEnv, the input digest and findings, each a problem a build would refuse or fail on with its fix. source RepositoryFile reads the repository's devcontainer.json; source Supplied reads devcontainer, the text of a devcontainer.json such as a template's, as if the repository held it. Refused DevcontainerMissing, naming the templates, when the repository holds no devcontainer.json and none is supplied.",
-  ),
-  rest(
-    "tumpel_prebuild_template_list",
-    "GET",
-    "/v1/prebuild-templates",
-    PrebuildTemplateListQuerySchema,
-    "List the devcontainer.json templates a prebuild can start from, such as npm, rust and python, each with its versions newest first, what each version installs and the toolchain versions it pins.",
-  ),
-  rest(
-    "tumpel_prebuild_template_get",
-    "GET",
-    "/v1/prebuild-templates/{prebuildTemplateId}/versions/{prebuildTemplateVersion}",
-    PrebuildTemplateVersionPathSchema,
-    "Read one template version with its devcontainer.json text and the sha256 of that text. Refused PrebuildTemplateNotFound, listing the valid ids or versions.",
-  ),
-  rest(
-    "tumpel_prebuild_template_open_pull_request",
-    "POST",
-    "/v1/prebuild-templates/pull-request",
-    PrebuildTemplatePullRequestOpenSchema.extend({
-      repository: PrebuildTemplatePullRequestOpenSchema.shape.repository.describe(REPOSITORY_FORMAT),
-    }),
-    "Open a pull request, through the tenant's GitHub App installation, that adds a template version as .devcontainer/devcontainer.json on the branch tumpel/prebuild-template; an open pull request from that branch is updated and returned. Refused DevcontainerExists, naming the file, when the repository already holds a devcontainer.json and replace is false; with replace true the pull request replaces it. Returns the pull request's url, number and state.",
-  ),
-  rest(
-    "tumpel_prebuild_template_get_pull_request",
-    "GET",
-    "/v1/prebuild-templates/pull-request",
-    PrebuildTemplatePullRequestQuerySchema.extend({
-      repository: PrebuildTemplatePullRequestQuerySchema.shape.repository.describe(REPOSITORY_FORMAT),
-    }),
-    "Read the newest pull request from a repository's branch tumpel/prebuild-template: its url, number and state Open, Merged or Closed. Once it reads Merged, preview or start the prebuild. Refused NotFound when the branch has no pull request.",
   ),
   rest(
     "tumpel_secret_set_list",
@@ -1106,7 +1019,7 @@ export const TOOLS: ToolDefinition[] = [
     "DELETE",
     "/v1/sessions/{sessionId}",
     SessionPathSchema,
-    "Delete an Idle, Stopped, Failed or Archived session for good: its turns, transcript and snapshots. A snapshot chunk or prebuild layer another session or a prebuild still holds stays. Refused while a turn runs or the session stops, and while an Idle session's host is offline.",
+    "Delete an Idle, Stopped, Failed or Archived session for good: its turns, transcript and snapshots. A snapshot chunk another session still holds stays. Refused while a turn runs or the session stops, and while an Idle session's host is offline.",
   ),
   rest(
     "tumpel_session_stop_failures",
@@ -1141,7 +1054,7 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/events",
     EventQuerySchema,
-    "Read the tenant's events after afterEventId, such as TurnCompleted, TurnFailed, SessionIdle or PrebuildDone, or follow GET /v1/events over a WebSocket. Reads from the end of the log when afterEventId is left out. Filter with event (repeatable) and sessionId. Returns {events, lastEventId}; pass lastEventId as afterEventId on the next call so no event is missed. Refused EventCursorExpired when afterEventId is older than the 7 days the log keeps.",
+    "Read the tenant's events after afterEventId, such as TurnCompleted, TurnFailed or SessionIdle, or follow GET /v1/events over a WebSocket. Reads from the end of the log when afterEventId is left out. Filter with event (repeatable) and sessionId. Returns {events, lastEventId}; pass lastEventId as afterEventId on the next call so no event is missed. Refused EventCursorExpired when afterEventId is older than the 7 days the log keeps.",
   ),
   rest(
     "tumpel_turn_cancel",
