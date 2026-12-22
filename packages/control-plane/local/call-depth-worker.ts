@@ -5,6 +5,9 @@ export { default } from "../src/index.ts";
 
 const CALL_DEPTH_LIMIT = 16;
 const PREPARE_MS = 20;
+const DEPTH_REACHED = "Subrequest depth limit exceeded.";
+
+type LinesFailure = "Reset" | "Depth";
 
 type Request = { callDepth: number };
 type Stub = Record<string, (...input: unknown[]) => Promise<unknown>>;
@@ -47,7 +50,7 @@ class OpenRequests {
 
   private next(): Request {
     const callDepth = (this.open.at(-1)?.callDepth ?? 0) + 1;
-    if (callDepth > CALL_DEPTH_LIMIT) throw new Error("Subrequest depth limit exceeded.");
+    if (callDepth > CALL_DEPTH_LIMIT) throw new Error(DEPTH_REACHED);
     return { callDepth };
   }
 }
@@ -81,8 +84,20 @@ export class Tenant extends LiveTenant {
     this.env = { ...env, HOST: this.requests.callsTo(env.HOST) };
   }
 
+  private failure: LinesFailure | null = null;
+
+  failNextLines(failure: LinesFailure): void {
+    this.failure = failure;
+  }
+
   override handle(...input: Parameters<LiveTenant["handle"]>): ReturnType<LiveTenant["handle"]> {
-    return this.requests.run(input, (...own) => super.handle(...own));
+    return this.requests.run(input, (...own) => {
+      const { failure } = this;
+      if (failure === null || !JSON.stringify(own).includes('"TurnLines"')) return super.handle(...own);
+      this.failure = null;
+      if (failure === "Reset") this.ctx.abort("Tenant API reset onto the deployed code");
+      throw new Error(DEPTH_REACHED);
+    });
   }
 
   protected override async prepareOffer(

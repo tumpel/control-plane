@@ -230,7 +230,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
       await this.discardClaudeSetupBox(running, await this.endFailedClaudeSetup(running, true));
     }
     if (placement.evict.length > 0) await this.evictBoxes(tenantId, placement.evict, now);
-    else await this.offerSetupBox(tenantId, row);
+    else await this.offerSetupBox(row);
     return { kind: "Started", setup: toClaudeSetup(tenantId, row) };
   }
 
@@ -276,22 +276,13 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     return claimed.length > 0;
   }
 
-  private async offerSetupBox(tenantId: string, row: ClaudeSetupRow): Promise<void> {
+  private async offerSetupBox(row: ClaudeSetupRow): Promise<void> {
     const offer: StoredClaudeSetupOffer = {
       type: "ClaudeSetupBoxOffer",
       claudeSetupId: row.claude_setup_id,
       boxId: row.box_id,
     };
-    await this.sendSetup(tenantId, row.host_id, offer);
-  }
-
-  private async sendSetup(
-    tenantId: string,
-    hostId: string,
-    stored: StoredClaudeSetupOffer | StoredClaudeSetupCode,
-  ): Promise<void> {
-    const { message } = await this.prepareClaudeSetup(tenantId, stored, hostId, Date.now());
-    await this.host(hostId).send(stored, message);
+    await this.host(row.host_id).send(offer);
   }
 
   protected async offerRoomedSetup(tenantId: string, hostId: string, onShort: "Wait" | "Fail"): Promise<void> {
@@ -305,7 +296,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     const box = boxOf(row);
     const short = shortOf(usage, host, box);
     if (short === null) {
-      if (this.claimsWait(row)) await this.offerSetupBox(tenantId, row);
+      if (this.claimsWait(row)) await this.offerSetupBox(row);
       return;
     }
     if (onShort === "Wait" || this.stoppingOn(hostId) || keepsPausedWait(host, usage, box)) return;
@@ -329,7 +320,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
         })
         .where(eq(claudeSetups.claudeSetupId, moved.claude_setup_id))
         .run();
-      if (placement.evict.length === 0) return this.offerSetupBox(tenantId, moved);
+      if (placement.evict.length === 0) return this.offerSetupBox(moved);
       this.holdClaudeSetupWait(moved.claude_setup_id);
       return this.evictBoxes(tenantId, placement.evict, now);
     }
@@ -440,7 +431,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
       .all();
     if (moved.length === 0) return { kind: "NotWaiting", detail: `Claude setup ${claudeSetupId} already took a code` };
     const stored: StoredClaudeSetupCode = { type: "ClaudeSetupBoxCode", claudeSetupId, boxId: row.box_id };
-    await this.sendSetup(tenantId, row.host_id, stored);
+    await this.host(row.host_id).send(stored);
     return { kind: "Coded", setup: this.presentClaudeSetup(tenantId, claudeSetupId) };
   }
 

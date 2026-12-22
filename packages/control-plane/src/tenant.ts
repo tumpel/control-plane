@@ -1106,7 +1106,7 @@ export class Tenant extends TenantArbiters {
     readLimits: () => ({ limits: this.limits }),
     setLimits: async (input) => ({ limits: await this.setLimits(input) }),
     prepareOffer: async ({ tenantId, turnId, hostId, boxId, now }) => ({
-      prepared: await this.prepareOffer(tenantId, turnId, hostId, boxId, now),
+      prepared: await this.offerPrepared(tenantId, turnId, hostId, boxId, now),
     }),
     hostMessage: async ({ tenantId, hostId, message }) => {
       labelRows({ message: message.type });

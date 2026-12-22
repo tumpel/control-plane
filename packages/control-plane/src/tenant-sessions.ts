@@ -669,6 +669,7 @@ type TurnEvent = Extract<
 >;
 type RestoreDownloads = Extract<StoredControlMessage, { type: "RestoreDownloads" }>;
 type StoredTurnOffer = Extract<StoredControlMessage, { type: "TurnOffer" }>;
+type DispatchingOffer = { hostId: string; boxId: string; preparing: Promise<PreparedOffer | null> };
 type SnapshotNotStored = Extract<StoredControlMessage, { type: "SnapshotNotStored" }>;
 type Handoff = { hostId: string; offer: StoredTurnOffer };
 type TurnHandoff = Handoff & { type: "TurnHandoff" };
@@ -973,7 +974,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected eventsAppended = false;
   private lifecycleAlarmDirty = false;
   private readonly runningTails = new Map<string, Promise<RunningTail>>();
-  private readonly dispatchingOffers = new Set<string>();
+  private readonly dispatchingOffers = new Map<string, DispatchingOffer>();
   private readonly offeringTurns = new Set<string>();
   protected readonly records = new TenantRecords(() => this.ctx.storage);
   protected readonly refusedTurns = new Map<string, Set<string>>();
@@ -1858,10 +1859,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     hostId: string,
     offer: StoredTurnOffer,
   ): Promise<OfferSent> {
-    this.dispatchingOffers.add(turnId);
+    const { boxId } = offer;
+    const preparing = this.host(hostId)
+      .raiseWake()
+      .then((live) => (live === false ? null : this.prepareOffer(tenantId, turnId, hostId, boxId, Date.now())));
+    this.dispatchingOffers.set(turnId, { hostId, boxId, preparing });
     try {
-      const prepared = await this.prepareOffer(tenantId, turnId, hostId, offer.boxId, Date.now());
-      return await this.host(hostId).send(offer, preparedOffer(offer, prepared));
+      const prepared = await preparing;
+      return prepared === null ? "Offline" : await this.host(hostId).send(offer, preparedOffer(offer, prepared));
     } finally {
       this.dispatchingOffers.delete(turnId);
     }
@@ -2961,7 +2966,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         before?.channel_protocol === report.channelProtocol ? this.reportDiskFree(hostId, report.diskFree) : 0;
       if (before !== undefined && (updated !== undefined || diskWritten > 0)) this.headroomChanged(hostId, before);
       if (before !== undefined) this.recordHeldBoxes(hostId, [...heldSessionIds, ...beat.heldClaudeSetupIds]);
-      const judged = this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers], heldSessionIds);
+      const judged = this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers.keys()], heldSessionIds);
       const boxless = this.welcomeBeat(hostId)
         ? this.boxlessRunningTurns(judged.dropped, heldSessionIds)
         : new Set<string>();
@@ -5705,6 +5710,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (chunk !== null && (turnId === null || chunk.turnId === turnId))
       return { ...known, kind: "Chunk", storageKey: chunk.storageKey, range: { offset: 0, length: chunk.size } };
     return { ...known, kind: "Lines" };
+  }
+
+  protected async offerPrepared(
+    tenantId: string,
+    turnId: string,
+    hostId: string,
+    boxId: string,
+    now: number,
+  ): Promise<PreparedOffer> {
+    const dispatching = this.dispatchingOffers.get(turnId);
+    const live = dispatching?.hostId === hostId && dispatching.boxId === boxId ? await dispatching.preparing : null;
+    return live ?? this.prepareOffer(tenantId, turnId, hostId, boxId, now);
   }
 
   protected async prepareOffer(

@@ -159,11 +159,12 @@ export class HostChannel extends DurableObject<Env> {
     this.db.insert(hostSchema.host).values({ hostId, publicKey, revoked: 0 }).onConflictDoNothing().run();
   }
 
-  raiseWake(): void {
+  raiseWake(): boolean {
     for (const socket of this.ctx.getWebSockets()) {
       const attachment = this.attachment(socket);
       socket.serializeAttachment({ ...attachment, wakes: attachment.wakes + 1, forwarded: null });
     }
+    return !this.revokedMark() && this.openSocket() !== undefined;
   }
 
   async revoke(reason: string): Promise<void> {
