@@ -15,6 +15,18 @@ const channel = host.dial();
 after(() => channel.close());
 await channel.welcome;
 
+const storeSnapshot = async () => {
+  const snapshot = await channel.next("SnapshotRequest");
+  const bytes = Buffer.from("ct snapshot");
+  assert.equal((await fetch(snapshot.uploadUrl, { method: "PUT", body: bytes })).status, 200);
+  await channel.send({
+    type: "SnapshotDone",
+    snapshotId: snapshot.snapshotId,
+    sizeBytes: bytes.byteLength,
+    digest: createHash("sha256").update(bytes).digest("hex"),
+  });
+};
+
 test("a session runs its turn on the test host, snapshots its box and ends archived", async () => {
   const started = must(
     await run.api.POST("/v1/sessions", {
@@ -49,15 +61,7 @@ test("a session runs its turn on the test host, snapshots its box and ends archi
     completedAt: new Date().toISOString(),
   });
 
-  const snapshot = await channel.next("SnapshotRequest");
-  const bytes = Buffer.from("ct snapshot");
-  assert.equal((await fetch(snapshot.uploadUrl, { method: "PUT", body: bytes })).status, 200);
-  await channel.send({
-    type: "SnapshotDone",
-    snapshotId: snapshot.snapshotId,
-    sizeBytes: bytes.byteLength,
-    digest: createHash("sha256").update(bytes).digest("hex"),
-  });
+  await storeSnapshot();
 
   const turn = must(
     await run.api.GET("/v1/turns/{turnId}", { params: { path: { turnId: offer.turnId } } }),
@@ -125,6 +129,7 @@ test("turns that wait behind another each run on the model they were sent with",
       lastLineSeq: offer.lastLineSeq + lines.length,
       completedAt: new Date().toISOString(),
     });
+    await storeSnapshot();
     return offer;
   };
   const first = await runTurn();
@@ -133,7 +138,6 @@ test("turns that wait behind another each run on the model they were sent with",
   assert.deepEqual([first.model, second.model, fourth.model], ["haiku", "sonnet", "opus"]);
   assert.match(second.prompt, /Second[\s\S]*Third/);
   assert.equal(fourth.prompt, "Fourth");
-  await channel.next("SnapshotRequest");
   const read = must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET /v1/sessions/{sessionId}");
   assert.equal(read.model, "opus");
 
