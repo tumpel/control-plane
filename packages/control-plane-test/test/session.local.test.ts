@@ -11,12 +11,8 @@ import type { ControlMessage } from "./channel.ts";
 import { accessCookie, startOwnTenantRun } from "./own-tenant.ts";
 import { enrolTestHost } from "./test-host.ts";
 
-const [run, refusedWake] = await Promise.all([
-  startOwnTenantRun(import.meta.filename),
-  startOwnTenantRun("refused-wake"),
-]);
+const run = await startOwnTenantRun(import.meta.filename);
 after(() => run.ledger.clear(run.api));
-after(() => refusedWake.ledger.clear(refusedWake.api));
 
 const { personas, secretSets } = await seed(run, profile("session"));
 const host = await enrolTestHost(run, "Open");
@@ -696,22 +692,17 @@ test("a woken session keeps its Hit on its retained disk and reads the offered b
 });
 
 test("a session finds its newest work on a host that refused its wake and lost the first discard", async (t) => {
+  const refusedWake = await startOwnTenantRun("refused-wake");
   const { api, ledger, prefix } = refusedWake;
-  const { secretSets } = await seed(refusedWake, profile("session"));
-  const revoke = async (hostId: string) =>
-    must(
-      await api.POST("/v1/hosts/{hostId}/revoke", { params: { path: { hostId } } }),
-      "POST /v1/hosts/{hostId}/revoke",
-    );
+  t.after(() => ledger.clear(api));
+  const { secretSets } = await seed(refusedWake, { ...profile("session"), personas: {} });
   const place = async (hostId: string, placement: "Open" | "Paused") =>
     must(
       await api.PATCH("/v1/hosts/{hostId}", { params: { path: { hostId } }, body: { placement } }),
       "PATCH /v1/hosts/{hostId}",
     );
   const first = await enrolTestHost(refusedWake, "Open", "refusing-host");
-  t.after(() => revoke(first.hostId));
   const second = await enrolTestHost(refusedWake, "Paused", "other-host");
-  t.after(() => revoke(second.hostId));
   const before = first.dial();
   after(() => before.close());
   const other = second.dial();
