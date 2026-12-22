@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { ChannelProtocol, CloseCode } from "@tumpel/schemas";
-import { and, DrizzleQueryError, eq, gt, ne, or, sql } from "drizzle-orm";
+import { and, DrizzleQueryError, eq, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import * as control from "./channel/control.ts";
@@ -60,11 +60,13 @@ interface Attachment {
   boxCapacity: number | null;
   frames: FrameWindow;
   forwarded: ForwardedBeat | null;
+  wakes: number;
+  heardAt: number | null;
   wakeDiskAvailableMib?: number;
   tenantId?: string;
 }
 
-type AttachmentBeforePresence = Omit<Attachment, "forwarded">;
+type AttachmentBeforePresence = Omit<Attachment, "forwarded" | "wakes" | "heardAt">;
 
 type Heartbeat = Extract<control.ControlEvent, { kind: "Heartbeat" }>;
 
@@ -122,9 +124,9 @@ const nextForward = (
   forwarded: ForwardedBeat | null,
   digest: string,
   diskFree: HostDiskFree,
-  woken: boolean,
+  diskRose: boolean,
 ): ForwardedBeat | null => {
-  if (woken || forwarded === null || forwarded.digest !== digest || freeDiskMoved(forwarded.diskFree, diskFree))
+  if (diskRose || forwarded === null || forwarded.digest !== digest || freeDiskMoved(forwarded.diskFree, diskFree))
     return { digest, diskFree, repeated: false };
   if (!forwarded.repeated) return { digest, diskFree, repeated: true };
   return null;
@@ -155,21 +157,10 @@ export class HostChannel extends DurableObject<Env> {
   }
 
   raiseWake(): void {
-    const { wake } = hostSchema;
-    this.db
-      .update(wake)
-      .set({ wakeGeneration: sql`${wake.wakeGeneration} + 1` })
-      .run();
-  }
-
-  private pendingWake(): number | null {
-    const { wake } = hostSchema;
-    const pending = this.db
-      .select({ wakeGeneration: wake.wakeGeneration })
-      .from(wake)
-      .where(gt(wake.wakeGeneration, wake.forwardedGeneration))
-      .get();
-    return pending?.wakeGeneration ?? null;
+    for (const socket of this.ctx.getWebSockets()) {
+      const attachment = this.attachment(socket);
+      socket.serializeAttachment({ ...attachment, wakes: attachment.wakes + 1, forwarded: null });
+    }
   }
 
   async revoke(reason: string): Promise<void> {
@@ -297,6 +288,8 @@ export class HostChannel extends DurableObject<Env> {
       boxCapacity: null,
       frames: openWindow(limits.hostFramesPerMinute),
       forwarded: null,
+      wakes: 0,
+      heardAt: null,
       tenantId: limits.tenantId,
     };
     attachment.connection = control.challenge(this.port(server));
@@ -315,6 +308,13 @@ export class HostChannel extends DurableObject<Env> {
     return this.inOrder(
       () => this.handle(socket, message),
       () => this.closeRevoked(socket),
+    );
+  }
+
+  override webSocketClose(socket: WebSocket): Promise<void> {
+    return this.inOrder(
+      () => this.closed(socket),
+      () => undefined,
     );
   }
 
@@ -345,23 +345,33 @@ export class HostChannel extends DurableObject<Env> {
       heardAt: new Date(await this.heardAt()).toISOString(),
     });
     for (const socket of this.ctx.getWebSockets()) {
-      const attachment = this.attachment(socket);
-      attachment.forwarded = null;
-      socket.serializeAttachment(attachment);
+      socket.serializeAttachment({ ...this.attachment(socket), forwarded: null, heardAt: null });
     }
   }
 
   private async heardAt(): Promise<number> {
-    const heardAt = await this.ctx.storage.get<number>(HEARD_AT_KEY);
-    if (heardAt === undefined)
+    const stored = await this.ctx.storage.get<number>(HEARD_AT_KEY);
+    if (stored === undefined)
       throw new Error("a host channel alarm fired before the channel heard a Hello or Heartbeat");
-    return heardAt;
+    return Math.max(stored, ...this.ctx.getWebSockets().map((socket) => this.attachment(socket).heardAt ?? 0));
   }
 
-  private async armDeadline(now: number): Promise<void> {
-    const heard = this.ctx.storage.put(HEARD_AT_KEY, now);
-    const armed = this.ctx.storage.setAlarm(now + presenceGraceMs(settingsOf(this.env)));
-    await Promise.all([heard, armed]);
+  private async arm(heardAt: number, alarm: number): Promise<void> {
+    const stored = this.ctx.storage.put(HEARD_AT_KEY, heardAt);
+    const armed = this.ctx.storage.setAlarm(alarm);
+    await Promise.all([stored, armed]);
+  }
+
+  private async heard(socket: WebSocket, now: number): Promise<void> {
+    socket.serializeAttachment({ ...this.attachment(socket), heardAt: now });
+    const graceMs = presenceGraceMs(settingsOf(this.env));
+    const alarm = await this.ctx.storage.getAlarm();
+    if (alarm === null || alarm < now + graceMs) await this.arm(now, now + 2 * graceMs);
+  }
+
+  private async closed(socket: WebSocket): Promise<void> {
+    const { heardAt } = this.attachment(socket);
+    if (heardAt !== null) await this.arm(heardAt, heardAt + presenceGraceMs(settingsOf(this.env)));
   }
 
   private async handle(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -381,7 +391,7 @@ export class HostChannel extends DurableObject<Env> {
     if (event.kind === "Welcomed") {
       for (const other of this.ctx.getWebSockets()) {
         if (other === socket) continue;
-        other.serializeAttachment({ ...this.attachment(other), connection: { phase: "Closed" } });
+        other.serializeAttachment({ ...this.attachment(other), connection: { phase: "Closed" }, heardAt: null });
         other.close(CloseCode.Replaced, "a newer connection from this host replaced this one");
       }
     }
@@ -398,7 +408,7 @@ export class HostChannel extends DurableObject<Env> {
     if (event.kind === "Heartbeat") return this.heartbeat(socket, host.hostId, event, now, attachment, context);
     if (event.kind !== "Welcomed") return;
     const welcomed = event.channelProtocol < control.HOLDS_CHANNEL_PROTOCOL ? control.welcome(null, context) : null;
-    const [, wakeDiskAvailableMib] = await Promise.all([welcomed, this.hello(host.hostId, event, now)]);
+    const [, wakeDiskAvailableMib] = await Promise.all([welcomed, this.hello(socket, host.hostId, event, now)]);
     socket.serializeAttachment({ ...this.attachment(socket), wakeDiskAvailableMib });
   }
 
@@ -443,9 +453,10 @@ export class HostChannel extends DurableObject<Env> {
       return;
     }
     await this.answer(index, hostId, frame, handled.reply, finished, attachment, context);
-    if (attachment.connection.phase !== "Open") return;
-    attachment.connection = control.acknowledge(attachment.connection, frame.seq, context);
-    socket.serializeAttachment(attachment);
+    const current = this.attachment(socket);
+    if (current.connection.phase !== "Open") return;
+    const connection = control.acknowledge(current.connection, frame.seq, context);
+    socket.serializeAttachment({ ...current, connection });
   }
 
   private async heartbeat(
@@ -457,19 +468,19 @@ export class HostChannel extends DurableObject<Env> {
     context: control.ControlContext,
   ): Promise<void> {
     if (attachment.connection.phase !== "Open") return;
-    await this.armDeadline(now);
+    await this.heard(socket, now);
     const tenantId = await this.tenantOf(hostId);
     await this.telemetry(tenantId, hostId, beat.telemetry);
     const heldTurnIds = [...beat.heldTurnIds];
-    const ledger = context.ledger.load();
+    const ledger = control.unackedLedger(attachment.connection, context);
     for (const { message } of ledger.unacked) {
       if (message.type === "TurnOffer") heldTurnIds.push(message.turnId);
     }
     const boxCapacity = boxCapacityOf(attachment);
     const digest = await sha256Hex(JSON.stringify(tenantRelevant(beat, heldTurnIds, boxCapacity, ledger.sent)));
-    const woken = this.pendingWake();
-    const diskRose = reachedWakeDisk(attachment.wakeDiskAvailableMib, beat.diskFree);
-    const forward = nextForward(attachment.forwarded, digest, beat.diskFree, woken !== null || diskRose);
+    const before = this.attachment(socket);
+    const diskRose = reachedWakeDisk(before.wakeDiskAvailableMib, beat.diskFree);
+    const forward = nextForward(before.forwarded, digest, beat.diskFree, diskRose);
     if (forward !== null) {
       const { wakeDiskAvailableMib } = await tenantApi(this.env.TENANT, tenantId).call("hostHeartbeat", {
         tenantId,
@@ -484,10 +495,9 @@ export class HostChannel extends DurableObject<Env> {
         heldClaudeSetupIds: beat.heldClaudeSetupIds,
         heldTurnIds,
       });
-      if (woken !== null) this.db.update(hostSchema.wake).set({ forwardedGeneration: woken }).run();
-      attachment.forwarded = forward;
-      attachment.wakeDiskAvailableMib = wakeDiskAvailableMib;
-      socket.serializeAttachment(attachment);
+      const current = this.attachment(socket);
+      const forwarded = current.wakes === before.wakes ? forward : null;
+      socket.serializeAttachment({ ...current, forwarded, wakeDiskAvailableMib });
     }
     if (socket.readyState === WebSocket.READY_STATE_OPEN) control.beat(context);
   }
@@ -527,8 +537,13 @@ export class HostChannel extends DurableObject<Env> {
     });
   }
 
-  private async hello(hostId: string, welcomed: control.Welcomed, now: number): Promise<number | undefined> {
-    await this.armDeadline(now);
+  private async hello(
+    socket: WebSocket,
+    hostId: string,
+    welcomed: control.Welcomed,
+    now: number,
+  ): Promise<number | undefined> {
+    await this.heard(socket, now);
     const db = centralDb(this.env.DB);
     const {
       channelProtocolOldest,
@@ -669,9 +684,13 @@ export class HostChannel extends DurableObject<Env> {
     const { connection } = attachment;
     return {
       forwarded: null,
+      wakes: 0,
+      heardAt: null,
       ...attachment,
       connection:
-        connection.phase === "Open" ? { ...connection, replayedThrough: connection.replayedThrough ?? 0 } : connection,
+        connection.phase === "Open"
+          ? { ...connection, acked: connection.acked ?? 0, replayedThrough: connection.replayedThrough ?? 0 }
+          : connection,
     };
   }
 
