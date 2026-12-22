@@ -5,6 +5,7 @@ import { derivedId } from "../src/id.ts";
 import { listenAccessEdge } from "./access-edge.ts";
 import { type Bucket, listenBlockStore } from "./block-store.ts";
 import { listenGitHubStub } from "./github-stub.ts";
+import { listenProviderStub } from "./provider-stub.ts";
 
 type LocalEnv = { STORE: Bucket; RELEASES: Bucket; R2_BUCKET_NAME: string; RELEASES_BUCKET_NAME: string };
 
@@ -13,6 +14,7 @@ const buckets = Promise.withResolvers<Record<string, Bucket>>();
 const edge = await listenAccessEdge(worker.promise);
 const blockStore = await listenBlockStore(buckets.promise);
 const gitHub = await listenGitHubStub();
+const providers = await listenProviderStub();
 const harness = createTestHarness({
   root: fileURLToPath(new URL("..", import.meta.url)),
   workers: [
@@ -27,6 +29,8 @@ const harness = createTestHarness({
         R2_STUB_ORIGIN: blockStore,
         GITHUB_API_ORIGIN: gitHub,
         GITHUB_WEB_ORIGIN: gitHub,
+        OPENROUTER_ORIGIN: providers,
+        MISTRAL_CONSOLE_ORIGIN: providers,
       },
       secrets: { SECRETS_KEK: randomBytes(32).toString("base64") },
     },

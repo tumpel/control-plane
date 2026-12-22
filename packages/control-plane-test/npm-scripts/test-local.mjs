@@ -1,6 +1,9 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { runIdOf } from "./run-id.mjs";
@@ -10,7 +13,30 @@ const SERVE = fileURLToPath(new URL("../../control-plane/local/serve.ts", import
 const READY = "TUMPEL_API_URL";
 const STARTUP_SECONDS = 120;
 
-const server = spawn(process.execPath, [SERVE], { stdio: ["ignore", "pipe", "inherit"] });
+const receiver = mkdtempSync(join(tmpdir(), "tumpel-receiver-"));
+const RECEIVER = { TUMPEL_RECEIVER_CERT: join(receiver, "cert.pem"), TUMPEL_RECEIVER_KEY: join(receiver, "key.pem") };
+const minted = spawnSync(
+  "openssl",
+  [
+    ...["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1"],
+    ...[
+      "-addext",
+      "subjectAltName=IP:127.0.0.1",
+      "-keyout",
+      RECEIVER.TUMPEL_RECEIVER_KEY,
+      "-out",
+      RECEIVER.TUMPEL_RECEIVER_CERT,
+    ],
+  ],
+  { stdio: ["ignore", "ignore", "inherit"] },
+);
+if (minted.status !== 0)
+  throw new Error(`openssl exited with ${minted.status} while it minted the local receiver certificate`);
+
+const server = spawn(process.execPath, [SERVE], {
+  stdio: ["ignore", "pipe", "inherit"],
+  env: { ...process.env, NODE_EXTRA_CA_CERTS: RECEIVER.TUMPEL_RECEIVER_CERT },
+});
 const printed = await new Promise((resolve, reject) => {
   const variables = {};
   const deadline = setTimeout(() => {
@@ -34,11 +60,12 @@ const printed = await new Promise((resolve, reject) => {
 const suite = spawn(process.execPath, ["--test", "--test-timeout=60000", "test/**/*.test.ts"], {
   cwd: ROOT,
   stdio: "inherit",
-  env: { ...process.env, ...printed, TUMPEL_RUN_ID: runIdOf(process.env) ?? "local" },
+  env: { ...process.env, ...printed, ...RECEIVER, TUMPEL_RUN_ID: runIdOf(process.env) ?? "local" },
 });
 const [status] = await once(suite, "exit");
 if (server.exitCode === null && server.signalCode === null) {
   server.kill("SIGTERM");
   await once(server, "exit");
 }
+rmSync(receiver, { recursive: true });
 process.exit(status ?? 1);
