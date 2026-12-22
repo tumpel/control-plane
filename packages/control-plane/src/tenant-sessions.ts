@@ -1454,10 +1454,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     this.lifecycleAlarmDirty = true;
   }
 
-  protected abstract subscribed(sessionId: string): boolean;
+  protected abstract awaitsTurn(sessionId: string): boolean;
 
   protected restartStoppedTimer(sessionId: string, now: number): void {
-    if (this.sessionRow(sessionId)?.state === "Stopped") this.scheduleStep(sessionId, "Stopped", now);
+    if (this.sessionRow(sessionId)?.state === "Stopped" && !this.awaitsTurn(sessionId))
+      this.scheduleStep(sessionId, "Stopped", now);
   }
 
   private suspending(session: Pick<SessionRow, "session_id" | "box_id">): boolean {
@@ -5300,8 +5301,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const current = this.sessionRow(sessionId);
       if (current === null) return null;
       const turnInFlight = this.inFlightTurns(sessionId).length > 0;
-      const subscribed = this.subscribed(sessionId);
-      if (!stepDue(step, { state: current.state, turnInFlight, subscribed })) return null;
+      const awaitsTurn = this.awaitsTurn(sessionId);
+      if (!stepDue(step, { state: current.state, turnInFlight, awaitsTurn })) return null;
       if (step === "Archive") return current;
       this.setSessionState(sessionId, "Stopping", now);
       if (step === "Suspend") this.markSuspend(current);

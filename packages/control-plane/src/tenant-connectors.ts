@@ -387,17 +387,11 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
       ) {
         return false;
       }
-      db.delete(triggers)
-        .where(
-          inArray(
-            triggers.triggerId,
-            db
-              .select({ triggerId: triggerConnectorEvents.triggerId })
-              .from(triggerConnectorEvents)
-              .where(eq(triggerConnectorEvents.connectorId, connectorId)),
-          ),
-        )
-        .run();
+      const listening = db
+        .select({ triggerId: triggerConnectorEvents.triggerId })
+        .from(triggerConnectorEvents)
+        .where(eq(triggerConnectorEvents.connectorId, connectorId));
+      this.removeTriggers(inArray(triggers.triggerId, listening));
       db.delete(connectorNames).where(current).run();
       return true;
     });
