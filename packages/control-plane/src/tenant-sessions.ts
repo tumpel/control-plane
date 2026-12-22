@@ -890,7 +890,7 @@ const toSession = (tenantId: string, row: SessionViewRow, stale: StaleHosts): Se
   });
 };
 
-const prebuildLayerOf = (row: SessionRow): z.infer<typeof SessionPrebuildLayerSchema> | undefined => {
+const prebuildLayerOf = (row: SessionViewRow): z.infer<typeof SessionPrebuildLayerSchema> | undefined => {
   if (row.layer_reason !== null)
     return SessionPrebuildLayerSchema.parse({ layer: "None", reason: row.layer_reason, detail: row.layer_detail });
   if (
