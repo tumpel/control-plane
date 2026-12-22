@@ -148,13 +148,13 @@ export const queuedStartIds = (db: TenantDb, { tag = [], limit, after }: StatusF
 };
 
 export const queuedStatus = ({ session, turns }: { session: Session; turns: readonly Turn[] }): ListedStatus => {
-  const { sessionId, createdAt, state, personaId, repository, tags, lastTurn } = session;
+  const { sessionId, name, createdAt, state, personaId, repository, tags, lastTurn } = session;
   const failure = lastTurn.state === "Failed" ? { reason: lastTurn.reason, changedAt: lastTurn.failedAt } : {};
   return {
     createdAt,
     status: SessionStatusSchema.parse({
       sessionId,
-      label: sessionId,
+      label: name ?? sessionId,
       state,
       enteredAt: iso(createdAt),
       personaId,

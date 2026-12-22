@@ -1046,6 +1046,32 @@ test("a turn waits while its host has no slot, and a host that refused it gets i
   await channel.beat({ sessionIds: ["first-box"], turnIds: [], claudeSetupIds: ["second-box"] });
   const waiting = await start("Wait for a slot");
   assert.equal(waiting.state, "Queued");
+  const { name, lastTurnId } = waiting;
+  if (name === undefined) assert.fail("the queued session has no name");
+  const listed = await run.api.GET("/v1/sessions", {
+    params: { query: { search: name, order: "NameAscending", limit: 50 } },
+  });
+  assert.deepEqual(
+    must(listed, "GET /v1/sessions").items.map(({ sessionId }) => sessionId),
+    [waiting.sessionId],
+  );
+  const inTurn = { params: { path: { turnId: lastTurnId } } };
+  assert.deepEqual(must(await run.api.GET("/v1/turns/{turnId}/steers", inTurn), "GET steers").items, []);
+  const transcript = await run.api.GET("/v1/sessions/{sessionId}/transcript", {
+    params: { path: { sessionId: name }, query: { turnId: lastTurnId, compact: true } },
+  });
+  assert.deepEqual(must(transcript, "GET transcript"), {
+    form: "Compact",
+    sessionId: waiting.sessionId,
+    sessionState: "Queued",
+    turns: [],
+    cursor: 0,
+    finished: false,
+  });
+  const inSession = { params: { path: { sessionId: waiting.sessionId } } };
+  for (const path of ["snapshots", "credential-handovers", "stop-failures"] as const) {
+    assert.deepEqual(must(await run.api.GET(`/v1/sessions/{sessionId}/${path}`, inSession), `GET ${path}`).items, []);
+  }
 
   const oneFree = { sessionIds: ["first-box"], turnIds: [] };
   await channel.beat(oneFree);
@@ -1059,6 +1085,7 @@ test("a turn waits while its host has no slot, and a host that refused it gets i
   await channel.beat(empty);
   const ran = await runTurn(channel);
   assert.deepEqual(await turns(waiting.sessionId), [{ turnId: refused, state: "Completed" }]);
+  assert.equal(must(await run.api.GET("/v1/sessions/{sessionId}", inSession), "GET session").name, name);
   await archive(waiting.sessionId, ran.boxId);
 
   const unclonable = await start("Fail to clone");
