@@ -5,7 +5,7 @@ import { parseArgs } from "node:util";
 const USAGE = `usage: npm run recovery -- <preflight|run|status|roll-forward|rehearse> --endpoint <origin> --tenant <id> --token-file <path> [--at <iso>] [--run-id <id>] [--fault None|CrashAfterRollback|SkipRollForward] [--rows <n>]
 
 preflight     resolves the bookmark for --at, writes a new probe key under recovery/<tenant>/, reads every table digest; restores nothing
-run           saves the current bookmark to R2, restores --at, exports transcript_pending and transcript_chunks, rolls forward, then reads the run once and fails unless it finished with an identical digest and a completed export
+run           saves the current bookmark to R2, restores --at, exports every table as it was then, rolls forward, then reads the run once and fails unless it finished with an identical digest and a completed export
 status        reads the tenant's recovery runs, its current bookmark and every table digest
 roll-forward  restores the saved bookmark of the unfinished run --run-id (the abort plan)
 rehearse      on a rehearsal tenant: writes --rows rows, drops the tables, then runs preflight and run with --fault`;
@@ -66,7 +66,7 @@ const at = () => {
   return new Date(values.at).toISOString();
 };
 
-const RECOVERY_TABLES = ["transcript_pending", "transcript_chunks"];
+const REHEARSAL_TABLES = ["transcript_pending", "transcript_chunks"];
 
 const runOnce = async (atIso) => {
   const { started } = required("run", await call({ mode: "Run", at: atIso, fault: values.fault }));
@@ -126,7 +126,7 @@ switch (command) {
     const { started, run } = await runOnce(restorePoint);
     const rows = Number(values.rows);
     if (run.phase === "Finished" && run.finished.exported) {
-      for (const table of RECOVERY_TABLES) {
+      for (const table of REHEARSAL_TABLES) {
         const exported = run.exported?.rows?.[table] ?? 0;
         if (exported !== rows)
           throw new Error(`run ${started.runId} exported ${exported} ${table} rows, expected ${rows}`);

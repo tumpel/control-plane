@@ -1,12 +1,11 @@
 import type { R2Bucket, R2Conditional, SqlStorage } from "@cloudflare/workers-types/index.ts";
-import { sql } from "drizzle-orm";
+import { type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { sha256Hex } from "./crypto.ts";
 import { durableDb } from "./db/client.ts";
 
-export const RECOVERY_TABLES = ["transcript_pending", "transcript_chunks"] as const;
-const EXPORT_ROWS_PER_PART = 1000;
-const DIGEST_ROWS_PER_CHUNK = 1000;
+const ROWS_PER_PAGE = 100;
+const CHARS_PER_PART = 4_000_000;
 const MARKER_PREFIX = "__recovery/";
 
 export const RecoveryConfigSchema = z
@@ -98,30 +97,52 @@ const userTables = (db: Db): string[] =>
     .all<{ name: string }>(sql`SELECT name FROM sqlite_master WHERE type = 'table' AND ${USER_OBJECTS} ORDER BY name`)
     .map((row) => row.name);
 
-type RowBatch = { rowid: number; row: Record<string, unknown> }[];
+const keyOf = (db: Db, name: string): SQL => {
+  const primaryKey = db.all<{ name: string }>(
+    sql`SELECT info.name FROM pragma_table_list(${name}) AS list JOIN pragma_table_info(${name}) AS info WHERE list.wr = 1 AND info.pk > 0 ORDER BY info.pk`,
+  );
+  const columns = primaryKey.length === 0 ? [{ name: "rowid" }] : primaryKey;
+  return sql.join(
+    columns.map((column) => sql.identifier(column.name)),
+    sql`, `,
+  );
+};
 
-const tableBatch = (db: Db, name: string, afterRowId: number, limit: number): RowBatch =>
-  db
-    .all<Record<string, unknown> & { __rowid: number | bigint }>(
-      sql`SELECT rowid AS __rowid, * FROM ${sql.identifier(name)} WHERE rowid > ${afterRowId} ORDER BY rowid LIMIT ${limit}`,
-    )
-    .map(({ __rowid, ...row }) => ({ rowid: Number(__rowid), row }));
+function* tableRows(db: Db, name: string): Generator<Record<string, unknown>> {
+  const key = keyOf(db, name);
+  let after = sql`true`;
+  for (;;) {
+    const page = db.all<Record<string, unknown> & { __key: string }>(
+      sql`SELECT json_array(${key}) AS __key, * FROM ${sql.identifier(name)} WHERE ${after} ORDER BY ${key} LIMIT ${ROWS_PER_PAGE}`,
+    );
+    for (const { __key, ...row } of page) yield row;
+    const last = page.at(-1);
+    if (last === undefined) return;
+    const values = (JSON.parse(last.__key) as (string | number)[]).map((value) => sql`${value}`);
+    after = sql`(${key}) > (${sql.join(values, sql`, `)})`;
+  }
+}
+
+function* tableParts(db: Db, name: string): Generator<{ rows: number; text: string }> {
+  let part = { rows: 0, text: "" };
+  for (const row of tableRows(db, name)) {
+    part.rows += 1;
+    part.text += `${JSON.stringify(row, (_column, value: unknown) => encoded(value))}\n`;
+    if (part.text.length < CHARS_PER_PART) continue;
+    yield part;
+    part = { rows: 0, text: "" };
+  }
+  if (part.rows > 0) yield part;
+}
 
 const tableDigest = async (db: Db, name: string): Promise<TableDigest> => {
-  const chunks: string[] = [];
+  const parts: string[] = [];
   let rows = 0;
-  let afterRowId = 0;
-  for (;;) {
-    const batch = tableBatch(db, name, afterRowId, DIGEST_ROWS_PER_CHUNK);
-    if (batch.length === 0) break;
-    const lines = batch.map(({ row }) =>
-      JSON.stringify(Object.entries(row).map(([column, value]) => [column, encoded(value)])),
-    );
-    chunks.push(await sha256Hex(lines.join("\n")));
-    rows += batch.length;
-    afterRowId = batch[batch.length - 1]?.rowid ?? afterRowId;
+  for (const part of tableParts(db, name)) {
+    parts.push(await sha256Hex(part.text));
+    rows += part.rows;
   }
-  return { name, rows, sha256: await sha256Hex(chunks.join("\n")) };
+  return { name, rows, sha256: await sha256Hex(parts.join("\n")) };
 };
 
 export const digestStorage = async (storage: RecoveryStorage): Promise<Digest> => {
@@ -292,20 +313,15 @@ const exportTables = async (
   const db = rawDb(storage);
   const rows: Record<string, number> = {};
   const parts: string[] = [];
-  for (const table of RECOVERY_TABLES) {
-    let afterRowId = 0;
-    let part = 1;
-    for (;;) {
-      const batch = tableBatch(db, table, afterRowId, EXPORT_ROWS_PER_PART);
-      if (batch.length === 0 && part > 1) break;
-      const key = `${runPrefix(started)}${table}-${String(part).padStart(4, "0")}.jsonl`;
-      const lines = batch.map(({ row }) => JSON.stringify(row));
-      await bucket.put(key, lines.length === 0 ? "" : `${lines.join("\n")}\n`);
+  for (const table of userTables(db)) {
+    rows[table] = 0;
+    let number = 0;
+    for (const part of tableParts(db, table)) {
+      number += 1;
+      const key = `${runPrefix(started)}${table}-${String(number).padStart(4, "0")}.jsonl`;
+      await bucket.put(key, part.text);
       parts.push(key);
-      if (batch.length === 0) break;
-      rows[table] = (rows[table] ?? 0) + batch.length;
-      afterRowId = batch[batch.length - 1]?.rowid ?? afterRowId;
-      part += 1;
+      rows[table] += part.rows;
     }
   }
   const exported: ExportedRun = { rows, parts, exportedAt: new Date().toISOString() };
