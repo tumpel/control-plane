@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { execFile } from "node:child_process";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import type { D1Database } from "@cloudflare/workers-types/index.ts";
 import { GuestProtocol, TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
@@ -169,23 +177,40 @@ test("a release keeps the rebuild an Owner asked for while it waits", async () =
   assert.deepEqual(running, [{ started_by: '{"kind":"Person","principalId":"principal"}' }]);
 });
 
-test("a release published right after another is the one its host, its supervisor download and its install script get", async () => {
+test("a release published right after another is the one its host and its supervisor download get", async () => {
   const release = localRelease();
   const [supervisor] = release.supervisors;
-  const [cli] = release.clis;
-  for (const [releaseVersion, supervisorUrl, cliUrl] of [
-    ["0.1.0", "https://releases.example/supervisor-1", "https://releases.example/cli-1"],
-    ["0.2.0", "https://releases.example/supervisor-2", "https://releases.example/cli-2"],
+  for (const [releaseVersion, downloadUrl] of [
+    ["0.1.0", "https://releases.example/supervisor-1"],
+    ["0.2.0", "https://releases.example/supervisor-2"],
   ]) {
-    const supervisors = [{ ...supervisor, downloadUrl: supervisorUrl }];
-    const clis = [{ ...cli, downloadUrl: cliUrl }];
-    const manifest = JSON.stringify({ ...release, releaseVersion, supervisors, clis });
+    const manifest = JSON.stringify({ ...release, releaseVersion, supervisors: [{ ...supervisor, downloadUrl }] });
     await env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(manifest));
     const current = await worker.fetch("http://api.localhost/v1/releases/current");
     assert.equal(await current.text(), manifest);
     const download = await worker.fetch("http://api.localhost/v1/releases/supervisor/Amd64", { redirect: "manual" });
-    assert.equal(download.headers.get("location"), supervisorUrl);
-    const script = await worker.fetch("http://api.localhost/v1/releases/install.sh");
-    assert.ok((await script.text()).includes(`clis="Amd64 ${cli?.sha256} ${cliUrl}"`));
+    assert.equal(download.headers.get("location"), downloadUrl);
   }
+});
+
+test("an install script installs the CLI of the release it was served from after a newer one comes out", async (t) => {
+  const downloads = createServer((request, response) => response.end(`binary of ${request.url}`));
+  await once(downloads.listen(0, "127.0.0.1"), "listening");
+  t.after(() => downloads.close());
+  const directory = await mkdtemp(join(tmpdir(), "tumpel-install-"));
+  t.after(() => rm(directory, { recursive: true }));
+  const release = localRelease();
+  const publishCli = async (path: string): Promise<void> => {
+    const downloadUrl = `http://127.0.0.1:${(downloads.address() as AddressInfo).port}${path}`;
+    const sha256 = createHash("sha256").update(`binary of ${path}`).digest("hex");
+    const clis = release.clis.map((cli) => ({ ...cli, sha256, downloadUrl }));
+    await env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify({ ...release, clis })));
+  };
+  await publishCli("/first?'$(false)$&");
+  const script = await (await worker.fetch("http://api.localhost/v1/releases/install.sh")).text();
+  await publishCli("/second");
+  await promisify(execFile)("sh", ["-c", script], {
+    env: { PATH: process.env.PATH, TUMPEL_INSTALL_DIR: directory },
+  });
+  assert.equal(await readFile(join(directory, "tumpel"), "utf8"), "binary of /first?'$(false)$&");
 });

@@ -1633,7 +1633,8 @@ const handleInstallScript = async (_request: Request, url: URL, env: Env): Promi
   const clis = release.manifest.clis
     .map(({ architecture, sha256, downloadUrl }) => `${architecture} ${sha256} ${downloadUrl}`)
     .join("\n");
-  const script = installScript.replaceAll("@TUMPEL_ORIGIN@", url.origin).replaceAll("@TUMPEL_CLIS@", clis);
+  const quotedClis = `'${clis.replaceAll("'", "'\\''")}'`;
+  const script = installScript.replaceAll("@TUMPEL_ORIGIN@", url.origin).replaceAll("@TUMPEL_CLIS@", () => quotedClis);
   return new Response(script, {
     headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
   });

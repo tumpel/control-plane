@@ -12,7 +12,7 @@ main() {
 
   [ "$(uname -s)" = Linux ] || fail "tumpel runs on Linux, and this machine runs $(uname -s). Run this command on a Linux machine."
 
-  clis="@TUMPEL_CLIS@"
+  clis=@TUMPEL_CLIS@
   case "$(uname -m)" in
     x86_64) architecture=Amd64 ;;
     aarch64) architecture=Arm64 ;;
