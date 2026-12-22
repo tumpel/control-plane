@@ -2574,13 +2574,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { prompt: this.fold(session.harness, ran, true), turn: ran };
     });
     if (committed === null) return null;
-    if (session.state === "Suspended" && hostId !== session.host_id) {
-      await this.host(session.host_id).send({
-        type: "BoxDiscard",
-        sessionId: session.session_id,
-        boxId: session.box_id,
-      });
-    }
+    await this.discardLeftDisk(session.session_id, hostId);
     await this.host(hostId).raiseWake();
     this.drainCommitted(tenantId, drain);
     return this.dispatchAttempt(tenantId, moved, committed.turn, committed.prompt, previous, session, drain);
@@ -5089,8 +5083,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return this.runTurn(current, hostId, boxId, send, caller, now, null, onCreated);
     });
     if ("kind" in turn) return turn;
+    await this.discardLeftDisk(sessionId, hostId);
     await this.offerAfter(tenantId, { ...current, host_id: hostId, box_id: boxId }, turn, placement.evict, current);
-    if (!isCold(current.state) || (current.state === "Suspended" && hostId !== current.host_id)) {
+    if (!isCold(current.state)) {
       await this.host(current.host_id).send({ type: "BoxDiscard", sessionId, boxId: current.box_id });
     }
     return { kind: "Sent", turn: this.presentTurn(tenantId, turn.turn_id) };
@@ -5156,11 +5151,29 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .where(eq(turns.turnId, turn.turn_id))
         .run();
     });
+    await this.discardLeftDisk(session.session_id, hostId);
+    await this.host(session.host_id).send({
+      type: "BoxDiscard",
+      sessionId: session.session_id,
+      boxId: session.box_id,
+    });
     const moved = { ...session, host_id: hostId, box_id: boxId };
     if (placement.evict.length > 0) return this.evictFirst(tenantId, moved, turn, placement.evict);
     const offer = await this.armOffer(tenantId, moved, turn);
     if (offer === null) return null;
     return { hostId, offer };
+  }
+
+  private async discardLeftDisk(sessionId: string, movedTo: string): Promise<void> {
+    const { suspendedDisks } = tenantSchema;
+    const left = durableDb(this.ctx.storage, tenantSchema)
+      .select({ hostId: turns.hostId, boxId: turns.boxId })
+      .from(suspendedDisks)
+      .innerJoin(turns, and(eq(turns.sessionId, suspendedDisks.sessionId), eq(turns.boxId, suspendedDisks.boxId)))
+      .where(and(eq(suspendedDisks.sessionId, sessionId), ne(turns.hostId, movedTo)))
+      .limit(1)
+      .get();
+    if (left !== undefined) await this.host(left.hostId).send({ type: "BoxDiscard", sessionId, boxId: left.boxId });
   }
 
   private async evictFirst(tenantId: string, session: SessionRow, turn: TurnRow, victims: HeldBox[]): Promise<null> {
