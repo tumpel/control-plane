@@ -3,6 +3,7 @@ import {
   Tenant as LiveTenant,
   TenantMetrics as LiveTenantMetrics,
 } from "../src/index.ts";
+import { Gate } from "./gate.ts";
 
 export * from "../src/index.ts";
 export { default } from "../src/index.ts";
@@ -15,6 +16,9 @@ export class HostChannel extends LiveHostChannel {
   private readonly hangUp = new Promise<void>((resolve) => {
     this.hungUp = resolve;
   });
+  private readonly askStarts = new Gate();
+  private readonly askEnds = new Gate();
+  private holdsAsk = false;
 
   override async webSocketClose(socket: WebSocket): Promise<void> {
     await super.webSocketClose(socket);
@@ -23,6 +27,31 @@ export class HostChannel extends LiveHostChannel {
 
   closeHandled(): Promise<void> {
     return this.hangUp;
+  }
+
+  override async askedSnapshots(): ReturnType<LiveHostChannel["askedSnapshots"]> {
+    const asked = await super.askedSnapshots();
+    if (!this.holdsAsk) return asked;
+    this.holdsAsk = false;
+    this.askStarts.open();
+    await this.askEnds.opened;
+    return asked;
+  }
+
+  restart(): void {
+    this.ctx.abort("the host object restarted");
+  }
+
+  holdAsk(): void {
+    this.holdsAsk = true;
+  }
+
+  askStarted(): Promise<void> {
+    return this.askStarts.opened;
+  }
+
+  finishAsk(): void {
+    this.askEnds.open();
   }
 
   async pass(ms: number, hostId: string): Promise<number> {
@@ -62,6 +91,10 @@ export class TenantMetrics extends LiveTenantMetrics {
 }
 
 export class Tenant extends LiveTenant {
+  restart(): void {
+    this.ctx.abort("the tenant restarted");
+  }
+
   async ring(): Promise<void> {
     if ((await this.ctx.storage.getAlarm()) === null) return;
     await this.ctx.storage.deleteAlarm();

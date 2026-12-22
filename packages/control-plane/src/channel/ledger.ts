@@ -1,6 +1,7 @@
 import { eq, sql } from "drizzle-orm";
 import type { DurableDb } from "../db/client.ts";
 import * as hostSchema from "../db/host-schema.ts";
+import type { SnapshotRequest as AskedSnapshot } from "../tenant-records.ts";
 import { emptyLedger, type Frame, type Ledger, type LedgerStore, type StoredControlMessage } from "./protocol.ts";
 
 const { ledger: hostLedger } = hostSchema;
@@ -48,7 +49,12 @@ export class HostLedger implements LedgerStore<StoredControlMessage> {
     const row = this.#db.select().from(hostLedger).where(eq(hostLedger.ledgerId, 1)).get();
     if (row === undefined) return emptyLedger();
     const unacked: Frame<PersistedControlMessage>[] = JSON.parse(row.unacked);
-    return { sent: row.sent, unacked: unacked.map((frame) => ({ ...frame, message: currentMessage(frame.message) })) };
+    const asked: AskedSnapshot[] = JSON.parse(row.asked);
+    return {
+      sent: row.sent,
+      unacked: unacked.map((frame) => ({ ...frame, message: currentMessage(frame.message) })),
+      asked,
+    };
   }
 
   sent(): number {
@@ -59,13 +65,14 @@ export class HostLedger implements LedgerStore<StoredControlMessage> {
   save(ledger: Ledger<StoredControlMessage>): void {
     const { sent } = ledger;
     const unacked = JSON.stringify(ledger.unacked);
+    const asked = JSON.stringify(ledger.asked);
     this.#db
       .insert(hostLedger)
-      .values({ ledgerId: 1, received: 0, sent, unacked })
+      .values({ ledgerId: 1, received: 0, sent, unacked, asked })
       .onConflictDoUpdate({
         target: hostLedger.ledgerId,
-        set: { sent, unacked },
-        setWhere: sql`${hostLedger.sent} IS NOT ${sent} OR ${hostLedger.unacked} IS NOT ${unacked}`,
+        set: { sent, unacked, asked },
+        setWhere: sql`${hostLedger.sent} IS NOT ${sent} OR ${hostLedger.unacked} IS NOT ${unacked} OR ${hostLedger.asked} IS NOT ${asked}`,
       })
       .run();
   }

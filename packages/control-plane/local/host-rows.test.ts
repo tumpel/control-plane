@@ -4,8 +4,9 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { type Channel, dial as dialHost } from "../../control-plane-test/test/channel.ts";
+import { turnSnapshotIdOf } from "../src/id.ts";
 import { tenantApi } from "../src/tenant-api.ts";
-import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
+import { emptySessionDetails, emptyTurnDetails, type SnapshotRequest } from "../src/tenant-records.ts";
 import { chunkKey } from "../src/transcript.ts";
 
 type HostStub = {
@@ -13,12 +14,20 @@ type HostStub = {
   pass(ms: number, hostId: string): Promise<number>;
   raiseWake(): Promise<void>;
   send(message: object): Promise<string>;
+  askSnapshot(order: object, request: SnapshotRequest): Promise<string>;
+  askedSnapshots(): Promise<SnapshotRequest[]>;
+  restart(): Promise<void>;
+  holdAsk(): Promise<void>;
+  askStarted(): Promise<void>;
+  finishAsk(): Promise<void>;
 };
 type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown> } };
   STORE: { put(key: string, value: string): Promise<unknown> };
   HOST: { getByName(name: string): HostStub };
-  TENANT: Parameters<typeof tenantApi>[0];
+  TENANT: {
+    getByName(name: string): ReturnType<Parameters<typeof tenantApi>[0]["getByName"]> & { restart(): Promise<void> };
+  };
   TENANT_METRICS: { getByName(name: string): { recorded(count: number): Promise<unknown[]> } };
 };
 
@@ -55,9 +64,13 @@ const rowsIn = async (object: "HOST" | "TENANT", name: string, query: string): P
   return (row ?? {}) as Record<string, unknown>;
 };
 
-const rowsWritten = async (hostId: string, step: () => Promise<unknown>): Promise<number> => {
+const rowsWritten = async (
+  name: string,
+  step: () => Promise<unknown>,
+  object: "HOST" | "TENANT" = "HOST",
+): Promise<number> => {
   const total = async (): Promise<number> =>
-    Number((await rowsIn("HOST", hostId, "SELECT total_changes() AS written")).written);
+    Number((await rowsIn(object, name, "SELECT total_changes() AS written")).written);
   const start = await total();
   await step();
   return (await total()) - start;
@@ -78,6 +91,72 @@ const session = (sessionId: string, hostId: string, state: string): string =>
      model, host_id, box_id, box_memory_mib, box_disk_mib, last_turn_id, last_turn_state, last_turn_at, created_at, updated_at, details)
    VALUES ('${sessionId}', ${state === "Archived" ? 0 : 1}, '${state}', 1, 'principal', 'persona', 'https://github.com/a/b', 'ClaudeCode', '1',
      'model', '${hostId}', 'box', 4096, 20480, 'turn', 'Completed', 1, 1, 1, '${SESSION_DETAILS}')`;
+
+const runTurn = async (turnId: string, hostId: string, details: object = {}): Promise<void> => {
+  await store(session(turnId, hostId, "Running"));
+  await store(
+    `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
+     VALUES ('${turnId}', '${turnId}', 1, 'Running', 'Working', 1, '${hostId}', 'box', 1, 1, 'prompt',
+       '${JSON.stringify({ ...JSON.parse(TURN_DETAILS), ...details })}')`,
+  );
+  await store(
+    `UPDATE session_records SET last_turn_id = '${turnId}', last_turn_state = 'Open',
+       details = json_set(details, '$.newestTurnId', '${turnId}', '$.openTurnIds', json_array('${turnId}'))
+     WHERE session_id = '${turnId}'`,
+  );
+};
+
+const SNAPSHOT_DEADLINE_MS = 900_000;
+
+const askSnapshot = async (id: string, channel: Channel): Promise<SnapshotRequest> => {
+  const snapshotId = turnSnapshotIdOf(id);
+  const request = {
+    snapshotId,
+    sessionId: id,
+    turnId: id,
+    boxId: "box",
+    snapshotSeq: 1,
+    storageKey: `tenant/${id}/work/00000001-${snapshotId}`,
+    createdAt: await pass(id, 0),
+  };
+  const { createdAt, ...asked } = request;
+  const uploadExpiresAt = new Date(createdAt + SNAPSHOT_DEADLINE_MS).toISOString();
+  const order = { type: "SnapshotRequest", ...asked, uploadUrl: "http://store", uploadExpiresAt, capture: "Work" };
+  assert.equal(await env.HOST.getByName(id).askSnapshot(order, request), "Sent");
+  assert.equal((await channel.next("SnapshotRequest")).snapshotId, snapshotId);
+  return request;
+};
+
+const answerSnapshot = async ({ snapshotId, storageKey }: SnapshotRequest, channel: Channel): Promise<void> => {
+  await env.STORE.put(storageKey, "snapshot");
+  await channel.send({ type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
+};
+
+const restart = (object: "HOST" | "TENANT", name: string): Promise<void> =>
+  assert.rejects(env[object].getByName(name).restart());
+
+const turnRow = (turnId: string): Promise<Record<string, unknown>> =>
+  rowsIn("TENANT", "tenant", `SELECT * FROM turn_records WHERE turn_id = '${turnId}'`);
+
+const ended = async (turnId: string): Promise<Record<string, unknown>> => {
+  const { state, details } = await turnRow(turnId);
+  const { failure } = JSON.parse(String(details));
+  const { stored, failed } = await rowsIn(
+    "TENANT",
+    "tenant",
+    `SELECT json_array_length(details, '$.snapshots') AS stored, json_array_length(details, '$.snapshotFailures') AS failed
+     FROM session_records WHERE session_id = '${turnId}'`,
+  );
+  return { state, reason: failure?.reason, stored, failed };
+};
+
+const stopSession = (sessionId: string): Promise<unknown> =>
+  tenantApi(env.TENANT, "tenant").call("stopSession", {
+    tenantId: "tenant",
+    sessionId,
+    cancelledBy: "a person",
+    now: Date.now(),
+  });
 
 const report = (hostId: string): Promise<Record<string, unknown>> =>
   rowsIn("TENANT", "tenant", `SELECT present, heard_at FROM host_reports WHERE host_id = '${hostId}'`);
@@ -188,21 +267,12 @@ test("two heartbeats after a wake requeue an offer the host never took", async (
 
 test("a turn whose harness printed its result before a restart completes after it with the whole cost of its lines, or none when an older release stored some", async () => {
   await enrol("results");
-  const printed = JSON.stringify({ ...JSON.parse(TURN_DETAILS), result: "Success" });
+  const printed = { result: "Success" };
   const handover = { hostId: "results", variableNames: ["GITHUB_TOKEN", "ANTHROPIC_API_KEY"], createdAt: 1 };
   const handovers = [{ ...handover, credentialHandoverId: "handover", repositoryCredentialSource: "None" }];
-  const priced = JSON.stringify({ ...JSON.parse(TURN_DETAILS), handovers });
+  const priced = { handovers };
   for (const [turnId, details] of Object.entries({ copied: printed, sent: priced, crossed: priced })) {
-    await store(session(turnId, "results", "Running"));
-    await store(
-      `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
-       VALUES ('${turnId}', '${turnId}', 1, 'Running', 'Working', 1, 'results', 'box', 1, 1, 'prompt', '${details}')`,
-    );
-    await store(
-      `UPDATE session_records SET last_turn_id = '${turnId}', last_turn_state = 'Open',
-         details = json_set(details, '$.newestTurnId', '${turnId}', '$.openTurnIds', json_array('${turnId}'))
-       WHERE session_id = '${turnId}'`,
-    );
+    await runTurn(turnId, "results", details);
   }
   await env.STORE.put(chunkKey("tenant", "crossed", "crossed", 1, 1), "stored without a cost");
   const { send, next, close } = await dial("results");
@@ -348,4 +418,186 @@ test("a host that falls silent with its socket open is gone when the alarm fires
     return env.HOST.getByName("silent").closeHandled();
   });
   assert.equal(rows, 0);
+});
+
+test("a snapshot that only the host object holds survives a tenant restart, and completes its turn in three rows", async (t) => {
+  await enrol("restarted");
+  await runTurn("restarted", "restarted");
+  const channel = await dial("restarted");
+  t.after(channel.close);
+  await channel.beat({ sessionIds: ["restarted"], turnIds: ["restarted"] });
+  const request = await askSnapshot("restarted", channel);
+  const before = await turnRow("restarted");
+  await restart("TENANT", "tenant");
+
+  await channel.beat({ sessionIds: ["restarted"], turnIds: [] });
+  assert.deepEqual(await turnRow("restarted"), before);
+  assert.equal(await rowsWritten("tenant", () => answerSnapshot(request, channel), "TENANT"), 3);
+  assert.deepEqual(await ended("restarted"), { state: "Completed", reason: undefined, stored: 1, failed: 0 });
+});
+
+test("a host that reconnects during a snapshot it acknowledged gets the same order after the host object restarts", async (t) => {
+  await enrol("again");
+  await runTurn("again", "again", { result: "Success" });
+  const first = await dial("again");
+  const request = await askSnapshot("again", first);
+  await first.beat({ sessionIds: ["again"], turnIds: ["again"] });
+  await restart("HOST", "again");
+  assert.deepEqual(await env.HOST.getByName("again").askedSnapshots(), [request]);
+
+  await pass("again", 60_000);
+  const second = await dial("again", first.received());
+  t.after(second.close);
+  const { snapshotId, storageKey, uploadExpiresAt } = await second.next("SnapshotRequest");
+  assert.deepEqual(
+    { snapshotId, storageKey, uploadExpiresAt },
+    {
+      snapshotId: request.snapshotId,
+      storageKey: request.storageKey,
+      uploadExpiresAt: new Date(request.createdAt + SNAPSHOT_DEADLINE_MS).toISOString(),
+    },
+  );
+  await answerSnapshot(request, second);
+  assert.deepEqual(await ended("again"), { state: "Completed", reason: undefined, stored: 1, failed: 0 });
+});
+
+test("a repeated TurnComplete asks for the snapshot the host object already ordered", async (t) => {
+  await enrol("repeated");
+  await runTurn("repeated", "repeated", { result: "Success" });
+  const channel = await dial("repeated");
+  t.after(channel.close);
+  const request = await askSnapshot("repeated", channel);
+  await channel.send({
+    type: "TurnComplete",
+    turnId: "repeated",
+    lastLineSeq: 0,
+    completedAt: new Date().toISOString(),
+  });
+  const { snapshotId, storageKey } = await channel.next("SnapshotRequest");
+  assert.deepEqual({ snapshotId, storageKey }, { snapshotId: request.snapshotId, storageKey: request.storageKey });
+  await answerSnapshot(request, channel);
+  assert.deepEqual(await ended("repeated"), { state: "Completed", reason: undefined, stored: 1, failed: 0 });
+});
+
+const failedAt = "2100-01-01T00:00:00Z";
+for (const [ending, end] of Object.entries<(channel: Channel, request: SnapshotRequest) => Promise<void>>({
+  "a heartbeat without its box": (channel) => channel.beat(IDLE),
+  "a BoxGone": (channel, { sessionId, boxId }) => channel.send({ type: "BoxGone", sessionId, boxId }),
+  "a SnapshotFailed": (channel, { snapshotId }) =>
+    channel.send({ type: "SnapshotFailed", snapshotId, reason: "SnapshotUnwritable", detail: "failed", failedAt }),
+})) {
+  test(`a turn ends SnapshotNotStored when ${ending} follows a snapshot order that only the host object holds`, async (t) => {
+    const id = ending.replaceAll(" ", "-");
+    await enrol(id);
+    await runTurn(id, id);
+    const channel = await dial(id);
+    t.after(channel.close);
+    await end(channel, await askSnapshot(id, channel));
+    assert.deepEqual(await ended(id), { state: "Failed", reason: "SnapshotNotStored", stored: 0, failed: 1 });
+  });
+}
+
+test("a running turn that its host does not name ends HostDropped when no order is out, or when its snapshot already failed", async (t) => {
+  for (const id of ["unasked", "answered"]) {
+    await enrol(id);
+    await runTurn(id, id);
+    const channel = await dial(id);
+    t.after(channel.close);
+    await channel.beat({ sessionIds: [id], turnIds: [id] });
+    if (id === "answered") {
+      const { sessionId, createdAt, ...asked } = await askSnapshot(id, channel);
+      const failure = { ...asked, reason: "SnapshotUnwritable", detail: "failed", failedAt, createdAt };
+      await store(
+        `UPDATE session_records SET details = json_set(details, '$.snapshotFailures', json('${JSON.stringify([failure])}'))
+         WHERE session_id = '${sessionId}'`,
+      );
+      await restart("TENANT", "tenant");
+    }
+    await channel.beat({ sessionIds: [id], turnIds: [] });
+    assert.deepEqual(await ended(id), {
+      state: "Failed",
+      reason: "HostDropped",
+      stored: 0,
+      failed: id === "answered" ? 1 : 0,
+    });
+  }
+});
+
+test("a session stopped during a snapshot after a tenant restart stores the snapshot and then tears its box down", async (t) => {
+  await enrol("stopped");
+  await runTurn("stopped", "stopped");
+  const channel = await dial("stopped");
+  t.after(channel.close);
+  const request = await askSnapshot("stopped", channel);
+  await restart("TENANT", "tenant");
+  await stopSession("stopped");
+  const { sessionId: _session, turnId: _turn, ...held } = request;
+  assert.deepEqual(JSON.parse(String((await turnRow("stopped")).details)).snapshotRequests, [held]);
+
+  await answerSnapshot(request, channel);
+  assert.equal((await channel.next("BoxTeardown")).sessionId, "stopped");
+  assert.deepEqual(await ended("stopped"), { state: "Failed", reason: "SnapshotNotStored", stored: 1, failed: 0 });
+});
+
+test("a snapshot that arrives while a stop takes over its order is stored", async (t) => {
+  await enrol("crossed-stop");
+  await runTurn("crossed-stop", "crossed-stop");
+  const channel = await dial("crossed-stop");
+  t.after(channel.close);
+  const request = await askSnapshot("crossed-stop", channel);
+  const host = env.HOST.getByName("crossed-stop");
+  await host.holdAsk();
+  const answered = answerSnapshot(request, channel);
+  await host.askStarted();
+  await stopSession("crossed-stop");
+  await host.finishAsk();
+  await answered;
+  assert.equal((await channel.next("BoxTeardown")).sessionId, "crossed-stop");
+  assert.deepEqual(await ended("crossed-stop"), { state: "Failed", reason: "SnapshotNotStored", stored: 1, failed: 0 });
+});
+
+test("an eviction and a revoke during a snapshot end the turn SnapshotNotStored", async (t) => {
+  await enrol("evicted");
+  await runTurn("evicted", "evicted");
+  const evicted = await dial("evicted");
+  t.after(evicted.close);
+  const request = await askSnapshot("evicted", evicted);
+  await evicted.beat({ sessionIds: ["evicted"], turnIds: [] }, 1);
+  assert.deepEqual(await ended("evicted"), { state: "Failed", reason: "SnapshotNotStored", stored: 0, failed: 0 });
+  await answerSnapshot(request, evicted);
+  assert.equal((await ended("evicted")).stored, 1);
+
+  await enrol("revoked");
+  await runTurn("revoked", "revoked");
+  await askSnapshot("revoked", await dial("revoked"));
+  await tenantApi(env.TENANT, "tenant").call("revokeHost", {
+    tenantId: "tenant",
+    hostId: "revoked",
+    hostName: "revoked",
+    drainUntil: await pass("revoked", 0),
+    alreadyRevoked: false,
+  });
+  assert.deepEqual(await ended("revoked"), { state: "Failed", reason: "SnapshotNotStored", stored: 0, failed: 1 });
+});
+
+test("the host object forgets a snapshot order at the next order for its box, and at a Welcome once its turn is over", async (t) => {
+  await enrol("forgets");
+  await runTurn("forgets", "forgets");
+  const host = env.HOST.getByName("forgets");
+  const first = await dial("forgets");
+  const request = await askSnapshot("forgets", first);
+  await host.send({ type: "BoxDiscard", sessionId: "forgets", boxId: "stale" });
+  assert.deepEqual(await host.askedSnapshots(), [request]);
+  await host.send({ type: "BoxTeardown", sessionId: "forgets", boxId: "box" });
+  assert.deepEqual(await host.askedSnapshots(), []);
+
+  await first.next("BoxTeardown");
+  await first.beat({ sessionIds: ["forgets"], turnIds: ["forgets"] });
+  await askSnapshot("forgets", first);
+  await answerSnapshot(request, first);
+  assert.deepEqual(await host.askedSnapshots(), [request]);
+  first.close();
+  const second = await dial("forgets", first.received());
+  t.after(second.close);
+  assert.deepEqual(await host.askedSnapshots(), []);
 });

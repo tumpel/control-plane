@@ -13,6 +13,7 @@ import {
   type MetricBatchSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
+import type { SnapshotRequest } from "../tenant-records.ts";
 
 export const CHANNEL_PATH = /^\/v1\/hosts\/([^/]+)\/channel$/;
 
@@ -123,6 +124,7 @@ export interface Frame<M> {
 export interface Ledger<M> {
   sent: number;
   unacked: Frame<M>[];
+  asked: SnapshotRequest[];
 }
 
 export interface LedgerStore<M> {
@@ -131,7 +133,7 @@ export interface LedgerStore<M> {
   save(ledger: Ledger<M>): void;
 }
 
-export const emptyLedger = <M>(): Ledger<M> => ({ sent: 0, unacked: [] });
+export const emptyLedger = <M>(): Ledger<M> => ({ sent: 0, unacked: [], asked: [] });
 
 const HELLO_CONTEXT = "tumpel-channel-hello-v1";
 

@@ -146,7 +146,7 @@ import {
   takesUnnamedModelGuest,
   withReportedHealth,
 } from "./hosts";
-import { newId } from "./id.ts";
+import { newId, turnSnapshotIdOf } from "./id.ts";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
 import { metricSink } from "./metrics-sink.ts";
@@ -2926,6 +2926,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     report: HostReport,
     heldTurnIds: string[],
   ): Promise<void> {
+    await this.adoptOrdersOut(hostId);
     const welcoming = report.channelProtocol >= HOLDS_CHANNEL_PROTOCOL;
     this.refusedTurns.delete(hostId);
     const { dropped, holds } = this.records.transaction(() => {
@@ -3161,8 +3162,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       };
     });
     await this.wakeDiskShort(tenantId, waiting);
-    await this.loseBoxes(tenantId, hostId, lost, report.now);
-    await this.dropTurns(tenantId, hostId, dropped, report.now);
+    const orders = dropped.length + lost.length === 0 ? [] : await this.ordersOut(hostId);
+    for (const order of orders) if (!heldSessionIds.includes(order.sessionId)) this.adopt(order);
+    const unasked = (turnIds: string[]): string[] =>
+      turnIds.filter((turnId) => !orders.some((order) => order.turnId === turnId));
+    await this.loseBoxes(tenantId, hostId, unasked(lost), report.now);
+    await this.dropTurns(tenantId, hostId, unasked(dropped), report.now);
     await this.reconcileHeldSessions(tenantId, hostId, heldSessionIds, report.now);
     await this.relievePressure(tenantId, hostId, report.now);
     await this.offerHeld(tenantId, null);
@@ -3408,6 +3413,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const drain = db.select().from(hostDrains).where(eq(hostDrains.hostId, hostId)).get();
     if (drain === undefined) return;
     await this.host(hostId).revoke("the tenant revoked this host");
+    await this.adoptOrdersOut(hostId);
     const host = drain.hostName;
     const turnDetail = `host ${host} was revoked before this turn finished, so the session failed; start a new session to go on`;
     const sessionDetail = `host ${host} was revoked before the session moved off it with its work stored in a snapshot; start a new session to go on`;
@@ -3763,6 +3769,44 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .flatMap(({ turnId, sessionId, details }) =>
         details.snapshotRequests.map((request) => ({ ...request, sessionId, turnId })),
       );
+  }
+
+  private async ordersOut(hostId: string): Promise<SnapshotRequest[]> {
+    if (this.unheldRunningTurns(hostId, []).length === 0) return [];
+    const asked = await this.host(hostId).askedSnapshots();
+    return asked.filter(
+      (request) => this.records.turn(request.turnId)?.hostId === hostId && this.askedByHostOnly(request),
+    );
+  }
+
+  private askedByHostOnly({ turnId, boxId, snapshotId }: SnapshotRequest): boolean {
+    const turn = this.records.turn(turnId);
+    if (turn?.state !== "Running" || turn.boxId !== boxId) return false;
+    const { snapshots, snapshotFailures } = this.records.presentSession(turn.sessionId).details;
+    return [...turn.details.snapshotRequests, ...snapshots, ...snapshotFailures].every(
+      (known) => known.snapshotId !== snapshotId,
+    );
+  }
+
+  private adopt(order: SnapshotRequest): void {
+    if (!this.askedByHostOnly(order)) return;
+    const { sessionId: _session, turnId, ...request } = order;
+    const { snapshotRequests } = this.records.presentTurn(turnId).details;
+    this.records.updateTurn(turnId, { details: { snapshotRequests: [...snapshotRequests, request] } });
+  }
+
+  private async adoptOrdersOut(hostId: string): Promise<void> {
+    const orders = await this.ordersOut(hostId);
+    this.records.transaction(() => {
+      for (const order of orders) this.adopt(order);
+    });
+  }
+
+  private async adoptOrderOf(turnId: string): Promise<void> {
+    const turn = this.turnRow(turnId);
+    if (turn?.state !== "Running" || turn.details.snapshotRequests.length > 0) return;
+    const orders = await this.ordersOut(turn.host_id);
+    for (const order of orders) if (order.turnId === turnId) this.adopt(order);
   }
 
   private settleSnapshotRequests(session: SessionRow, from: string, to: string, failedAt: string): void {
@@ -5321,6 +5365,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.boxUnborn(offered)
     )
       return;
+    for (const { turn_id: turnId } of this.inFlightTurns(session.session_id)) await this.adoptOrderOf(turnId);
     const requests = this.boxSnapshotRequests(session.session_id, session.box_id);
     const unasked = this.inFlightTurns(session.session_id).filter(
       (turn) =>
@@ -6823,6 +6868,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     advancesStreak?: boolean,
     cancels = false,
   ): Promise<void> {
+    await this.adoptOrderOf(turnId);
     const turn = this.turnRow(turnId);
     if (turn === null || !IN_FLIGHT.includes(turn.state)) return;
     const streak = advancesStreak ?? reasonAdvancesStreak(reason);
@@ -6917,7 +6963,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const { snapshots, snapshotFailures } = session.details;
     const taken = [...snapshots, ...snapshotFailures, ...this.openRequests(session)];
     const snapshotSeq = Math.max(0, ...taken.map((snapshot) => snapshot.snapshotSeq)) + 1;
-    const snapshotId = newId();
+    const firstId = turnSnapshotIdOf(turnId);
+    const snapshotId = taken.some((snapshot) => snapshot.snapshotId === firstId) ? newId() : firstId;
     const capture = this.setupBuild(sessionId) === null ? "work" : "layer";
     const storageKey = `${tenantId}/${sessionId}/${capture}/${String(snapshotSeq).padStart(8, "0")}-${snapshotId}`;
     const request = { snapshotId, boxId: session.boxId, snapshotSeq, storageKey, createdAt: Date.now() };
@@ -6983,15 +7030,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const ended = turn === null ? null : await this.endedTranscript(tenantId, turn);
     const replaced = this.replacedSnapshots(request.sessionId);
     const undeleted = await this.deleteReplaced(replaced);
-    return this.ctx.blockConcurrencyWhile(async () => {
-      if (!this.requestPending(request)) return { kind: "Answered" };
-      const forgotten = { replaced, undeleted };
-      return { kind: "Stored", ...this.storeSnapshot(request, message.sizeBytes, message.digest, ended, forgotten) };
-    });
+    return this.ctx.blockConcurrencyWhile(async () =>
+      this.records.transaction(() => {
+        this.adopt(request);
+        if (!this.requestPending(request)) return { kind: "Answered" };
+        const forgotten = { replaced, undeleted };
+        return { kind: "Stored", ...this.storeSnapshot(request, message.sizeBytes, message.digest, ended, forgotten) };
+      }),
+    );
   }
 
   private recordSnapshotFailure(request: SnapshotRequest, reason: string, detail: string, failedAt: string): boolean {
-    return this.records.transaction(() => this.writeSnapshotFailure(request, reason, detail, failedAt));
+    return this.records.transaction(() => {
+      this.adopt(request);
+      return this.writeSnapshotFailure(request, reason, detail, failedAt);
+    });
   }
 
   private writeSnapshotFailure(request: SnapshotRequest, reason: string, detail: string, failedAt: string): boolean {
@@ -7021,19 +7074,28 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.host(hostId).send({ type: "SnapshotNotStored", snapshotId: message.snapshotId, reason });
       return null;
     };
-    const answered = async (): Promise<null> => {
-      const stored = this.records
+    const isAnswered = ({ snapshotId }: { snapshotId: string }): boolean => snapshotId === message.snapshotId;
+    const storedSnapshot = () =>
+      this.records
         .openSessions()
         .flatMap(({ sessionId, details }) => details.snapshots.map((snapshot) => ({ ...snapshot, sessionId })))
-        .find(({ snapshotId }) => snapshotId === message.snapshotId);
+        .find(isAnswered);
+    const openRequest = () =>
+      this.records
+        .openSessions()
+        .flatMap((session) => this.openRequests(session))
+        .find(isAnswered);
+    const orderOut = async (): Promise<SnapshotRequest | undefined> => {
+      const orders = await this.ordersOut(hostId);
+      return openRequest() ?? orders.find(isAnswered);
+    };
+    const answered = async (): Promise<null> => {
+      const stored = storedSnapshot();
       if (stored === undefined) return notStored("RequestNotPending");
       await this.collectSnapshots(tenantId, stored, Date.now());
       return null;
     };
-    const request = this.records
-      .openSessions()
-      .flatMap((session) => this.openRequests(session))
-      .find(({ snapshotId }) => snapshotId === message.snapshotId);
+    const request = openRequest() ?? (storedSnapshot() === undefined ? await orderOut() : undefined);
     if (request === undefined) {
       if (message.type === "SnapshotFailed") return null;
       return answered();

@@ -1,4 +1,5 @@
 import { HostChannel as LiveHostChannel, Tenant as LiveTenant } from "../src/index.ts";
+import { Gate } from "./gate.ts";
 
 export * from "../src/index.ts";
 export { default } from "../src/index.ts";
@@ -11,13 +12,6 @@ const READ_DEPTH_REACHED = "get: The request exceeded the maximum Workers subreq
 
 type Failure = "Depth" | "Read" | "Lookup";
 type Reset = { messageType: string; when: "Before" | "After" };
-
-class Gate {
-  open: () => void = () => undefined;
-  readonly opened = new Promise<void>((resolve) => {
-    this.open = resolve;
-  });
-}
 
 type Request = { callDepth: number };
 type Stub = Record<string, (...input: unknown[]) => Promise<unknown>>;

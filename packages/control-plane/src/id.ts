@@ -14,3 +14,7 @@ const PREBUILD_CONFIGURATION_NAMESPACE = v5("tumpel:prebuild-configuration", v5.
 
 export const prebuildConfigurationIdOf = (repositoryUrl: string): string =>
   v5(repositoryUrl, PREBUILD_CONFIGURATION_NAMESPACE);
+
+const TURN_SNAPSHOT_NAMESPACE = v5("tumpel:turn-snapshot", v5.URL);
+
+export const turnSnapshotIdOf = (turnId: string): string => v5(turnId, TURN_SNAPSHOT_NAMESPACE);
