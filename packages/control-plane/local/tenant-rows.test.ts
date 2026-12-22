@@ -532,8 +532,8 @@ test("an archived session whose turn still waits does not keep its persona", asy
   await store(`
     INSERT INTO personas (persona_id, tenant_id, name, harness, created_at, updated_at)
     VALUES ('retired', 'tenant', 'retired', 'ClaudeCode', 1, 1)`);
-  await storeSessions("waiting", 1, "Archived", "Offered");
-  await store("UPDATE session_records SET is_open = 1, persona_id = 'retired' WHERE session_id = 'waiting-1'");
+  await storeSessions("left", 1, "Archived", "Offered");
+  await store("UPDATE session_records SET is_open = 1, persona_id = 'retired' WHERE session_id = 'left-1'");
   assert.deepEqual((await call("deletePersona", { personaId: "retired" })).deleted, { kind: "Deleted" });
 });
 
