@@ -306,7 +306,7 @@ test("an operation reads the open subscriptions, not the ended ones, and expires
   };
   await store(`
     INSERT INTO subscription_records
-    SELECT 'subscription-' || session_id, session_id, iif(state = 'Archived', 'Ended', 'Paused'), 0, '2026-01-01T00:00:00Z', 1, 1,
+    SELECT 'subscription-' || session_id, session_id, NULL, iif(state = 'Archived', 'Ended', 'Paused'), 0, '2026-01-01T00:00:00Z', 1, 1,
       'prompt', 'goal', '${JSON.stringify(details)}'
     FROM session_records WHERE session_id = 'running-1' OR (session_id LIKE 'archived-%' AND created_at <= 200)`);
 
@@ -559,4 +559,48 @@ test("event ids keep rising after every older page expired, and readers go on by
     kind: "CursorExpired",
     oldestEventId: 10_001,
   });
+});
+
+test("a crew and a work item add no row to a subscription, and the crew's list holds only its own work", async () => {
+  points.length = 0;
+  const now = Date.now();
+  await store(`INSERT INTO crews (crew_id, tenant_id, name, foreman_persona_id, created_at, updated_at)
+    SELECT value, 'tenant', value, 'persona', 1, 1 FROM json_each('["crew", "other-crew"]')`);
+  const spineItem = "https://github.com/a/b/issues/1";
+  const subscribe = async (createdAt: number, work: object): Promise<{ subscriptionId: string; written: number }> => {
+    const { created } = await call("createSubscription", {
+      subscription: {
+        sessionId: "running-2",
+        prompt: "prompt",
+        goal: `goal ${createdAt - now}`,
+        events: ["TurnCompleted"],
+        crewTags: [],
+        expiresAt: new Date(now + 3_600_000).toISOString(),
+        ...work,
+      },
+      now: createdAt,
+    });
+    const { written } = await rowsOf("createSubscription");
+    return { ...(created as { subscription: { subscriptionId: string } }).subscription, written };
+  };
+  const plain = await subscribe(now, {});
+  const older = await subscribe(now + 1, { crewId: "crew", spineItem });
+  const newer = await subscribe(now + 2, { crewId: "crew", spineItem });
+  await subscribe(now + 3, { crewId: "other-crew", spineItem });
+  assert.deepEqual([older.written, newer.written], [plain.written, plain.written]);
+  assert.ok(plain.written > 0 && plain.written <= 7, `a subscription wrote ${plain.written} rows`);
+
+  const { subscriptions } = await call("listSubscriptions", { filter: { crewId: "crew" } });
+  assert.deepEqual(
+    (subscriptions as Record<string, unknown>[]).map(({ subscriptionId, crewId, goal, spineItem }) => ({
+      subscriptionId,
+      crewId,
+      goal,
+      spineItem,
+    })),
+    [
+      { subscriptionId: newer.subscriptionId, crewId: "crew", goal: "goal 2", spineItem },
+      { subscriptionId: older.subscriptionId, crewId: "crew", goal: "goal 1", spineItem },
+    ],
+  );
 });

@@ -71,6 +71,7 @@ CREATE TABLE event_pages (
 CREATE TABLE subscription_records (
   subscription_id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL REFERENCES session_records (session_id) ON DELETE CASCADE,
+  crew_id TEXT REFERENCES crews (crew_id) ON DELETE SET NULL,
   state TEXT NOT NULL CHECK (state IN ('Active', 'Paused', 'Ended')),
   cursor_event_id INTEGER NOT NULL,
   expires_at TEXT NOT NULL,
@@ -395,6 +396,7 @@ INSERT INTO subscription_records
 SELECT
   u.subscription_id,
   u.session_id,
+  u.crew_id,
   CASE
     WHEN ended.subscription_id IS NOT NULL THEN 'Ended'
     WHEN active.subscription_id IS NOT NULL THEN 'Active'
@@ -413,6 +415,7 @@ SELECT
     'crewTags', json((
       SELECT json_group_array(tag ORDER BY tag) FROM subscription_crew_tags WHERE subscription_id = u.subscription_id
     )),
+    'spineItem', u.spine_item,
     'pause', CASE
       WHEN requested.subscription_id IS NOT NULL THEN json_object(
         'reason', json_object('kind', 'ByRequest', 'message', requested.message), 'pausedAt', requested.paused_at

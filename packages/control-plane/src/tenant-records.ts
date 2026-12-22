@@ -171,6 +171,7 @@ export const TurnDetailsSchema = z.strictObject({
 export const SubscriptionDetailsSchema = z.strictObject({
   events: z.array(z.string()),
   crewTags: z.array(z.string()),
+  spineItem: z.string().optional(),
   pause: z.strictObject({ reason: SubscriptionPauseReasonSchema, pausedAt: z.string() }).optional(),
   end: z.strictObject({ reason: z.string(), endedAt: z.string() }).optional(),
   roomSignalEventId: z.number().optional(),

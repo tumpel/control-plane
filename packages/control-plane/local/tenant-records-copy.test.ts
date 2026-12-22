@@ -13,7 +13,7 @@ import {
 import { WakeScheduleDetailsSchema, WakeTriggerDetailsSchema } from "../src/wake-records.ts";
 
 const migrations = new URL("../migrations/tenant/", import.meta.url);
-const COPY = "0162_tenant_records.sql";
+const COPY = "0163_tenant_records.sql";
 
 const databaseBefore = (migration: string): DatabaseSync => {
   const db = new DatabaseSync(":memory:");
@@ -234,7 +234,8 @@ const replaced: Record<string, { was?: string; now: string }> = {
   },
   subscriptions: {
     now: `SELECT subscription_id, session_id, prompt, goal, expires_at, cursor_event_id, created_at, updated_at,
-      ${at("crewFailuresInARow")}, ${at("deliveryFailuresInARow")}, ${at("startRefusalsInARow")} FROM subscription_records r`,
+      ${at("crewFailuresInARow")}, ${at("deliveryFailuresInARow")}, ${at("startRefusalsInARow")}, crew_id, ${at("spineItem")}
+      FROM subscription_records r`,
   },
   subscription_events: { now: `SELECT r.subscription_id, e.value FROM ${subscription("events")}` },
   subscription_crew_tags: { now: "SELECT subscription_id, tag FROM subscription_record_tags" },

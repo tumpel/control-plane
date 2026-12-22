@@ -1481,6 +1481,7 @@ export const subscriptionRecords = sqliteTable(
     sessionId: text("session_id")
       .notNull()
       .references((): AnySQLiteColumn => sessionRecords.sessionId, { onDelete: "cascade" }),
+    crewId: text("crew_id").references((): AnySQLiteColumn => crews.crewId, { onDelete: "set null" }),
     state: text("state").notNull(),
     cursorEventId: integer("cursor_event_id").notNull(),
     expiresAt: text("expires_at").notNull(),
@@ -1588,6 +1589,8 @@ export const subscriptions = sqliteTable(
     crewFailuresInARow: integer("crew_failures_in_a_row").notNull().default(sql`0`),
     deliveryFailuresInARow: integer("delivery_failures_in_a_row").notNull().default(sql`0`),
     startRefusalsInARow: integer("start_refusals_in_a_row").notNull().default(sql`0`),
+    crewId: text("crew_id").references((): AnySQLiteColumn => crews.crewId, { onDelete: "set null" }),
+    spineItem: text("spine_item"),
   },
   (table) => [index("subscriptions_session").on(table.sessionId)],
 );

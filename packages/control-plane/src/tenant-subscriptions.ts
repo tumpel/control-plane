@@ -1,7 +1,6 @@
 import {
   type CompleteSubscriptionResultSchema,
   type CreateSubscriptionInputSchema,
-  type CreateSubscriptionResultSchema,
   type PauseSubscriptionResultSchema,
   type ResumeSubscriptionResultSchema,
   type SubscriptionFilterSchema,
@@ -48,7 +47,7 @@ type SubscriptionCreate = z.infer<typeof CreateSubscriptionInputSchema>["subscri
 type SubscriptionFilter = z.infer<typeof SubscriptionFilterSchema>;
 type PauseReason = z.infer<typeof SubscriptionPauseReasonSchema>;
 type EndReason = Extract<Subscription, { state: "Ended" }>["reason"];
-type Created = z.infer<typeof CreateSubscriptionResultSchema>["created"];
+type Created = TenantResult<"createSubscription">["created"];
 type Paused = z.infer<typeof PauseSubscriptionResultSchema>["paused"];
 type Resumed = z.infer<typeof ResumeSubscriptionResultSchema>["resumed"];
 type Completed = z.infer<typeof CompleteSubscriptionResultSchema>["completed"];
@@ -59,7 +58,7 @@ type SavedBatch = { kind: "Saved"; prompt: string; lastEventId: number };
 const DELIVERY_FAILURE_LIMIT = 3;
 const START_REFUSAL_LIMIT = 10;
 
-const { subscriptionRecords } = tenantSchema;
+const { crews, subscriptionRecords } = tenantSchema;
 
 const RefusedForSchema = z.object({
   caller: z.object({ sessionId: z.string().optional() }),
@@ -67,11 +66,13 @@ const RefusedForSchema = z.object({
 });
 
 const toSubscription = (tenantId: string, record: SubscriptionRecord): Subscription => {
-  const { details, state, ...columns } = record;
-  const { events, crewTags, crewFailuresInARow, deliveryFailuresInARow, pause, end } = details;
+  const { details, state, crewId, ...columns } = record;
+  const { events, crewTags, spineItem, crewFailuresInARow, deliveryFailuresInARow, pause, end } = details;
   return SubscriptionSchema.parse({
     ...columns,
     tenantId,
+    crewId: crewId ?? undefined,
+    spineItem,
     events,
     crewTags,
     crewFailuresInARow,
@@ -168,7 +169,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }: TenantInput<"listSubscriptions">): TenantResult<"listSubscriptions"> {
     const field = orderedBy(order, TIMESTAMP_ORDER);
     const page = keyset(order, subscriptionRecords[field], subscriptionRecords.subscriptionId, after);
-    const { sessionId, state }: Partial<SubscriptionFilter> = filter;
+    const { sessionId, state, crewId }: Partial<SubscriptionFilter> = filter;
     const rows = durableDb(this.ctx.storage, tenantSchema)
       .select()
       .from(subscriptionRecords)
@@ -176,6 +177,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
         and(
           sessionId == null ? undefined : eq(subscriptionRecords.sessionId, sessionId),
           state == null ? undefined : eq(subscriptionRecords.state, state),
+          crewId === undefined ? undefined : eq(subscriptionRecords.crewId, crewId),
           searched(search, subscriptionRecords.prompt),
           page.where,
         ),
@@ -189,7 +191,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       order,
       (row) => ({ id: row.subscriptionId, key: row[field] }),
       (row) => {
-        const { prompt: _prompt, goal: _goal, ...summary } = toSubscription(tenantId, toSubscriptionRecord(row));
+        const { prompt: _prompt, ...summary } = toSubscription(tenantId, toSubscriptionRecord(row));
         return SubscriptionSummarySchema.parse(summary);
       },
     );
@@ -201,6 +203,14 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (session === null) return { kind: "NotFound" };
     if (session.state === "Archived") return { kind: "Archived" };
     if (session.state === "Failed") return { kind: "Failed" };
+    if (create.crewId !== undefined) {
+      const crew = durableDb(this.ctx.storage, tenantSchema)
+        .select({ crewId: crews.crewId })
+        .from(crews)
+        .where(eq(crews.crewId, create.crewId))
+        .get();
+      if (crew === undefined) return { kind: "CrewNotFound", crewId: create.crewId };
+    }
     if (create.crewTags.length > 0) {
       const persona = this.sessionPersona(create.sessionId);
       if (persona === null) throw new Error(`session ${create.sessionId} has no persona`);
@@ -212,6 +222,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     this.records.insertSubscription({
       subscriptionId,
       sessionId: create.sessionId,
+      crewId: create.crewId ?? null,
       state: "Active",
       cursorEventId: this.records.lastEventId(),
       expiresAt: create.expiresAt,
@@ -222,6 +233,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       details: {
         events: [...new Set(create.events)].sort(),
         crewTags: [...new Set(create.crewTags)].sort(),
+        spineItem: create.spineItem,
         crewFailuresInARow: 0,
         deliveryFailuresInARow: 0,
         startRefusalsInARow: 0,

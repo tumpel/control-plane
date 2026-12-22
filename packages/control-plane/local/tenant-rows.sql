@@ -88,14 +88,16 @@ WITH RECURSIVE n(i) AS (SELECT 5 UNION ALL SELECT i + 1 FROM n WHERE i < 254)
 UPDATE events SET payload = '{"event":"TurnStarted","turnId":"r3","sessionId":"running"}' WHERE event_id = 6;
 INSERT INTO event_sessions VALUES (6, 'running', '["crew:a","pr-123"]'), (7, 'idle', '[]');
 
+INSERT INTO personas (persona_id, tenant_id, name, harness, created_at, updated_at) VALUES ('agent', 'tenant', 'agent', 'ClaudeCode', 1, 1);
+INSERT INTO crews (crew_id, tenant_id, name, foreman_persona_id, created_at, updated_at) VALUES ('crew', 'tenant', 'crew', 'agent', 1, 1);
 INSERT INTO subscriptions VALUES
-  ('active', 'running', 'Watch', 'Done', '2026-12-29T00:00:00.000Z', 6, 110, 111, 1, 2, 3),
-  ('requested', 'idle', 'Watch', 'Done', '2026-12-29T00:00:00.000Z', 6, 112, 112, 0, 0, 0),
-  ('undelivered', 'idle', 'Watch', 'Done', '2026-12-29T00:00:00.000Z', 6, 113, 113, 0, 0, 0),
-  ('credit', 'idle', 'Watch', 'Done', '2026-12-29T00:00:00.000Z', 6, 114, 114, 0, 0, 0),
-  ('failing', 'idle', 'Watch', 'Done', '2026-12-29T00:00:00.000Z', 6, 115, 115, 0, 0, 0),
-  ('refused', 'idle', 'Watch', 'Done', '2026-12-29T00:00:00.000Z', 6, 116, 116, 0, 0, 0),
-  ('ended', 'archived', 'Watch', 'Done', '2026-12-29T00:00:00.000Z', 6, 117, 117, 0, 0, 0);
+  ('active', 'running', 'Watch', 'Done', '2026-12-29T00:00:00.000Z', 6, 110, 111, 1, 2, 3, 'crew', 'https://github.com/o/r/issues/7'),
+  ('requested', 'idle', 'Watch', 'Done', '2026-12-29T00:00:00.000Z', 6, 112, 112, 0, 0, 0, NULL, NULL),
+  ('undelivered', 'idle', 'Watch', 'Done', '2026-12-29T00:00:00.000Z', 6, 113, 113, 0, 0, 0, NULL, NULL),
+  ('credit', 'idle', 'Watch', 'Done', '2026-12-29T00:00:00.000Z', 6, 114, 114, 0, 0, 0, NULL, NULL),
+  ('failing', 'idle', 'Watch', 'Done', '2026-12-29T00:00:00.000Z', 6, 115, 115, 0, 0, 0, NULL, NULL),
+  ('refused', 'idle', 'Watch', 'Done', '2026-12-29T00:00:00.000Z', 6, 116, 116, 0, 0, 0, NULL, NULL),
+  ('ended', 'archived', 'Watch', 'Done', '2026-12-29T00:00:00.000Z', 6, 117, 117, 0, 0, 0, NULL, NULL);
 INSERT INTO subscription_events VALUES ('active', 'TurnFailed'), ('active', 'SessionIdle'), ('ended', 'SessionIdle');
 INSERT INTO subscription_crew_tags VALUES ('active', 'pr-123'), ('active', 'crew:a');
 INSERT INTO subscription_actives VALUES ('active');
