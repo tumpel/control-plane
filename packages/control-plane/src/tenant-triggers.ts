@@ -28,7 +28,7 @@ import { apiOriginOf } from "./settings.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";
 import { nextScheduleDue, type ScheduleWhen } from "./tenant-schedules.ts";
-import type { Claim, StartInput, TurnSettled } from "./tenant-sessions.ts";
+import type { Claim, NewSession, TurnSettled } from "./tenant-sessions.ts";
 import { liveTargets } from "./tenant-subscriptions.ts";
 import { TenantWebhooks } from "./tenant-webhooks.ts";
 import { type ConditionRow, conditionRows, conditionsOf } from "./trigger-match.ts";
@@ -684,7 +684,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       handover === undefined
         ? basePrompt
         : `${basePrompt}\n\nTake over from session ${handover.sessionId}. Read the old session's transcript with tumpel_transcript_read.`;
-    const session: StartInput = {
+    const session: NewSession = {
       principalId: trigger.principalId,
       startedBy: origin,
       harness: entry.harness,

@@ -530,7 +530,7 @@ test("a start and a warm session that nobody names a model for both wait for a n
   );
 });
 
-test("an Owner creates the GitHub App, installs it on an account and lists the repositories it covers", async () => {
+test("an Owner installs the GitHub App, and an event that fires a trigger while the only host is full starts one session once a box is freed", async () => {
   const { principal } = must(await run.api.GET("/v1/whoami"), "GET /v1/whoami");
   const cookie = await accessCookie(principal.email);
   const page = (path: string): Promise<Response> => fetch(new URL(path, apiUrl), { headers: { cookie } });
@@ -574,9 +574,7 @@ test("an Owner creates the GitHub App, installs it on an account and lists the r
     repositories.items.map(({ owner, name, defaultBranch }) => ({ owner, name, defaultBranch })),
     [{ owner: "local-user", name: "sandbox", defaultBranch: "main" }],
   );
-});
 
-test("a trigger that fires while the only host is full queues one session, which runs once a box is freed", async () => {
   const persona = must(
     await run.api.POST("/v1/personas", {
       body: {
@@ -619,12 +617,12 @@ test("a trigger that fires while the only host is full queues one session, which
     repository: { html_url: "https://github.com/local-user/sandbox" },
   });
   const signature = createHmac("sha256", fromEnv("TUMPEL_GITHUB_WEBHOOK_SECRET")).update(body).digest("hex");
-  const deliver = async () => {
+  const deliver = async (name: string) => {
     const delivered = await fetch(new URL("/github/webhook", apiUrl), {
       method: "POST",
       headers: {
         "x-github-event": "pull_request",
-        "x-github-delivery": `${run.prefix}delivery`,
+        "x-github-delivery": `${run.prefix}${name}`,
         "x-hub-signature-256": `sha256=${signature}`,
       },
       body,
@@ -637,8 +635,18 @@ test("a trigger that fires while the only host is full queues one session, which
       "GET /v1/sessions",
     ).items.map(({ sessionId, state }) => ({ sessionId, state }));
 
-  await deliver();
-  await deliver();
+  await deliver("cancelled");
+  const [cancelled] = await triggered();
+  if (cancelled === undefined) assert.fail("the trigger started no session");
+  must(
+    await run.api.POST("/v1/sessions/{sessionId}/archive", { params: { path: { sessionId: cancelled.sessionId } } }),
+    "POST /v1/sessions/{sessionId}/archive",
+  );
+  await deliver("cancelled");
+  assert.deepEqual(await triggered(), []);
+
+  await deliver("review");
+  await deliver("review");
   const [queued, ...others] = await triggered();
   if (queued === undefined) assert.fail("the trigger started no session");
   run.ledger.record("Session", queued.sessionId);
@@ -654,7 +662,7 @@ test("a trigger that fires while the only host is full queues one session, which
     { sessionId: offer.sessionId, prompt: offer.prompt },
     { sessionId: queued.sessionId, prompt: "Review 7" },
   );
-  await deliver();
+  await deliver("review");
   assert.deepEqual(await triggered(), [{ sessionId: queued.sessionId, state: "Idle" }]);
 
   done(

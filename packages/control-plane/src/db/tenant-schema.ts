@@ -36,6 +36,18 @@ export const boxSuspends = sqliteTable("box_suspends", {
   boxId: text("box_id").notNull(),
 });
 
+export const cancelledStartDeliveries = sqliteTable(
+  "cancelled_start_deliveries",
+  {
+    sessionId: text("session_id").primaryKey(),
+    triggerId: text("trigger_id")
+      .notNull()
+      .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+    deliveryId: text("delivery_id").notNull(),
+  },
+  (table) => [unique().on(table.triggerId, table.deliveryId)],
+);
+
 export const changeMerges = sqliteTable(
   "change_merges",
   {

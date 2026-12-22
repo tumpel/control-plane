@@ -65,9 +65,8 @@ import {
 import { imageNotReleased, releaseUnreadable } from "./releases.ts";
 import { type PersonaSecretRead, type SecretSetUnionRefused, unreadableSecretSet } from "./secret-members.ts";
 import { settingsOf } from "./settings.ts";
-import { type TenantResult, tenantApi } from "./tenant-api.ts";
+import { type TenantInput, type TenantResult, tenantApi } from "./tenant-api.ts";
 import {
-  type NewSession,
   SESSION_TAG_LIMIT,
   type Session,
   type SessionFilter,
@@ -486,7 +485,7 @@ const prepareStart = async (
   start: SessionStart,
   endpoint: string,
   checked: HarnessCatalogEntry,
-): Promise<NewSession> => ({
+): Promise<TenantInput<"startSession">["input"]> => ({
   principalId: caller.principalId,
   startedBy: caller.origin,
   hosts: await listHostRecords(env, caller.tenantId),

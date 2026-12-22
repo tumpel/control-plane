@@ -738,7 +738,6 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       {
         principalId: row.principalId,
         startedBy: { kind: "Person", principalId: row.principalId },
-        hosts,
         harness: entry.harness,
         harnessVersion: entry.harnessVersion,
         endpoint: apiOriginOf(this.env),

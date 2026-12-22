@@ -320,14 +320,11 @@ type IdentityAnswer =
 export interface NewSession {
   principalId: string;
   startedBy: Session["startedBy"];
-  hosts: HostRecord[];
   harness: Session["harness"];
   harnessVersion: string;
   endpoint: string;
   start: SessionStart;
 }
-
-export type StartInput = Omit<NewSession, "hosts">;
 
 export type SessionFilter = TenantInput<"listSessions">["filter"];
 type SessionStartedBy = Session["startedBy"];
@@ -991,7 +988,7 @@ type FleetHost = HostRecord & { antigravityGuest: boolean; unnamedModelGuest: bo
 type DrainReads = { hosts: FleetHost[]; usages: ReportedHostUsage[]; held: HeldBox[] };
 
 type AdmittedStart = {
-  input: StartInput & { start: { model: string } };
+  input: NewSession & { start: { model: string } };
   modelSource?: ModelSource;
   tags: string[];
   box: BoxSize;
@@ -4385,13 +4382,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected startSession(tenantId: string, input: NewSession, now: number): Promise<SessionStarted<StartedSession>>;
   protected startSession(
     tenantId: string,
-    input: StartInput,
+    input: NewSession,
     now: number,
     claim: Claim | null,
   ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }>;
   protected async startSession(
     tenantId: string,
-    input: StartInput,
+    input: NewSession,
     now: number,
     claim: Claim | null = null,
   ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }> {
@@ -4413,7 +4410,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected startedFor(triggerId: string, deliveryId: string): string | null {
-    const { queuedStartDeliveries: queued, sessionTriggerOrigins: placed } = tenantSchema;
+    const {
+      cancelledStartDeliveries: cancelled,
+      queuedStartDeliveries: queued,
+      sessionTriggerOrigins: placed,
+    } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const row = db
       .select({ sessionId: placed.sessionId })
@@ -4424,6 +4425,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
           .select({ sessionId: queued.sessionId })
           .from(queued)
           .where(and(eq(queued.triggerId, triggerId), eq(queued.deliveryId, deliveryId))),
+      )
+      .unionAll(
+        db
+          .select({ sessionId: cancelled.sessionId })
+          .from(cancelled)
+          .where(and(eq(cancelled.triggerId, triggerId), eq(cancelled.deliveryId, deliveryId))),
       )
       .get();
     return row?.sessionId ?? null;
@@ -4452,7 +4459,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async admitStart(
     tenantId: string,
-    input: StartInput & { hosts?: HostRecord[] },
+    input: NewSession,
     now: number,
     eligible: ReadonlySet<string> | null = null,
   ): Promise<Admitted | StartNotAdmitted> {
@@ -4462,7 +4469,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const image = await this.imageAvailability(input.harness, input.harnessVersion, now);
     if (image.kind === "ReleaseUnreadable") return image;
     if (await deployDraining(this.env.RELEASES)) return { kind: "Draining" };
-    const { hosts: _hosts, ...rest } = input;
     const runs: RunModel =
       start.model === undefined
         ? await this.followedModel(tenantId, start.personaId, input.harness)
@@ -4495,7 +4501,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       usages,
       placement,
       start: {
-        input: { ...rest, start: { ...start, model: runs.model } },
+        input: { ...input, start: { ...start, model: runs.model } },
         modelSource: runs.model_source,
         tags,
         box,
@@ -4538,20 +4544,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private queueStart(
     tenantId: string,
-    input: StartInput,
+    input: NewSession,
     issue: IssueOfSession | null,
     now: number,
   ): Promise<SessionStarted<StartedSession>>;
   private queueStart(
     tenantId: string,
-    input: StartInput,
+    input: NewSession,
     issue: IssueOfSession | null,
     now: number,
     claim: Claim | null,
   ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }>;
   private async queueStart(
     tenantId: string,
-    input: StartInput,
+    input: NewSession,
     issue: IssueOfSession | null,
     now: number,
     claim: Claim | null = null,
@@ -4737,10 +4743,24 @@ export abstract class TenantSessions extends DurableObject<Env> {
         if (turn.state === "Offered") this.appendTurnFailed(sessionId, turn.turnId, "Cancelled", detail, now, false);
       }
       this.appendEvent({ event: kind === "Stopping" ? "SessionStopped" : "SessionArchived", sessionId }, now);
-      const { queuedStarts } = tenantSchema;
-      durableDb(this.ctx.storage, tenantSchema).delete(queuedStarts).where(eq(queuedStarts.sessionId, sessionId)).run();
+      this.deleteCancelledStart(sessionId);
     });
     return { kind, session: queued.session };
+  }
+
+  private deleteCancelledStart(sessionId: string): void {
+    const { cancelledStartDeliveries, queuedStartDeliveries: queued, queuedStarts, triggers } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    db.insert(cancelledStartDeliveries)
+      .select(
+        db
+          .select({ sessionId: queued.sessionId, triggerId: queued.triggerId, deliveryId: queued.deliveryId })
+          .from(queued)
+          .innerJoin(triggers, eq(triggers.triggerId, queued.triggerId))
+          .where(eq(queued.sessionId, sessionId)),
+      )
+      .run();
+    db.delete(queuedStarts).where(eq(queuedStarts.sessionId, sessionId)).run();
   }
 
   private queuedSends(sessionId: string): QueuedSendRow[] {
@@ -5385,11 +5405,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const detail = `${cancelledBy} cancelled the turn while it waited`;
     const queued = this.queuedRead(tenantId, turn.sessionId);
     if (queued === null) throw new Error(`queued start ${turn.sessionId} vanished while turn ${turnId} was cancelled`);
-    const ended = queued.turns[0]?.turnId === turnId ? queued.turns : [turn];
+    const cancelsStart = queued.turns[0]?.turnId === turnId;
+    const ended = cancelsStart ? queued.turns : [turn];
     for (const each of ended) this.appendTurnFailed(each.sessionId, each.turnId, "Cancelled", detail, now, false);
     const { queuedStarts, queuedStartSends } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
-    db.delete(queuedStarts).where(eq(queuedStarts.turnId, turnId)).run();
+    if (cancelsStart) this.deleteCancelledStart(turn.sessionId);
     db.delete(queuedStartSends).where(eq(queuedStartSends.turnId, turnId)).run();
     const latest = db
       .select({ createdAt: max(queuedStartSends.createdAt) })
