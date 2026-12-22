@@ -95,9 +95,8 @@ const readPreview = async (
   target: GitHubRepository,
   branch: string,
   supplied: Supplied,
-  now: number,
 ): Promise<Outcome<PrebuildPreview>> => {
-  const base = await readPrebuildBase(env.RELEASES, now);
+  const base = await readPrebuildBase(env.RELEASES);
   if (!base.ok) return base;
   const fetcher = (url: string, init: RequestInit) => fetch(url, init);
   const config = await readBranchConfig(
@@ -144,7 +143,7 @@ export const checkOnboarding = async (
   if (!token.ok) return token;
   const resolved = await targetBranch(env, token.token, token.target, branch);
   if (!resolved.ok) return resolved;
-  const preview = await readPreview(env, token.token, token.target, resolved.branch, null, now);
+  const preview = await readPreview(env, token.token, token.target, resolved.branch, null);
   if (!preview.ok) return preview;
   if (preview.value.findings.length > 0) {
     return refuse(409, {
@@ -177,7 +176,7 @@ export const previewPrebuild = async (
   const branch = await targetBranch(env, token.token, token.target, request.branch);
   if (!branch.ok) return branch;
   const supplied = request.source === "Supplied" ? { path: TEMPLATE_PATH, text: request.devcontainer } : null;
-  return readPreview(env, token.token, token.target, branch.branch, supplied, now);
+  return readPreview(env, token.token, token.target, branch.branch, supplied);
 };
 
 export const listPrebuilds = async (

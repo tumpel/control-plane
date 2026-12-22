@@ -1,4 +1,4 @@
-import { HostChannel as LiveHostChannel } from "../src/index.ts";
+import { HostChannel as LiveHostChannel, Tenant as LiveTenant } from "../src/index.ts";
 
 export * from "../src/index.ts";
 export { default } from "../src/index.ts";
@@ -31,6 +31,14 @@ export class HostChannel extends LiveHostChannel {
   async ring(): Promise<void> {
     const alarm = await this.ctx.storage.getAlarm();
     if (alarm === null || alarm > now) return;
+    await this.ctx.storage.deleteAlarm();
+    await this.alarm();
+  }
+}
+
+export class Tenant extends LiveTenant {
+  async ring(): Promise<void> {
+    if ((await this.ctx.storage.getAlarm()) === null) return;
     await this.ctx.storage.deleteAlarm();
     await this.alarm();
   }
