@@ -6800,11 +6800,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  private recordBoot(
-    sessionId: string,
-    boot: Exclude<BootDecision, { kind: "BaseImageGone" }>,
-    now: number,
-  ): void {
+  private recordBoot(sessionId: string, boot: Exclude<BootDecision, { kind: "BaseImageGone" }>, now: number): void {
     const { sessionPrebuildBoots, sessionPrebuildAbsences } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     this.ctx.storage.transactionSync(() => {
