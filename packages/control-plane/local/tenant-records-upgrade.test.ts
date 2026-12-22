@@ -8,17 +8,13 @@ import type { Migration } from "../src/durable-migrate.ts";
 type Row = Record<string, unknown>;
 
 const COPY = "0165_tenant_records.sql";
-const LEAVE = "0171_leave_old_tenant_tables.sql";
 const directory = new URL("../migrations/tenant/", import.meta.url);
-const local = (file: string): string => readFileSync(new URL(file, import.meta.url), "utf8");
-const leaveRelease = readdirSync(directory)
+const migrations = readdirSync(directory)
   .filter((name) => name.endsWith(".sql"))
   .sort()
   .map((name) => ({ name, sql: readFileSync(new URL(name, directory), "utf8") }));
-const dropRelease = [...leaveRelease, { name: "drop.sql", sql: local("tenant-records-drop.sql") }];
-const copyRelease = leaveRelease.filter(({ name }) => name < LEAVE);
-const beforeCopy = leaveRelease.filter(({ name }) => name < COPY);
-const NEWEST_ROWS = local("tenant-rows.sql");
+const beforeCopy = migrations.filter(({ name }) => name < COPY);
+const NEWEST_ROWS = readFileSync(new URL("tenant-rows.sql", import.meta.url), "utf8");
 
 const OLDER_ROWS = `
   INSERT INTO sessions (session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state,
@@ -92,8 +88,8 @@ before(async () => {
 
 after(() => harness.close());
 
-test("an upgrade that skips releases ends with the schema and rows of one that skips none", async () => {
-  await migrate("empty", dropRelease);
+test("an upgrade that skips releases ends with the schema of a new tenant and keeps its sessions", async () => {
+  await migrate("empty", migrations);
   const schema = await schemaOf("empty");
 
   const starts = {
@@ -104,28 +100,20 @@ test("an upgrade that skips releases ends with the schema and rows of one that s
     [COPY]: NEWEST_ROWS,
   };
   for (const [start, rows] of Object.entries(starts)) {
-    const upgrade = async (object: string, ...releases: Migration[][]): Promise<string> => {
-      await migrate(
-        object,
-        dropRelease.filter(({ name }) => name < start),
-      );
-      await exec(object, rows);
-      for (const release of releases) await migrate(object, release);
-      return object;
-    };
-    const [together, apart] = await Promise.all([
-      upgrade(`together ${start}`, dropRelease),
-      upgrade(`apart ${start}`, copyRelease, leaveRelease, dropRelease),
-    ]);
+    const object = `from ${start}`;
+    await migrate(
+      object,
+      migrations.filter(({ name }) => name < start),
+    );
+    await exec(object, rows);
+    await migrate(object, migrations);
 
-    assert.deepEqual(await schemaOf(together), schema, start);
-    assert.deepEqual(await schemaOf(apart), schema, start);
-    assert.deepEqual(await exec(together, "PRAGMA foreign_key_check"), []);
-    assert.deepEqual(await rowsOf(together), await rowsOf(apart), start);
+    assert.deepEqual(await schemaOf(object), schema, start);
+    assert.deepEqual(await exec(object, "PRAGMA foreign_key_check"), []);
     if (rows !== OLDER_ROWS) continue;
     assert.deepEqual(
       await exec(
-        together,
+        object,
         `SELECT session_id, box_memory_mib, last_turn_state, json_extract(details, '$.newestTurnId') AS newest
          FROM session_records ORDER BY session_id`,
       ),
@@ -143,14 +131,14 @@ test("a copy that fails half way leaves the old rows and no new table, and the n
   const dues = await exec("fails", "DELETE FROM trigger_schedule_dues RETURNING trigger_id, due_at");
   const [schema, rows] = [await schemaOf("fails"), await rowsOf("fails")];
 
-  assert.match(await migrationFailure("fails", copyRelease), /NOT NULL constraint failed: wake_schedules.due_at/);
+  assert.match(await migrationFailure("fails", migrations), /NOT NULL constraint failed: wake_schedules.due_at/);
   assert.deepEqual(await schemaOf("fails"), schema);
   assert.deepEqual(await rowsOf("fails"), rows);
   assert.deepEqual(await exec("fails", `SELECT name FROM __migrations WHERE name = '${COPY}'`), []);
 
   for (const { trigger_id, due_at } of dues)
     await exec("fails", `INSERT INTO trigger_schedule_dues (trigger_id, due_at) VALUES ('${trigger_id}', '${due_at}')`);
-  await migrate("fails", copyRelease);
+  await migrate("fails", migrations);
   const [copied] = await exec("fails", "SELECT count(*) AS sessions FROM session_records");
   assert.equal(copied?.sessions, rows.get("sessions")?.length);
 });

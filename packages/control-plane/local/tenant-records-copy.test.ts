@@ -13,6 +13,7 @@ import { WakeScheduleDetailsSchema, WakeTriggerDetailsSchema } from "../src/wake
 
 const migrations = new URL("../migrations/tenant/", import.meta.url);
 const COPY = "0165_tenant_records.sql";
+const DROP = "0173_drop_old_tenant_tables.sql";
 
 const databaseBefore = (migration: string): DatabaseSync => {
   const db = new DatabaseSync(":memory:");
@@ -461,4 +462,11 @@ test("a copied event page closes at 256 KiB", () => {
     INSERT INTO events (event_id, payload, created_at) SELECT i, json_object('event', printf('%.*c', 100000, 'x')), 1 FROM n`);
   copy(db);
   assert.deepEqual(read(db, "SELECT first_event_id, last_event_id FROM event_pages"), ["[1,2]", "[3,5]", "[6,6]"]);
+});
+
+test("the drop removes the tables whose values the copy carries, and no other", () => {
+  const db = databaseBefore(DROP);
+  const staying = tablesOf(db).filter((table) => !(table in replaced));
+  db.exec(readFileSync(new URL(DROP, migrations), "utf8"));
+  assert.deepEqual(tablesOf(db), staying);
 });
