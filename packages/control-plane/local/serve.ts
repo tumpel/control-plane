@@ -46,14 +46,13 @@ const env = await harness.getWorker<LocalEnv>().getEnv();
 await env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify(localRelease())));
 buckets.resolve({ [env.R2_BUCKET_NAME]: env.STORE, [env.RELEASES_BUCKET_NAME]: env.RELEASES });
 worker.resolve(url);
-const tenantId = await derivedId("tenant", edge.clientId);
-const rowCounter = await listenRowCounter(() =>
+const rowCounter = await listenRowCounter((tenantId) =>
   harness.getWorker().getDurableObjectStorage("TENANT", { name: tenantId }),
 );
 console.log(`TUMPEL_ROW_COUNTER=${rowCounter}`);
 console.log(`TUMPEL_PROOF_CLIENT_ID=${edge.clientId}`);
 console.log(`TUMPEL_PROOF_CLIENT_SECRET=${edge.clientSecret}`);
-console.log(`TUMPEL_PROOF_TENANT_ID=${tenantId}`);
+console.log(`TUMPEL_PROOF_TENANT_ID=${await derivedId("tenant", edge.clientId)}`);
 console.log(`TUMPEL_API_URL=${edge.origin}`);
 
 setInterval(() => {

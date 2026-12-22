@@ -27,10 +27,11 @@ const WATCH = [
   ),
 ].join("\n");
 
-export const listenRowCounter = async (tenant: () => Promise<TenantStorage>): Promise<string> => {
+export const listenRowCounter = async (tenant: (tenantId: string) => Promise<TenantStorage>): Promise<string> => {
   const server = createServer(async (incoming, outgoing) => {
-    const sessionId = new URL(incoming.url ?? "/", "http://localhost").searchParams.get("sessionId") ?? "";
-    const storage = await tenant();
+    const { searchParams } = new URL(incoming.url ?? "/", "http://localhost");
+    const sessionId = searchParams.get("sessionId") ?? "";
+    const storage = await tenant(searchParams.get("tenantId") ?? "");
     await storage.exec(WATCH);
     const rows = await storage.exec("SELECT write_id, written, owner FROM row_writes ORDER BY write_id");
     const mine = rows.filter(({ owner }) => String(owner).includes(sessionId));

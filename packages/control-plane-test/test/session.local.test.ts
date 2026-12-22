@@ -129,8 +129,14 @@ test("a session runs its turn on the test host, snapshots its box and ends archi
 });
 
 test("a start writes one row per name and tag, a warm turn writes 9 rows, and a repeated claim writes none", async () => {
+  const personaId = personas.agent?.personaId ?? "";
+  const { tenantId } = must(
+    await run.api.GET("/v1/personas/{personaId}", { params: { path: { personaId } } }),
+    "GET /v1/personas/{personaId}",
+  );
   const rowsOf = async (sessionId: string): Promise<string[]> => {
     const counter = new URL(process.env.TUMPEL_ROW_COUNTER ?? "");
+    counter.searchParams.set("tenantId", tenantId);
     counter.searchParams.set("sessionId", sessionId);
     return (await fetch(counter)).json();
   };
@@ -138,7 +144,7 @@ test("a start writes one row per name and tag, a warm turn writes 9 rows, and a 
   const started = must(
     await run.api.POST("/v1/sessions", {
       body: {
-        personaId: personas.agent?.personaId ?? "",
+        personaId,
         repository: "ct-owner/sandbox",
         model: "haiku",
         prompt: "First",
