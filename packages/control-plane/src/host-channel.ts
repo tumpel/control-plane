@@ -431,7 +431,7 @@ export class HostChannel extends DurableObject<Env> {
       }),
       (failure: unknown): { handled: Handled; outcome: FrameOutcome } => {
         const error = failure instanceof DrizzleQueryError ? (failure.cause ?? failure) : failure;
-        const unstored = resendable(error);
+        const unstored = resendable(error, frame.message.type);
         const outcome: FrameOutcome = durableObjectReset(error) ? "Reset" : unstored ? "Unstored" : "Refused";
         return {
           handled: unstored

@@ -30,6 +30,7 @@ export type Channel = {
   send(message: HostMessage): Promise<void>;
   beat(held: Held, memoryAvailableMib?: number, telemetry?: Schemas["MetricBatch"], health?: Health): Promise<void>;
   received(): number;
+  unacked(): HostMessage[];
   close(): void;
 };
 
@@ -58,7 +59,7 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0, boxCapa
   const beats: PromiseWithResolvers<void>[] = [];
   let cursor = received;
   let sent = 0;
-  const unacked = new Map<number, PromiseWithResolvers<void>>();
+  const unacked = new Map<number, { message: HostMessage; frame: PromiseWithResolvers<void> }>();
   const write = (envelope: HostEnvelope): void => socket.send(JSON.stringify(envelope));
 
   socket.addEventListener("message", (event) => {
@@ -83,7 +84,7 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0, boxCapa
     if (envelope.type === "Welcome") welcome.resolve(envelope);
     if (envelope.type === "Heartbeat") beats.shift()?.resolve();
     if (envelope.type === "Ack") {
-      for (const [seq, frame] of unacked) {
+      for (const [seq, { frame }] of unacked) {
         if (seq > envelope.seq) continue;
         frame.resolve();
         unacked.delete(seq);
@@ -92,7 +93,7 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0, boxCapa
     if (envelope.type === "FrameRefused" || envelope.type === "FrameRateLimited") {
       unacked
         .get(envelope.seq)
-        ?.reject(new Error(`the control plane refused frame ${envelope.seq}: ${envelope.reason}`));
+        ?.frame.reject(new Error(`the control plane refused frame ${envelope.seq}: ${envelope.reason}`));
     }
     if (envelope.type !== "Frame") return;
     cursor = envelope.seq;
@@ -117,7 +118,7 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0, boxCapa
     send: (message) => {
       sent += 1;
       const frame = Promise.withResolvers<void>();
-      unacked.set(sent, frame);
+      unacked.set(sent, { message, frame });
       write({ type: "Frame", seq: sent, ack: cursor, message });
       return frame.promise;
     },
@@ -144,6 +145,7 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0, boxCapa
       return answered.promise;
     },
     received: () => cursor,
+    unacked: () => [...unacked.values()].map(({ message }) => message),
     close: () => socket.close(),
   };
 };

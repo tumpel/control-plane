@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { TenantApiProtocol } from "@tumpel/schemas";
+import { CloseCode, TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { type Channel, dial, type HostMessage } from "../../control-plane-test/test/channel.ts";
 import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
+import { personaFileKey } from "../src/persona-files.ts";
 import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { localRelease } from "./release.ts";
@@ -15,13 +16,13 @@ type LocalEnv = {
   TENANT: {
     getByName(name: string): {
       handle(request: object): Promise<object>;
-      failNextLines(failure: "Reset" | "Depth"): Promise<void>;
+      failNext(failure: "Reset" | "Depth" | "Read" | "HostLost"): Promise<void>;
     };
   };
   RELEASES: { put(key: string, value: Uint8Array): Promise<unknown> };
+  STORE: { put(key: string, value: string): Promise<unknown> };
 };
 
-const HOSTS = ["one", "two"];
 const QUEUED = 16;
 const LINES = 20;
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -52,12 +53,6 @@ const publicKey = Buffer.from(keys.publicKey.export({ format: "jwk" }).x ?? "", 
 let env: LocalEnv;
 let origin: string;
 
-const store = async (statement: string): Promise<Record<string, unknown>[]> =>
-  (await (await worker.getDurableObjectStorage("TENANT", { name: "tenant" })).exec(statement)) as Record<
-    string,
-    unknown
-  >[];
-
 const SESSION_DETAILS = {
   ...emptySessionDetails,
   endpoint: "http://api.localhost",
@@ -66,43 +61,65 @@ const SESSION_DETAILS = {
 };
 const TURN_DETAILS = { ...emptyTurnDetails, model: "model", modelSource: "Call" };
 
-const storeTurn = async (id: string, hostId: string, memoryMib: number): Promise<void> => {
-  const details = { ...SESSION_DETAILS, newestTurnId: id, openTurnIds: [id] };
-  await store(
-    `INSERT INTO session_records (session_id, is_open, state, entered_at, principal_id, persona_id, repository, harness, harness_version,
-       model, host_id, box_id, box_memory_mib, box_disk_mib, last_turn_id, last_turn_state, last_turn_at, created_at, updated_at, details)
-     VALUES ('${id}', 1, 'Running', 1, 'principal', 'persona', 'https://github.com/a/b', 'ClaudeCode', '1',
-       'model', '${hostId}', '${id}', ${memoryMib}, 1024, '${id}', 'Open', 1, 1, 1, '${JSON.stringify(details)}')`,
-  );
-  await store(
-    `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
-     VALUES ('${id}', '${id}', 1, 'Running', 'Working', 1, '${hostId}', '${id}', 1, 1, 'prompt', '${JSON.stringify(TURN_DETAILS)}')`,
-  );
-};
+const openTenant = async (tenantId: string, hostIds: string[]) => {
+  const tenant = () => env.TENANT.getByName(tenantId);
 
-const call = async (operation: string, input: object): Promise<object> => {
-  const request = { tenantApiVersion: TenantApiProtocol.Version, operation, input: { tenantId: "tenant", ...input } };
-  const answer = await env.TENANT.getByName("tenant").handle(request);
-  assert.ok("result" in answer, JSON.stringify(answer));
-  return answer.result as object;
-};
+  const call = async (operation: string, input: object): Promise<object> => {
+    const answer = await tenant().handle({
+      tenantApiVersion: TenantApiProtocol.Version,
+      operation,
+      input: { tenantId, ...input },
+    });
+    assert.ok("result" in answer, JSON.stringify(answer));
+    return answer.result as object;
+  };
 
-const enrol = async (hostId: string): Promise<void> => {
+  const store = async (statement: string): Promise<unknown[]> =>
+    (await (await worker.getDurableObjectStorage("TENANT", { name: tenantId })).exec(statement)) as unknown[];
+
+  const runTurn = async (id: string, hostId: string, memoryMib: number): Promise<void> => {
+    const details = { ...SESSION_DETAILS, newestTurnId: id, openTurnIds: [id] };
+    await store(
+      `INSERT INTO session_records (session_id, is_open, state, entered_at, principal_id, persona_id, repository, harness, harness_version,
+         model, host_id, box_id, box_memory_mib, box_disk_mib, last_turn_id, last_turn_state, last_turn_at, created_at, updated_at, details)
+       VALUES ('${id}', 1, 'Running', 1, 'principal', 'persona', 'https://github.com/a/b', 'ClaudeCode', '1',
+         'model', '${hostId}', '${id}', ${memoryMib}, 1024, '${id}', 'Open', 1, 1, 1, '${JSON.stringify(details)}')`,
+    );
+    await store(
+      `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
+       VALUES ('${id}', '${id}', 1, 'Running', 'Working', 1, '${hostId}', '${id}', 1, 1, 'prompt', '${JSON.stringify(TURN_DETAILS)}')`,
+    );
+  };
+
+  const queueSessions = async (count: number): Promise<void> => {
+    for (let at = 0; at < count; at += 1)
+      await call("startSession", {
+        input: {
+          principalId: "principal",
+          startedBy: { kind: "Person", principalId: "principal" },
+          hosts: [],
+          harness: "ClaudeCode",
+          harnessVersion: CLAUDE_CODE_VERSION,
+          endpoint: "http://api.localhost",
+          start: { personaId: "persona", repository: "https://github.com/a/b", prompt: "prompt" },
+        },
+        now: 10 + at,
+      });
+    assert.deepEqual(await store("SELECT count(*) AS queued FROM queued_starts"), [{ queued: count }]);
+  };
+
+  const connect = async (hostId: string, turnIds: string[], received = 0): Promise<Channel> => {
+    const channel = dial({ origin, hostId, key: keys.privateKey, boxCapacity: QUEUED, received });
+    await channel.welcome;
+    await channel.beat({ sessionIds: turnIds, turnIds });
+    return channel;
+  };
+
+  const linesOf = async (turnId: string): Promise<number> =>
+    ((await call("getTurn", { turnId })) as { turn: { lineCount: number } }).turn.lineCount;
+
   await env.DB.prepare(
-    `INSERT INTO hosts (host_id, tenant_id, name, state, architecture, cpu_count, memory_bytes, public_key, supervisor_version, memory_oversubscription_percent, created_at, updated_at)
-     VALUES ('${hostId}', 'tenant', '${hostId}', 'Enrolled', 'Amd64', 8, 68719476736, '${publicKey}', '1', 0, 1, 1)`,
-  ).run();
-  const host = await worker.getDurableObjectStorage("HOST", { name: hostId });
-  await host.exec(`INSERT INTO host (host_id, public_key, revoked) VALUES ('${hostId}', '${publicKey}', 0)`);
-};
-
-before(async () => {
-  origin = (await harness.listen()).url.href;
-  await worker.applyD1Migrations("DB");
-  env = (await worker.getEnv()) as LocalEnv;
-  await env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify(localRelease())));
-  await env.DB.prepare(
-    "INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('tenant', 't', 1, 1)",
+    `INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('${tenantId}', 't', 1, 1)`,
   ).run();
   await call("createSecretSet", {
     caller: { kind: "Person", principalId: "principal" },
@@ -118,104 +135,130 @@ before(async () => {
   });
   await store(
     `INSERT INTO personas (persona_id, tenant_id, name, harness, tumpel_mcp, box_memory_mib, box_disk_mib, created_at, updated_at)
-     VALUES ('persona', 'tenant', 'persona', 'ClaudeCode', 0, 1500, 1024, 1, 1)`,
+     VALUES ('persona', '${tenantId}', 'persona', 'ClaudeCode', 0, 1500, 1024, 1, 1)`,
   );
   await store(
     "INSERT INTO persona_secret_sets (persona_id, secret_set_id) SELECT 'persona', secret_set_id FROM secret_sets",
   );
-  for (const hostId of HOSTS) await enrol(hostId);
+  await env.STORE.put(personaFileKey(tenantId, "settings"), JSON.stringify({ model: "haiku" }));
+  await store(
+    `INSERT INTO persona_files (persona_id, path, digest, size_bytes, created_at, updated_at)
+     VALUES ('persona', '.claude/settings.json', 'settings', 1, 1, 1)`,
+  );
+  for (const hostId of hostIds) {
+    await env.DB.prepare(
+      `INSERT INTO hosts (host_id, tenant_id, name, state, architecture, cpu_count, memory_bytes, public_key, supervisor_version, memory_oversubscription_percent, created_at, updated_at)
+       VALUES ('${hostId}', '${tenantId}', '${hostId}', 'Enrolled', 'Amd64', 8, 68719476736, '${publicKey}', '1', 0, 1, 1)`,
+    ).run();
+    const host = await worker.getDurableObjectStorage("HOST", { name: hostId });
+    await host.exec(`INSERT INTO host (host_id, public_key, revoked) VALUES ('${hostId}', '${publicKey}', 0)`);
+  }
+  return { tenant, store, runTurn, queueSessions, connect, linesOf };
+};
+
+before(async () => {
+  origin = (await harness.listen()).url.href;
+  await worker.applyD1Migrations("DB");
+  env = (await worker.getEnv()) as LocalEnv;
+  await env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify(localRelease())));
 });
 
 after(() => harness.close());
 
-const claimOffers = async (channel: Channel, claimed: () => void): Promise<void> => {
-  for (;;) {
-    const { turnId, boxId } = await channel.next("TurnOffer");
-    await channel.send({ type: "TurnClaim", turnId, boxId });
-    await channel.next("TurnClaimed");
-    claimed();
-  }
+const claimOffer = async (channel: Channel): Promise<void> => {
+  const { turnId, boxId } = await channel.next("TurnOffer");
+  await channel.send({ type: "TurnClaim", turnId, boxId });
+  await channel.next("TurnClaimed");
 };
 
-const linesOf = async (turnId: string): Promise<number> => {
-  const { turn } = (await call("getTurn", { turnId })) as { turn: { lineCount: number } };
-  return turn.lineCount;
-};
+const boxGone = (id: string): HostMessage => ({ type: "BoxGone", sessionId: id, boxId: id });
+
+const line = (turnId: string, firstLineSeq: number): HostMessage => ({
+  type: "TurnLines",
+  turnId,
+  firstLineSeq,
+  lines: ["{}"],
+});
 
 test("two hosts that free room at once start every queued session and keep every transcript line", async (t) => {
+  const hostIds = ["one", "two"];
+  const { store, runTurn, queueSessions, connect, linesOf } = await openTenant("queued", hostIds);
   const channels = new Map<string, Channel>();
-  for (const hostId of HOSTS) {
-    await storeTurn(`full-${hostId}`, hostId, 16_000);
-    await storeTurn(`talking-${hostId}`, hostId, 64);
-    const channel = dial({ origin, hostId, key: keys.privateKey, boxCapacity: QUEUED });
+  for (const hostId of hostIds) {
+    await runTurn(`full-${hostId}`, hostId, 16_000);
+    await runTurn(`talking-${hostId}`, hostId, 64);
+    const channel = await connect(hostId, [`full-${hostId}`, `talking-${hostId}`]);
     t.after(channel.close);
-    await channel.welcome;
-    const held = [`full-${hostId}`, `talking-${hostId}`];
-    await channel.beat({ sessionIds: held, turnIds: held });
     channels.set(hostId, channel);
   }
-  for (let at = 0; at < QUEUED; at += 1)
-    await call("startSession", {
-      input: {
-        principalId: "principal",
-        startedBy: { kind: "Person", principalId: "principal" },
-        hosts: [],
-        harness: "ClaudeCode",
-        harnessVersion: CLAUDE_CODE_VERSION,
-        endpoint: "http://api.localhost",
-        start: { personaId: "persona", repository: "https://github.com/a/b", model: "haiku", prompt: "prompt" },
-      },
-      now: 10 + at,
-    });
-  assert.deepEqual(await store("SELECT count(*) AS queued FROM queued_starts"), [{ queued: QUEUED }]);
+  await queueSessions(QUEUED);
 
   const started = Promise.withResolvers<void>();
   let claims = 0;
-  const claimed = (): void => {
-    claims += 1;
-    if (claims === QUEUED) started.resolve();
+  const claimOffers = async (channel: Channel): Promise<void> => {
+    for (;;) {
+      await claimOffer(channel);
+      claims += 1;
+      if (claims === QUEUED) started.resolve();
+    }
   };
   await Promise.all([
     started.promise,
     ...[...channels].flatMap(([hostId, channel]) => [
-      Promise.race([claimOffers(channel, claimed), started.promise]),
-      channel.send({ type: "BoxGone", sessionId: `full-${hostId}`, boxId: `full-${hostId}` }),
-      ...Array.from({ length: LINES }, (_, at) =>
-        channel.send({ type: "TurnLines", turnId: `talking-${hostId}`, firstLineSeq: at + 1, lines: ["{}"] }),
-      ),
+      Promise.race([claimOffers(channel), started.promise]),
+      channel.send(boxGone(`full-${hostId}`)),
+      ...Array.from({ length: LINES }, (_, at) => channel.send(line(`talking-${hostId}`, at + 1))),
     ]),
   ]);
 
   assert.deepEqual(
     await store("SELECT state, count(*) AS turns FROM turn_records WHERE turn_id NOT LIKE 'full-%' GROUP BY state"),
-    [{ state: "Running", turns: QUEUED + HOSTS.length }],
+    [{ state: "Running", turns: QUEUED + hostIds.length }],
   );
-  for (const hostId of HOSTS) assert.equal(await linesOf(`talking-${hostId}`), LINES);
+  for (const hostId of hostIds) assert.equal(await linesOf(`talking-${hostId}`), LINES);
 });
 
 for (const failure of ["Reset", "Depth"] as const) {
-  test(`a host sends lines again after a ${failure} failure, and the turn keeps every line`, async (t) => {
-    const hostId = `resending-${failure}`.toLowerCase();
-    const turnId = `turn-${failure}`.toLowerCase();
-    await enrol(hostId);
-    await storeTurn(turnId, hostId, 64);
-    const held = { sessionIds: [turnId], turnIds: [turnId] };
-    const lines = [1, 2, 3].map(
-      (firstLineSeq): HostMessage => ({ type: "TurnLines", turnId, firstLineSeq, lines: ["{}"] }),
-    );
+  test(`a turn keeps every line when the tenant fails with ${failure} while it handles one`, async (t) => {
+    const hostId = `talks-${failure}`;
+    const { tenant, runTurn, connect, linesOf } = await openTenant(`talks-${failure}`, [hostId]);
+    await runTurn("talking", hostId, 64);
+    const broken = await connect(hostId, ["talking"]);
+    await tenant().failNext(failure);
+    for (const at of [1, 2, 3]) void broken.send(line("talking", at));
+    assert.equal((await broken.closed).code, CloseCode.StoreFailed);
 
-    const broken = dial({ origin, hostId, key: keys.privateKey });
-    await broken.welcome;
-    await broken.beat(held);
-    await env.TENANT.getByName("tenant").failNextLines(failure);
-    for (const line of lines) void broken.send(line);
-    await broken.closed;
-
-    const again = dial({ origin, hostId, key: keys.privateKey, received: broken.received() });
+    const again = await connect(hostId, ["talking"], broken.received());
     t.after(again.close);
-    await again.welcome;
-    await again.beat(held);
-    await Promise.all(lines.map(again.send));
-    assert.equal(await linesOf(turnId), lines.length);
+    await Promise.all(broken.unacked().map(again.send));
+    assert.equal(await linesOf("talking"), 3);
   });
 }
+
+test("a queued turn starts after the persona's settings file could not be read for lack of call depth", async (t) => {
+  const { tenant, runTurn, queueSessions, connect } = await openTenant("unread", ["unread"]);
+  await runTurn("full", "unread", 16_000);
+  const broken = await connect("unread", ["full"]);
+  await queueSessions(1);
+  await tenant().failNext("Read");
+  void broken.send(boxGone("full"));
+  assert.equal((await broken.closed).code, CloseCode.StoreFailed);
+
+  const again = await connect("unread", [], broken.received());
+  t.after(again.close);
+  await Promise.all([claimOffer(again), ...broken.unacked().map(again.send)]);
+});
+
+test("a queued turn starts on another host when its host is lost while the offer is prepared", async (t) => {
+  const { tenant, runTurn, queueSessions, connect } = await openTenant("lost", ["leaves", "stays"]);
+  await runTurn("full-leaves", "leaves", 16_000);
+  await runTurn("full-stays", "stays", 16_000);
+  const leaves = await connect("leaves", ["full-leaves"]);
+  const stays = await connect("stays", ["full-stays"]);
+  t.after(stays.close);
+  await queueSessions(1);
+  await tenant().failNext("HostLost");
+  void leaves.send(boxGone("full-leaves"));
+  await leaves.closed;
+  await Promise.all([claimOffer(stays), stays.send(boxGone("full-stays"))]);
+});

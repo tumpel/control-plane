@@ -7,7 +7,7 @@ const CALL_DEPTH_LIMIT = 16;
 const PREPARE_MS = 20;
 const DEPTH_REACHED = "Subrequest depth limit exceeded.";
 
-type LinesFailure = "Reset" | "Depth";
+type Failure = "Reset" | "Depth" | "Read" | "HostLost";
 
 type Request = { callDepth: number };
 type Stub = Record<string, (...input: unknown[]) => Promise<unknown>>;
@@ -67,6 +67,10 @@ export class HostChannel extends LiveHostChannel {
     return this.requests.run(input, (...own) => super.webSocketMessage(...own));
   }
 
+  drop(): void {
+    for (const socket of this.ctx.getWebSockets()) socket.close(1001, "the host lost its connection");
+  }
+
   override send(...input: Parameters<LiveHostChannel["send"]>): ReturnType<LiveHostChannel["send"]> {
     return this.requests.run(input, (...own) => super.send(...own));
   }
@@ -84,26 +88,42 @@ export class Tenant extends LiveTenant {
     this.env = { ...env, HOST: this.requests.callsTo(env.HOST) };
   }
 
-  private failure: LinesFailure | null = null;
+  private failure: Failure | null = null;
 
-  failNextLines(failure: LinesFailure): void {
+  failNext(failure: Failure): void {
     this.failure = failure;
+    const { env } = this;
+    if (failure !== "Read") return;
+    const get = async (): Promise<never> => {
+      this.env = env;
+      throw new Error("get: The request exceeded the maximum Workers subrequest depth. (10034)");
+    };
+    const STORE = new Proxy(env.STORE, {
+      get: (store, name) => (name === "get" ? get : Reflect.get(store, name).bind(store)),
+    });
+    this.env = { ...env, STORE };
   }
 
   override handle(...input: Parameters<LiveTenant["handle"]>): ReturnType<LiveTenant["handle"]> {
     return this.requests.run(input, (...own) => {
       const { failure } = this;
-      if (failure === null || !JSON.stringify(own).includes('"TurnLines"')) return super.handle(...own);
+      const breaks = failure === "Reset" || failure === "Depth";
+      if (!breaks || !JSON.stringify(own).includes('"TurnLines"')) return super.handle(...own);
       this.failure = null;
       if (failure === "Reset") this.ctx.abort("Tenant API reset onto the deployed code");
       throw new Error(DEPTH_REACHED);
     });
   }
 
-  protected override async prepareOffer(
-    ...input: Parameters<LiveTenant["prepareOffer"]>
-  ): ReturnType<LiveTenant["prepareOffer"]> {
+  protected override async preparePending(
+    ...input: Parameters<LiveTenant["preparePending"]>
+  ): ReturnType<LiveTenant["preparePending"]> {
     await scheduler.wait(PREPARE_MS);
-    return super.prepareOffer(...input);
+    if (this.failure !== "HostLost") return super.preparePending(...input);
+    this.failure = null;
+    const host = this.host(input[2]) as unknown as HostChannel;
+    await host.drop();
+    while (await host.raiseWake()) await scheduler.wait(PREPARE_MS);
+    return { kind: "Failed", reason: "CredentialExpired", detail: "the credential expired" };
   }
 }
