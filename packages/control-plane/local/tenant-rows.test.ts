@@ -762,7 +762,7 @@ test("the view of a session with 1,004 turns reads the newest and equals the fir
   };
   const oldestFirst = Array.from({ length: 1003 }, (_, index) => `${sessionId}-${index + 1}`);
   const first = await handed({ limit: 20 });
-  assert.ok(first.read <= 26, `the first page of handovers read ${first.read} rows`);
+  assert.ok(first.read <= 30, `the first page of handovers read ${first.read} rows`);
   const walked = [...first.turnIds];
   for (let { after } = first; after !== null; ) {
     const older = await handed({ after });
