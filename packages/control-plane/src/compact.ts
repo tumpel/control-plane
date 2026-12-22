@@ -277,6 +277,25 @@ const COMPACTORS: Record<Harness, Compactor | null> = {
 
 export const compactorOf = (harness: Harness): Compactor | null => COMPACTORS[harness];
 
+export const ReportedCostSchema = z.union([z.enum(["None", "Unknown"]), z.coerce.number()]);
+export type ReportedCost = z.infer<typeof ReportedCostSchema>;
+
+const knownCost = (costMicroUsd: number): ReportedCost =>
+  Number.isSafeInteger(costMicroUsd) && costMicroUsd >= 0 ? costMicroUsd : "Unknown";
+
+export const addCost = (sum: ReportedCost, cost: ReportedCost): ReportedCost => {
+  if (sum === "None") return cost;
+  if (cost === "None") return sum;
+  if (sum === "Unknown" || cost === "Unknown") return "Unknown";
+  return knownCost(sum + cost);
+};
+
+export const reportedCost = (parts: readonly CompactPart[]): ReportedCost =>
+  parts
+    .flatMap((part) => (part.kind === "Report" ? (part.usage?.costMicroUsd ?? []) : []))
+    .map(knownCost)
+    .reduce<ReportedCost>(addCost, "None");
+
 export const HarnessResultSchema = z.enum(["Success", "StoppedAtToolCall"]);
 export type HarnessResult = z.infer<typeof HarnessResultSchema>;
 export type ReadHarnessResult = (line: unknown) => HarnessResult | null;
