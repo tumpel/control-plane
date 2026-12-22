@@ -39,7 +39,7 @@ const claimTurn = async (): Promise<TurnOffer> => {
   return offer;
 };
 
-const finishTurn = async (offer: TurnOffer): Promise<void> => {
+const completeTurn = async (offer: TurnOffer): Promise<void> => {
   const lines = [
     JSON.stringify({ type: "result", subtype: "success", is_error: false, stop_reason: "end_turn", result: "Done" }),
   ];
@@ -50,6 +50,10 @@ const finishTurn = async (offer: TurnOffer): Promise<void> => {
     lastLineSeq: offer.lastLineSeq + lines.length,
     completedAt: new Date().toISOString(),
   });
+};
+
+const finishTurn = async (offer: TurnOffer): Promise<void> => {
+  await completeTurn(offer);
   await storeSnapshot();
 };
 
@@ -308,4 +312,66 @@ test("a turn edits sessions in bulk and reads one outcome per distinct session i
   await channel.send({ type: "BoxGone", sessionId: idle.sessionId, boxId: idle.boxId });
 
   await finishTurn(running);
+  must(
+    await run.api.POST("/v1/sessions/{sessionId}/archive", { params: { path: { sessionId: running.sessionId } } }),
+    "POST /v1/sessions/{sessionId}/archive",
+  );
+  await channel.next("BoxDiscard");
+  await channel.send({ type: "BoxGone", sessionId: running.sessionId, boxId: running.boxId });
+});
+
+test("a host short of memory frees the next idle box when the oldest one cannot store its snapshot", async () => {
+  const start = async (prompt: string) => {
+    const { session } = must(
+      await run.api.POST("/v1/sessions", {
+        body: {
+          personaId: personas.agent?.personaId ?? "",
+          repository: "ct-owner/sandbox",
+          model: "haiku",
+          prompt,
+          tags: [run.prefix.slice(0, -1)],
+        },
+      }),
+      "POST /v1/sessions",
+    );
+    run.ledger.record("Session", session.sessionId);
+    const offer = await claimTurn();
+    assert.equal(offer.sessionId, session.sessionId);
+    return offer;
+  };
+
+  const oldest = await start("Oldest");
+  await completeTurn(oldest);
+  for (const attempt of ["the turn's snapshot", "the snapshot of the failed turn"]) {
+    const asked = await channel.next("SnapshotRequest");
+    assert.equal(asked.sessionId, oldest.sessionId, attempt);
+    await channel.send({
+      type: "SnapshotFailed",
+      snapshotId: asked.snapshotId,
+      reason: "SnapshotUnwritable",
+      detail: "the snapshot directory is missing",
+      failedAt: new Date().toISOString(),
+    });
+  }
+
+  const next = await start("Next");
+  await finishTurn(next);
+
+  channel.beat({ sessionIds: [oldest.sessionId, next.sessionId], turnIds: [] }, 1024);
+  const suspend = await channel.next("BoxSuspend");
+  assert.deepEqual(
+    { sessionId: suspend.sessionId, boxId: suspend.boxId },
+    { sessionId: next.sessionId, boxId: next.boxId },
+  );
+  await channel.send({ type: "BoxSuspended", sessionId: next.sessionId, boxId: next.boxId, diskBytes: 1 });
+
+  for (const { sessionId, boxId } of [oldest, next]) {
+    must(
+      await run.api.POST("/v1/sessions/{sessionId}/archive", { params: { path: { sessionId } } }),
+      "POST /v1/sessions/{sessionId}/archive",
+    );
+    const discard = await channel.next("BoxDiscard");
+    assert.deepEqual({ sessionId: discard.sessionId, boxId: discard.boxId }, { sessionId, boxId });
+    await channel.send({ type: "BoxGone", sessionId, boxId });
+  }
 });
