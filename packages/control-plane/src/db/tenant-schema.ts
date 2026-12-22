@@ -1468,10 +1468,7 @@ export const subscriptions = sqliteTable(
     crewId: text("crew_id").references((): AnySQLiteColumn => crews.crewId, { onDelete: "set null" }),
     spineItem: text("spine_item"),
   },
-  (table) => [
-    index("subscriptions_crew").on(table.crewId, table.createdAt, table.subscriptionId).where(sql`crew_id IS NOT NULL`),
-    index("subscriptions_session").on(table.sessionId),
-  ],
+  (table) => [index("subscriptions_session").on(table.sessionId)],
 );
 
 export const supervisorUpdateLatestFailures = sqliteTable("supervisor_update_latest_failures", {

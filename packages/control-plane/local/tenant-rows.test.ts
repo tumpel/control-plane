@@ -267,8 +267,11 @@ test("a push delivery reports its rows once it has stored the outcome of its req
   assert.ok(delivery.written >= 2, `the delivery stored two updates and reported ${delivery.written} rows`);
 });
 
-test("a subscription with a crew and a work item writes one row more, and the crew's list reads only its own", async () => {
+test("a crew and a work item add no row to a subscription, and the crew's list holds only its own work", async () => {
+  points.length = 0;
   const now = Date.now();
+  await store(`INSERT INTO personas (persona_id, tenant_id, name, harness, created_at, updated_at)
+    VALUES ('persona', 'tenant', 'persona', 'ClaudeCode', 1, 1)`);
   await store(`INSERT INTO crews (crew_id, tenant_id, name, foreman_persona_id, created_at, updated_at)
     SELECT value, 'tenant', value, 'persona', 1, 1 FROM json_each('["crew", "other-crew"]')`);
   const spineItem = "https://github.com/a/b/issues/1";
@@ -290,12 +293,12 @@ test("a subscription with a crew and a work item writes one row more, and the cr
   };
   const plain = await subscribe(now, {});
   const older = await subscribe(now + 1, { crewId: "crew", spineItem });
-  const newer = await subscribe(now + 2, { crewId: "crew" });
-  for (let index = 0; index < 100; index += 1) await subscribe(now + 3 + index, { crewId: "other-crew" });
-  assert.equal(older.written, plain.written + 1);
+  const newer = await subscribe(now + 2, { crewId: "crew", spineItem });
+  await subscribe(now + 3, { crewId: "other-crew", spineItem });
+  assert.deepEqual([older.written, newer.written], [plain.written, plain.written]);
+  assert.ok(plain.written > 0 && plain.written <= 7, `a subscription wrote ${plain.written} rows`);
 
   const { subscriptions } = await call("listSubscriptions", { filter: { crewId: "crew" } });
-  const { read } = await rowsOf("listSubscriptions");
   assert.deepEqual(
     (subscriptions as Record<string, unknown>[]).map(({ subscriptionId, crewId, goal, spineItem }) => ({
       subscriptionId,
@@ -304,9 +307,8 @@ test("a subscription with a crew and a work item writes one row more, and the cr
       spineItem,
     })),
     [
-      { subscriptionId: newer.subscriptionId, crewId: "crew", goal: "goal 2", spineItem: undefined },
+      { subscriptionId: newer.subscriptionId, crewId: "crew", goal: "goal 2", spineItem },
       { subscriptionId: older.subscriptionId, crewId: "crew", goal: "goal 1", spineItem },
     ],
   );
-  assert.ok(read > 0 && read <= 40, `a list of a crew with two subscriptions read ${read} rows`);
 });

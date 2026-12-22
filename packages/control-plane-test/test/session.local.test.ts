@@ -379,7 +379,12 @@ test("a crew's work reads its goal and work item, and stays without a crew once 
 
   const { crewId } = must(
     await run.api.POST("/v1/crews", {
-      body: { name: `${run.prefix}crew`, foremanPersonaId: personaId, members: [], picker: { kind: "Foreman" } },
+      body: {
+        name: `${run.prefix}crew`,
+        foremanPersonaId: personaId,
+        members: [{ personaId, description: "Builds" }],
+        picker: { kind: "Foreman" },
+      },
     }),
     "POST /v1/crews",
   );
