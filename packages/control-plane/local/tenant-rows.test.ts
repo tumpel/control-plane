@@ -266,3 +266,47 @@ test("a push delivery reports its rows once it has stored the outcome of its req
   assert.equal((stored as { attempts: number }).attempts, 1);
   assert.ok(delivery.written >= 2, `the delivery stored two updates and reported ${delivery.written} rows`);
 });
+
+test("a subscription with a crew and a work item writes one row more, and the crew's list reads only its own", async () => {
+  const now = Date.now();
+  await store(`INSERT INTO crews (crew_id, tenant_id, name, foreman_persona_id, created_at, updated_at)
+    SELECT value, 'tenant', value, 'persona', 1, 1 FROM json_each('["crew", "other-crew"]')`);
+  const spineItem = "https://github.com/a/b/issues/1";
+  const subscribe = async (createdAt: number, work: object): Promise<{ subscriptionId: string; written: number }> => {
+    const { created } = await call("createSubscription", {
+      subscription: {
+        sessionId: "running-2",
+        prompt: "prompt",
+        goal: `goal ${createdAt - now}`,
+        events: ["TurnCompleted"],
+        crewTags: [],
+        expiresAt: new Date(now + 3_600_000).toISOString(),
+        ...work,
+      },
+      now: createdAt,
+    });
+    const { written } = await rowsOf("createSubscription");
+    return { ...(created as { subscription: { subscriptionId: string } }).subscription, written };
+  };
+  const plain = await subscribe(now, {});
+  const older = await subscribe(now + 1, { crewId: "crew", spineItem });
+  const newer = await subscribe(now + 2, { crewId: "crew" });
+  for (let index = 0; index < 100; index += 1) await subscribe(now + 3 + index, { crewId: "other-crew" });
+  assert.equal(older.written, plain.written + 1);
+
+  const { subscriptions } = await call("listSubscriptions", { filter: { crewId: "crew" } });
+  const { read } = await rowsOf("listSubscriptions");
+  assert.deepEqual(
+    (subscriptions as Record<string, unknown>[]).map(({ subscriptionId, crewId, goal, spineItem }) => ({
+      subscriptionId,
+      crewId,
+      goal,
+      spineItem,
+    })),
+    [
+      { subscriptionId: newer.subscriptionId, crewId: "crew", goal: "goal 2", spineItem: undefined },
+      { subscriptionId: older.subscriptionId, crewId: "crew", goal: "goal 1", spineItem },
+    ],
+  );
+  assert.ok(read > 0 && read <= 40, `a list of a crew with two subscriptions read ${read} rows`);
+});

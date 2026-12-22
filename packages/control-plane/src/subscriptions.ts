@@ -17,9 +17,6 @@ import type { Subscription } from "./tenant-subscriptions.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 
-export const ServedSubscriptionCreate = SubscriptionCreateSchema.omit({ crewId: true, spineItem: true });
-export const ServedSubscriptionListQuery = SubscriptionListQuerySchema.omit({ crewId: true });
-
 const SUBSCRIPTION_PATH = /^\/v1\/subscriptions\/([^/]+)(\/pause|\/resume|\/complete)?$/;
 
 const refused = (status: ProblemStatus, body: Problem): Response => problem(status, body);
@@ -38,6 +35,14 @@ const sessionNotFound = (sessionId: string): Response =>
     title: "No such session",
     detail: `your tenant has no session ${sessionId}`,
     fix: "List your sessions and use one of their ids",
+  });
+
+const crewNotFound = (crewId: string): Response =>
+  refused(404, {
+    code: "NotFound",
+    title: "No such crew",
+    detail: `your tenant has no crew ${crewId}`,
+    fix: "List your crews and use one of their ids, or create the subscription without crewId",
   });
 
 const ended = (subscription: Subscription): Response =>
@@ -76,7 +81,7 @@ const personaLacksTumpelMcp = (outcome: z.infer<typeof SubscriptionPersonaLacksT
 
 const create = async (request: Request, env: Env, caller: Caller): Promise<Response> => {
   if (caller.origin.kind === "Turn") return personOnly("subscriptions.create");
-  const body = await parseBody(request, ServedSubscriptionCreate, "subscriptions.create");
+  const body = await parseBody(request, SubscriptionCreateSchema, "subscriptions.create");
   if (!body.ok) return body.response;
   const subscription = body.value;
   const now = Date.now();
@@ -96,6 +101,10 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
       `the plan and goal leave no room for an event: each turn needs ${length} characters with one event delivered by reference, and delivery prompts take at most ${DELIVERY_PROMPT_LIMIT}`,
       `Shorten the plan or the goal by ${length - DELIVERY_PROMPT_LIMIT} characters, then create it again`,
     );
+  }
+  if (subscription.crewId !== undefined) {
+    const { crew } = await tenant.call("getCrew", { tenantId: caller.tenantId, crewId: subscription.crewId });
+    if (crew === null) return crewNotFound(subscription.crewId);
   }
   const { created } = await tenant.call("createSubscription", { tenantId: caller.tenantId, subscription, now });
   if (created.kind === "Created") return json(created.subscription);
@@ -118,12 +127,12 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
 };
 
 const list = async (url: URL, env: Env, caller: Caller): Promise<Response> => {
-  const query = listQuery(url, pagedQuery(ServedSubscriptionListQuery, "CreatedDescending"), "subscriptions.list");
+  const query = listQuery(url, pagedQuery(SubscriptionListQuerySchema, "CreatedDescending"), "subscriptions.list");
   if (!query.ok) return query.response;
-  const { sessionId, state, ...page } = query.value;
+  const { sessionId, state, crewId, ...page } = query.value;
   const { subscriptions, nextCursor } = await tenantApi(env.TENANT, caller.tenantId).call("listSubscriptions", {
     tenantId: caller.tenantId,
-    filter: { ...(sessionId === undefined ? {} : { sessionId }), ...(state === undefined ? {} : { state }) },
+    filter: { sessionId, state, crewId },
     ...page,
   });
   return json(SubscriptionPageSchema.parse({ items: subscriptions, nextCursor }));

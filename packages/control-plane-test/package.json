@@ -11,8 +11,8 @@
   },
   "devDependencies": {
     "@tumpel/control-plane-seed": "*",
-    "@tumpel/openapi": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.65/tumpel-openapi-2.0.0-rc.65.tgz",
-    "@tumpel/schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.65/tumpel-schemas-2.0.0-rc.65.tgz",
+    "@tumpel/openapi": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.66/tumpel-openapi-2.0.0-rc.66.tgz",
+    "@tumpel/schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.66/tumpel-schemas-2.0.0-rc.66.tgz",
     "@types/node": "^22.20.5",
     "openapi-fetch": "^0.17.0",
     "typescript": "^5.9.0"

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Compactor, compactorOf } from "./compact.ts";
+import { type Compactor, compactorOf, compactText } from "./compact.ts";
 import { emptyPage, type Page, type PageRead, pageOf, type TranscriptLine } from "./transcript.ts";
 
 const line = (lineSeq: number, text: string): TranscriptLine => ({
@@ -42,14 +42,14 @@ const SAMPLE = [
 
 test("compact keeps assistant text, shortens a tool call to its name and first argument, and drops tool results", () => {
   assert.deepEqual(
-    SAMPLE.map((text) => claudeCode()(JSON.parse(text))),
+    SAMPLE.map((text) => compactText(claudeCode()(JSON.parse(text)))),
     [
-      null,
+      "",
       "Reading the config.",
       "[Read] /work/app/tumpel.json",
-      null,
+      "",
       `Now the build.\n[Bash] npm run build ${"x".repeat(400 - "npm run build ".length)}…`,
-      null,
+      "",
     ],
   );
 });
@@ -68,6 +68,10 @@ test("a compact page drops lines without ending early, and its cursor passes the
     page.lines.map((kept) => kept.lineSeq),
     [2, 3, 5],
   );
+  assert.deepEqual(page.lines[2]?.parts, [
+    { kind: "Text", text: "Now the build." },
+    { kind: "ToolCall", tool: "Bash", argument: `npm run build ${"x".repeat(400 - "npm run build ".length)}…` },
+  ]);
   assert.equal(page.cursor, 6);
 });
 

@@ -1,7 +1,8 @@
-import type { HarnessSchema } from "@tumpel/schemas";
+import type { CompactTranscriptPartSchema, HarnessSchema } from "@tumpel/schemas";
 import { z } from "zod";
 
-export type Compactor = (line: unknown) => string | null;
+export type CompactPart = z.infer<typeof CompactTranscriptPartSchema>;
+export type Compactor = (line: unknown) => CompactPart[];
 
 type Harness = z.infer<typeof HarnessSchema>;
 
@@ -12,11 +13,30 @@ const oneLine = (value: string): string => {
   return flat.length > TOOL_ARGUMENT_CHARS ? `${flat.slice(0, TOOL_ARGUMENT_CHARS)}…` : flat;
 };
 
-const toolCall = (name: string, input: Record<string, unknown>): string => {
-  const [first] = Object.values(input);
-  if (first === undefined) return `[${name}]`;
-  return `[${name}] ${oneLine(typeof first === "string" ? first : JSON.stringify(first))}`;
+const said = (text: string): CompactPart[] => (text === "" ? [] : [{ kind: "Text", text }]);
+
+const called = (tool: string, argument: string): CompactPart => ({
+  kind: "ToolCall",
+  tool,
+  argument: oneLine(argument),
+});
+
+const toolCall = (name: string, input: Record<string, unknown>): CompactPart => {
+  const [first = ""] = Object.values(input);
+  return called(name, typeof first === "string" ? first : JSON.stringify(first));
 };
+
+const report = (label: "result" | "step" | "error", text: string): CompactPart => ({
+  kind: "Report",
+  text: `[${label}] ${text}`,
+});
+
+const partText = (part: CompactPart): string => {
+  if (part.kind !== "ToolCall") return part.text;
+  return part.argument === "" ? `[${part.tool}]` : `[${part.tool}] ${part.argument}`;
+};
+
+export const compactText = (parts: CompactPart[]): string => parts.map(partText).join("\n");
 
 interface Tokens {
   input: number;
@@ -27,8 +47,6 @@ interface Tokens {
 const tokens = ({ input, cacheRead, output }: Tokens): string => `${input} in, ${cacheRead} cache read, ${output} out`;
 
 const dollars = (cost: number): string => `$${cost.toFixed(6)}`;
-
-const joined = (parts: string[]): string | null => (parts.length === 0 ? null : parts.join("\n"));
 
 const ClaudeCodeAssistantSchema = z.object({
   type: z.literal("assistant"),
@@ -43,16 +61,14 @@ const ClaudeCodeAssistantSchema = z.object({
   }),
 });
 
-const compactClaudeCode = (line: unknown): string | null => {
+const compactClaudeCode = (line: unknown): CompactPart[] => {
   const assistant = ClaudeCodeAssistantSchema.safeParse(line);
-  if (!assistant.success) return null;
-  return joined(
-    assistant.data.message.content.flatMap((block): string[] => {
-      if ("text" in block && block.text !== "") return [block.text];
-      if ("name" in block) return [toolCall(block.name, block.input)];
-      return [];
-    }),
-  );
+  if (!assistant.success) return [];
+  return assistant.data.message.content.flatMap((block): CompactPart[] => {
+    if ("text" in block) return said(block.text);
+    if ("name" in block) return [toolCall(block.name, block.input)];
+    return [];
+  });
 };
 
 const PiUsageSchema = z.object({
@@ -89,24 +105,24 @@ const PiLineSchema = z.discriminatedUnion("type", [
   }),
 ]);
 
-const compactPi = (line: unknown): string | null => {
+const compactPi = (line: unknown): CompactPart[] => {
   const parsed = PiLineSchema.safeParse(line);
-  if (!parsed.success) return null;
+  if (!parsed.success) return [];
   if (parsed.data.type === "agent_end") {
     const usages = parsed.data.messages.flatMap((message) => ("usage" in message ? [message.usage] : []));
     const sum = (pick: (usage: z.infer<typeof PiUsageSchema>) => number): number =>
       usages.reduce((total, usage) => total + pick(usage), 0);
     const total = { input: sum((u) => u.input), cacheRead: sum((u) => u.cacheRead), output: sum((u) => u.output) };
-    return `[result] ${tokens(total)}, ${dollars(sum((u) => u.cost.total))}`;
+    return [report("result", `${tokens(total)}, ${dollars(sum((u) => u.cost.total))}`)];
   }
   const { message } = parsed.data;
-  if (!("content" in message)) return null;
-  const parts = message.content.flatMap((block): string[] => {
-    if ("text" in block && block.text.trim() !== "") return [block.text.trim()];
+  if (!("content" in message)) return [];
+  const parts = message.content.flatMap((block): CompactPart[] => {
+    if ("text" in block) return said(block.text.trim());
     if ("arguments" in block) return [toolCall(block.name, block.arguments)];
     return [];
   });
-  return joined("errorMessage" in message ? [...parts, `[error] ${oneLine(message.errorMessage)}`] : parts);
+  return "errorMessage" in message ? [...parts, report("error", oneLine(message.errorMessage))] : parts;
 };
 
 const OpenCodeLineSchema = z.discriminatedUnion("type", [
@@ -128,21 +144,21 @@ const OpenCodeLineSchema = z.discriminatedUnion("type", [
   }),
 ]);
 
-const compactOpenCode = (line: unknown): string | null => {
+const compactOpenCode = (line: unknown): CompactPart[] => {
   const parsed = OpenCodeLineSchema.safeParse(line);
-  if (!parsed.success) return null;
+  if (!parsed.success) return [];
   const event = parsed.data;
   switch (event.type) {
     case "text":
-      return event.part.text.trim() === "" ? null : event.part.text.trim();
+      return said(event.part.text.trim());
     case "tool_use":
-      return toolCall(event.part.tool, event.part.state.input);
+      return [toolCall(event.part.tool, event.part.state.input)];
     case "step_finish": {
       const { input, output, cache } = event.part.tokens;
-      return `[step] ${tokens({ input, cacheRead: cache.read, output })}, ${dollars(event.part.cost)}`;
+      return [report("step", `${tokens({ input, cacheRead: cache.read, output })}, ${dollars(event.part.cost)}`)];
     }
     case "error":
-      return `[error] ${oneLine("data" in event.error ? event.error.data.message : event.error.name)}`;
+      return [report("error", oneLine("data" in event.error ? event.error.data.message : event.error.name))];
   }
 };
 
@@ -175,24 +191,24 @@ const CodexLineSchema = z.discriminatedUnion("type", [
 
 const compactCodexItem = (
   item: z.infer<typeof CodexStartedItemSchema> | z.infer<typeof CodexCompletedItemSchema>,
-): string | null => {
+): CompactPart[] => {
   switch (item.type) {
     case "command_execution":
-      return `[command] ${oneLine(item.command)}`;
+      return [called("command", item.command)];
     case "mcp_tool_call":
-      return toolCall(`${item.server}.${item.tool}`, item.arguments);
+      return [toolCall(`${item.server}.${item.tool}`, item.arguments)];
     case "agent_message":
-      return item.text.trim() === "" ? null : item.text.trim();
+      return said(item.text.trim());
     case "file_change":
-      return `[file_change] ${oneLine(item.changes.map(({ kind, path }) => `${kind} ${path}`).join(", "))}`;
+      return [called("file_change", item.changes.map(({ kind, path }) => `${kind} ${path}`).join(", "))];
     case "web_search":
-      return `[web_search] ${oneLine(item.query)}`;
+      return [called("web_search", item.query)];
   }
 };
 
-const compactCodex = (line: unknown): string | null => {
+const compactCodex = (line: unknown): CompactPart[] => {
   const parsed = CodexLineSchema.safeParse(line);
-  if (!parsed.success) return null;
+  if (!parsed.success) return [];
   const event = parsed.data;
   switch (event.type) {
     case "item.started":
@@ -200,12 +216,12 @@ const compactCodex = (line: unknown): string | null => {
       return compactCodexItem(event.item);
     case "turn.completed": {
       const { input_tokens, cached_input_tokens, output_tokens } = event.usage;
-      return `[result] ${tokens({ input: input_tokens, cacheRead: cached_input_tokens, output: output_tokens })}`;
+      return [report("result", tokens({ input: input_tokens, cacheRead: cached_input_tokens, output: output_tokens }))];
     }
     case "turn.failed":
-      return `[error] ${oneLine(event.error.message)}`;
+      return [report("error", oneLine(event.error.message))];
     case "error":
-      return `[error] ${oneLine(event.message)}`;
+      return [report("error", oneLine(event.message))];
   }
 };
 

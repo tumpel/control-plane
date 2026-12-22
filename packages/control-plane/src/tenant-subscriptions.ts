@@ -216,6 +216,7 @@ const selectSubscriptions = (
         filter.subscriptionId === undefined ? undefined : eq(subscriptions.subscriptionId, filter.subscriptionId),
         filter.sessionId == null ? undefined : eq(subscriptions.sessionId, filter.sessionId),
         filter.state == null ? undefined : eq(states.state, filter.state),
+        filter.crewId === undefined ? undefined : eq(subscriptions.crewId, filter.crewId),
         filter.open ? ne(states.state, "Ended") : undefined,
         listing,
       ),
@@ -225,10 +226,12 @@ const selectSubscriptions = (
 type SubscriptionRow = ReturnType<ReturnType<typeof selectSubscriptions>["all"]>[number];
 
 const toSubscription = (tenantId: string, row: SubscriptionRow): Subscription => {
-  const { events, crewTags, variant, startRefusalsInARow: _startRefusalsInARow, ...base } = row;
+  const { events, crewTags, crewId, spineItem, variant, startRefusalsInARow: _startRefusalsInARow, ...base } = row;
   return SubscriptionSchema.parse({
     ...base,
     tenantId,
+    crewId: crewId ?? undefined,
+    spineItem: spineItem ?? undefined,
     events: JSON.parse(events),
     crewTags: JSON.parse(crewTags),
     ...JSON.parse(variant),
@@ -431,7 +434,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       order,
       (row) => ({ id: row.subscriptionId, key: row[field] }),
       (row) => {
-        const { prompt: _prompt, goal: _goal, ...summary } = toSubscription(tenantId, row);
+        const { prompt: _prompt, ...summary } = toSubscription(tenantId, row);
         return SubscriptionSummarySchema.parse(summary);
       },
     );
@@ -463,6 +466,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
           sessionId: create.sessionId,
           prompt: create.prompt,
           goal: create.goal,
+          crewId: create.crewId,
+          spineItem: create.spineItem,
           expiresAt: create.expiresAt,
           cursorEventId: endOfLog(this.ctx.storage),
           createdAt: now,
