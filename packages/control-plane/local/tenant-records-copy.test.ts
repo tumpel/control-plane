@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { EventPageSchema, SessionDetailsSchema, TurnDetailsSchema } from "../src/tenant-records.ts";
 
 const migrations = new URL("../migrations/tenant/", import.meta.url);
 const COPY = "0162_tenant_records.sql";
@@ -387,6 +388,19 @@ test("the copy gives a session its turns in order, the open ones, and its newest
   assert.deepEqual(read(db, "SELECT name, session_id FROM session_record_names WHERE name = 'brave otter'"), [
     '["brave otter","running"]',
   ]);
+});
+
+test("the runtime reads every JSON column the copy wrote", () => {
+  const db = databaseBefore(COPY);
+  db.exec(readFileSync(new URL("./tenant-rows.sql", import.meta.url), "utf8"));
+  copy(db);
+  const columns = [
+    { query: "SELECT details AS json FROM session_records", schema: SessionDetailsSchema },
+    { query: "SELECT details AS json FROM turn_records", schema: TurnDetailsSchema },
+    { query: "SELECT events AS json FROM event_pages", schema: EventPageSchema },
+  ];
+  for (const { query, schema } of columns)
+    for (const { json } of db.prepare(query).all()) schema.parse(JSON.parse(String(json)));
 });
 
 test("the event ids go on where they were after every event expired", () => {

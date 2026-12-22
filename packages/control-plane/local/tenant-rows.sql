@@ -64,8 +64,8 @@ INSERT INTO turn_callers VALUES ('r3', '{"kind":"Turn","sessionId":"idle","turnI
 INSERT INTO turn_goals VALUES ('r3', 'All tests pass', 160);
 INSERT INTO turn_warnings VALUES ('r1', 'the connector linear is not connected', 100);
 INSERT INTO turn_models (turn_id, model, model_source) VALUES ('r1', 'haiku', 'Persona');
-INSERT INTO turn_full_images VALUES ('r1', 'sha256:full', 101);
-INSERT INTO turn_layered_images VALUES ('i1', 'sha256:base', 'sha256:harness', 201);
+INSERT INTO turn_full_images VALUES ('r1', 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff', 101);
+INSERT INTO turn_layered_images VALUES ('i1', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 201);
 INSERT INTO turn_resends (turn_id, session_id, resend_at, attempts) VALUES ('i1', 'idle', '2026-12-22T12:00:00.000Z', 1);
 INSERT INTO turn_trigger_origins VALUES ('s1', 'cron', '2026-12-22T09:00:00.000Z');
 INSERT INTO credential_handovers (credential_handover_id, turn_id, host_id, variable_names, created_at, repository_credential_source) VALUES
@@ -77,8 +77,8 @@ INSERT INTO snapshots VALUES ('n1', 'running', 'b1', 'r1', 1, 't/running/work/1'
 INSERT INTO snapshot_failures VALUES
   ('n2', 'running', 'r1', 2, 'UploadRejected', 'the sizes differ', '2026-12-22T08:00:00.000Z', 151, 'b1', 't/running/work/2');
 INSERT INTO stop_failures VALUES
-  ('sf2', 'idle', 'TeardownFailed', 'busy again', '2026-12-22T08:02:00.000Z', 282),
-  ('sf1', 'idle', 'TeardownFailed', 'busy', '2026-12-22T08:01:00.000Z', 281);
+  ('sf2', 'idle', 'BoxNotStopped', 'busy again', '2026-12-22T08:02:00.000Z', 282),
+  ('sf1', 'idle', 'BoxNotStopped', 'busy', '2026-12-22T08:01:00.000Z', 281);
 INSERT INTO steers VALUES ('st1', 'r3', 'Look at the log', 171, 1), ('st2', 'r3', 'Stop there', 172, 0);
 
 INSERT INTO queued_starts VALUES ('queued', 'q1', '{"tags":["crew:a"]}', 2048, 600, NULL, NULL, NULL, 600);

@@ -58,7 +58,7 @@ const PrebuildBootSchema = z.strictObject({
   keyInputDigest: z.string(),
 });
 
-const SessionDetailsSchema = z.strictObject({
+export const SessionDetailsSchema = z.strictObject({
   name: z.string().optional(),
   endpoint: z.string(),
   modelSource: ModelSourceSchema,
@@ -106,7 +106,7 @@ const SessionDetailsSchema = z.strictObject({
   ),
 });
 
-const TurnDetailsSchema = z.strictObject({
+export const TurnDetailsSchema = z.strictObject({
   model: z.string(),
   modelSource: ModelSourceSchema,
   goal: z.string().optional(),
@@ -199,7 +199,7 @@ export type StoredEvent = {
   tags?: string[];
 };
 
-const EventPageSchema = z.array(
+export const EventPageSchema = z.array(
   z.strictObject({
     eventId: z.number(),
     createdAt: z.number(),
