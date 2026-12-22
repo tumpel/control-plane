@@ -320,7 +320,7 @@ const wakeTriggerSources = {
 
 test("the copy carries every value of the tables it replaces and leaves them as they were", () => {
   const db = databaseBefore(COPY);
-  db.exec(readFileSync(new URL("../local/tenant-rows.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("./tenant-rows.sql", import.meta.url), "utf8"));
   const tables = tablesOf(db);
   const before = tableDump(db, tables);
   copy(db);
@@ -342,7 +342,7 @@ test("the copy carries every value of the tables it replaces and leaves them as 
 
 test("the copy gives a session its turns in order, the open ones, and its newest turn that no other turn took over", () => {
   const db = databaseBefore(COPY);
-  db.exec(readFileSync(new URL("../local/tenant-rows.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("./tenant-rows.sql", import.meta.url), "utf8"));
   copy(db);
   assert.deepEqual(
     read(
