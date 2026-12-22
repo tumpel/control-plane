@@ -16,9 +16,14 @@ type LocalEnv = {
   TENANT: {
     getByName(name: string): {
       handle(request: object): Promise<object>;
-      failNext(failure: "Reset" | "Depth" | "Read" | "HostLost"): Promise<void>;
+      failNext(failure: "Reset" | "Depth" | "Read" | "Lookup"): Promise<void>;
+      holdLookup(): Promise<void>;
+      lookupStarted(): Promise<void>;
+      finishLookup(): Promise<void>;
+      reset(): Promise<void>;
     };
   };
+  HOST: { getByName(name: string): { untilClosed(): Promise<void> } };
   RELEASES: { put(key: string, value: Uint8Array): Promise<unknown> };
   STORE: { put(key: string, value: string): Promise<unknown> };
 };
@@ -91,6 +96,11 @@ const openTenant = async (tenantId: string, hostIds: string[]) => {
     );
   };
 
+  const stopSession = async (id: string): Promise<void> => {
+    await store(`UPDATE session_records SET state = 'Stopping' WHERE session_id = '${id}'`);
+    await store(`UPDATE turn_records SET is_open = 0, state = 'Completed' WHERE turn_id = '${id}'`);
+  };
+
   const queueSessions = async (count: number): Promise<void> => {
     for (let at = 0; at < count; at += 1)
       await call("startSession", {
@@ -153,7 +163,7 @@ const openTenant = async (tenantId: string, hostIds: string[]) => {
     const host = await worker.getDurableObjectStorage("HOST", { name: hostId });
     await host.exec(`INSERT INTO host (host_id, public_key, revoked) VALUES ('${hostId}', '${publicKey}', 0)`);
   }
-  return { tenant, store, runTurn, queueSessions, connect, linesOf };
+  return { tenant, store, runTurn, stopSession, queueSessions, connect, linesOf };
 };
 
 before(async () => {
@@ -235,30 +245,74 @@ for (const failure of ["Reset", "Depth"] as const) {
   });
 }
 
-test("a queued turn starts after the persona's settings file could not be read for lack of call depth", async (t) => {
-  const { tenant, runTurn, queueSessions, connect } = await openTenant("unread", ["unread"]);
-  await runTurn("full", "unread", 16_000);
-  const broken = await connect("unread", ["full"]);
+for (const failure of ["Read", "Lookup"] as const) {
+  test(`a queued turn starts on the next heartbeat when its preparation runs out of call depth at a ${failure}`, async (t) => {
+    const hostId = `waits-${failure}`;
+    const { tenant, runTurn, stopSession, queueSessions, connect } = await openTenant(hostId, [hostId]);
+    await runTurn("full", hostId, 16_000);
+    const channel = await connect(hostId, ["full"]);
+    t.after(channel.close);
+    await queueSessions(1);
+    await stopSession("full");
+    await tenant().failNext(failure);
+    await channel.send(boxGone("full"));
+    await Promise.all([claimOffer(channel), channel.beat({ sessionIds: [], turnIds: [] })]);
+  });
+}
+
+test("a queued turn starts after a release resets the tenant while the freed box's queue prepares it", async (t) => {
+  const { tenant, runTurn, stopSession, queueSessions, connect } = await openTenant("released", ["released"]);
+  await runTurn("full", "released", 16_000);
+  const broken = await connect("released", ["full"]);
   await queueSessions(1);
-  await tenant().failNext("Read");
-  void broken.send(boxGone("full"));
+  await stopSession("full");
+  await tenant().holdLookup();
+  void broken.send({ type: "BoxSuspended", sessionId: "full", boxId: "full", diskBytes: 1 });
+  await tenant().lookupStarted();
+  await assert.rejects(tenant().reset());
   assert.equal((await broken.closed).code, CloseCode.StoreFailed);
 
-  const again = await connect("unread", [], broken.received());
+  const again = await connect("released", [], broken.received());
   t.after(again.close);
-  await Promise.all([claimOffer(again), ...broken.unacked().map(again.send)]);
+  await Promise.all(broken.unacked().map(again.send));
+  await Promise.all([claimOffer(again), again.beat({ sessionIds: [], turnIds: [] })]);
 });
 
-test("a queued turn starts on another host when its host is lost while the offer is prepared", async (t) => {
-  const { tenant, runTurn, queueSessions, connect } = await openTenant("lost", ["leaves", "stays"]);
+test("a queued turn waits when its host closes and its credential is refused while the offer is prepared", async (t) => {
+  const opened = await openTenant("lost", ["leaves", "stays"]);
+  const { tenant, store, runTurn, stopSession, queueSessions, connect } = opened;
   await runTurn("full-leaves", "leaves", 16_000);
   await runTurn("full-stays", "stays", 16_000);
   const leaves = await connect("leaves", ["full-leaves"]);
   const stays = await connect("stays", ["full-stays"]);
   t.after(stays.close);
   await queueSessions(1);
-  await tenant().failNext("HostLost");
+  await stopSession("full-leaves");
+  await tenant().holdLookup();
   void leaves.send(boxGone("full-leaves"));
-  await leaves.closed;
+  await tenant().lookupStarted();
+  leaves.close();
+  await env.HOST.getByName("leaves").untilClosed();
+  await store("DELETE FROM secret_set_github_users");
+  await tenant().finishLookup();
+
+  await store("INSERT INTO secret_set_github_users SELECT secret_set_id, 1, 'user', 1 FROM secret_sets");
   await Promise.all([claimOffer(stays), stays.send(boxGone("full-stays"))]);
+});
+
+test("a turn that its updating host hands over waits for a host when the next one is gone", async (t) => {
+  const { runTurn, queueSessions, connect } = await openTenant("handed", ["updates", "gone"]);
+  await runTurn("full", "updates", 16_000);
+  const updates = await connect("updates", ["full"]);
+  t.after(updates.close);
+  await queueSessions(1);
+  void updates.send(boxGone("full"));
+  const { turnId } = await updates.next("TurnOffer");
+  const gone = await connect("gone", []);
+  gone.close();
+  await env.HOST.getByName("gone").untilClosed();
+  const failedAt = new Date().toISOString();
+  await updates.send({ type: "TurnFailed", turnId, reason: "HostUpdating", detail: "updating", failedAt });
+  const { sessionId, boxId } = await updates.next("BoxDiscard");
+  await Promise.all([claimOffer(updates), updates.send({ type: "BoxGone", sessionId, boxId })]);
 });

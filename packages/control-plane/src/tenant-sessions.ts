@@ -247,7 +247,7 @@ import {
   STORE_DELETE_BATCH,
 } from "./snapshot-keys.ts";
 import { STEER_CONNECTOR_ID, STEER_SETTINGS_PATH, steerSettings } from "./steer.ts";
-import { callDepthReached, storageFailed } from "./storage.ts";
+import { storageFailed } from "./storage.ts";
 import { clearSupersededFailure, forgetSupervisorUpdates, type SupervisorUpdateMessage } from "./supervisor-updates";
 import { armTenantAlarm } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
@@ -1782,13 +1782,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
     from: Placed,
   ): Promise<boolean> {
     const sent = await this.deliver(tenantId, session, turn, prompt);
-    if (sent === "Refused") {
+    if (sent === "Refused" || sent === "Unsent") {
       const previous: "Idle" | ColdSessionState = this.boxUnborn(turn)
         ? isCold(session.state)
           ? session.state
           : "Stopped"
         : "Idle";
-      return this.requeue(turn.turn_id, session, previous, from);
+      const requeued = this.requeue(turn.turn_id, session, previous, from);
+      if (sent === "Unsent") await this.wakeHosts(tenantId);
+      return requeued;
     }
     const offering = this.offeringTurns.has(turn.turn_id) && this.records.turn(turn.turn_id)?.phase === "Waiting";
     if (sent === "Sent" && offering) this.markOffered(turn.turn_id);
@@ -1849,7 +1851,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): Promise<RunModel | null> {
     if (model_source === "Call") return { model, model_source };
     return this.followedModel(tenantId, session.persona_id, session.harness).catch(async (error: unknown) => {
-      if (callDepthReached(error)) throw error;
+      if (errorOf(error).cause !== undefined) {
+        console.error(`SettingsUnread: turn ${turnId} stays queued: ${errorOf(error).message}`);
+        await this.wakeHosts(tenantId);
+        return null;
+      }
       const detail = `the control plane could not read the persona's harness settings file: ${errorOf(error).message}; send the turn again`;
       const now = Date.now();
       this.failQueued(turnId, "StorageFailed", detail, now);
@@ -1887,8 +1893,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     session: SessionRow,
     turn: TurnRow,
     prompt: OfferedPrompt,
-  ): Promise<OfferSent | "Refused" | null> {
-    if ((await this.host(session.host_id).raiseWake()) === false) return "Offline";
+  ): Promise<OfferSent | "Refused" | "Unsent" | null> {
     if (turn.model_source === "Harness" && !(await this.unnamedModelHost(session.host_id))) return "Refused";
     const offer = await this.composeOffer(tenantId, session, turn, prompt);
     if (offer === null) return null;
@@ -1897,7 +1902,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async dispatchOffer(tenantId: string, turnId: string, hostId: string, offer: StoredTurnOffer): Promise<void> {
     const sent = await this.sendOffer(tenantId, turnId, hostId, offer);
-    await this.offerSettled(tenantId, turnId, { host_id: hostId, box_id: offer.boxId }, sent);
+    const placed = { session_id: offer.sessionId, host_id: hostId, box_id: offer.boxId };
+    if (sent !== "Offline" && sent !== "Unsent") return this.offerSettled(tenantId, turnId, placed, sent);
+    this.requeue(turnId, placed, "Stopped");
+    await this.wakeHosts(tenantId);
   }
 
   private async sendOffer(
@@ -1905,19 +1913,33 @@ export abstract class TenantSessions extends DurableObject<Env> {
     turnId: string,
     hostId: string,
     offer: StoredTurnOffer,
-  ): Promise<OfferSent> {
-    const { boxId } = offer;
-    const preparing = this.tryPrepareOffer(tenantId, turnId, hostId, boxId, Date.now());
-    this.dispatchingOffers.set(turnId, { hostId, boxId, preparing });
+  ): Promise<OfferSent | "Unsent"> {
     try {
-      const prepared = await preparing;
-      if (prepared.kind !== "Failed") return await this.host(hostId).send(offer, preparedOffer(offer, prepared));
-      if ((await this.host(hostId).raiseWake()) === false) return "Offline";
-      const withdrawn = await this.failUnprepared(tenantId, turnId, hostId, boxId, prepared);
-      return await this.host(hostId).send(offer, preparedOffer(offer, withdrawn));
+      const prepared = await this.readyOffer(tenantId, turnId, hostId, offer.boxId).catch((error: unknown) => {
+        console.error(`OfferUnsent: turn ${turnId} goes back to the queue: ${errorOf(error).message}`);
+        return "Unsent" as const;
+      });
+      if (prepared === "Offline" || prepared === "Unsent") return prepared;
+      const sent = await this.host(hostId).send(offer, preparedOffer(offer, prepared));
+      return sent === "Offline" ? "Unsent" : sent;
     } finally {
       this.dispatchingOffers.delete(turnId);
     }
+  }
+
+  private async readyOffer(
+    tenantId: string,
+    turnId: string,
+    hostId: string,
+    boxId: string,
+  ): Promise<PreparedOffer | "Offline" | "Unsent"> {
+    if ((await this.host(hostId).raiseWake()) === false) return "Offline";
+    const preparing = this.tryPrepareOffer(tenantId, turnId, hostId, boxId, Date.now());
+    this.dispatchingOffers.set(turnId, { hostId, boxId, preparing });
+    const prepared = await preparing;
+    if (prepared.kind !== "Failed") return prepared;
+    if ((await this.host(hostId).raiseWake()) === false) return "Unsent";
+    return this.failUnprepared(tenantId, turnId, hostId, boxId, prepared);
   }
 
   private async dispatchAttempt(
@@ -1933,6 +1955,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (sent === null || sent === "Sent") return null;
     if (sent === "Incompatible") {
       await this.offerSettled(tenantId, turn.turn_id, session, sent);
+      return null;
+    }
+    if (sent === "Unsent") {
+      this.requeue(turn.turn_id, session, previous, from);
+      this.drainCommitted(tenantId, drain);
+      await this.wakeHosts(tenantId);
       return null;
     }
     drain.refused.add(session.host_id);
@@ -2520,6 +2548,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const short = shortOf(usage, host, box);
       if (short === null) {
         await this.offer(tenantId, session, turn);
+        if (this.waitingTurn(hostId)?.turn_id === turn.turn_id) return;
         continue;
       }
       if (onShort === "Wait" || this.stoppingOn(hostId) || keepsPausedWait(host, usage, box)) return;
@@ -2972,6 +3001,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       boxDiskMib.some((box) => diskWakeMib(usage, box) !== undefined),
     );
     await Promise.all(short.map((usage) => this.host(usage.hostId).raiseWake()));
+  }
+
+  private async wakeHosts(tenantId: string): Promise<void> {
+    await Promise.all(this.listHostUsage(tenantId).map(({ hostId }) => this.host(hostId).raiseWake()));
   }
 
   protected async hostHeartbeat(
@@ -5126,7 +5159,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
         `host ${hostId} answered BoxSuspended for box ${message.boxId} of session ${message.sessionId} of tenant ${tenantId}, which is not its current box on that host`,
       );
     }
-    if (session.state === "Suspended" || session.state === "Archived") return null;
+    if (session.state === "Archived") return null;
+    if (session.state === "Suspended") {
+      await this.evictionSettled(tenantId, session.session_id);
+      return null;
+    }
     if (session.state !== "Idle" && session.state !== "Stopping") {
       return refused(
         `host ${hostId} answered BoxSuspended for box ${message.boxId} while session ${message.sessionId} was ${session.state}`,
@@ -5862,7 +5899,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): Promise<PreparedOffer> {
     const dispatching = this.dispatchingOffers.get(turnId);
     const live = dispatching?.hostId === hostId && dispatching.boxId === boxId ? dispatching.preparing : null;
-    const prepared = await (live ?? this.tryPrepareOffer(tenantId, turnId, hostId, boxId, now));
+    const prepared = await (live ?? this.tryPrepareOffer(tenantId, turnId, hostId, boxId, now)).catch(
+      (error: unknown): Unprepared => {
+        if (!storageFailed(error)) throw error;
+        const detail = `object storage failed while the control plane prepared the turn's offer: ${error.message}; send the turn again`;
+        return { kind: "Failed", reason: "StorageFailed", detail };
+      },
+    );
     if (prepared.kind !== "Failed") return prepared;
     return this.failUnprepared(tenantId, turnId, hostId, boxId, prepared);
   }
@@ -5876,11 +5919,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): Promise<PreparedOffer | Unprepared> {
     const turn = this.turnRow(turnId);
     if (!this.awaitsClaim(turn, hostId, boxId)) return { kind: "Withdrawn" };
-    return this.preparePending(tenantId, turn, hostId, now).catch((error: unknown) => {
-      if (!storageFailed(error)) throw error;
-      const detail = `object storage failed while the control plane prepared the turn's offer: ${error.message}; send the turn again`;
-      return { kind: "Failed", reason: "StorageFailed", detail };
-    });
+    return this.preparePending(tenantId, turn, hostId, now);
   }
 
   private async failUnprepared(
@@ -5899,7 +5938,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return turn?.state === "Offered" && turn.offer_sent === 1 && turn.host_id === hostId && turn.box_id === boxId;
   }
 
-  protected async preparePending(
+  private async preparePending(
     tenantId: string,
     turn: TurnRow,
     hostId: string,
