@@ -14,6 +14,7 @@ export const durableObjectReset = (error: unknown): boolean =>
 
 export const resendable = (error: unknown, messageType: HostMessage["type"]): boolean =>
   HANDLED_TWICE_SAFELY.has(messageType) ||
+  durableObjectReset(error) ||
   error instanceof TenantSkew ||
   storageFailed(error) ||
   (typeof error === "object" && error !== null && "retryable" in error && error.retryable === true);

@@ -16,7 +16,8 @@ type LocalEnv = {
   TENANT: {
     getByName(name: string): {
       handle(request: object): Promise<object>;
-      failNext(failure: "Reset" | "Depth" | "Read" | "Lookup"): Promise<void>;
+      failNext(failure: "Depth" | "Read" | "Lookup", failures?: number): Promise<void>;
+      resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
       holdLookup(): Promise<void>;
       lookupStarted(): Promise<void>;
       finishLookup(): Promise<void>;
@@ -28,6 +29,9 @@ type LocalEnv = {
   STORE: { put(key: string, value: string): Promise<unknown> };
 };
 
+type Turn = { state: string; reason?: string; detail?: string; lineCount: number };
+
+const RESULT = JSON.stringify({ type: "result", subtype: "success", is_error: false });
 const QUEUED = 16;
 const LINES = 20;
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -125,8 +129,9 @@ const openTenant = async (tenantId: string, hostIds: string[]) => {
     return channel;
   };
 
-  const linesOf = async (turnId: string): Promise<number> =>
-    ((await call("getTurn", { turnId })) as { turn: { lineCount: number } }).turn.lineCount;
+  const turnOf = async (turnId: string): Promise<Turn> => ((await call("getTurn", { turnId })) as { turn: Turn }).turn;
+
+  const linesOf = async (turnId: string): Promise<number> => (await turnOf(turnId)).lineCount;
 
   await env.DB.prepare(
     `INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('${tenantId}', 't', 1, 1)`,
@@ -163,7 +168,7 @@ const openTenant = async (tenantId: string, hostIds: string[]) => {
     const host = await worker.getDurableObjectStorage("HOST", { name: hostId });
     await host.exec(`INSERT INTO host (host_id, public_key, revoked) VALUES ('${hostId}', '${publicKey}', 0)`);
   }
-  return { tenant, store, runTurn, stopSession, queueSessions, connect, linesOf };
+  return { tenant, store, runTurn, stopSession, queueSessions, connect, turnOf, linesOf };
 };
 
 before(async () => {
@@ -228,27 +233,57 @@ test("two hosts that free room at once start every queued session and keep every
   for (const hostId of hostIds) assert.equal(await linesOf(`talking-${hostId}`), LINES);
 });
 
-for (const failure of ["Reset", "Depth"] as const) {
-  test(`a turn keeps every line when the tenant fails with ${failure} while it handles one`, async (t) => {
-    const hostId = `talks-${failure}`;
-    const { tenant, runTurn, connect, linesOf } = await openTenant(`talks-${failure}`, [hostId]);
-    await runTurn("talking", hostId, 64);
-    const broken = await connect(hostId, ["talking"]);
-    await tenant().failNext(failure);
-    for (const at of [1, 2, 3]) void broken.send(line("talking", at));
-    assert.equal((await broken.closed).code, CloseCode.StoreFailed);
+test("a turn keeps every line when the tenant runs out of call depth while it handles one", async (t) => {
+  const { tenant, runTurn, connect, linesOf } = await openTenant("talks", ["talks"]);
+  await runTurn("talking", "talks", 64);
+  const broken = await connect("talks", ["talking"]);
+  await tenant().failNext("Depth");
+  for (const at of [1, 2, 3]) void broken.send(line("talking", at));
+  assert.equal((await broken.closed).code, CloseCode.StoreFailed);
 
-    const again = await connect(hostId, ["talking"], broken.received());
-    t.after(again.close);
-    await Promise.all(broken.unacked().map(again.send));
-    assert.equal(await linesOf("talking"), 3);
-  });
+  const again = await connect("talks", ["talking"], broken.received());
+  t.after(again.close);
+  await Promise.all(broken.unacked().map(again.send));
+  assert.equal(await linesOf("talking"), 3);
+});
+
+for (const messageType of ["TurnLines", "TurnComplete", "SnapshotDone"] as const) {
+  for (const when of ["Before", "After"] as const) {
+    test(`a turn completes with every line when a release resets the tenant ${when.toLowerCase()} it handles ${messageType}`, async (t) => {
+      const id = `ends-${messageType}-${when}`;
+      const { tenant, store, runTurn, connect, turnOf } = await openTenant(id, [id]);
+      await runTurn("ending", id, 64);
+      let channel = await connect(id, ["ending"]);
+      t.after(() => channel.close());
+      const deliver = async (message: HostMessage): Promise<void> => {
+        if (message.type !== messageType) return channel.send(message);
+        await tenant().resetOn({ messageType, when });
+        void channel.send(message);
+        assert.equal((await channel.closed).code, CloseCode.StoreFailed);
+        const unacked = channel.unacked();
+        channel = await connect(id, ["ending"], channel.received());
+        await Promise.all(unacked.map(channel.send));
+      };
+
+      await deliver({ type: "TurnLines", turnId: "ending", firstLineSeq: 1, lines: ["{}", RESULT] });
+      await deliver({ type: "TurnComplete", turnId: "ending", lastLineSeq: 2, completedAt: new Date().toISOString() });
+      const { snapshotId } = await channel.next("SnapshotRequest");
+      const [asked] = await store(
+        "SELECT json_extract(details, '$.snapshotRequests[0].storageKey') AS key FROM turn_records WHERE turn_id = 'ending'",
+      );
+      await env.STORE.put((asked as { key: string }).key, "snapshot");
+      await deliver({ type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
+
+      const { state, lineCount } = await turnOf("ending");
+      assert.deepEqual({ state, lineCount }, { state: "Completed", lineCount: 2 });
+    });
+  }
 }
 
 for (const failure of ["Read", "Lookup"] as const) {
   test(`a queued turn starts on the next heartbeat when its preparation runs out of call depth at a ${failure}`, async (t) => {
     const hostId = `waits-${failure}`;
-    const { tenant, runTurn, stopSession, queueSessions, connect } = await openTenant(hostId, [hostId]);
+    const { tenant, store, runTurn, stopSession, queueSessions, connect } = await openTenant(hostId, [hostId]);
     await runTurn("full", hostId, 16_000);
     const channel = await connect(hostId, ["full"]);
     t.after(channel.close);
@@ -256,7 +291,40 @@ for (const failure of ["Read", "Lookup"] as const) {
     await stopSession("full");
     await tenant().failNext(failure);
     await channel.send(boxGone("full"));
+    assert.deepEqual(await store("SELECT failed_tries FROM offer_tries"), [{ failed_tries: 1 }]);
     await Promise.all([claimOffer(channel), channel.beat({ sessionIds: [], turnIds: [] })]);
+    assert.deepEqual(await store("SELECT * FROM offer_tries"), []);
+  });
+}
+
+for (const { failure, reason } of [
+  { failure: "Read", reason: "StorageFailed" },
+  { failure: "Lookup", reason: "Undelivered" },
+] as const) {
+  test(`a queued turn whose preparation always fails at a ${failure} ends ${reason} after ten tries`, async (t) => {
+    const hostId = `never-${failure}`;
+    const { tenant, store, runTurn, stopSession, queueSessions, connect, turnOf } = await openTenant(hostId, [hostId]);
+    await runTurn("full", hostId, 16_000);
+    const channel = await connect(hostId, ["full"]);
+    t.after(channel.close);
+    await queueSessions(1);
+    const [queued] = (await store("SELECT turn_id AS turnId FROM queued_starts")) as { turnId: string }[];
+    assert.ok(queued);
+    await stopSession("full");
+    await tenant().failNext(failure, Number.POSITIVE_INFINITY);
+    await channel.send(boxGone("full"));
+    const tries: unknown[] = [];
+    for (let beats = 0; (await turnOf(queued.turnId)).state === "Offered" && beats < 20; beats += 1) {
+      tries.push(...(await store("SELECT failed_tries FROM offer_tries")));
+      await channel.beat({ sessionIds: [], turnIds: [] });
+    }
+    assert.deepEqual(
+      tries,
+      Array.from({ length: 9 }, (_, at) => ({ failed_tries: at + 1 })),
+    );
+    const turn = await turnOf(queued.turnId);
+    assert.deepEqual({ state: turn.state, reason: turn.reason }, { state: "Failed", reason });
+    assert.deepEqual(await store("SELECT * FROM offer_tries"), []);
   });
 }
 

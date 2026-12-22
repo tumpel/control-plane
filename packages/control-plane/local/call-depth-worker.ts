@@ -7,8 +7,10 @@ const CALL_DEPTH_LIMIT = 16;
 const HOST_LOOKUP_MS = 20;
 const HOST_LOOKUP = '"hosts"."host_id" = ?';
 const DEPTH_REACHED = "Subrequest depth limit exceeded.";
+const READ_DEPTH_REACHED = "get: The request exceeded the maximum Workers subrequest depth. (10034)";
 
-type Failure = "Reset" | "Depth" | "Read" | "Lookup";
+type Failure = "Depth" | "Read" | "Lookup";
+type Reset = { messageType: string; when: "Before" | "After" };
 
 class Gate {
   open: () => void = () => undefined;
@@ -98,6 +100,8 @@ export class Tenant extends LiveTenant {
   private readonly requests = new OpenRequests();
   private readonly handling = new Set<Promise<unknown>>();
   private failure: Failure | null = null;
+  private failures = 0;
+  private resets: Reset | null = null;
   private holds = false;
   private readonly lookupStarts = new Gate();
   private readonly lookupEnds = new Gate();
@@ -110,7 +114,13 @@ export class Tenant extends LiveTenant {
         return (query: string) => this.slowed(query, db.prepare(query));
       },
     });
-    this.env = { ...env, DB, HOST: this.requests.callsTo(env.HOST) };
+    const STORE = new Proxy(env.STORE, {
+      get: (store, name) => {
+        if (name === "get" && this.fails("Read")) return () => Promise.reject(new Error(READ_DEPTH_REACHED));
+        return Reflect.get(store, name).bind(store);
+      },
+    });
+    this.env = { ...env, DB, STORE, HOST: this.requests.callsTo(env.HOST) };
   }
 
   private slowed(query: string, statement: D1PreparedStatement): D1PreparedStatement {
@@ -130,28 +140,26 @@ export class Tenant extends LiveTenant {
   }
 
   private async lookUp(): Promise<void> {
-    if (this.failure === "Lookup") {
-      this.failure = null;
-      throw new Error(DEPTH_REACHED);
-    }
+    if (this.fails("Lookup")) throw new Error(DEPTH_REACHED);
     if (!this.holds) return scheduler.wait(HOST_LOOKUP_MS);
     this.holds = false;
     this.lookupStarts.open();
     await this.lookupEnds.opened;
   }
 
-  failNext(failure: Failure): void {
+  private fails(failure: Failure): boolean {
+    if (this.failure !== failure || this.failures === 0) return false;
+    this.failures -= 1;
+    return true;
+  }
+
+  failNext(failure: Failure, failures = 1): void {
     this.failure = failure;
-    const { env } = this;
-    if (failure !== "Read") return;
-    const get = async (): Promise<never> => {
-      this.env = env;
-      throw new Error("get: The request exceeded the maximum Workers subrequest depth. (10034)");
-    };
-    const STORE = new Proxy(env.STORE, {
-      get: (store, name) => (name === "get" ? get : Reflect.get(store, name).bind(store)),
-    });
-    this.env = { ...env, STORE };
+    this.failures = failures;
+  }
+
+  resetOn(reset: Reset): void {
+    this.resets = reset;
   }
 
   holdLookup(): void {
@@ -167,18 +175,23 @@ export class Tenant extends LiveTenant {
     await Promise.allSettled(this.handling);
   }
 
-  reset(): void {
+  reset(): never {
     this.ctx.abort("Tenant API reset onto the deployed code");
+    throw new Error("the tenant was reset");
   }
 
   override handle(...input: Parameters<LiveTenant["handle"]>): ReturnType<LiveTenant["handle"]> {
-    const handled = this.requests.run(input, (...own) => {
-      const { failure } = this;
-      const breaks = failure === "Reset" || failure === "Depth";
-      if (!breaks || !JSON.stringify(own).includes('"TurnLines"')) return super.handle(...own);
-      this.failure = null;
-      if (failure === "Reset") this.reset();
-      throw new Error(DEPTH_REACHED);
+    const handled = this.requests.run(input, async (...own) => {
+      const request = JSON.stringify(own);
+      if (request.includes('"TurnLines"') && this.fails("Depth")) throw new Error(DEPTH_REACHED);
+      const { resets } = this;
+      if (resets === null || !request.includes(`"${resets.messageType}"`)) return super.handle(...own);
+      this.resets = null;
+      if (resets.when === "After") {
+        await super.handle(...own);
+        await this.ctx.storage.sync();
+      }
+      return this.reset();
     });
     this.handling.add(handled);
     const settled = (): boolean => this.handling.delete(handled);
