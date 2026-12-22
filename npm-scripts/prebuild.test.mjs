@@ -109,3 +109,68 @@ test("start treats a key whose parent directory a restored edit replaced with a 
   assert.equal(digest, await inputDigest([]));
   assert.notEqual(digest, recorded);
 });
+
+for (const attributes of ["* text=auto", "* text eol=crlf"]) {
+  test(`a clean checkout of a key file committed with CRLF keeps the key digest under ${attributes}`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "prebuild-"));
+    const workspace = join(root, "root/workspace");
+    mkdirSync(join(workspace, ".devcontainer"), { recursive: true });
+    git(workspace, "init", "--quiet");
+    writeFileSync(join(workspace, "app.lock"), "lock\r\n");
+    git(workspace, "-c", "core.autocrlf=false", "add", "app.lock");
+    git(workspace, "commit", "--quiet", "-m", "lock");
+    writeFileSync(
+      join(workspace, ".devcontainer/devcontainer.json"),
+      JSON.stringify({
+        onCreateCommand: "echo install >> installs.log",
+        customizations: { tumpel: { prebuild: { cacheKey: { files: ["app.lock"] } } } },
+      }),
+    );
+    writeFileSync(join(workspace, ".gitignore"), "*.log\n");
+    writeFileSync(join(workspace, ".gitattributes"), `${attributes}\n`);
+    git(workspace, "add", ".devcontainer", ".gitignore", ".gitattributes");
+    git(workspace, "commit", "--quiet", "-m", "setup");
+    const committed = spawnSync("git", ["cat-file", "blob", "HEAD:app.lock"], { cwd: workspace, encoding: "utf8" });
+    assert.equal(committed.stdout, "lock\r\n");
+    const keyInputDigest = await inputDigest([{ path: "app.lock", blobSha: blob(workspace, "app.lock") }]);
+
+    prebuild(root, "run");
+    assert.equal(read(workspace, ".git/tumpel-prebuild-input"), keyInputDigest);
+
+    rmSync(join(workspace, "app.lock"));
+    git(workspace, "checkout", "--", "app.lock");
+    prebuild(root, "start");
+    assert.equal(read(workspace, "installs.log"), "install");
+    assert.equal(read(workspace, ".git/tumpel-prebuild-digest"), keyInputDigest);
+  });
+}
+
+test("start treats a key file a restored edit replaced with a directory as absent", async () => {
+  const root = mkdtempSync(join(tmpdir(), "prebuild-"));
+  const workspace = join(root, "root/workspace");
+  mkdirSync(join(workspace, ".devcontainer"), { recursive: true });
+  git(workspace, "init", "--quiet");
+  writeFileSync(
+    join(workspace, ".devcontainer/devcontainer.json"),
+    JSON.stringify({
+      onCreateCommand: "echo install >> installs.log",
+      customizations: { tumpel: { prebuild: { cacheKey: { files: ["package-lock.json"] } } } },
+    }),
+  );
+  writeFileSync(join(workspace, ".gitignore"), "*.log\n");
+  writeFileSync(join(workspace, "package-lock.json"), "{}");
+  git(workspace, "add", ".");
+  git(workspace, "commit", "--quiet", "-m", "setup");
+
+  prebuild(root, "run");
+  const recorded = read(workspace, ".git/tumpel-prebuild-input");
+
+  rmSync(join(workspace, "package-lock.json"));
+  mkdirSync(join(workspace, "package-lock.json"));
+  writeFileSync(join(workspace, "package-lock.json/part.json"), "{}");
+  prebuild(root, "start");
+  assert.equal(read(workspace, "installs.log"), "install\ninstall");
+  const digest = read(workspace, ".git/tumpel-prebuild-digest");
+  assert.equal(digest, await inputDigest([]));
+  assert.notEqual(digest, recorded);
+});

@@ -89,12 +89,14 @@ const checkout = (workspace) => {
     );
 };
 
-const matchedPaths = (workspace, patterns) =>
+const INDEX_ENTRY = /^(?:100\d{3} ([0-9a-f]+) 0|\d{6} [0-9a-f]+ \d)\t(.*)$/s;
+
+const matchedFiles = (workspace, patterns) =>
   new Promise((resolveList) => {
     const matches = keyMatcher(patterns);
-    const matched = new Set();
+    const matched = new Map();
     let pending = "";
-    const listing = spawn("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+    const listing = spawn("git", ["ls-files", "-z", "--stage", "--cached", "--others", "--exclude-standard"], {
       cwd: workspace,
       stdio: ["ignore", "pipe", "inherit"],
     });
@@ -102,7 +104,10 @@ const matchedPaths = (workspace, patterns) =>
     listing.stdout.on("data", (chunk) => {
       const entries = (pending + chunk).split("\0");
       pending = entries.pop();
-      for (const path of entries) if (matches(path)) matched.add(path);
+      for (const entry of entries) {
+        const [, indexSha, path = entry] = INDEX_ENTRY.exec(entry) ?? [];
+        if (matches(path)) matched.set(path, indexSha);
+      }
     });
     listing.on("error", (error) => die(`git ls-files could not run (${error.message}) in ${workspace}`));
     listing.on("close", (code) => {
@@ -120,7 +125,19 @@ const worktreeStat = (path) => {
   }
 };
 
-const blobSha = (workspace, path) => {
+const gitOutput = (workspace, path, args) => {
+  const result = spawnSync("git", args, { cwd: workspace, maxBuffer: Number.POSITIVE_INFINITY });
+  if (result.error !== undefined) die(`git ${args[0]} could not run (${result.error.message}) in ${workspace}`);
+  if (result.status !== 0) die(`git ${args[0]} on ${path} in ${workspace} exited with ${result.status}`);
+  return result.stdout;
+};
+
+const matchesIndex = (workspace, path, indexSha) => {
+  const checkedOut = gitOutput(workspace, path, ["cat-file", "--filters", `--path=${path}`, indexSha]);
+  return checkedOut.equals(readFileSync(join(workspace, path)));
+};
+
+const blobSha = (workspace, path, indexSha) => {
   const absolute = join(workspace, path);
   const stat = worktreeStat(absolute);
   if (stat === undefined || stat.isDirectory()) return undefined;
@@ -128,19 +145,15 @@ const blobSha = (workspace, path) => {
     const link = readlinkSync(absolute, { encoding: "buffer" });
     return createHash("sha1").update(`blob ${link.length}\0`).update(link).digest("hex");
   }
-  const hashed = spawnSync("git", ["hash-object", `--path=${path}`, "--", absolute], {
-    cwd: workspace,
-    encoding: "utf8",
-  });
-  if (hashed.error !== undefined) die(`git hash-object could not run (${hashed.error.message}) in ${workspace}`);
-  if (hashed.status !== 0) die(`git hash-object on ${path} in ${workspace} exited with ${hashed.status}`);
-  return hashed.stdout.trim();
+  if (indexSha !== undefined && matchesIndex(workspace, path, indexSha)) return indexSha;
+  const hashed = gitOutput(workspace, path, ["hash-object", `--path=${path}`, "--", absolute]);
+  return hashed.toString("utf8").trim();
 };
 
 const checkoutDigest = async (workspace, devcontainer) => {
-  const paths = await matchedPaths(workspace, devcontainer.cacheKey ?? []);
-  const files = paths.flatMap((path) => {
-    const sha = blobSha(workspace, path);
+  const matched = await matchedFiles(workspace, devcontainer.cacheKey ?? []);
+  const files = [...matched].flatMap(([path, indexSha]) => {
+    const sha = blobSha(workspace, path, indexSha);
     return sha === undefined ? [] : [{ path, blobSha: sha }];
   });
   return inputDigest(files);
