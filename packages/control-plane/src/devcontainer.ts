@@ -220,4 +220,22 @@ export const readDevcontainer = (text: string, path: string): Devcontainer => {
   return checkDevcontainer(parsed.value, path);
 };
 
+const CONTAINER_ENV_REFERENCE = /\$\{containerEnv:([^}:]+)(?::([^}]*))?\}/g;
+
+export const resolveContainerEnv = (
+  base: Record<string, string>,
+  containerEnv: Record<string, string>,
+): Record<string, string> => ({
+  ...base,
+  ...Object.fromEntries(
+    Object.entries(containerEnv).map(([name, value]) => [
+      name,
+      value.replace(
+        CONTAINER_ENV_REFERENCE,
+        (_, referenced: string, fallback: string | undefined) => base[referenced] ?? fallback ?? "",
+      ),
+    ]),
+  ),
+});
+
 export const describeFinding = (finding: Finding): string => `${finding.code}: ${finding.detail}; ${finding.fix}`;

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import type { Fetch } from "./github.ts";
-import { type InputFile, inputDigest, keyFiles, readBranchTree } from "./prebuild-inputs.ts";
+import { type InputFile, inputDigest, keyFiles } from "./input-digest.ts";
+import { readBranchTree } from "./prebuild-inputs.ts";
 
 const sha = (text: string): string => createHash("sha256").update(text).digest("hex");
 

@@ -159,6 +159,7 @@ import tenant0152 from "../migrations/tenant/0152_persona_file_media_type.sql";
 import tenant0153 from "../migrations/tenant/0153_session_lifecycle.sql";
 import tenant0154 from "../migrations/tenant/0154_drop_old_prebuilds.sql";
 import tenant0155 from "../migrations/tenant/0155_prebuild_configurations.sql";
+import tenant0156 from "../migrations/tenant/0156_session_prebuild_checkouts.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -323,4 +324,5 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0153_session_lifecycle", sql: tenant0153 },
   { name: "0154_drop_old_prebuilds", sql: tenant0154 },
   { name: "0155_prebuild_configurations", sql: tenant0155 },
+  { name: "0156_session_prebuild_checkouts", sql: tenant0156 },
 ];
