@@ -293,7 +293,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
       this.records.deleteSubscription(subscriptionId);
       this.lastActiveGone(row, now);
     });
-    this.subscriptionAlarmDirty = true;
     return true;
   }
 
@@ -668,7 +667,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }
 
   private end(row: SubscriptionRecord, reason: EndReason, now: number): void {
-    this.subscriptionAlarmDirty = true;
     const { subscriptionId, sessionId } = row;
     this.cancelDelivery(row, now);
     this.records.updateSubscription(subscriptionId, {

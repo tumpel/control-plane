@@ -254,8 +254,6 @@ export const TARGETS_PER_SESSION = 10;
 export const TARGETS_PER_TENANT = 50;
 
 export abstract class TenantTriggers extends TenantWebhooks {
-  private scheduleAlarmDirty = false;
-
   protected override retireSession(sessionId: string, by: "Stop" | "Archive"): void {
     super.retireSession(sessionId, by);
     const stoppedByPerson = by === "Stop" && this.records.openSubscriptions(sessionId).length > 0;
@@ -274,10 +272,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
   }
 
   private retireTargets(sessionId: string): void {
-    this.removeWakes(
-      eq(wakeTriggers.sessionId, sessionId),
-      and(eq(wakeSchedules.sessionId, sessionId), wakesSession) ?? wakesSession,
-    );
+    this.removeWakes(eq(wakeTriggers.sessionId, sessionId), and(eq(wakeSchedules.sessionId, sessionId), wakesSession));
   }
 
   protected removeWakes(triggered: SQL, scheduled?: SQL): number {
@@ -297,12 +292,6 @@ export abstract class TenantTriggers extends TenantWebhooks {
     for (const { sessionId } of [...removed, ...schedules.filter(({ woke }) => woke)])
       this.restartStoppedTimer(sessionId, Date.now());
     return removed.length + schedules.length;
-  }
-
-  protected takeScheduleAlarmDirty(): boolean {
-    const dirty = this.scheduleAlarmDirty;
-    this.scheduleAlarmDirty = false;
-    return dirty;
   }
 
   protected override turnSettled(settled: TurnSettled, now: number): void {
@@ -1023,7 +1012,6 @@ export abstract class TenantTriggers extends TenantWebhooks {
         continue;
       }
       this.setScheduleState(triggerId, null, now);
-      this.scheduleAlarmDirty = true;
       this.restartStoppedTimer(settled.sessionId, now);
       this.appendEvent(
         {

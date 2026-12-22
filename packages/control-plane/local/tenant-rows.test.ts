@@ -467,3 +467,27 @@ test("a wake trigger writes two rows when it is created and one more than a send
   assert.deepEqual(await fire("first"), { kind: "Sent", written: 1 + send });
   assert.deepEqual(await fire("second"), { kind: "NotFound", written: 0 });
 });
+
+test("event ids keep rising after every older page expired, and readers go on by position", async () => {
+  const expired = Array.from({ length: 100 }, (_, index) => ({
+    eventId: 9_901 + index,
+    createdAt: 1,
+    payload: { event: "HostOnline", hostId: "host" },
+  }));
+  await store("DELETE FROM event_pages");
+  await store(`INSERT INTO event_pages VALUES (9901, 10000, 1, '${JSON.stringify(expired)}')`);
+  await storeSessions("paged", 2, "Stopped", "Completed");
+  for (const sessionId of ["paged-1", "paged-2"]) await call("archiveSession", { sessionId, now: Date.now() });
+
+  assert.deepEqual(await store("SELECT first_event_id, last_event_id FROM event_pages"), [
+    { first_event_id: 10_001, last_event_id: 10_002 },
+  ]);
+  const filter = { events: [], sessionId: null, triggerId: null };
+  const { listed } = await call("listEvents", { ...filter, afterEventId: 10_001 });
+  const { page } = listed as { page: { events: { eventId: number }[]; lastEventId: number } };
+  assert.deepEqual([page.events.map(({ eventId }) => eventId), page.lastEventId], [[10_002], 10_002]);
+  assert.deepEqual((await call("listEvents", { ...filter, afterEventId: 9_999 })).listed, {
+    kind: "CursorExpired",
+    oldestEventId: 10_001,
+  });
+});
