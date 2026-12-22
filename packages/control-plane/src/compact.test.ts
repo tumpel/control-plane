@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Compactor, compactorOf, harnessResultOf } from "./compact.ts";
+import { type Compactor, type CompactPart, compactorOf, compactText, harnessResultOf } from "./compact.ts";
 
 const compactorFor = (harness: "Codex" | "OpenCode" | "PiDev"): Compactor => {
   const compactor = compactorOf(harness);
@@ -9,7 +9,10 @@ const compactorFor = (harness: "Codex" | "OpenCode" | "PiDev"): Compactor => {
 };
 
 const kept = (compactor: Compactor, lines: unknown[]): string[] =>
-  lines.map((line) => compactor(line)).filter((text): text is string => text !== null);
+  lines
+    .map((line) => compactor(line))
+    .filter((parts) => parts.length > 0)
+    .map(compactText);
 
 const piUsage = (input: number, cacheRead: number, output: number, total: number) => ({
   input,
@@ -232,6 +235,34 @@ test("a Codex turn keeps each tool call once when it starts, the agent's text, t
     "[result] 10 in, 4 cache read, 3 out",
     "[error] unexpected status 401 Unauthorized",
     "[error] stream disconnected before completion",
+  ]);
+});
+
+test("a compact line splits into what the assistant wrote, each tool call and each report, in order", () => {
+  const text = (value: string): CompactPart => ({ kind: "Text", text: value });
+  const call = (tool: string, argument: string): CompactPart => ({ kind: "ToolCall", tool, argument });
+  const report = (value: string): CompactPart => ({ kind: "Report", text: value });
+  assert.deepEqual(PI_TURN.flatMap(compactorFor("PiDev")), [
+    call("read", "package.json"),
+    call("bash", "ls && git status -s"),
+    text("Done. Draft PR opened: https://github.com/mvhenten/recall/pull/169"),
+    report("[result] 1609 in, 5440 cache read, 314 out, $0.001016"),
+  ]);
+  assert.deepEqual(OPENCODE_TURN.flatMap(compactorFor("OpenCode")), [
+    text("Reading the package file."),
+    call("bash", "npm test"),
+    report("[step] 1521 in, 2048 cache read, 120 out, $0.000420"),
+    report("[error] qwen/qwen3-coderx is not a valid model ID"),
+    report("[error] UnknownError"),
+  ]);
+  assert.deepEqual(CODEX_TURN.flatMap(compactorFor("Codex")), [
+    call("command", "ls"),
+    call("tumpel.whoami", ""),
+    call("file_change", "update package.json, add npm-scripts/doctor.mjs"),
+    text("Added the doctor script."),
+    report("[result] 10 in, 4 cache read, 3 out"),
+    report("[error] unexpected status 401 Unauthorized"),
+    report("[error] stream disconnected before completion"),
   ]);
 });
 

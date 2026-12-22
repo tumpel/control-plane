@@ -1465,6 +1465,8 @@ export const subscriptions = sqliteTable(
     crewFailuresInARow: integer("crew_failures_in_a_row").notNull().default(sql`0`),
     deliveryFailuresInARow: integer("delivery_failures_in_a_row").notNull().default(sql`0`),
     startRefusalsInARow: integer("start_refusals_in_a_row").notNull().default(sql`0`),
+    crewId: text("crew_id").references((): AnySQLiteColumn => crews.crewId, { onDelete: "set null" }),
+    spineItem: text("spine_item"),
   },
   (table) => [index("subscriptions_session").on(table.sessionId)],
 );
