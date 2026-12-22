@@ -15,6 +15,7 @@ const answering = (status: number, body: unknown): { fetcher: Fetch; calls: Call
 };
 
 const departmentCall = (provider: SystemOneCall["provider"], model: string): SystemOneCall => ({
+  base: provider === "OpenRouter" ? "https://openrouter.ai/api" : "https://api.typesafe.ai",
   provider,
   model,
   key: "sk-test",

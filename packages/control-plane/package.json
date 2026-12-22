@@ -8,7 +8,7 @@
     "dev": "wrangler dev",
     "migrate:local": "wrangler d1 migrations apply DB --local",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
-    "test": "node --test --test-timeout=60000 \"src/**/*.test.ts\""
+    "test": "node --test --test-timeout=60000 \"src/**/*.test.ts\" \"local/**/*.test.ts\""
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261001.0",
