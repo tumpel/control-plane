@@ -3,7 +3,7 @@ import { apiUrl, must } from "@tumpel/control-plane-seed/client";
 import type { Run } from "@tumpel/control-plane-seed/run";
 import { type Channel, dial, type GuestRange } from "./channel.ts";
 
-export type TestHost = { hostId: string; dial(key?: KeyObject, guest?: GuestRange): Channel };
+export type TestHost = { hostId: string; dial(key?: KeyObject, guest?: GuestRange, received?: number): Channel };
 
 export const enrolTestHost = async (run: Run, placement: "Open" | "Paused", name = "host"): Promise<TestHost> => {
   const keys = generateKeyPairSync("ed25519");
@@ -35,6 +35,7 @@ export const enrolTestHost = async (run: Run, placement: "Open" | "Paused", name
   }
   return {
     hostId,
-    dial: (key = keys.privateKey, guestProtocol) => dial({ origin: apiUrl, hostId, key, guestProtocol }),
+    dial: (key = keys.privateKey, guestProtocol, received) =>
+      dial({ origin: apiUrl, hostId, key, guestProtocol, received }),
   };
 };

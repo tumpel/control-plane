@@ -766,9 +766,8 @@ test("a session finds its newest work on a host that refused its wake and lost t
   const lost = await before.next("BoxDiscard");
   assert.equal(lost.boxId, kept.boxId);
 
-  before.beat({ sessionIds: [], turnIds: [] });
   before.close();
-  const again = first.dial();
+  const again = first.dial(undefined, undefined, before.received());
   after(() => again.close());
   const resent = await again.next("BoxDiscard");
   assert.equal(resent.boxId, kept.boxId);
