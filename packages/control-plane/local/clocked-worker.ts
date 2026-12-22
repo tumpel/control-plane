@@ -15,6 +15,9 @@ export class HostChannel extends LiveHostChannel {
   private readonly hangUp = new Promise<void>((resolve) => {
     this.hungUp = resolve;
   });
+  private readonly askStarts = Promise.withResolvers<void>();
+  private readonly askEnds = Promise.withResolvers<void>();
+  private onAsk = (): Promise<void> => Promise.resolve();
 
   override async webSocketClose(socket: WebSocket): Promise<void> {
     await super.webSocketClose(socket);
@@ -23,6 +26,40 @@ export class HostChannel extends LiveHostChannel {
 
   closeHandled(): Promise<void> {
     return this.hangUp;
+  }
+
+  override async askedSnapshots(): ReturnType<LiveHostChannel["askedSnapshots"]> {
+    const asked = await super.askedSnapshots();
+    await this.onAsk();
+    return asked;
+  }
+
+  restart(): void {
+    this.ctx.abort("the host object restarted");
+  }
+
+  refuseAsk(): void {
+    this.onAsk = () => {
+      this.onAsk = () => Promise.resolve();
+      this.askStarts.resolve();
+      return Promise.reject(new Error("the host object did not answer"));
+    };
+  }
+
+  holdAsk(): void {
+    this.onAsk = () => {
+      this.onAsk = () => Promise.resolve();
+      this.askStarts.resolve();
+      return this.askEnds.promise;
+    };
+  }
+
+  askStarted(): Promise<void> {
+    return this.askStarts.promise;
+  }
+
+  finishAsk(): void {
+    this.askEnds.resolve();
   }
 
   async pass(ms: number, hostId: string): Promise<number> {
@@ -62,6 +99,10 @@ export class TenantMetrics extends LiveTenantMetrics {
 }
 
 export class Tenant extends LiveTenant {
+  restart(): void {
+    this.ctx.abort("the tenant restarted");
+  }
+
   async ring(): Promise<void> {
     if ((await this.ctx.storage.getAlarm()) === null) return;
     await this.ctx.storage.deleteAlarm();

@@ -43,6 +43,7 @@ import { DISK_ALLOWANCE_MIB, HOST_PRESSURE_FLOOR_MIB } from "./placement.ts";
 import { presenceGraceMs, settingsOf } from "./settings.ts";
 import { isSupervisorUpdate } from "./supervisor-updates";
 import { tenantApi } from "./tenant-api.ts";
+import type { SnapshotRequest } from "./tenant-records.ts";
 import type { HostReply } from "./tenant-sessions";
 import { costTurnIds, stampTurnPoints } from "./turn-metrics.ts";
 
@@ -188,7 +189,23 @@ export class HostChannel extends DurableObject<Env> {
     }
   }
 
-  async send(message: StoredControlMessage, prepared?: ControlMessage): Promise<OfferSent> {
+  send(message: StoredControlMessage, prepared?: ControlMessage): Promise<OfferSent> {
+    return this.deliver(message, prepared);
+  }
+
+  askSnapshot(order: Extract<BoxOrder, { type: "SnapshotRequest" }>, request: SnapshotRequest): Promise<OfferSent> {
+    return this.deliver(order, undefined, request);
+  }
+
+  async askedSnapshots(): Promise<SnapshotRequest[]> {
+    return this.ledger.load().asked;
+  }
+
+  private async deliver(
+    message: StoredControlMessage,
+    prepared?: ControlMessage,
+    request?: SnapshotRequest,
+  ): Promise<OfferSent> {
     const host = this.host();
     if (host === null) throw new Error(`a ${message.type} reached a host object that was never registered`);
     if (host.revoked === 1) return "Offline";
@@ -196,7 +213,7 @@ export class HostChannel extends DurableObject<Env> {
     const onlyOpen = message.type === "TurnOffer" || needed > ChannelProtocol.Oldest;
     if (onlyOpen && this.openSocket() === undefined) return "Offline";
     if (this.openSocket() === undefined) {
-      await control.send({ phase: "Closed" }, message, this.context(null, host, null));
+      await control.send({ phase: "Closed" }, message, this.context(null, host, null), undefined, request);
       return this.revokedMark() ? "Offline" : "Sent";
     }
     const spoken = prepared ?? (await control.prepare(message, this.context(null, host, null)));
@@ -210,7 +227,7 @@ export class HostChannel extends DurableObject<Env> {
     const open = this.openSocket();
     if (onlyOpen && open === undefined) return "Offline";
     if (open === undefined) {
-      await control.send({ phase: "Closed" }, message, this.context(null, host, null), spoken);
+      await control.send({ phase: "Closed" }, message, this.context(null, host, null), spoken, request);
       return this.revokedMark() ? "Offline" : "Sent";
     }
     const attachment = this.attachment(open);
@@ -222,7 +239,7 @@ export class HostChannel extends DurableObject<Env> {
       attachment.connection.protocolVersion >= ANTIGRAVITY_CHANNEL_PROTOCOL
     )
       attachment.connection = { ...attachment.connection, antigravity: true };
-    const sent = control.send(attachment.connection, message, this.context(open, host, attachment), spoken);
+    const sent = control.send(attachment.connection, message, this.context(open, host, attachment), spoken, request);
     open.serializeAttachment(attachment);
     await sent;
     if (this.revokedMark()) return "Offline";

@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const host = sqliteTable("host", {
@@ -11,6 +12,7 @@ export const ledger = sqliteTable("ledger", {
   received: integer("received").notNull(),
   sent: integer("sent").notNull(),
   unacked: text("unacked").notNull(),
+  asked: text("asked").notNull().default(sql`'[]'`),
 });
 
 export const wake = sqliteTable("wake", {

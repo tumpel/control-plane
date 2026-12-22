@@ -12,13 +12,6 @@ const READ_DEPTH_REACHED = "get: The request exceeded the maximum Workers subreq
 type Failure = "Depth" | "Read" | "Lookup";
 type Reset = { messageType: string; when: "Before" | "After" };
 
-class Gate {
-  open: () => void = () => undefined;
-  readonly opened = new Promise<void>((resolve) => {
-    this.open = resolve;
-  });
-}
-
 type Request = { callDepth: number };
 type Stub = Record<string, (...input: unknown[]) => Promise<unknown>>;
 
@@ -67,7 +60,7 @@ class OpenRequests {
 
 export class HostChannel extends LiveHostChannel {
   private readonly requests = new OpenRequests();
-  private readonly hungUp = new Gate();
+  private readonly hungUp = Promise.withResolvers<void>();
 
   constructor(...[ctx, env]: ConstructorParameters<typeof LiveHostChannel>) {
     super(ctx, env);
@@ -79,12 +72,12 @@ export class HostChannel extends LiveHostChannel {
   }
 
   override webSocketClose(...input: Parameters<LiveHostChannel["webSocketClose"]>): Promise<void> {
-    this.hungUp.open();
+    this.hungUp.resolve();
     return super.webSocketClose(...input);
   }
 
   untilClosed(): Promise<void> {
-    return this.hungUp.opened;
+    return this.hungUp.promise;
   }
 
   override send(...input: Parameters<LiveHostChannel["send"]>): ReturnType<LiveHostChannel["send"]> {
@@ -103,8 +96,8 @@ export class Tenant extends LiveTenant {
   private failures = 0;
   private resets: Reset | null = null;
   private holds = false;
-  private readonly lookupStarts = new Gate();
-  private readonly lookupEnds = new Gate();
+  private readonly lookupStarts = Promise.withResolvers<void>();
+  private readonly lookupEnds = Promise.withResolvers<void>();
 
   constructor(...[ctx, env]: ConstructorParameters<typeof LiveTenant>) {
     super(ctx, env);
@@ -143,8 +136,8 @@ export class Tenant extends LiveTenant {
     if (this.fails("Lookup")) throw new Error(DEPTH_REACHED);
     if (!this.holds) return scheduler.wait(HOST_LOOKUP_MS);
     this.holds = false;
-    this.lookupStarts.open();
-    await this.lookupEnds.opened;
+    this.lookupStarts.resolve();
+    await this.lookupEnds.promise;
   }
 
   private fails(failure: Failure): boolean {
@@ -167,11 +160,11 @@ export class Tenant extends LiveTenant {
   }
 
   lookupStarted(): Promise<void> {
-    return this.lookupStarts.opened;
+    return this.lookupStarts.promise;
   }
 
   async finishLookup(): Promise<void> {
-    this.lookupEnds.open();
+    this.lookupEnds.resolve();
     await Promise.allSettled(this.handling);
   }
 

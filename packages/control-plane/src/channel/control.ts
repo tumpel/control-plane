@@ -1,4 +1,5 @@
 import { ChannelProtocol, CloseCode, HostMessageSchema, StoredHostFrameSchema } from "@tumpel/schemas";
+import type { SnapshotRequest } from "../tenant-records.ts";
 import {
   ANTIGRAVITY_CHANNEL_PROTOCOL,
   ANTIGRAVITY_GUEST_PROTOCOL,
@@ -268,14 +269,27 @@ const boxOrderKey = (message: StoredControlMessage): string | null => {
   return null;
 };
 
+const askedAfter = (asked: SnapshotRequest[], message: StoredControlMessage): SnapshotRequest[] =>
+  "boxId" in message ? asked.filter(({ boxId }) => boxId !== message.boxId) : asked;
+
+const withUnackedAsks = (ledger: Ledger<StoredControlMessage>): Ledger<StoredControlMessage> => {
+  const asked = ledger.asked.filter(({ snapshotId }) =>
+    ledger.unacked.some(({ message }) => message.type === "SnapshotRequest" && message.snapshotId === snapshotId),
+  );
+  return asked.length === ledger.asked.length ? ledger : { ...ledger, asked };
+};
+
 const sequenceMessage = (
   ledger: Ledger<StoredControlMessage>,
   message: StoredControlMessage,
   cursor: number,
+  request?: SnapshotRequest,
 ): { ledger: Ledger<StoredControlMessage>; frame: Frame<StoredControlMessage> } | null => {
   const key = boxOrderKey(message);
   if (key !== null && ledger.unacked.some((frame) => boxOrderKey(frame.message) === key)) return null;
-  return sequence(ledger, message, cursor);
+  if (ledger.asked.some(({ snapshotId }) => snapshotId === request?.snapshotId)) return null;
+  const others = askedAfter(ledger.asked, message);
+  return sequence({ ...ledger, asked: request === undefined ? others : [...others, request] }, message, cursor);
 };
 
 export const unackedLedger = (connection: ControlConnection, context: ControlContext): Ledger<StoredControlMessage> =>
@@ -285,9 +299,10 @@ const store = (
   message: StoredControlMessage,
   connection: ControlConnection,
   context: ControlContext,
+  request?: SnapshotRequest,
 ): Frame<StoredControlMessage> | null => {
   const ledger = unackedLedger(connection, context);
-  const sequenced = sequenceMessage(ledger, message, "cursor" in connection ? connection.cursor : 0);
+  const sequenced = sequenceMessage(ledger, message, "cursor" in connection ? connection.cursor : 0, request);
   if (sequenced === null) return null;
   context.ledger.save(sequenced.ledger);
   return sequenced.frame;
@@ -318,8 +333,9 @@ export const send = async (
   message: StoredControlMessage,
   context: ControlContext,
   prepared?: ControlMessage,
+  request?: SnapshotRequest,
 ): Promise<void> => {
-  const frame = store(message, connection, context);
+  const frame = store(message, connection, context, request);
   if (frame === null) return;
   if (connection.phase !== "Open" && connection.phase !== "Welcoming") return;
   if (unspoken(connection.protocolVersion, message.type, frame.seq, context) !== null) return;
@@ -452,6 +468,7 @@ export const welcome = async (
       const sequenced = sequenceMessage(ledger, order, cursor);
       if (sequenced !== null) ledger = sequenced.ledger;
     }
+    if (holds !== null) ledger = withUnackedAsks(ledger);
     if (ledger !== stored) context.ledger.save(ledger);
     const welcomed = { type: "Welcome" as const, hostId: context.host.hostId, protocolVersion };
     context.port.send(holds === null ? welcomed : { ...welcomed, holds: holdsAt(holds, protocolVersion) });
