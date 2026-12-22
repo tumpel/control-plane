@@ -709,6 +709,18 @@ test("a frame below resendFrom is a duplicate acked again, the next is acked onc
   assert.deepEqual(control.unackedLedger(link.connection, link.context).unacked, []);
 });
 
+test("an ack beyond the last sent frame closes the connection, and the frame sent next stays stored", async () => {
+  const { channel, link } = await stored();
+  await link.deliver(frame(3, 1, snapshotDone("snap-3")));
+  assert.equal(link.closed?.code, CloseCode.ProtocolError);
+  await control.send(link.connection, snapshotRequest("snap-1"), link.context);
+  await control.send(link.connection, snapshotRequest("snap-2"), link.context);
+  assert.deepEqual(
+    channel.ledger.current.unacked.map((unacked) => unacked.seq),
+    [1, 2],
+  );
+});
+
 test("a Heartbeat ack ends the wait for the outbound frames up to it and carries its telemetry", async () => {
   const { link } = await stored();
   await control.send(link.connection, snapshotRequest("snap-1"), link.context);

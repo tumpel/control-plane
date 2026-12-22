@@ -538,6 +538,14 @@ export const receive = async (
   if (envelope.type === "Hello") {
     return close(context.port, CloseCode.ProtocolError, "Hello arrived twice on one connection");
   }
+  const { sent } = context.ledger.load();
+  if (envelope.ack > sent) {
+    return close(
+      context.port,
+      CloseCode.ProtocolError,
+      `${envelope.type} acknowledges frame ${envelope.ack}, but the control plane sent ${sent}; reconnect with the saved channel cursor`,
+    );
+  }
   if (envelope.type === "Heartbeat") {
     return {
       connection: ackedThrough(connection, envelope.ack),
