@@ -1,43 +1,35 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { costBasisOf, stampTurnPoints } from "./turn-metrics.ts";
+import { stampTurnPoints } from "./turn-metrics.ts";
 
-const point = (metric: string, turnId: string, dimensions: Record<string, string>) => ({
-  metric,
-  at: "2026-12-22T12:00:00+01:00",
-  value: 1,
-  dimensions,
-  turnId,
-  sessionId: "session-1",
-});
-
-test("the credential a turn was handed decides whether its cost is billed", () => {
-  assert.equal(costBasisOf("ClaudeCode", ["GITHUB_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]), "NotBilled");
-  assert.equal(costBasisOf("ClaudeCode", ["ANTHROPIC_API_KEY"]), "Billed");
-  assert.equal(costBasisOf("ClaudeCode", ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"]), "NotReported");
-  assert.equal(costBasisOf("ClaudeCode", ["GITHUB_TOKEN"]), undefined);
-});
-
-test("a cost point carries its turn's basis, a not reported cost is dropped, and every point gets the signed host", () => {
-  const stamped = stampTurnPoints(
-    [
-      point("turn.cost", "subscription", { hostId: "forged" }),
-      point("turn.cost", "listPrice", {}),
-      point("turn.cost", "unknown", {}),
-      point("turn.tokens", "listPrice", { tokenKind: "Input" }),
-    ],
-    "host-1",
-    new Map([
-      ["subscription", "NotBilled"],
-      ["listPrice", "NotReported"],
-    ]),
-  );
+test("a cost point carries the basis of the credential its turn was handed, else its own, and is dropped when that is not reported", () => {
+  const at = "2026-12-22T12:00:00+01:00";
+  const sessionId = "session";
+  const harness = "ClaudeCode";
+  const cost = { metric: "turn.cost", at, value: 61937, sessionId };
+  const tokens = { metric: "turn.tokens", at, value: 8, sessionId };
   assert.deepEqual(
-    stamped.map(({ metric, turnId, dimensions }) => [metric, turnId, dimensions]),
+    stampTurnPoints(
+      [
+        { ...cost, turnId: "subscription", dimensions: { harness, hostId: "forged" } },
+        { ...cost, turnId: "apiKey", dimensions: { harness } },
+        { ...cost, turnId: "gateway", dimensions: { harness } },
+        { ...cost, turnId: "noHandover", dimensions: { harness } },
+        { ...cost, turnId: "noHandover", dimensions: { harness, costBasis: "NotReported" } },
+        { ...tokens, turnId: "gateway", dimensions: { harness, tokenKind: "Input" } },
+      ],
+      "host",
+      new Map([
+        ["subscription", ["GITHUB_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]],
+        ["apiKey", ["ANTHROPIC_API_KEY"]],
+        ["gateway", ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"]],
+      ]),
+    ),
     [
-      ["turn.cost", "subscription", { hostId: "host-1", costBasis: "NotBilled" }],
-      ["turn.cost", "unknown", { hostId: "host-1" }],
-      ["turn.tokens", "listPrice", { hostId: "host-1", tokenKind: "Input" }],
+      { ...cost, turnId: "subscription", dimensions: { harness, hostId: "host", costBasis: "NotBilled" } },
+      { ...cost, turnId: "apiKey", dimensions: { harness, hostId: "host", costBasis: "Billed" } },
+      { ...cost, turnId: "noHandover", dimensions: { harness, hostId: "host" } },
+      { ...tokens, turnId: "gateway", dimensions: { harness, hostId: "host", tokenKind: "Input" } },
     ],
   );
 });

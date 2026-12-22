@@ -1067,6 +1067,7 @@ export class Tenant extends TenantArbiters {
     listStopFailures: (input) => this.listStopFailures(input),
     listSnapshots: (input) => this.listSnapshots(input),
     listCredentialHandovers: (input) => this.listCredentialHandovers(input),
+    listHandedVariables: (input) => ({ handed: this.listHandedVariables(input) }),
     getSnapshot: ({ tenantId, snapshotId }) => ({ snapshot: this.getSnapshot(tenantId, snapshotId) }),
     transcriptCursor: async ({ tenantId, sessionId, after, turnId }) => ({
       cursor: await this.transcriptCursor(tenantId, sessionId, after, turnId),

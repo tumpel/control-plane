@@ -43,7 +43,7 @@ import { presenceGraceMs, settingsOf } from "./settings.ts";
 import { isSupervisorUpdate } from "./supervisor-updates";
 import { tenantApi } from "./tenant-api.ts";
 import type { HostReply } from "./tenant-sessions";
-import { costBasisOf, costPoints, stampTurnPoints } from "./turn-metrics.ts";
+import { costTurnIds, stampTurnPoints } from "./turn-metrics.ts";
 
 const CLOSE_REASON_LIMIT = 120;
 
@@ -470,7 +470,7 @@ export class HostChannel extends DurableObject<Env> {
     if (attachment.connection.phase !== "Open") return;
     await this.heard(socket, now);
     const tenantId = await this.tenantOf(hostId);
-    await this.telemetry(tenantId, hostId, beat.telemetry);
+    this.ctx.waitUntil(this.telemetry(tenantId, hostId, beat.telemetry));
     const heldTurnIds = [...beat.heldTurnIds];
     const ledger = control.unackedLedger(attachment.connection, context);
     for (const { message } of ledger.unacked) {
@@ -634,7 +634,7 @@ export class HostChannel extends DurableObject<Env> {
     const batch = {
       instruments,
       samples: samples.map(signed),
-      turns: stampTurnPoints(turns, hostId, await this.costBases(tenantId, turns)),
+      turns: stampTurnPoints(turns, hostId, await this.handedVariables(tenantId, hostId, turns)),
     };
     const reserved = builtInRefusal(batch);
     if (reserved !== null) {
@@ -669,20 +669,22 @@ export class HostChannel extends DurableObject<Env> {
     }
   }
 
-  private async costBases(
+  private async handedVariables(
     tenantId: string,
+    hostId: string,
     turns: MetricBatch["turns"],
-  ): Promise<Parameters<typeof stampTurnPoints>[2]> {
-    const tenant = tenantApi(this.env.TENANT, tenantId);
-    const bases = await Promise.all(
-      costPoints(turns).map(async ({ turnId, sessionId, dimensions }) => {
-        const { handovers } = await tenant.call("listCredentialHandovers", { tenantId, sessionId, turnId, limit: 1 });
-        const [handover] = handovers ?? [];
-        const costBasis = costBasisOf(dimensions.harness ?? "", handover?.variableNames ?? []);
-        return costBasis === undefined ? [] : [[turnId, costBasis] as const];
-      }),
-    );
-    return new Map(bases.flat());
+  ): Promise<Map<string, string[]>> {
+    const turnIds = costTurnIds(turns);
+    if (turnIds.length === 0) return new Map();
+    const { handed } = await tenantApi(this.env.TENANT, tenantId)
+      .call("listHandedVariables", { hostId, turnIds })
+      .catch((error: unknown) => {
+        console.error(
+          `CostBasisUnknown: the turn costs host ${hostId} sent keep the basis they came with: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return { handed: [] };
+      });
+    return new Map(handed.map(({ turnId, variableNames }) => [turnId, variableNames]));
   }
 
   private async knownKinds(metrics: string[]): Promise<Map<string, string>> {

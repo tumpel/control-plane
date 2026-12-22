@@ -238,35 +238,63 @@ test("a Codex turn keeps each tool call once when it starts, the agent's text, t
   ]);
 });
 
-const claudeUsage = (inputTokens: number, cacheReadInputTokens: number, outputTokens: number, costUSD?: number) => ({
-  inputTokens,
-  outputTokens,
-  cacheReadInputTokens,
-  cacheCreationInputTokens: 4120,
-  ...(costUSD === undefined ? {} : { costUSD }),
-});
-
 test("a Claude Code result reports what its models used since the previous result, and no cost once one is unpriced", () => {
-  const result = (models: Record<string, unknown>) => ({
+  const priced = {
     type: "result",
     subtype: "success",
-    duration_ms: 8169,
-    total_cost_usd: 9,
-    model_usage_since_last_result: models,
-  });
-  const lines = [
-    { type: "assistant", message: { content: [{ type: "text", text: "Done." }] } },
-    result({ sonnet: claudeUsage(8, 382112, 723, 0.0619372), haiku: claudeUsage(2, 0, 10, 0.0001) }),
-    result({ sonnet: claudeUsage(8, 382112, 723, 0.0619372), other: claudeUsage(2, 0, 10) }),
-  ];
-  assert.deepEqual(lines.flatMap(compactorFor("ClaudeCode")), [
-    { kind: "Text", text: "Done." },
+    is_error: false,
+    total_cost_usd: 1.18320415,
+    model_usage_since_last_result: {
+      "claude-sonnet-5-6": {
+        inputTokens: 8,
+        outputTokens: 723,
+        cacheReadInputTokens: 382112,
+        cacheCreationInputTokens: 4120,
+        webSearchRequests: 0,
+        costUSD: 0.061937200000000005,
+        contextWindow: 1000000,
+        maxOutputTokens: 128000,
+        thinkingTokens: 170,
+        cacheCreationEphemeral5mInputTokens: 0,
+        cacheCreationEphemeral1hInputTokens: 4120,
+        canonicalModel: "claude-sonnet-5-6",
+        provider: "firstParty",
+        costBasis: "list",
+      },
+      "claude-haiku-5-5": {
+        inputTokens: 2,
+        outputTokens: 3,
+        cacheReadInputTokens: 19916,
+        cacheCreationInputTokens: 162,
+        webSearchRequests: 0,
+        costUSD: 0.00023326,
+        contextWindow: 1000000,
+        maxOutputTokens: 128000,
+        thinkingTokens: 0,
+        cacheCreationEphemeral5mInputTokens: 0,
+        cacheCreationEphemeral1hInputTokens: 162,
+        canonicalModel: "claude-haiku-5-5",
+        provider: "firstParty",
+        costBasis: "list",
+      },
+    },
+  };
+  const unpriced = {
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    model_usage_since_last_result: {
+      "claude-haiku-5-5": { inputTokens: 2, outputTokens: 3, cacheReadInputTokens: 19916, costUSD: 0.00023326 },
+      "qwen/qwen3-coder": { inputTokens: 5, outputTokens: 7, cacheReadInputTokens: 0 },
+    },
+  };
+  assert.deepEqual([priced, unpriced].flatMap(compactorFor("ClaudeCode")), [
     {
       kind: "Report",
-      text: "[result] 10 in, 382112 cache read, 733 out, $0.062037",
-      usage: { costMicroUsd: 62037 },
+      text: "[result] 10 in, 402028 cache read, 726 out, $0.062170",
+      usage: { costMicroUsd: 62170 },
     },
-    { kind: "Report", text: "[result] 10 in, 382112 cache read, 733 out", usage: {} },
+    { kind: "Report", text: "[result] 7 in, 19916 cache read, 10 out", usage: {} },
   ]);
 });
 
@@ -274,21 +302,20 @@ test("a compact line splits into what the assistant wrote, each tool call and ea
   const text = (value: string): CompactPart => ({ kind: "Text", text: value });
   const call = (tool: string, argument: string): CompactPart => ({ kind: "ToolCall", tool, argument });
   const report = (value: string): CompactPart => ({ kind: "Report", text: value });
-  const used = (value: string, usage: { costMicroUsd?: number }): CompactPart => ({
-    kind: "Report",
-    text: value,
-    usage,
-  });
   assert.deepEqual(PI_TURN.flatMap(compactorFor("PiDev")), [
     call("read", "package.json"),
     call("bash", "ls && git status -s"),
     text("Done. Draft PR opened: https://github.com/mvhenten/recall/pull/169"),
-    used("[result] 1609 in, 5440 cache read, 314 out, $0.001016", { costMicroUsd: 1016 }),
+    {
+      kind: "Report",
+      text: "[result] 1609 in, 5440 cache read, 314 out, $0.001016",
+      usage: { costMicroUsd: 1016 },
+    },
   ]);
   assert.deepEqual(OPENCODE_TURN.flatMap(compactorFor("OpenCode")), [
     text("Reading the package file."),
     call("bash", "npm test"),
-    used("[step] 1521 in, 2048 cache read, 120 out, $0.000420", { costMicroUsd: 420 }),
+    { kind: "Report", text: "[step] 1521 in, 2048 cache read, 120 out, $0.000420", usage: { costMicroUsd: 420 } },
     report("[error] qwen/qwen3-coderx is not a valid model ID"),
     report("[error] UnknownError"),
   ]);
@@ -297,7 +324,7 @@ test("a compact line splits into what the assistant wrote, each tool call and ea
     call("tumpel.whoami", ""),
     call("file_change", "update package.json, add npm-scripts/doctor.mjs"),
     text("Added the doctor script."),
-    used("[result] 10 in, 4 cache read, 3 out", {}),
+    { kind: "Report", text: "[result] 10 in, 4 cache read, 3 out", usage: {} },
     report("[error] unexpected status 401 Unauthorized"),
     report("[error] stream disconnected before completion"),
   ]);

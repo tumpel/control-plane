@@ -718,6 +718,10 @@ export const TENANT_OPERATIONS = {
   listStopFailures: { input: ListStopFailuresInputSchema, result: ListStopFailuresResultSchema },
   listSnapshots: { input: ListSnapshotsInputSchema, result: ListSnapshotsResultSchema },
   listCredentialHandovers: { input: ListCredentialHandoversInputSchema, result: ListCredentialHandoversResultSchema },
+  listHandedVariables: {
+    input: z.object({ hostId: z.string(), turnIds: z.string().array() }),
+    result: z.object({ handed: z.object({ turnId: z.string(), variableNames: z.string().array() }).array() }),
+  },
   getSnapshot: { input: GetSnapshotInputSchema, result: GetSnapshotResultSchema },
   transcriptCursor: { input: TranscriptCursorInputSchema, result: TranscriptCursorResultSchema },
   hostHello: { input: HostHelloInputSchema, result: HostHelloResultSchema },
