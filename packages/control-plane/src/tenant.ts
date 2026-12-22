@@ -119,6 +119,7 @@ import {
   type SupervisorUpdates,
   supervisorUpdatesByHost,
 } from "./supervisor-updates";
+import { armLaterTenantAlarm, PLATFORM_ALARM_RETRY_LIMIT } from "./tenant-alarm.ts";
 import {
   serveTenantRequest,
   type TenantHandlers,
@@ -278,11 +279,12 @@ export class Tenant extends TenantArbiters {
     });
   }
 
-  async alarm(): Promise<void> {
+  async alarm(alarmInfo?: AlarmInvocationInfo): Promise<void> {
     await this.opened;
     if (this.recoveryHeld) return;
     const tenantId = this.tenantName();
     const now = Date.now();
+    if (alarmInfo?.retryCount === PLATFORM_ALARM_RETRY_LIMIT) await armLaterTenantAlarm(this.ctx.storage, now);
     await this.takeDueSteps(tenantId, now);
     await this.revokeDue(tenantId, now);
     await this.resendDue(tenantId, now);
