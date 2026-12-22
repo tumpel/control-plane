@@ -28,6 +28,7 @@ import {
   type TurnImageSchema,
   TurnOfferSchema,
   TurnSchema,
+  type TurnSenderSchema,
   type TurnSendSchema,
   TurnSummarySchema,
 } from "@tumpel/schemas";
@@ -324,6 +325,8 @@ export type NewSession = Omit<TenantInput<"startSession">["input"], "hosts">;
 
 export type SessionFilter = TenantInput<"listSessions">["filter"];
 type SessionStartedBy = Session["startedBy"];
+type TurnSender = z.infer<typeof TurnSenderSchema>;
+export type SentBy = SessionStartedBy | TurnSender | { kind: "ControlPlane" };
 type SessionTagsPatch = z.infer<typeof SessionTagsPatchSchema>;
 type PatchTags = z.infer<typeof PatchSessionTagsResultSchema>["tagged"];
 
@@ -724,7 +727,7 @@ const toSession = (
   const heardAt = UNKNOWN_SESSION_STATES.includes(state) ? stale.get(session.hostId) : undefined;
   return SessionSchema.parse({
     sessionId: session.sessionId,
-    ...(details.name === undefined || state === "Archived" ? {} : { name: details.name }),
+    name: details.name,
     tenantId,
     principalId: session.principalId,
     startedBy: startedByOf(session),
@@ -785,12 +788,27 @@ const turnState = (row: TurnRow, stale: StaleHosts): Record<string, unknown> => 
 const turnSummary = ({ prompt: _prompt, goal: _goal, ...summary }: Turn): TurnSummary =>
   TurnSummarySchema.parse(summary);
 
+const sentDetails = (sender: SentBy): Partial<TurnDetails> => {
+  if (sender.kind === "Person" || sender.kind === "Turn") return { caller: sender };
+  if (sender.kind === "Trigger") return { trigger: { triggerId: sender.triggerId, deliveryId: sender.deliveryId } };
+  if (sender.kind === "Subscription")
+    return { subscription: { subscriptionId: sender.subscriptionId, composed: false, lastEventId: 0 } };
+  return {};
+};
+
+export const senderOf = ({ subscription, trigger, caller }: TurnDetails): TurnSender | undefined => {
+  if (subscription !== undefined) return { kind: "Subscription", subscriptionId: subscription.subscriptionId };
+  if (trigger !== undefined) return { kind: "Trigger", ...trigger };
+  return caller;
+};
+
 const toTurn = (tenantId: string, row: TurnRow, stale: StaleHosts): Turn =>
   TurnSchema.parse({
     turnId: row.turn_id,
     tenantId,
     sessionId: row.session_id,
     boxId: row.box_id,
+    sender: senderOf(row.details),
     prompt: row.prompt,
     ...(row.goal === null ? {} : { goal: row.goal }),
     ...turnState(row, stale),
@@ -2538,10 +2556,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     boxId: string,
     send: TurnSend,
     now: number,
-    caller?: TenantInput<"sendTurn">["caller"],
+    sender: SentBy,
     turnId: string = newId(),
   ): TurnRow {
-    const { sessionId, principalId } = session;
+    const { sessionId } = session;
     const notice = downConnectorNotice(connectorUses(this.ctx.storage, session.details.connectorIds));
     const prompt = notice === null ? send.prompt : `${send.prompt}\n\n${notice}`;
     if (send.model !== undefined)
@@ -2560,8 +2578,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         modelSource: send.model === undefined ? session.details.modelSource : "Call",
         goal: send.goal,
         warning: notice ?? undefined,
-        caller:
-          caller !== undefined && (caller.kind === "Turn" || caller.principalId !== principalId) ? caller : undefined,
+        ...sentDetails(sender),
       },
     });
     return this.turnOf(turn);
@@ -3964,7 +3981,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
     if (input.startedBy.kind === "Turn") this.recordProgress(input.startedBy.sessionId);
     const send = { prompt: input.start.prompt };
-    const turn = this.newTurn(inserted, session.host_id, session.box_id, send, session.created_at, undefined, turnId);
+    const turn = this.newTurn(
+      inserted,
+      session.host_id,
+      session.box_id,
+      send,
+      session.created_at,
+      input.startedBy,
+      turnId,
+    );
     if (record !== undefined) {
       this.records.write();
       record(session.session_id);
@@ -4041,12 +4066,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const row = this.queuedStartRow("session_id", sessionId);
     if (row === null) return null;
     const { input, tags, boxRetention, boxId, issue } = row.start;
-    const queuedTurn = (turnId: string, { prompt, goal }: TurnSend, createdAt: number): Turn =>
+    const queuedTurn = (turnId: string, sender: SentBy, { prompt, goal }: TurnSend, createdAt: number): Turn =>
       TurnSchema.parse({
         turnId,
         tenantId,
         sessionId,
         boxId,
+        sender: sender.kind === "Prebuild" ? undefined : sender,
         prompt,
         ...(goal === undefined ? {} : { goal }),
         lineCount: 0,
@@ -4056,9 +4082,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
           ? { state: "Offered" }
           : { state: "Failed", reason: row.failure_reason, detail: row.failure_detail, failedAt: row.failed_at }),
       });
-    const first = queuedTurn(row.turn_id, { prompt: input.start.prompt }, row.created_at);
+    const first = queuedTurn(row.turn_id, input.startedBy, { prompt: input.start.prompt }, row.created_at);
     const queuedSends = this.queuedSends(sessionId);
-    const sends = queuedSends.map((send) => queuedTurn(send.turn_id, JSON.parse(send.send), send.created_at));
+    const sends = queuedSends.map((send) =>
+      queuedTurn(send.turn_id, JSON.parse(send.caller), JSON.parse(send.send), send.created_at),
+    );
     const lastTurn = sends.at(-1) ?? first;
     const session = SessionSchema.parse({
       sessionId,
@@ -4144,17 +4172,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     session: SessionRow,
     send: TurnSend,
-    caller: TenantInput<"sendTurn">["caller"],
+    sender: SentBy,
     now: number,
     claim: Claim | null,
-    onCreated: (turnId: string) => void,
   ): Sent {
     const turn = this.committed(session.session_id, claim, () => {
-      if (caller.kind === "Turn") this.recordProgress(caller.sessionId);
+      if (sender.kind === "Turn") this.recordProgress(sender.sessionId);
       const current = this.records.presentSession(session.session_id);
-      const created = this.newTurn(current, session.host_id, session.box_id, send, now, caller);
-      this.created(created.turn_id, onCreated);
-      return created;
+      return this.newTurn(current, session.host_id, session.box_id, send, now, sender);
     });
     if ("kind" in turn) return turn;
     return { kind: "Sent", turn: toTurn(tenantId, turn, NONE_STALE) };
@@ -4164,7 +4189,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     sessionId: string,
     send: TurnSend,
-    caller: TenantInput<"sendTurn">["caller"],
+    sender: SentBy,
     now: number,
     claim: Claim | null,
   ): Sent {
@@ -4172,11 +4197,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const refused = this.records.transaction(() => {
       const refusal = this.claimed(sessionId, claim);
       if (refusal !== null) return refusal;
-      if (caller.kind === "Turn") this.recordProgress(caller.sessionId);
+      if (sender.kind === "Turn") this.recordProgress(sender.sessionId);
       const { queuedStarts, queuedStartSends } = tenantSchema;
       const db = durableDb(this.ctx.storage, tenantSchema);
       db.insert(queuedStartSends)
-        .values({ turnId, sessionId, send: JSON.stringify(send), caller: JSON.stringify(caller), createdAt: now })
+        .values({ turnId, sessionId, send: JSON.stringify(send), caller: JSON.stringify(sender), createdAt: now })
         .run();
       db.update(queuedStarts).set({ updatedAt: now }).where(eq(queuedStarts.sessionId, sessionId)).run();
       return null;
@@ -4201,12 +4226,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     sessionId: string,
     send: TurnSend,
-    caller: TenantInput<"sendTurn">["caller"],
+    sender: SentBy,
     hosts: HostRecord[],
     now: number,
     claim: Claim | null = null,
     onRefused: SendRefusedBy = () => undefined,
-    onCreated: (turnId: string) => void = () => undefined,
   ): Promise<Sent> {
     const draining = await deployDraining(this.env.RELEASES);
     const runs = await this.sendModel(tenantId, sessionId, send);
@@ -4218,9 +4242,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const refused = this.credentialRefusal(session.persona_id, session.harness, runs, checksModel, now);
     if (refused !== null) return refused;
     if (draining) return { kind: "Draining" };
-    if (placed === null) return this.sendQueued(tenantId, sessionId, send, caller, now, claim);
+    if (placed === null) return this.sendQueued(tenantId, sessionId, send, sender, now, claim);
     if (session.state === "Stopping" || this.inFlightTurns(sessionId).length > 0)
-      return this.sendWaiting(tenantId, session, send, caller, now, claim, onCreated);
+      return this.sendWaiting(tenantId, session, send, sender, now, claim);
     const home = hosts.find((host) => host.hostId === session.host_id && host.state !== "Revoked");
     const online = home !== undefined && !this.becamePresent(this.hostHeadroom(session.host_id));
     if (online && !isCold(session.state)) {
@@ -4235,7 +4259,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         return pressed;
       }
       const boxId = session.box_id;
-      const turn = this.runTurn(session, session.host_id, boxId, send, caller, now, claim, onCreated);
+      const turn = this.runTurn(session, session.host_id, boxId, send, sender, now, claim);
       if ("kind" in turn) return turn;
       await this.offer(tenantId, { ...session, box_id: boxId }, turn);
       return { kind: "Sent", turn: this.presentTurn(tenantId, turn.turn_id) };
@@ -4255,7 +4279,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (current === null) return { kind: "NotFound" };
     if (current.state === "Failed") return { kind: "Failed", ...this.sessionFailure(sessionId) };
     if (current.state === "Stopping" || this.inFlightTurns(sessionId).length > 0)
-      return this.sendWaiting(tenantId, current, send, caller, now, claim, onCreated);
+      return this.sendWaiting(tenantId, current, send, sender, now, claim);
     const stranded = isCold(current.state) ? [] : this.unsnapshottedTurns(sessionId);
     if (stranded.length > 0) {
       const refusal: Extract<Sent, { kind: "Stranded" }> = { kind: "Stranded", missingTurnIds: stranded };
@@ -4302,7 +4326,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return unplaced;
     }
     if (placement.kind === "Refused") {
-      const waiting = this.sendWaiting(tenantId, current, send, caller, now, claim, onCreated);
+      const waiting = this.sendWaiting(tenantId, current, send, sender, now, claim);
       if (waiting.kind !== "Sent") return waiting;
       this.holdsTurn(current, waiting.turn.turnId, placement, undiscarded, usages, image.image, now);
       if (!isCold(current.state)) await this.discardBox(sessionId, current.host_id, current.box_id);
@@ -4310,7 +4334,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return waiting;
     }
     if (current.state === "Suspended" && placement.evict.length > 0) {
-      const waiting = this.sendWaiting(tenantId, current, send, caller, now, claim, onCreated);
+      const waiting = this.sendWaiting(tenantId, current, send, sender, now, claim);
       if (waiting.kind === "Sent") await this.evictBoxes(tenantId, placement.evict, now);
       return waiting;
     }
@@ -4318,7 +4342,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const boxId = newId();
     const turn = this.committed(sessionId, claim, () => {
       this.settleSnapshotRequests(current, from, placement.host.name, iso(now));
-      return this.runTurn(current, hostId, boxId, send, caller, now, null, onCreated);
+      return this.runTurn(current, hostId, boxId, send, sender, now, null);
     });
     if ("kind" in turn) return turn;
     await this.discardLeftDisk(sessionId, hostId);
@@ -4420,13 +4444,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     hostId: string,
     boxId: string,
     send: TurnSend,
-    caller: TenantInput<"sendTurn">["caller"],
+    sender: SentBy,
     now: number,
     claim: Claim | null,
-    onCreated: (turnId: string) => void,
   ): TurnRow | SendRefusal {
     return this.committed(session.session_id, claim, () => {
-      if (caller.kind === "Turn") this.recordProgress(caller.sessionId);
+      if (sender.kind === "Turn") this.recordProgress(sender.sessionId);
       const current = this.records.updateSession(session.session_id, {
         state: "Running",
         hostId,
@@ -4434,15 +4457,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         updatedAt: now,
         details: { name: this.wakeName(this.records.presentSession(session.session_id)) },
       });
-      const created = this.newTurn(current, hostId, boxId, send, now, caller);
-      this.created(created.turn_id, onCreated);
-      return created;
+      return this.newTurn(current, hostId, boxId, send, now, sender);
     });
-  }
-
-  private created(turnId: string, onCreated: (turnId: string) => void): void {
-    this.records.write();
-    onCreated(turnId);
   }
 
   private steerProjection(turnId: string, ended: boolean): (row: typeof tenantSchema.turnSteers.$inferSelect) => Steer {
@@ -5219,7 +5235,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const ascending = order.endsWith("Ascending");
     const queuedStarts = alias(tenantSchema.queuedStarts, "q");
     const { sessionRecords } = tenantSchema;
-    const column = byName ? query<string>`'~'` : byCreated ? sessionRecords.createdAt : sessionRecords.updatedAt;
+    const column = byName
+      ? query<string>`coalesce(json_extract(${sessionRecords.details}, '$.name'), '~')`
+      : byCreated
+        ? sessionRecords.createdAt
+        : sessionRecords.updatedAt;
     const queuedColumn = byName ? query<string>`'~'` : byCreated ? queuedStarts.createdAt : queuedStarts.updatedAt;
     const orderBy = ascending ? asc : desc;
     const cursor =

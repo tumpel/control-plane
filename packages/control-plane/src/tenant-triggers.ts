@@ -775,14 +775,8 @@ export abstract class TenantTriggers extends TenantWebhooks {
       taken = !this.deleteTrigger(trigger.triggerId);
       return taken ? { kind: "NotFound" } : null;
     };
-    const caller = { kind: "Person" as const, principalId: trigger.principalId };
     const hosts = await this.hostRecords(tenantId);
-    const record = (turnId: string): void => {
-      if (trigger.source.kind !== "Schedule" || trigger.source.when.kind !== "Cron") return;
-      const { triggerId, deliveryId } = origin;
-      this.records.updateTurn(turnId, { details: { trigger: { triggerId, deliveryId } } });
-    };
-    const sent = await this.sendTurn(tenantId, sessionId, { prompt }, caller, hosts, now, claim, undefined, record);
+    const sent = await this.sendTurn(tenantId, sessionId, { prompt }, origin, hosts, now, claim);
     if (sent.kind === "Sent") return { kind: "Sent", sessionId, turnId: sent.turn.turnId };
     if (taken || this.getTrigger(tenantId, trigger.triggerId) === null) return { kind: "NotFound" };
     const session = await this.readSession(tenantId, sessionId);

@@ -5,7 +5,7 @@ import { setTimeout } from "node:timers/promises";
 import { apiUrl, done, fromEnv, must } from "@tumpel/control-plane-seed/client";
 import { profile, seed } from "@tumpel/control-plane-seed/seed";
 import type { components, paths } from "@tumpel/openapi/paths";
-import { GuestProtocol, SessionPrebuildLayerSchema } from "@tumpel/schemas";
+import { GuestProtocol, SessionPrebuildLayerSchema, TurnSenderSchema } from "@tumpel/schemas";
 import createClient from "openapi-fetch";
 import { accessCookie, startOwnTenantRun } from "./own-tenant.ts";
 import { enrolTestHost } from "./test-host.ts";
@@ -77,7 +77,11 @@ test("a session runs its turn on the test host, snapshots its box and ends archi
     await run.api.POST("/v1/sessions/{sessionId}/archive", session),
     "POST /v1/sessions/{sessionId}/archive",
   );
-  assert.equal(archived.state, "Archived");
+  assert.deepEqual([archived.state, archived.name], ["Archived", started.session.name]);
+  const named = await run.api.GET("/v1/sessions/{sessionId}", {
+    params: { path: { sessionId: archived.name ?? "" } },
+  });
+  assert.equal(named.response.status, 404);
   const discard = await channel.next("BoxDiscard");
   assert.deepEqual({ sessionId: discard.sessionId, boxId: discard.boxId }, { sessionId, boxId: offer.boxId });
   await channel.send({ type: "BoxGone", sessionId, boxId: offer.boxId });
@@ -274,7 +278,7 @@ test("a stopped session takes its scheduled turn from its snapshot, and is archi
     return { offer, trigger };
   };
 
-  await armAndStop("wake", new Date(Date.now() + 10_000));
+  const { trigger: first } = await armAndStop("wake", new Date(Date.now() + 10_000));
   const { offer: wake, trigger: last } = await armAndStop("last", new Date(Date.now() + 3_600_000));
   assert.deepEqual(
     { sessionId: wake.sessionId, prompt: wake.prompt, snapshots: wake.snapshots.length },
@@ -282,6 +286,12 @@ test("a stopped session takes its scheduled turn from its snapshot, and is archi
   );
 
   const session = { params: { path: { sessionId } } };
+  const turns = must(await run.api.GET("/v1/sessions/{sessionId}/turns", session), "GET turns").items;
+  const senders = turns.map(({ sender }) => TurnSenderSchema.parse(sender));
+  assert.deepEqual(
+    senders.map((sender) => (sender.kind === "Trigger" ? sender.triggerId : sender.kind)),
+    [first.triggerId, "Person"],
+  );
   await setTimeout(2000);
   assert.equal(must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET session").state, "Stopped");
   done(
@@ -412,6 +422,10 @@ test("a turn sent without a model runs the persona's model until a send names on
 test("a crew's work reads its goal and work item, and stays without a crew once the crew is deleted", async () => {
   const personaId = personas.agent?.personaId ?? "";
   const spineItem = "https://github.com/ct-owner/sandbox/issues/7";
+  must(
+    await run.api.PATCH("/v1/personas/{personaId}", { params: { path: { personaId } }, body: { tumpelMcp: true } }),
+    "PATCH /v1/personas/{personaId}",
+  );
   const { sessionId } = must(
     await run.api.POST("/v1/sessions", {
       body: { personaId, repository: "ct-owner/sandbox", model: "haiku", prompt: "Lead the work", spineItem },
@@ -445,7 +459,7 @@ test("a crew's work reads its goal and work item, and stays without a crew once 
         prompt: "The plan",
         goal: "The issue is closed",
         events: ["TurnCompleted"],
-        crewTags: [],
+        crewTags: [`${run.prefix}work`],
         expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
       },
     });
@@ -460,6 +474,27 @@ test("a crew's work reads its goal and work item, and stays without a crew once 
     return items.map(({ subscriptionId, goal, spineItem }) => ({ subscriptionId, goal, spineItem }));
   };
   assert.deepEqual(await listed(), [{ subscriptionId, goal: "The issue is closed", spineItem }]);
+
+  const worker = must(
+    await run.api.POST("/v1/sessions", {
+      body: { personaId, repository: "ct-owner/sandbox", model: "haiku", prompt: "Work", tags: [`${run.prefix}work`] },
+    }),
+    "POST /v1/sessions",
+  ).session;
+  run.ledger.record("Session", worker.sessionId);
+  const worked = await runTurn(channel);
+  const delivery = await runTurn(channel);
+  const delivered = must(
+    await run.api.GET("/v1/turns/{turnId}", { params: { path: { turnId: delivery.turnId } } }),
+    "GET /v1/turns/{turnId}",
+  );
+  assert.deepEqual([delivered.sessionId, delivered.sender], [sessionId, { kind: "Subscription", subscriptionId }]);
+  must(
+    await run.api.POST("/v1/sessions/{sessionId}/archive", { params: { path: { sessionId: worker.sessionId } } }),
+    "POST /v1/sessions/{sessionId}/archive",
+  );
+  await channel.next("BoxDiscard");
+  await channel.send({ type: "BoxGone", sessionId: worker.sessionId, boxId: worked.boxId });
 
   await run.ledger.remove(run.api, "Crew", crewId);
   assert.deepEqual(await listed(), []);
@@ -503,6 +538,16 @@ test("a turn edits sessions in bulk and reads one outcome per distinct session i
   assert.equal(traded.status, 200);
   const { accessToken }: components["schemas"]["ConnectorAccessToken"] = await traded.json();
   const turn = createClient<paths>({ baseUrl: apiUrl, headers: { authorization: `Bearer ${accessToken}` } });
+
+  const { sender } = must(
+    await turn.POST("/v1/sessions/{sessionId}/turns", {
+      params: { path: { sessionId: idle.sessionId } },
+      body: { prompt: "Continue" },
+    }),
+    "POST /v1/sessions/{sessionId}/turns",
+  );
+  assert.deepEqual(sender, { kind: "Turn", sessionId: running.sessionId, turnId: running.turnId });
+  await runTurn(channel);
 
   const unknown = "00000000-0000-4000-8000-000000000000";
   const sessionIds = [idle.sessionId, unknown, running.sessionId, idle.sessionId];
@@ -548,6 +593,18 @@ test("a turn edits sessions in bulk and reads one outcome per distinct session i
   );
   await channel.next("BoxDiscard");
   await channel.send({ type: "BoxGone", sessionId: running.sessionId, boxId: running.boxId });
+
+  const byName = async (after?: string) =>
+    must(
+      await run.api.GET("/v1/sessions", {
+        params: { query: { tag: ["ct-bulk"], order: "NameAscending", limit: 1, ...(after ? { after } : {}) } },
+      }),
+      "GET /v1/sessions",
+    );
+  const page = await byName();
+  const names = [...page.items, ...(await byName(page.nextCursor ?? "")).items].map(({ name }) => name);
+  assert.equal(new Set(names).size, 2);
+  assert.deepEqual(names, names.toSorted());
 });
 
 test("a start and a warm session that nobody names a model for both wait for a newer host and run there", async () => {
