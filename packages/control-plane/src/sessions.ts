@@ -389,7 +389,7 @@ export interface StartCheck {
   personaId: string;
   pins: readonly { harness: string; harnessVersion: string }[];
   union: PersonaSecretRead;
-  model: string;
+  model: string | null;
   operation: string;
   now: number;
 }
@@ -435,6 +435,7 @@ export const checkStart = (check: StartCheck): Accepted<HarnessCatalogEntry> | C
       }),
     };
   }
+  if (check.model === null) return ok(entry);
   const credential = harnessCredentialOf(entry, union.members, check.model, check.now);
   if (credential?.kind === "Expired") {
     return {
@@ -454,7 +455,7 @@ export const checkStart = (check: StartCheck): Accepted<HarnessCatalogEntry> | C
       ...refuse(422, {
         code: "InvalidRequest",
         title: "Model not listed for the credential",
-        detail: `persona ${persona.name} runs ${persona.harness} with ${unsupported.name}, which takes only ${unsupported.allowed.join(", ")}; ${check.model} is not one of them`,
+        detail: `persona ${persona.name} runs ${persona.harness} with ${unsupported.name}, which takes only ${unsupported.allowed.join(", ")}; ${unsupported.model} is not one of them`,
         fix: "Start again with one of the listed models",
       }),
     };
@@ -466,14 +467,14 @@ export const startable = async (
   env: Env,
   tenantId: string,
   personaId: string,
-  model: string,
+  model: string | undefined,
   operation: string,
   now: number,
 ): Promise<Accepted<HarnessCatalogEntry> | CheckFailure> => {
   const tenant = tenantApi(env.TENANT, tenantId);
   const { read: union } = await tenant.call("readPersonaSecretKeys", { tenantId, personaId });
   const { pins } = await tenant.call("listPins", {});
-  return checkStart({ personaId, pins, union, model, operation, now });
+  return checkStart({ personaId, pins, union, model: model ?? null, operation, now });
 };
 
 export const startTarget = (repository: string): Outcome<string> => {
@@ -525,14 +526,16 @@ export const placed = <T>(
 ): StartReply<T> => {
   if (started.kind === "SecretSetUnionRefused") return secretUnionConflict(started);
   if (started.kind === "CredentialRefused") {
+    const owner = `the secret set of persona ${started.personaId}`;
+    if (started.refusal.kind === "ModelUnsupported") {
+      return {
+        kind: started.refusal.kind,
+        ...refuse(422, credentialProblem(started.refusal, owner, harness, "start again")),
+      };
+    }
     return {
       kind: started.kind,
-      ...credentialRefused(
-        ExpiredCredentialRefusalSchema.parse(started.refusal),
-        `the secret set of persona ${started.personaId}`,
-        harness,
-        "start again",
-      ),
+      ...credentialRefused(ExpiredCredentialRefusalSchema.parse(started.refusal), owner, harness, "start again"),
     };
   }
   if (started.kind === "Unplaced") return { kind: started.kind, ...unplaced(started.hosts, "start again") };
@@ -751,7 +754,7 @@ export const startSessionFromIssue = async (
     {
       personaId: start.personaId,
       repository: repositoryUrl(target),
-      model: start.model,
+      ...(start.model === undefined ? {} : { model: start.model }),
       prompt,
       tags: start.tags,
       ...(start.noPrebuild === undefined ? {} : { noPrebuild: start.noPrebuild }),

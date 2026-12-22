@@ -5,9 +5,14 @@ import {
   type HostLabelsPatchSchema,
   MintedEnrolmentTokenSchema,
 } from "@tumpel/schemas";
-import { and, eq, gt, gte, inArray, lte, ne, type SQL, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, ne, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
-import { ANTIGRAVITY_GUEST_PROTOCOL, decodeBase64, PREBUILD_GUEST_PROTOCOL } from "./channel/protocol.ts";
+import {
+  ANTIGRAVITY_GUEST_PROTOCOL,
+  decodeBase64,
+  PREBUILD_GUEST_PROTOCOL,
+  UNNAMED_MODEL_GUEST_PROTOCOL,
+} from "./channel/protocol.ts";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
 import { enrolmentTokens, hostChannelProtocols, hostGuestProtocols, hosts as hostsTable } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
@@ -239,39 +244,36 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
 
 export type OfferSent = "Sent" | "Offline" | "Degraded" | "Incompatible";
 
-const antigravityGuestRange = and(
-  gte(hostGuestProtocols.guestProtocolVersion, ANTIGRAVITY_GUEST_PROTOCOL),
-  lte(hostGuestProtocols.guestProtocolOldest, ANTIGRAVITY_GUEST_PROTOCOL),
-);
+type GuestRange = Pick<typeof hostGuestProtocols.$inferSelect, "guestProtocolOldest" | "guestProtocolVersion">;
 
-export const supportsAntigravityGuest = async (db: D1Database, hostId: string): Promise<boolean> =>
-  (await centralDb(db)
-    .select({ hostId: hostGuestProtocols.hostId })
-    .from(hostGuestProtocols)
-    .where(and(eq(hostGuestProtocols.hostId, hostId), antigravityGuestRange))
-    .get()) !== undefined;
+const speaks = (guest: GuestRange | null, protocol: number): boolean =>
+  guest !== null && guest.guestProtocolOldest <= protocol && guest.guestProtocolVersion >= protocol;
 
-export const takesPrebuildGuest = async (db: D1Database, hostId: string): Promise<boolean> =>
-  (await centralDb(db)
-    .select({ hostId: hostGuestProtocols.hostId })
-    .from(hostGuestProtocols)
-    .where(
-      and(
-        eq(hostGuestProtocols.hostId, hostId),
-        gte(hostGuestProtocols.guestProtocolVersion, PREBUILD_GUEST_PROTOCOL),
-        lte(hostGuestProtocols.guestProtocolOldest, PREBUILD_GUEST_PROTOCOL),
-      ),
-    )
-    .get()) !== undefined;
+const speaksGuest =
+  (protocol: number) =>
+  async (db: D1Database, hostId: string): Promise<boolean> =>
+    speaks(
+      (await centralDb(db).select().from(hostGuestProtocols).where(eq(hostGuestProtocols.hostId, hostId)).get()) ??
+        null,
+      protocol,
+    );
+
+export const supportsAntigravityGuest = speaksGuest(ANTIGRAVITY_GUEST_PROTOCOL);
+export const takesPrebuildGuest = speaksGuest(PREBUILD_GUEST_PROTOCOL);
+export const takesUnnamedModelGuest = speaksGuest(UNNAMED_MODEL_GUEST_PROTOCOL);
 
 export const listHosts = async (env: Pick<Env, "DB">, tenantId: string) => {
   const rows = await centralDb(env.DB)
-    .select({ host: hostsTable, guest: hostGuestProtocols.guestProtocolVersion })
+    .select({ host: hostsTable, guest: hostGuestProtocols })
     .from(hostsTable)
-    .leftJoin(hostGuestProtocols, and(eq(hostGuestProtocols.hostId, hostsTable.hostId), antigravityGuestRange))
+    .leftJoin(hostGuestProtocols, eq(hostGuestProtocols.hostId, hostsTable.hostId))
     .where(eq(hostsTable.tenantId, tenantId))
     .orderBy(hostsTable.createdAt);
-  return rows.map(({ host, guest }) => ({ ...toHost(host), antigravityGuest: guest !== null }));
+  return rows.map(({ host, guest }) => ({
+    ...toHost(host),
+    antigravityGuest: speaks(guest, ANTIGRAVITY_GUEST_PROTOCOL),
+    unnamedModelGuest: speaks(guest, UNNAMED_MODEL_GUEST_PROTOCOL),
+  }));
 };
 
 const stateOf = (host: HostEntry, usage: { present: boolean } | undefined): HostEntry["state"] => {
