@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { ArchiveSessionResultSchema, BulkSessionEditResultSchema, SetSessionTagsResultSchema } from "@tumpel/schemas";
+import {
+  ArchiveSessionResultSchema,
+  BulkSessionEditResultSchema,
+  ControlPlaneLimitsSchema,
+  SetSessionTagsResultSchema,
+} from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { z } from "zod";
 
-test("single and bulk session edits stay within the measured tenant row writes", async (t) => {
+test("stopped session edits stay within their measured row and request budgets", async (t) => {
   const config = unstable_readConfig({ config: fileURLToPath(new URL("../wrangler.jsonc", import.meta.url)) });
+  const limits = ControlPlaneLimitsSchema.parse(config.vars.TUMPEL_LIMITS);
   const server = createTestHarness({
     workers: [
       {
@@ -15,7 +21,11 @@ test("single and bulk session edits stay within the measured tenant row writes",
           main: fileURLToPath(new URL("./session-edit-baseline.worker.ts", import.meta.url)),
           compatibility_date: config.compatibility_date,
           rules: config.rules,
-          vars: { ...config.vars, SECRETS_KEK: Buffer.alloc(32).toString("base64") },
+          vars: {
+            ...config.vars,
+            SECRETS_KEK: Buffer.alloc(32).toString("base64"),
+            TUMPEL_LIMITS: { ...limits, configured: [{ measure: "Requests", window: "Hour", limit: 4 }] },
+          },
           d1_databases: config.d1_databases,
           ratelimits: config.ratelimits,
           queues: { producers: config.queues.producers },

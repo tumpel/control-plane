@@ -5560,6 +5560,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.getSession(tenantId, sessionId, this.staleHosts());
   }
 
+  protected readBulkSessions(tenantId: string, sessionIds: string[]): Session[] {
+    const stale = this.staleHosts();
+    const rows = selectSessionView(durableDb(this.ctx.storage, tenantSchema))
+      .where(inJsonList(listedSession.sessionId, sessionIds))
+      .all();
+    const placed = new Map(rows.map((row) => [row.session_id, toSession(tenantId, row, stale)]));
+    const found: Session[] = [];
+    for (const sessionId of new Set(sessionIds)) {
+      const session = placed.get(sessionId) ?? this.queuedRead(tenantId, sessionId)?.session;
+      if (session !== undefined) found.push(session);
+    }
+    return found;
+  }
+
   private getSession(tenantId: string, sessionId: string, stale: StaleHosts = NONE_STALE): Session | null {
     const db = durableDb(this.ctx.storage, tenantSchema);
     const lookup = alias(sessions, "lookup");

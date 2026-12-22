@@ -400,7 +400,15 @@ type CheckFailure =
 
 type StartFailure =
   | CheckFailure
-  | (Refused & { kind: "ConnectorDisconnected" | "TagsOverLimit" | "Draining" | "ReleaseUnreadable" })
+  | (Refused & {
+      kind:
+        | "ConnectorDisconnected"
+        | "TagsOverLimit"
+        | "Draining"
+        | "ReleaseUnreadable"
+        | "PrebuildFailing"
+        | "PrebuildFailed";
+    })
   | (Refused<PlacementRefusalCode> & { kind: "Unplaced" })
   | (Refused<"NoHostAvailable" | "ImageNotReleased"> & { kind: "NeverPlaceable" });
 
@@ -509,11 +517,23 @@ export const secretUnionConflict = (refusal: SecretSetUnionRefused): Refused & {
 export const placed = <T>(
   started:
     | Exclude<SessionStarted<T>, { kind: "Unplaced" }>
+    | Extract<TenantResult<"startSession">["started"], { kind: "PrebuildFailing" | "PrebuildFailed" }>
     | SecretSetUnionRefused
     | { kind: "Unplaced"; hosts: Parameters<typeof placementRefusals>[0] }
     | z.infer<typeof TurnCredentialRefusedSchema>,
   harness: string,
 ): StartReply<T> => {
+  if (started.kind === "PrebuildFailing" || started.kind === "PrebuildFailed") {
+    return {
+      kind: started.kind,
+      ...refuse(409, {
+        code: started.kind,
+        title: "Prebuild failed",
+        detail: started.detail,
+        fix: "Repair the prebuild or start the session without it",
+      }),
+    };
+  }
   if (started.kind === "SecretSetUnionRefused") return secretUnionConflict(started);
   if (started.kind === "CredentialRefused") {
     return {
@@ -584,6 +604,8 @@ export const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof S
     case "TagsOverLimit":
     case "Draining":
     case "ReleaseUnreadable":
+    case "PrebuildFailing":
+    case "PrebuildFailed":
     case "NotFound":
     case "Archived":
     case "GoalRefused":
@@ -938,11 +960,21 @@ export const archiveSession = async (
   const tenant = tenantOf(env, caller);
   const { session } = await tenant.call("getSession", { tenantId: caller.tenantId, sessionId });
   if (session === null) return sessionNotFound(sessionId);
-  if (session.state === "Idle" || session.state === "Unknown") {
-    const offline = await hostOffline(env, caller, session, "archive the session again");
-    if (offline !== null) return offline;
-  }
+  const offline = await archiveHostRefusal(env, caller, session);
+  if (offline !== null) return offline;
   const { archived } = await tenant.call("archiveSession", { tenantId: caller.tenantId, sessionId, now });
+  return sessionArchiveOutcome(sessionId, archived);
+};
+
+const archiveHostRefusal = (env: Env, caller: Caller, session: Session): Promise<Refused | null> =>
+  session.state === "Idle" || session.state === "Unknown"
+    ? hostOffline(env, caller, session, "archive the session again")
+    : Promise.resolve(null);
+
+const sessionArchiveOutcome = (
+  sessionId: string,
+  archived: TenantResult<"archiveSession">["archived"],
+): Outcome<Session> => {
   if (archived.kind === "Archived") return ok(archived.session);
   if (archived.kind === "NotFound") return sessionNotFound(sessionId);
   return refuse(409, {
@@ -987,33 +1019,40 @@ const bulkSessionEdit = async (
   { sessionIds, edit }: z.infer<typeof BulkSessionEditSchema>,
   now: number,
 ): Promise<z.infer<typeof BulkSessionEditResultSchema>> => {
+  const tenant = tenantOf(env, caller);
+  const { tenantId } = caller;
   if (edit.kind === "SetTags") {
-    const { results } = await tenantOf(env, caller).call("setBulkSessionTags", {
-      tenantId: caller.tenantId,
-      sessionIds,
-      tags: edit.tags,
-      now,
-    });
+    const { results } = await tenant.call("setBulkSessionTags", { tenantId, sessionIds, tags: edit.tags, now });
     return {
-      results: results.map(({ sessionId, tagged }) => {
-        const outcome = sessionTagOutcome(sessionId, tagged);
-        return outcome.ok
-          ? { kind: "Edited", sessionId, session: outcome.value }
-          : { kind: "Refused", sessionId, problem: outcome.problem };
-      }),
+      results: results.map(({ sessionId, tagged }) => bulkOutcome(sessionId, sessionTagOutcome(sessionId, tagged))),
     };
   }
-  const results: z.infer<typeof BulkSessionEditResultSchema>["results"] = [];
-  for (const sessionId of new Set(sessionIds)) {
-    const outcome = await archiveSession(env, caller, sessionId, now);
-    results.push(
-      outcome.ok
-        ? { kind: "Edited", sessionId, session: outcome.value }
-        : { kind: "Refused", sessionId, problem: outcome.problem },
-    );
+  const { sessions } = await tenant.call("getBulkSessions", { tenantId, sessionIds });
+  const outcomes = new Map<string, Outcome<Session>>();
+  const eligible = [];
+  for (const session of sessions) {
+    const offline = await archiveHostRefusal(env, caller, session);
+    if (offline === null) eligible.push(session.sessionId);
+    else outcomes.set(session.sessionId, offline);
   }
-  return { results };
+  if (eligible.length > 0) {
+    const { results } = await tenant.call("archiveBulkSessions", { tenantId, sessionIds: eligible, now });
+    for (const { sessionId, archived } of results) outcomes.set(sessionId, sessionArchiveOutcome(sessionId, archived));
+  }
+  return {
+    results: [...new Set(sessionIds)].map((sessionId) =>
+      bulkOutcome(sessionId, outcomes.get(sessionId) ?? sessionNotFound(sessionId)),
+    ),
+  };
 };
+
+const bulkOutcome = (
+  sessionId: string,
+  outcome: Outcome<Session>,
+): z.infer<typeof BulkSessionEditResultSchema>["results"][number] =>
+  outcome.ok
+    ? { kind: "Edited", sessionId, session: outcome.value }
+    : { kind: "Refused", sessionId, problem: outcome.problem };
 
 export const patchSessionTags = async (
   env: Env,

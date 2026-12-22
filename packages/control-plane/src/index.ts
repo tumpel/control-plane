@@ -414,7 +414,7 @@ const turnCaller = async (env: Env, token: string, now: number): Promise<Caller 
 const PERSONA_ROUTE = /^\/v1\/personas\/[^/]+$/;
 
 const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
-  ["POST", /^\/v1\/sessions(?:\/from-issue)?$/],
+  ["POST", /^\/v1\/sessions(?:\/(?:from-issue|bulk-edit))?$/],
   ["POST", /^\/v1\/sessions\/[^/]+\/(?:turns|stop|archive)$/],
   ["PUT", /^\/v1\/sessions\/[^/]+\/tags$/],
   ["PATCH", /^\/v1\/sessions\/[^/]+\/tags$/],
@@ -460,7 +460,7 @@ const turnAllowed = (request: Request, pathname: string): boolean =>
     ? !PERSON_READS.test(pathname) && request.headers.get("upgrade")?.toLowerCase() !== "websocket"
     : TURN_WRITES.some(([method, route]) => method === request.method && route.test(pathname));
 
-const turnRefusal = (caller: Caller, request: Request): Response | null => {
+export const turnRefusal = (caller: Caller, request: Request): Response | null => {
   if (caller.origin.kind !== "Turn") return null;
   const { pathname } = new URL(request.url);
   if (turnAllowed(request, pathname)) return null;

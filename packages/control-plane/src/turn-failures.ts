@@ -84,6 +84,7 @@ export const FAILURE_ROUTES: Record<TurnFailureReason, FailureRoute> = {
     "Configuration",
     "No guest image exists for this harness on the host. Move the crew member to another listed harness.",
   ),
+  BaseImageGone: platform("The box image is gone. Start a new session with the current image."),
   HarnessOutOfMemory: runtime(
     "The box ran out of memory. Resend with lighter work, such as fewer parallel builds, or ask a person for more boxMemoryMib.",
   ),

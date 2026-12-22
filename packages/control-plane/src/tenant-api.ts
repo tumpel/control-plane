@@ -5,6 +5,8 @@ import {
   ArbiterListQuerySchema,
   ArbiterPageSchema,
   ArbiterSchema,
+  ArchiveBulkSessionsInputSchema,
+  ArchiveBulkSessionsResultSchema,
   ArchiveSessionInputSchema,
   ArchiveSessionResultSchema,
   CancelTurnInputSchema,
@@ -59,6 +61,8 @@ import {
   FollowEventsResultSchema,
   ForgetHostUsageInputSchema,
   ForgetHostUsageResultSchema,
+  GetBulkSessionsInputSchema,
+  GetBulkSessionsResultSchema,
   GetClaudeSetupInputSchema,
   GetClaudeSetupResultSchema,
   GetConnectorInputSchema,
@@ -269,8 +273,6 @@ const SessionFilterInput = SessionFilterSchema.extend({
   title: z.string().min(1).max(128).optional(),
 });
 const ListSessionsInput = ListSessionsInputSchema.extend({ filter: SessionFilterInput });
-const StartSessionInput = StartSessionInputSchema.omit({ cache: true });
-const StartSessionFromIssueInput = StartSessionFromIssueInputSchema.omit({ cache: true });
 const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
 const ReadSecretSetKeysInputSchema = ReadPersonaSecretKeysInputSchema.pick({ tenantId: true }).extend({
   secretSetIds: StoredPersonaSchema.shape.secretSetIds,
@@ -574,8 +576,8 @@ export const TENANT_OPERATIONS = {
   writeClaudeSetupToken: { input: WriteClaudeSetupTokenInputSchema, result: WriteClaudeSetupTokenResultSchema },
   prepareClaudeSetup: { input: PrepareClaudeSetupInputSchema, result: PrepareClaudeSetupResultSchema },
   repositoryReadToken: { input: RepositoryReadTokenInputSchema, result: RepositoryReadTokenResultSchema },
-  startSession: { input: StartSessionInput, result: StartSessionResultSchema },
-  startSessionFromIssue: { input: StartSessionFromIssueInput, result: StartSessionFromIssueResultSchema },
+  startSession: { input: StartSessionInputSchema, result: StartSessionResultSchema },
+  startSessionFromIssue: { input: StartSessionFromIssueInputSchema, result: StartSessionFromIssueResultSchema },
   sendTurn: { input: SendTurnInputSchema, result: SendTurnSentSchema },
   stopSession: { input: StopSessionInputSchema, result: StopSessionResultSchema },
   cancelTurn: { input: CancelTurnInputSchema, result: CancelTurnResultSchema },
@@ -583,6 +585,7 @@ export const TENANT_OPERATIONS = {
   listSteers: { input: ListSteersInputSchema, result: ListSteersResultSchema },
   takeSteers: { input: TakeSteersInputSchema, result: TakeSteersResultSchema },
   archiveSession: { input: ArchiveSessionInputSchema, result: ArchiveSessionResultSchema },
+  archiveBulkSessions: { input: ArchiveBulkSessionsInputSchema, result: ArchiveBulkSessionsResultSchema },
   createSubscription: { input: CreateSubscriptionInputSchema, result: CreateSubscriptionResultSchema },
   listSubscriptions: { input: ListSubscriptionsInputSchema, result: ListSubscriptionsResultSchema },
   getSubscription: { input: GetSubscriptionInputSchema, result: GetSubscriptionResultSchema },
@@ -625,6 +628,7 @@ export const TENANT_OPERATIONS = {
   patchSessionTags: { input: PatchSessionTagsInputSchema, result: PatchSessionTagsResultSchema },
   deleteSession: { input: DeleteSessionInputSchema, result: DeleteSessionResultSchema },
   getSession: { input: GetSessionInputSchema, result: GetSessionResultSchema },
+  getBulkSessions: { input: GetBulkSessionsInputSchema, result: GetBulkSessionsResultSchema },
   listSessions: { input: ListSessionsInput, result: ListSessionsResultSchema },
   listTurns: { input: ListTurnsInputSchema, result: ListTurnsResultSchema },
   getTurn: { input: GetTurnInputSchema, result: GetTurnResultSchema },

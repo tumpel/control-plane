@@ -11,9 +11,9 @@ export { EventChannel } from "./event-channel.ts";
 
 import { newId } from "./id.ts";
 import { personCaller } from "./identity.ts";
-import type { Env } from "./index.ts";
+import { type Env, turnRefusal } from "./index.ts";
 import { meteredState } from "./metered-state.ts";
-import { rateLimited, type WriteRateRefusal } from "./rate-limit.ts";
+import { admitCaller, rateLimited, type WriteRateRefusal } from "./rate-limit.ts";
 import type { RateLimitWaker } from "./rate-limit-wake.ts";
 import { handleSessions } from "./sessions.ts";
 import { Tenant } from "./tenant.ts";
@@ -144,19 +144,23 @@ const measureBulkEdits = async (env: ScenarioEnv, tenantId: string): Promise<Res
   const first = await tenant.seed(true);
   const second = await tenant.seed();
   const missing = newId();
-  const caller = personCaller(tenantId, newId(), "Member");
+  const caller = {
+    ...personCaller(tenantId, newId(), "Member"),
+    origin: { kind: "Turn" as const, turnId: newId(), sessionId: newId() },
+  };
   const submit = async (edit: z.infer<typeof BulkSessionEditSchema>["edit"]) => {
     await tenant.takeMeasurements();
     const request = new Request("https://baseline.test/v1/sessions/bulk-edit", {
       method: "POST",
       body: JSON.stringify({ sessionIds: [first, missing, second, first], edit }),
     });
-    const response = await handleSessions(
-      request,
-      new URL(request.url),
-      rateLimited(env, undefined),
-      async () => caller,
-    );
+    const limited = rateLimited(env, undefined);
+    const response = await handleSessions(request, new URL(request.url), limited, async () => {
+      const refusal = turnRefusal(caller, request);
+      if (refusal !== null) return refusal;
+      await admitCaller(limited, caller, request);
+      return caller;
+    });
     if (response?.status !== 200) throw new Error(`Bulk edit failed: ${await response?.text()}`);
     return {
       result: BulkSessionEditResultSchema.parse(await response.json()),
