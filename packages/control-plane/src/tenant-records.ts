@@ -315,13 +315,13 @@ export const emptyTurnDetails = {
   snapshotRequests: [],
 } satisfies Partial<TurnDetails>;
 
-const toSessionRecord = (row: typeof sessionRecords.$inferSelect): SessionRecord => ({
+export const toSessionRecord = (row: typeof sessionRecords.$inferSelect): SessionRecord => ({
   ...row,
   state: SessionStateSchema.parse(row.state),
   details: SessionDetailsSchema.parse(JSON.parse(row.details)),
 });
 
-const toTurnRecord = (row: typeof turnRecords.$inferSelect): TurnRecord => ({
+export const toTurnRecord = (row: typeof turnRecords.$inferSelect): TurnRecord => ({
   ...row,
   state: TurnStateSchema.parse(row.state),
   phase: TurnPhaseSchema.parse(row.phase),
@@ -350,7 +350,7 @@ const changedColumns = <Row extends { details: object }>(before: Row, after: Row
   };
 };
 
-const liveName = (session: SessionRecord | null): string | undefined =>
+export const liveName = (session: SessionRecord | null): string | undefined =>
   session === null || session.state === "Archived" ? undefined : session.details.name;
 
 export const isHead = (turn: TurnRecord): boolean => turn.details.foldedInto === undefined;

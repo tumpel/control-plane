@@ -5,7 +5,7 @@ import { setTimeout } from "node:timers/promises";
 import { apiUrl, done, fromEnv, must } from "@tumpel/control-plane-seed/client";
 import { profile, seed } from "@tumpel/control-plane-seed/seed";
 import type { components, paths } from "@tumpel/openapi/paths";
-import { GuestProtocol, SessionPrebuildLayerSchema } from "@tumpel/schemas";
+import { GuestProtocol, SessionPrebuildLayerSchema, TurnPageSchema } from "@tumpel/schemas";
 import createClient from "openapi-fetch";
 import { accessCookie, startOwnTenantRun } from "./own-tenant.ts";
 import { enrolTestHost } from "./test-host.ts";
@@ -89,7 +89,11 @@ test("a session runs its turn on the test host, snapshots its box and ends archi
     await run.api.POST("/v1/sessions/{sessionId}/archive", session),
     "POST /v1/sessions/{sessionId}/archive",
   );
-  assert.equal(archived.state, "Archived");
+  assert.deepEqual([archived.state, archived.name], ["Archived", started.session.name]);
+  const named = await run.api.GET("/v1/sessions/{sessionId}", {
+    params: { path: { sessionId: archived.name ?? "" } },
+  });
+  assert.equal(named.response.status, 404);
   const discard = await channel.next("BoxDiscard");
   assert.deepEqual({ sessionId: discard.sessionId, boxId: discard.boxId }, { sessionId, boxId: offer.boxId });
   await channel.send({ type: "BoxGone", sessionId, boxId: offer.boxId });
@@ -286,7 +290,7 @@ test("a stopped session takes its scheduled turn from its snapshot, and is archi
     return { offer, trigger };
   };
 
-  await armAndStop("wake", new Date(Date.now() + 10_000));
+  const { trigger: first } = await armAndStop("wake", new Date(Date.now() + 10_000));
   const { offer: wake, trigger: last } = await armAndStop("last", new Date(Date.now() + 3_600_000));
   assert.deepEqual(
     { sessionId: wake.sessionId, prompt: wake.prompt, snapshots: wake.snapshots.length },
@@ -294,6 +298,12 @@ test("a stopped session takes its scheduled turn from its snapshot, and is archi
   );
 
   const session = { params: { path: { sessionId } } };
+  const turns = must(await run.api.GET("/v1/sessions/{sessionId}/turns", session), "GET turns");
+  const senders = TurnPageSchema.parse(turns).items.map(({ sender }) => sender);
+  assert.deepEqual(
+    senders.map((sender) => (sender?.kind === "Trigger" ? sender.triggerId : sender?.kind)),
+    [first.triggerId, "Person"],
+  );
   await setTimeout(2000);
   assert.equal(must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET session").state, "Stopped");
   done(
@@ -1046,6 +1056,31 @@ test("a turn waits while its host has no slot, and a host that refused it gets i
   await channel.beat({ sessionIds: ["first-box"], turnIds: [], claudeSetupIds: ["second-box"] });
   const waiting = await start("Wait for a slot");
   assert.equal(waiting.state, "Queued");
+  const { name, lastTurnId } = waiting;
+  if (name === undefined) assert.fail("the queued session has no name");
+  const listed = await run.api.GET("/v1/sessions", {
+    params: { query: { search: name, order: "NameAscending", limit: 50 } },
+  });
+  assert.deepEqual(
+    must(listed, "GET /v1/sessions").items.map(({ sessionId }) => sessionId),
+    [waiting.sessionId],
+  );
+  const inTurn = { params: { path: { turnId: lastTurnId } } };
+  assert.deepEqual(must(await run.api.GET("/v1/turns/{turnId}/steers", inTurn), "GET steers").items, []);
+  const transcript = async (turnId: string) =>
+    must(
+      await run.api.GET("/v1/sessions/{sessionId}/transcript", {
+        params: { path: { sessionId: name }, query: { turnId, compact: true } },
+      }),
+      "GET transcript",
+    );
+  const unwritten = { form: "Compact", sessionId: waiting.sessionId, sessionState: "Queued", turns: [], cursor: 0 };
+  assert.deepEqual(await transcript(lastTurnId), { ...unwritten, finished: false });
+  assert.deepEqual(await transcript("another-turn"), { ...unwritten, finished: true });
+  const inSession = { params: { path: { sessionId: waiting.sessionId } } };
+  for (const path of ["snapshots", "credential-handovers", "stop-failures"] as const) {
+    assert.deepEqual(must(await run.api.GET(`/v1/sessions/{sessionId}/${path}`, inSession), `GET ${path}`).items, []);
+  }
 
   const oneFree = { sessionIds: ["first-box"], turnIds: [] };
   await channel.beat(oneFree);
@@ -1059,6 +1094,7 @@ test("a turn waits while its host has no slot, and a host that refused it gets i
   await channel.beat(empty);
   const ran = await runTurn(channel);
   assert.deepEqual(await turns(waiting.sessionId), [{ turnId: refused, state: "Completed" }]);
+  assert.equal(must(await run.api.GET("/v1/sessions/{sessionId}", inSession), "GET session").name, name);
   await archive(waiting.sessionId, ran.boxId);
 
   const unclonable = await start("Fail to clone");

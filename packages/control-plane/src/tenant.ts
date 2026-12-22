@@ -103,6 +103,7 @@ import {
   type SupervisorUpdates,
   supervisorUpdatesByHost,
 } from "./supervisor-updates";
+import { type TableCopyList, type TableCopyPage, tableCopyList, tableCopyPage } from "./table-copy.ts";
 import { armLaterTenantAlarm, PLATFORM_ALARM_RETRY_LIMIT } from "./tenant-alarm.ts";
 import {
   serveTenantRequest,
@@ -115,7 +116,14 @@ import {
 import { TenantArbiters } from "./tenant-arbiters.ts";
 import { eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
-import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext, type TurnSend } from "./tenant-sessions";
+import {
+  memberRows,
+  SESSION_TAG_LIMIT,
+  type SendRefusedBy,
+  type SentBy,
+  sealContext,
+  type TurnSend,
+} from "./tenant-sessions";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
 import { type DueResend, dueResends, pendingResend, retryResend, takeResend } from "./turn-resend.ts";
 import { uniquely } from "./unique-write.ts";
@@ -171,6 +179,7 @@ const DUE_SEND_RETRIES = 10;
 const DUE_SEND_RETRY_BASE_MS = 30_000;
 
 type DueSend = {
+  sender: SentBy;
   attempts: number;
   take: () => boolean;
   retry: (at: string) => void;
@@ -334,7 +343,9 @@ export class Tenant extends TenantArbiters {
     const { turn, attempts } = resend;
     const { goal } = turn.details;
     const send = { prompt: turn.prompt, ...(goal === undefined ? {} : { goal }) };
-    await this.sendDue(tenantId, turn.sessionId, send, this.resendCaller(turn), hosts, now, {
+    const { sender, caller } = this.resentBy(turn);
+    await this.sendDue(tenantId, turn.sessionId, send, caller, hosts, now, {
+      sender,
       attempts,
       take: () => takeResend(this.records, turn),
       retry: (at) => retryResend(this.records, resend, at),
@@ -350,6 +361,7 @@ export class Tenant extends TenantArbiters {
       const caller = { kind: "Person" as const, principalId: wake.principalId };
       const send = { prompt: wakePrompt(wake) };
       await this.sendDue(tenantId, wake.sessionId, send, caller, hosts, now, {
+        sender: { kind: "ControlPlane" },
         attempts: wake.attempts,
         take: () => takeWake(this.records, wake),
         retry: (at) => retryWake(this.records, wake, at),
@@ -373,7 +385,7 @@ export class Tenant extends TenantArbiters {
       tenantId,
       sessionId,
       send,
-      caller,
+      due.sender,
       hosts,
       now,
       () => (due.take() ? null : { kind: "NotFound" }),
@@ -582,6 +594,21 @@ export class Tenant extends TenantArbiters {
   private async recoveryRefused(): Promise<void> {
     await this.opened;
     if (!this.recoveryOn()) throw new Error(`recovery is not enabled for tenant ${this.tenantName()}`);
+  }
+
+  private async tableCopyDb(): Promise<DurableDb<typeof tenantSchema>> {
+    await this.opened;
+    const held = this.heldRefusal();
+    if (held !== null) throw held;
+    return durableDb(this.ctx.storage, tenantSchema);
+  }
+
+  async tableCopyList(): Promise<TableCopyList> {
+    return tableCopyList(await this.tableCopyDb());
+  }
+
+  async tableCopyPage(table: string, after: string): Promise<TableCopyPage | null> {
+    return tableCopyPage(await this.tableCopyDb(), table, after);
   }
 
   async recoveryPreflight(at: string): Promise<Preflight> {

@@ -8,6 +8,9 @@ import {
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 
+export const DELIVERY_CANCELLED =
+  "the subscription that queued this turn was paused, completed, ended or deleted, so the turn never ran";
+
 export type TurnFailureReason = z.infer<typeof TurnFailureReasonSchema>;
 type ProblemCode = z.infer<typeof ProblemCodeSchema>;
 type TriggerStartRefusal = z.infer<typeof TriggerStartRefusalSchema>;

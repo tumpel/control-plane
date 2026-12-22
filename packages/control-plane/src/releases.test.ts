@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ChannelProtocol } from "@tumpel/schemas";
-import { bootArchitectures, bootFor, parseRelease, type ReleaseManifest } from "./releases.ts";
+import { bootArchitectures, bootFor, bootOnDisk, parseRelease, type ReleaseManifest } from "./releases.ts";
 
 const SUPERVISOR_SHA = "a".repeat(64);
 const CLI_SHA = "f".repeat(64);
@@ -115,4 +115,15 @@ test("a turn boots layered where the release carries a base and the harness laye
   const layerOnly = { kind: "Published" as const, manifest: { ...RELEASE, images: [] } };
   assert.deepEqual(bootArchitectures(layerOnly, "ClaudeCode", "2.0.0"), ["Amd64"]);
   assert.deepEqual(bootArchitectures(layerOnly, "OpenCode", "1.0.0"), []);
+});
+
+test("a kept disk boots on its own base with the current harness layer, or on its own full image", () => {
+  const [base] = RELEASE.bases;
+  const [layer] = RELEASE.harnessLayers;
+  const [image] = RELEASE.images;
+  assert.ok(base && layer && image);
+  const current = { kind: "Layered" as const, base: { ...base, imageDigest: "9".repeat(64) }, layer };
+  assert.deepEqual(bootOnDisk(current, { kind: "Layered", base }), { kind: "Layered", base, layer });
+  assert.deepEqual(bootOnDisk(current, { kind: "Full", image }), { kind: "Full", image });
+  assert.equal(bootOnDisk({ kind: "Full", image }, { kind: "Layered", base }), undefined);
 });
