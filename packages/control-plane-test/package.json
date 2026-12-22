@@ -7,9 +7,10 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node npm-scripts/test-local.mjs",
-    "test:contract": "node --test --test-timeout=60000 \"test/**/*.contract.test.ts\""
+    "test:target": "node npm-scripts/test-target.mjs"
   },
   "devDependencies": {
+    "@tumpel/control-plane-seed": "*",
     "@tumpel/openapi": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.53/tumpel-openapi-2.0.0-rc.53.tgz",
     "@types/node": "^22.20.5",
     "openapi-fetch": "^0.17.0",

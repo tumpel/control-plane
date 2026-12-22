@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { api, apiUrl } from "./api.ts";
+import { api, apiUrl } from "@tumpel/control-plane-seed/client";
 
 test("POST /v1/device/code advertises verification links on the API origin", async () => {
   const { data, response } = await api.POST("/v1/device/code", { body: { device_name: "device code test" } });

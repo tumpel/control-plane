@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { runIdOf } from "./run-id.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SERVE = fileURLToPath(new URL("../../control-plane/local/serve.ts", import.meta.url));
@@ -33,7 +34,7 @@ const printed = await new Promise((resolve, reject) => {
 const suite = spawn(process.execPath, ["--test", "--test-timeout=60000", "test/**/*.test.ts"], {
   cwd: ROOT,
   stdio: "inherit",
-  env: { ...process.env, ...printed },
+  env: { ...process.env, ...printed, TUMPEL_RUN_ID: runIdOf(process.env) ?? "local" },
 });
 const [status] = await once(suite, "exit");
 if (server.exitCode === null && server.signalCode === null) {
