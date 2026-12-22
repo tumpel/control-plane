@@ -266,3 +266,49 @@ test("a push delivery reports its rows once it has stored the outcome of its req
   assert.equal((stored as { attempts: number }).attempts, 1);
   assert.ok(delivery.written >= 2, `the delivery stored two updates and reported ${delivery.written} rows`);
 });
+
+test("a crew and a work item add no row to a subscription, and the crew's list holds only its own work", async () => {
+  points.length = 0;
+  const now = Date.now();
+  await store(`INSERT INTO personas (persona_id, tenant_id, name, harness, created_at, updated_at)
+    VALUES ('persona', 'tenant', 'persona', 'ClaudeCode', 1, 1)`);
+  await store(`INSERT INTO crews (crew_id, tenant_id, name, foreman_persona_id, created_at, updated_at)
+    SELECT value, 'tenant', value, 'persona', 1, 1 FROM json_each('["crew", "other-crew"]')`);
+  const spineItem = "https://github.com/a/b/issues/1";
+  const subscribe = async (createdAt: number, work: object): Promise<{ subscriptionId: string; written: number }> => {
+    const { created } = await call("createSubscription", {
+      subscription: {
+        sessionId: "running-2",
+        prompt: "prompt",
+        goal: `goal ${createdAt - now}`,
+        events: ["TurnCompleted"],
+        crewTags: [],
+        expiresAt: new Date(now + 3_600_000).toISOString(),
+        ...work,
+      },
+      now: createdAt,
+    });
+    const { written } = await rowsOf("createSubscription");
+    return { ...(created as { subscription: { subscriptionId: string } }).subscription, written };
+  };
+  const plain = await subscribe(now, {});
+  const older = await subscribe(now + 1, { crewId: "crew", spineItem });
+  const newer = await subscribe(now + 2, { crewId: "crew", spineItem });
+  await subscribe(now + 3, { crewId: "other-crew", spineItem });
+  assert.deepEqual([older.written, newer.written], [plain.written, plain.written]);
+  assert.ok(plain.written > 0 && plain.written <= 7, `a subscription wrote ${plain.written} rows`);
+
+  const { subscriptions } = await call("listSubscriptions", { filter: { crewId: "crew" } });
+  assert.deepEqual(
+    (subscriptions as Record<string, unknown>[]).map(({ subscriptionId, crewId, goal, spineItem }) => ({
+      subscriptionId,
+      crewId,
+      goal,
+      spineItem,
+    })),
+    [
+      { subscriptionId: newer.subscriptionId, crewId: "crew", goal: "goal 2", spineItem },
+      { subscriptionId: older.subscriptionId, crewId: "crew", goal: "goal 1", spineItem },
+    ],
+  );
+});

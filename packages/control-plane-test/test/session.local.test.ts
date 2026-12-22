@@ -362,6 +362,71 @@ test("a turn sent without a model runs the persona's model until a send names on
   await channel.send({ type: "BoxGone", sessionId: started.sessionId, boxId: fourth.boxId });
 });
 
+test("a crew's work reads its goal and work item, and stays without a crew once the crew is deleted", async () => {
+  const personaId = personas.agent?.personaId ?? "";
+  const spineItem = "https://github.com/ct-owner/sandbox/issues/7";
+  const { sessionId } = must(
+    await run.api.POST("/v1/sessions", {
+      body: { personaId, repository: "ct-owner/sandbox", model: "haiku", prompt: "Lead the work", spineItem },
+    }),
+    "POST /v1/sessions",
+  ).session;
+  run.ledger.record("Session", sessionId);
+  const session = { params: { path: { sessionId } } };
+  const { boxId } = await runTurn();
+  const read = must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET /v1/sessions/{sessionId}");
+  assert.equal(read.spineItem, spineItem);
+
+  const { crewId } = must(
+    await run.api.POST("/v1/crews", {
+      body: {
+        name: `${run.prefix}crew`,
+        foremanPersonaId: personaId,
+        members: [{ personaId, description: "Builds" }],
+        picker: { kind: "Foreman" },
+      },
+    }),
+    "POST /v1/crews",
+  );
+  run.ledger.record("Crew", crewId);
+  const subscribe = (crew: string) =>
+    run.api.POST("/v1/subscriptions", {
+      body: {
+        sessionId,
+        crewId: crew,
+        spineItem,
+        prompt: "The plan",
+        goal: "The issue is closed",
+        events: ["TurnCompleted"],
+        crewTags: [],
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      },
+    });
+  const refused = await subscribe("no-such-crew");
+  assert.equal(refused.response.status, 404);
+  assert.match(refused.error?.detail ?? "", /no crew no-such-crew/);
+  const { subscriptionId } = must(await subscribe(crewId), "POST /v1/subscriptions");
+
+  const listed = async () => {
+    const query = { params: { query: { crewId } } };
+    const { items } = must(await run.api.GET("/v1/subscriptions", query), "GET /v1/subscriptions");
+    return items.map(({ subscriptionId, goal, spineItem }) => ({ subscriptionId, goal, spineItem }));
+  };
+  assert.deepEqual(await listed(), [{ subscriptionId, goal: "The issue is closed", spineItem }]);
+
+  await run.ledger.remove(run.api, "Crew", crewId);
+  assert.deepEqual(await listed(), []);
+  const kept = must(
+    await run.api.GET("/v1/subscriptions/{subscriptionId}", { params: { path: { subscriptionId } } }),
+    "GET /v1/subscriptions/{subscriptionId}",
+  );
+  assert.deepEqual([kept.crewId, kept.spineItem, kept.state], [undefined, spineItem, "Active"]);
+
+  must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
+  await channel.next("BoxDiscard");
+  await channel.send({ type: "BoxGone", sessionId, boxId });
+});
+
 test("a turn edits sessions in bulk and reads one outcome per distinct session in request order", async () => {
   const personaId = personas.agent?.personaId ?? "";
   must(

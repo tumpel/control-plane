@@ -505,6 +505,7 @@ type SessionViewRow = SessionRow & {
   issue_title: string | null;
   issue_html_url: string | null;
   issue_branch: string | null;
+  spine_item: string | null;
   tags: string;
   origin_session_id: string | null;
   origin_turn_id: string | null;
@@ -702,6 +703,7 @@ const selectSessionView = (db: DurableDb<typeof tenantSchema>) => {
     sessionPrebuildAbsences,
     sessionPrebuildBoots,
     sessionPrebuildCheckouts,
+    sessionSpineItems,
   } = tenantSchema;
   const tags = db
     .select({ tags: query<string>`json_group_array(${sessionTags.tag})` })
@@ -728,6 +730,7 @@ const selectSessionView = (db: DurableDb<typeof tenantSchema>) => {
       issue_title: listedIssue.title,
       issue_html_url: listedIssue.htmlUrl,
       issue_branch: listedIssue.branch,
+      spine_item: sessionSpineItems.spineItem,
       tags: query<string>`(${tags})`,
       origin_session_id: sessionOrigins.originSessionId,
       origin_turn_id: sessionOrigins.originTurnId,
@@ -754,6 +757,7 @@ const selectSessionView = (db: DurableDb<typeof tenantSchema>) => {
     .leftJoin(sessionBoxMemory, eq(sessionBoxMemory.sessionId, listedSession.sessionId))
     .leftJoin(sessionBoxDisk, eq(sessionBoxDisk.sessionId, listedSession.sessionId))
     .leftJoin(sessionBoxRetention, eq(sessionBoxRetention.sessionId, listedSession.sessionId))
+    .leftJoin(sessionSpineItems, eq(sessionSpineItems.sessionId, listedSession.sessionId))
     .leftJoin(turnGoals, eq(turnGoals.turnId, listedTurn.turnId))
     .leftJoin(turnWarnings, eq(turnWarnings.turnId, listedTurn.turnId))
     .leftJoin(turnFailures, eq(turnFailures.turnId, listedTurn.turnId))
@@ -911,6 +915,7 @@ const toSession = (tenantId: string, row: SessionViewRow, stale: StaleHosts): Se
             htmlUrl: row.issue_html_url,
             branch: row.issue_branch,
           },
+    spineItem: row.spine_item ?? undefined,
     harness: row.harness,
     harnessVersion: row.harness_version,
     model: namedModel(row) ?? undefined,
@@ -4812,6 +4817,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       personaId: input.start.personaId,
       repository: input.start.repository,
       origin: issue === null ? { kind: "Prompt" } : { kind: "Issue", ...issue },
+      spineItem: input.start.spineItem,
       harness: input.harness,
       harnessVersion: input.harnessVersion,
       model: namedModel(this.queuedModel(sessionId) ?? row.session) ?? undefined,
