@@ -51,8 +51,8 @@ type Abilities = { antigravity?: boolean; unnamedModel?: boolean };
 
 export type ControlConnection =
   | { phase: "AwaitingHello"; nonce: string }
-  | ({ phase: "Welcoming"; protocolVersion: number; cursor: number } & Abilities)
-  | ({ phase: "Open"; protocolVersion: number; cursor: number; replayedThrough: number } & Abilities)
+  | ({ phase: "Welcoming"; protocolVersion: number; cursor: number; acked: number } & Abilities)
+  | ({ phase: "Open"; protocolVersion: number; cursor: number; acked: number; replayedThrough: number } & Abilities)
   | { phase: "Closed" };
 
 export type OpenConnection = Extract<ControlConnection, { phase: "Open" }>;
@@ -273,26 +273,25 @@ const sequenceMessage = (
   return sequence(ledger, message, cursor);
 };
 
+export const unackedLedger = (connection: ControlConnection, context: ControlContext): Ledger<StoredControlMessage> =>
+  acked(context.ledger.load(), "acked" in connection ? connection.acked : 0);
+
 const store = (
   message: StoredControlMessage,
   connection: ControlConnection,
   context: ControlContext,
 ): Frame<StoredControlMessage> | null => {
-  const sequenced = sequenceMessage(context.ledger.load(), message, "cursor" in connection ? connection.cursor : 0);
+  const ledger = unackedLedger(connection, context);
+  const sequenced = sequenceMessage(ledger, message, "cursor" in connection ? connection.cursor : 0);
   if (sequenced === null) return null;
   context.ledger.save(sequenced.ledger);
   return sequenced.frame;
 };
 
-const dropAcked = (
-  context: ControlContext,
-  ack: number,
-  ledger = context.ledger.load(),
-): Ledger<StoredControlMessage> => {
-  const kept = acked(ledger, ack);
-  if (kept.unacked.length !== ledger.unacked.length) context.ledger.save(kept);
-  return kept;
-};
+const ackedThrough = (connection: OpenConnection, ack: number): OpenConnection => ({
+  ...connection,
+  acked: Math.max(connection.acked, ack),
+});
 
 const sending = new WeakMap<LedgerStore<StoredControlMessage>, Promise<void>>();
 const replaying = new WeakMap<LedgerStore<StoredControlMessage>, ControlEnvelope[]>();
@@ -372,7 +371,7 @@ const hello = async (
         CloseCode.ProtocolError,
         `Hello must report received between ${lastAck} and ${ledger.sent}; reconnect with the saved channel cursor`,
       );
-    ledger = dropAcked(context, received, ledger);
+    ledger = acked(ledger, received);
   }
   for (const frame of ledger.unacked) {
     const refused = unspoken(channelProtocol, frame.message.type, frame.seq, context);
@@ -391,6 +390,7 @@ const hello = async (
       phase: "Welcoming",
       protocolVersion: channelProtocol,
       cursor: envelope.resendFrom - 1,
+      acked: envelope.received ?? 0,
       ...(antigravity ? { antigravity } : {}),
       ...(unnamedModel ? { unnamedModel } : {}),
     },
@@ -440,7 +440,7 @@ export const welcome = async (
   const { backlog, connection } = await inSeqOrder(context, async () => {
     const connection = context.connection.load();
     if (connection.phase !== "Welcoming") throw new Error(`Welcome reached a connection in phase ${connection.phase}`);
-    const stored = context.ledger.load();
+    const stored = unackedLedger(connection, context);
     const { protocolVersion, cursor } = connection;
     let ledger = stored;
     for (const order of orders) {
@@ -539,9 +539,8 @@ export const receive = async (
     return close(context.port, CloseCode.ProtocolError, "Hello arrived twice on one connection");
   }
   if (envelope.type === "Heartbeat") {
-    dropAcked(context, envelope.ack);
     return {
-      connection,
+      connection: ackedThrough(connection, envelope.ack),
       event: {
         kind: "Heartbeat",
         usage: envelope.usage,
@@ -566,9 +565,8 @@ export const receive = async (
     };
   }
   if (arrived.kind === "Gap") return gap(context, arrived.expected, arrived.got);
-  dropAcked(context, envelope.ack);
   return {
-    connection,
+    connection: ackedThrough(connection, envelope.ack),
     event: {
       kind: "Message",
       frame: { type: "Frame", seq: envelope.seq, ack: envelope.ack, message },

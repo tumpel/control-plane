@@ -576,7 +576,7 @@ test("a live frame newer than the connection's protocol version closes the conne
 test("a connection left open on protocol 55 is closed as an unsupported version on its next frame", async () => {
   const channel = setup();
   const link = channel.connect();
-  link.connection = { phase: "Open", protocolVersion: 55, cursor: 0, replayedThrough: 0 };
+  link.connection = { phase: "Open", protocolVersion: 55, cursor: 0, acked: 0, replayedThrough: 0 };
   await link.deliver(frame(1, 0, snapshotDone("snap-1")));
   assert.deepEqual(link.closed, {
     code: CloseCode.UnsupportedVersion,
@@ -591,7 +591,7 @@ test("a connection left open on protocol 55 is closed as an unsupported version 
 
 test("a connection left open on protocol 55 is closed on an oversized frame, not refused", async () => {
   const link = setup().connect();
-  link.connection = { phase: "Open", protocolVersion: 55, cursor: 0, replayedThrough: 0 };
+  link.connection = { phase: "Open", protocolVersion: 55, cursor: 0, acked: 0, replayedThrough: 0 };
   const line: HostMessage = {
     type: "TurnLines",
     turnId: "turn-1",
@@ -681,6 +681,7 @@ test(`a Hello offering ${CHANNEL_PROTOCOL_OLDEST - 2} to ${CHANNEL_PROTOCOL_OLDE
     phase: "Open",
     protocolVersion: CHANNEL_PROTOCOL_OLDEST,
     cursor: 3,
+    acked: 0,
     replayedThrough: 0,
   });
 });
@@ -692,8 +693,8 @@ const stored = async () => {
   return { channel, link };
 };
 
-test("a frame below resendFrom is a duplicate acked again, the next is acked once its effect is stored and its ack drops stored outbound frames", async () => {
-  const { channel, link } = await stored();
+test("a frame below resendFrom is a duplicate acked again, the next is acked once its effect is stored and its ack ends the wait for outbound frames", async () => {
+  const { link } = await stored();
   await link.deliver(frame(2, 0, snapshotDone("snap-2")));
   await link.deliver(frame(3, 0, snapshotDone("snap-3")));
   await link.deliver(frame(3, 0, snapshotDone("snap-3")));
@@ -705,11 +706,11 @@ test("a frame below resendFrom is a duplicate acked again, the next is acked onc
   await control.send(link.connection, snapshotRequest("snap-4"), link.context);
   assert.deepEqual(frames(link.sent).at(-1), { type: "Frame", seq: 1, ack: 3, message: snapshotRequest("snap-4") });
   await link.deliver(frame(4, 1, snapshotDone("snap-4")));
-  assert.deepEqual(channel.ledger.current.unacked, []);
+  assert.deepEqual(control.unackedLedger(link.connection, link.context).unacked, []);
 });
 
-test("a Heartbeat ack drops the stored outbound frames up to it and carries its telemetry", async () => {
-  const { channel, link } = await stored();
+test("a Heartbeat ack ends the wait for the outbound frames up to it and carries its telemetry", async () => {
+  const { link } = await stored();
   await control.send(link.connection, snapshotRequest("snap-1"), link.context);
   await control.send(link.connection, snapshotRequest("snap-2"), link.context);
   const telemetry = {
@@ -729,7 +730,7 @@ test("a Heartbeat ack drops the stored outbound frames up to it and carries its 
     telemetry,
   } as HostEnvelope);
   assert.deepEqual(
-    channel.ledger.current.unacked.map((unacked) => unacked.seq),
+    control.unackedLedger(link.connection, link.context).unacked.map((unacked) => unacked.seq),
     [2],
   );
   assert.deepEqual(link.events.at(-1), {
