@@ -182,7 +182,7 @@ import {
   shortOf,
   type Unplaceable,
 } from "./placement";
-import { bootChoice, checkoutLayer, type LayerAbsence, PREBUILD_ARCHITECTURE } from "./prebuild-rules.ts";
+import { bootChoice, checkoutLayer, type LayerAbsence, PREBUILD_ARCHITECTURE, wakesOnDisk } from "./prebuild-rules.ts";
 import { signerOf } from "./presign";
 import { cancelWakes } from "./rate-limit-wake.ts";
 import {
@@ -6446,7 +6446,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.failTurn(tenantId, turnId, "ImageNotReleased", plain.detail, iso(now));
       return { kind: "Withdrawn" };
     }
-    const boot = boots ? await this.chooseBoot(tenantId, session, build !== null, plain.host) : null;
+    const wokenBoxId = boots ? this.wokenBox(turn, hostId) : null;
+    const boot =
+      boots && wokenBoxId === null ? await this.chooseBoot(tenantId, session, build !== null, plain.host) : null;
     if (boot?.kind === "BaseImageGone") {
       this.ctx.storage.transactionSync(() =>
         this.setPrebuildConfigurationFailing(boot.prebuildConfigurationId, "BaseImageGone", boot.detail, now),
@@ -6459,7 +6461,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.failTurn(tenantId, turnId, "BaseImageGone", detail, iso(now));
       return { kind: "Withdrawn" };
     }
-    const base = boot?.kind === "Layer" ? boot.layer.base : (build?.base ?? null);
+    const wokenBase = wokenBoxId === null ? null : this.keptBaseOf(session.session_id, wokenBoxId);
+    const base = boot?.kind === "Layer" ? boot.layer.base : (build?.base ?? wokenBase);
     const guest =
       base === null
         ? plain
@@ -6604,7 +6607,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .limit(1)
       .all();
     this.recordImage(turnId, guest.image, now);
-    if (boot !== null) this.recordBoot(session.session_id, guest.harnessVersion, boot, now);
+    if (boots) {
+      const { sessions } = tenantSchema;
+      durableDb(this.ctx.storage, tenantSchema)
+        .update(sessions)
+        .set({ harnessVersion: guest.harnessVersion })
+        .where(eq(sessions.sessionId, session.session_id))
+        .run();
+    }
+    if (boot !== null) this.recordBoot(session.session_id, boot, now);
     const credentialSeconds = turnCredentialSeconds(settings);
     const snapshots = await this.downloads(stored, credentialSeconds, now);
     const prebuildLayers =
@@ -6656,6 +6667,44 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (await takesPrebuildGuest(this.env.DB, report.hostId)) hostIds.add(report.hostId);
     }
     return hostIds;
+  }
+
+  private wokenBox(turn: TurnRow, hostId: string): string | null {
+    const { turns, turnFolds, suspendedDisks } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const last =
+      db
+        .select({ hostId: turns.hostId, boxId: turns.boxId, retainedBoxId: suspendedDisks.boxId })
+        .from(turns)
+        .leftJoin(suspendedDisks, eq(suspendedDisks.sessionId, turns.sessionId))
+        .where(
+          and(
+            eq(turns.sessionId, turn.session_id),
+            ne(turns.turnId, turn.turn_id),
+            ne(turns.state, "Offered"),
+            notInArray(turns.turnId, db.select({ turnId: turnFolds.turnId }).from(turnFolds)),
+          ),
+        )
+        .orderBy(desc(turns.createdAt), desc(rowId(turns)))
+        .limit(1)
+        .get() ?? null;
+    return last !== null && wakesOnDisk(last, hostId) ? last.boxId : null;
+  }
+
+  private keptBaseOf(sessionId: string, boxId: string): ReleaseBaseImage | null {
+    const { turns, turnLayeredImages, prebuildBaseImages } = tenantSchema;
+    const booted = durableDb(this.ctx.storage, tenantSchema)
+      .select({ base: getTableColumns(prebuildBaseImages) })
+      .from(turns)
+      .innerJoin(turnLayeredImages, eq(turnLayeredImages.turnId, turns.turnId))
+      .leftJoin(prebuildBaseImages, eq(prebuildBaseImages.imageDigest, turnLayeredImages.baseImageDigest))
+      .where(and(eq(turns.sessionId, sessionId), eq(turns.boxId, boxId)))
+      .orderBy(asc(turns.createdAt), asc(rowId(turns)))
+      .limit(1)
+      .get();
+    if (booted === undefined || booted.base === null) return null;
+    const { imageDigest, kernelDigest, manifestDigest } = booted.base;
+    return { architecture: PREBUILD_ARCHITECTURE, imageDigest, kernelDigest, manifestDigest };
   }
 
   private async chooseBoot(
@@ -6753,14 +6802,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private recordBoot(
     sessionId: string,
-    harnessVersion: string,
     boot: Exclude<BootDecision, { kind: "BaseImageGone" }>,
     now: number,
   ): void {
-    const { sessions, sessionPrebuildBoots, sessionPrebuildAbsences } = tenantSchema;
+    const { sessionPrebuildBoots, sessionPrebuildAbsences } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     this.ctx.storage.transactionSync(() => {
-      db.update(sessions).set({ harnessVersion }).where(eq(sessions.sessionId, sessionId)).run();
       db.delete(sessionPrebuildBoots).where(eq(sessionPrebuildBoots.sessionId, sessionId)).run();
       db.delete(sessionPrebuildAbsences).where(eq(sessionPrebuildAbsences.sessionId, sessionId)).run();
       if (boot.kind === "Layer") {
