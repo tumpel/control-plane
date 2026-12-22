@@ -12,6 +12,7 @@ import {
 } from "@tumpel/schemas";
 import { and, count, eq, inArray, isNull, lte, ne, or, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
+import { errorOf } from "./backoff.ts";
 import { boundedTo } from "./bounded-detail.ts";
 import type { ConfigTrigger } from "./configs.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
@@ -46,10 +47,12 @@ type Updated = z.infer<typeof UpdateTriggerResultSchema>["updated"];
 type Fired = z.infer<typeof TriggerFiredResultSchema>["fired"];
 type Origin = { kind: "Trigger"; triggerId: string; deliveryId: string };
 
-const refusalOf = ({ problem }: Refused): TriggerStartRefusal => {
-  const detail = `${problem.detail}. ${problem.fix}`;
-  return { code: problem.code, detail: boundedTo(TriggerStartRefusalSchema.shape.detail.maxLength, detail) };
-};
+const refusalDetail = (detail: string): string => boundedTo(TriggerStartRefusalSchema.shape.detail.maxLength, detail);
+
+const refusalOf = ({ problem }: Refused): TriggerStartRefusal => ({
+  code: problem.code,
+  detail: refusalDetail(`${problem.detail}. ${problem.fix}`),
+});
 
 type GitHubSource = Extract<TriggerCreate["source"], { kind: "GitHub" }>;
 type ConnectorSource = Extract<TriggerCreate["source"], { kind: "Connector" }>;
@@ -586,7 +589,12 @@ export abstract class TenantTriggers extends TenantWebhooks {
       if (trigger === null || trigger.source.kind !== "Schedule") continue;
       const { source } = trigger;
       if (source.state.kind !== "Armed" || source.state.nextRunAt !== row.dueAt) continue;
-      await this.fireSchedule(trigger, row.dueAt, now, check);
+      await this.fireSchedule(trigger, row.dueAt, now, check).catch((error: unknown) => {
+        const origin = { kind: "Trigger" as const, triggerId: trigger.triggerId, deliveryId: row.dueAt };
+        const detail = `the schedule failed: ${errorOf(error).message}`;
+        this.refuseFire(trigger, origin, { code: "UnexpectedFault", detail: refusalDetail(detail) }, now);
+        throw error;
+      });
     }
   }
 

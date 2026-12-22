@@ -3696,6 +3696,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       eq(sessions.state, "Idle"),
       not(this.sessionHasTurn(sessions.sessionId, inArray(turns.state, IN_FLIGHT))),
       notExists(this.unresolvedStopFailure()),
+      notExists(this.unresolvedSnapshotFailure()),
     );
     const lastTurnEndedAt = query<number>`coalesce((${latestEnd}), ${sessions.updatedAt})`;
     const rows = db
@@ -3736,32 +3737,37 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private unresolvedStopFailure() {
-    const { sessions, stopFailures, turns } = tenantSchema;
+    const { stopFailures } = tenantSchema;
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select({ failureId: stopFailures.stopFailureId })
+      .from(stopFailures)
+      .where(this.unresolved(stopFailures.sessionId, stopFailures.createdAt, gte));
+  }
+
+  private unresolvedSnapshotFailure() {
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select({ failureId: snapshotFailures.snapshotId })
+      .from(snapshotFailures)
+      .where(this.unresolved(snapshotFailures.sessionId, snapshotFailures.createdAt, gt));
+  }
+
+  private unresolved(failedSessionId: Column, failedAt: Column, since: typeof gt): SQL | undefined {
+    const { sessions, turns } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const latestEnd = db
       .select({ updatedAt: max(turns.updatedAt) })
       .from(turns)
       .where(eq(turns.sessionId, sessions.sessionId));
-    return db
-      .select({ failureId: stopFailures.stopFailureId })
-      .from(stopFailures)
-      .where(
-        and(
-          eq(stopFailures.sessionId, sessions.sessionId),
-          query`${stopFailures.createdAt} >= coalesce((${latestEnd}), 0)`,
-          notExists(
-            db
-              .select({ snapshotId: snapshotTable.snapshotId })
-              .from(snapshotTable)
-              .where(
-                and(
-                  eq(snapshotTable.sessionId, sessions.sessionId),
-                  gt(snapshotTable.updatedAt, stopFailures.createdAt),
-                ),
-              ),
-          ),
-        ),
-      );
+    return and(
+      eq(failedSessionId, sessions.sessionId),
+      since(failedAt, query`coalesce((${latestEnd}), 0)`),
+      notExists(
+        db
+          .select({ snapshotId: snapshotTable.snapshotId })
+          .from(snapshotTable)
+          .where(and(eq(snapshotTable.sessionId, sessions.sessionId), gt(snapshotTable.updatedAt, failedAt))),
+      ),
+    );
   }
 
   protected retainedDisks(earliestOn: string | null = null): HeldBox[] {

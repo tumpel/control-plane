@@ -191,7 +191,7 @@ type DueSend = {
   attempts: number;
   take: () => boolean;
   retry: (at: string) => void;
-  sendFailed?: (error: unknown) => void;
+  sendFailed: (error: unknown) => Promise<void>;
 };
 
 type PersonaRow = typeof tenantSchema.personas.$inferSelect & { maxIdleSeconds: number | null };
@@ -283,12 +283,12 @@ export class Tenant extends TenantArbiters {
     if (this.recoveryHeld) return;
     const tenantId = this.tenantName();
     const now = Date.now();
+    await this.takeDueSteps(tenantId, now);
     await this.revokeDue(tenantId, now);
     await this.resendDue(tenantId, now);
     await this.wakeDue(tenantId, now);
     this.expireSubscriptions(now);
     await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
-    await this.takeDueSteps(tenantId, now);
     await this.takeDueKeyReads(tenantId, now);
     this.takeScheduleAlarmDirty();
     this.takeLifecycleAlarmDirty();
@@ -319,7 +319,7 @@ export class Tenant extends TenantArbiters {
       await this.armAlarm(resend.turnId);
       hosts ??= this.hostRecords(tenantId);
       await hosts.then(
-        (records) => this.resend(tenantId, resend, records, now, (error) => this.resendFailed(resend, error)),
+        (records) => this.resend(tenantId, resend, records, now, async (error) => this.resendFailed(resend, error)),
         (error: unknown) => {
           this.resendFailed(resend, error);
           throw error;
@@ -343,7 +343,7 @@ export class Tenant extends TenantArbiters {
     { turnId, sessionId, prompt, goal, caller: storedCaller, principalId, attempts }: DueResend,
     hosts: TenantInput<"sendTurn">["hosts"],
     now: number,
-    sendFailed: (error: unknown) => void,
+    sendFailed: DueSend["sendFailed"],
   ): Promise<void> {
     const storage = this.ctx.storage;
     const caller = this.resendCaller(turnId, sessionId, principalId, storedCaller);
@@ -364,10 +364,15 @@ export class Tenant extends TenantArbiters {
     for (const wake of due) {
       const caller = { kind: "Person" as const, principalId: wake.principalId };
       const send = { prompt: wakePrompt(wake) };
+      const take = () => takeWake(storage, wake);
       await this.sendDue(tenantId, wake.sessionId, send, caller, hosts, now, {
         attempts: wake.attempts,
-        take: () => takeWake(storage, wake),
+        take,
         retry: (at) => retryWake(storage, wake, at),
+        sendFailed: async (error) => {
+          const refusal = startRefusal("ImageNotReleased", `the wake-up failed: ${errorOf(error).message}`);
+          await this.recordSendRefusal({ tenantId, caller, sessionId: wake.sessionId, now, refusal }, take);
+        },
       });
     }
   }
@@ -382,9 +387,8 @@ export class Tenant extends TenantArbiters {
     due: DueSend,
   ): Promise<void> {
     const record = this.sendRefused(caller, hosts, now, due.take);
-    const sendFailed = due.sendFailed;
     let recording = false;
-    const attempting = this.sendTurn(
+    const sent = await this.sendTurn(
       tenantId,
       sessionId,
       send,
@@ -396,14 +400,10 @@ export class Tenant extends TenantArbiters {
         recording = true;
         record(launch, session, refusal);
       },
-    );
-    const sent =
-      sendFailed === undefined
-        ? await attempting
-        : await attempting.catch((error: unknown) => {
-            if (!recording) sendFailed(error);
-            throw error;
-          });
+    ).catch(async (error: unknown) => {
+      if (!recording) await due.sendFailed(error);
+      throw error;
+    });
     if (sent.kind === "Sent" || sent.kind === "Stranded" || sent.kind === "Unplaced") return;
     const temporary = sent.kind === "Draining" || sent.kind === "ConnectorDisconnected";
     if (temporary && due.attempts < DUE_SEND_RETRIES) {
