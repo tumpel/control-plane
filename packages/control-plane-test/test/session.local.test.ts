@@ -905,58 +905,6 @@ test("a woken session keeps its Hit on its retained disk and reads the offered b
   await place("Open");
 });
 
-test("two changes to different secret sets of a prebuild configuration at the same moment both hold", async () => {
-  const [configuration] = must(
-    await run.api.GET("/v1/prebuild-configurations", { params: { query: { repository: "local-user/sandbox" } } }),
-    "GET /v1/prebuild-configurations",
-  ).items;
-  if (configuration === undefined) assert.fail("the tenant has no prebuild configuration");
-  const { prebuildConfigurationId } = configuration;
-  const path = { params: { path: { prebuildConfigurationId } } };
-  const [apps = "", maps = "", cloud = ""] = await Promise.all(
-    ["apps", "maps", "cloud"].map(async (name) => {
-      const { secretSetId } = must(
-        await run.api.POST("/v1/secret-sets", {
-          body: { name: `${run.prefix}${name}`, secrets: [{ kind: "Variable", name: "TOKEN", value: name }] },
-        }),
-        "POST /v1/secret-sets",
-      );
-      run.ledger.record("SecretSet", secretSetId);
-      return secretSetId;
-    }),
-  );
-  const replace = async (secretSetIds: string[]) =>
-    must(
-      await run.api.PATCH("/v1/prebuild-configurations/{prebuildConfigurationId}", { ...path, body: { secretSetIds } }),
-      "PATCH /v1/prebuild-configurations/{prebuildConfigurationId}",
-    );
-  const route = "/v1/prebuild-configurations/{prebuildConfigurationId}/secret-sets/{secretSetId}";
-  const attach = (secretSetId: string) =>
-    run.api.PUT(route, { params: { path: { prebuildConfigurationId, secretSetId } } });
-  const detach = (secretSetId: string) =>
-    run.api.DELETE(route, { params: { path: { prebuildConfigurationId, secretSetId } } });
-  const read = async () =>
-    must(
-      await run.api.GET("/v1/prebuild-configurations/{prebuildConfigurationId}", path),
-      "GET /v1/prebuild-configurations/{prebuildConfigurationId}",
-    );
-
-  await replace([maps, apps]);
-  const [detached, attached] = await Promise.all([detach(maps), attach(cloud)]);
-  must(detached, `DELETE ${route}`);
-  must(attached, `PUT ${route}`);
-  const changed = await read();
-  assert.deepEqual(changed.secretSetIds, [apps, cloud]);
-
-  must(await run.api.PATCH("/v1/prebuild-settings", { body: { maxSecretSets: 2 } }), "PATCH /v1/prebuild-settings");
-  assert.deepEqual(must(await detach(maps), `DELETE ${route}`), changed);
-  assert.deepEqual(must(await attach(cloud), `PUT ${route}`), changed);
-  const refused = await attach(maps);
-  assert.deepEqual([refused.response.status, refused.error?.code], [400, "InvalidRequest"]);
-  assert.deepEqual(await read(), changed);
-  await replace([]);
-});
-
 test("a turn waits while its host has no slot, and a host that refused it gets it once more after a box goes", async () => {
   const start = async (prompt: string) => {
     const { session } = must(

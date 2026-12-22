@@ -8,6 +8,7 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
+import { sha256Hex } from "../src/crypto.ts";
 import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { localRelease } from "./release.ts";
@@ -68,6 +69,7 @@ const harness = createTestHarness({
         services: [{ binding: "METRICS", service: "metrics-recorder" }],
         vars: {
           ...config.vars,
+          DASHBOARD_ORIGIN: "http://dashboard.localhost",
           MISTRAL_CONSOLE_ORIGIN: origin,
           R2_ACCOUNT_ID: "account",
           R2_ACCESS_KEY_ID: "key",
@@ -390,23 +392,50 @@ test("a push delivery reports its rows once it has stored the outcome of its req
   assert.ok(delivery.written >= 2, `the delivery stored two updates and reported ${delivery.written} rows`);
 });
 
-test("a secret set attached to or detached from a prebuild configuration writes its own row, and a repeat writes none", async () => {
+test("changes to different secret sets of a prebuild configuration at the same moment all hold, each writes its own row, and a repeat writes none", async () => {
+  const token = "a".repeat(43);
+  for (const statement of [
+    "INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES ('owner', 'owner@example.com', 1, 1)",
+    "INSERT INTO memberships (tenant_id, principal_id, role, created_at) VALUES ('tenant', 'owner', 'Owner', 1)",
+    `INSERT INTO devices (device_id, token_sha256, tenant_id, principal_id, name, created_at, last_used_at)
+     VALUES ('device', '${await sha256Hex(token)}', 'tenant', 'owner', 'device', 1, 1)`,
+  ])
+    await env.DB.prepare(statement).run();
   await store(`
     INSERT INTO prebuild_configurations (prebuild_configuration_id, repository, branch, automatic_builds, rebuild_on_base_image_change,
       state, failed_builds, principal_id, onboarded_at, created_at, updated_at)
-    VALUES ('configuration', 'https://github.com/a/b', 'main', 0, 0, 'Inactive', 0, 'principal', '2026-01-01T00:00:00Z', 1, 1)`);
+    VALUES ('configuration', 'https://github.com/a/b', 'main', 0, 0, 'Inactive', 0, 'owner', '2026-01-01T00:00:00Z', 1, 1)`);
   await store(`
-    INSERT INTO secret_sets (secret_set_id, name, created_at, updated_at) SELECT value, value, 1, 1 FROM json_each('["maps", "cloud"]')`);
-  await store("INSERT INTO prebuild_configuration_secret_sets VALUES ('configuration', 'maps', 0)");
-  const change = async (operation: string, secretSetId: string): Promise<number> => {
-    await call(operation, { prebuildConfigurationId: "configuration", secretSetId, now: Date.now() });
-    return (await rowsOf(operation)).written;
+    INSERT INTO secret_sets (secret_set_id, name, created_at, updated_at)
+    SELECT value, value, 1, 1 FROM json_each('["old-1", "old-2", "old-3", "kept", "new-1", "new-2", "new-3"]')`);
+  await store(`
+    INSERT INTO prebuild_configuration_secret_sets
+    SELECT 'configuration', value, key FROM json_each('["old-1", "old-2", "old-3", "kept"]')`);
+  const change = async (method: "PUT" | "DELETE", secretSetId: string) => {
+    const path = `/v1/prebuild-configurations/configuration/secret-sets/${secretSetId}`;
+    const answer = await worker.fetch(path, { method, headers: { authorization: `Bearer ${token}` } });
+    return { status: answer.status, body: (await answer.json()) as Record<string, unknown> };
   };
-  const attach = "attachPrebuildConfigurationSecretSet";
-  const detach = "detachPrebuildConfigurationSecretSet";
-  const written = [];
-  for (const operation of [attach, attach, detach, detach]) written.push(await change(operation, "cloud"));
-  assert.deepEqual(written, [4, 0, 2, 0]);
+  const read = async () =>
+    (await call("getPrebuildConfiguration", { prebuildConfigurationId: "configuration" })).prebuildConfiguration as {
+      secretSetIds: string[];
+    };
+  const attached = async (): Promise<number> => (await rowsOf("attachPrebuildConfigurationSecretSet")).written;
+  const detached = async (): Promise<number> => (await rowsOf("detachPrebuildConfigurationSecretSet")).written;
+
+  await Promise.all([1, 2, 3].flatMap((set) => [change("DELETE", `old-${set}`), change("PUT", `new-${set}`)]));
+  const changed = await read();
+  assert.equal(changed.secretSetIds[0], "kept");
+  assert.deepEqual(changed.secretSetIds.toSorted(), ["kept", "new-1", "new-2", "new-3"]);
+  for (let each = 0; each < 3; each += 1) assert.deepEqual([await attached(), await detached()], [4, 2]);
+
+  await call("updatePrebuildSettings", { patch: { maxSecretSets: 4 }, now: Date.now() });
+  assert.deepEqual(await change("PUT", "kept"), { status: 200, body: changed });
+  assert.deepEqual(await change("DELETE", "old-1"), { status: 200, body: changed });
+  const refused = await change("PUT", "old-1");
+  assert.deepEqual([refused.status, refused.body.code], [400, "InvalidRequest"]);
+  assert.deepEqual([await attached(), await detached(), await attached()], [0, 0, 0]);
+  assert.deepEqual(await read(), changed);
 });
 
 test("a stored snapshot deletes the one it replaces, unless the old table still names it", async () => {
