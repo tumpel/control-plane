@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { toolchainFindings } from "./toolchain-files.ts";
 
-const GUEST = { Node: "26.13.1", Rust: "1.100.0", Python: "3.15.2" };
+const GUEST = { Node: "26.15.1", Rust: "1.100.0", Python: "3.15.2" };
 
 test("a toolchain file that asks for another version names both versions and the fix", () => {
   assert.deepEqual(
@@ -24,8 +24,8 @@ test("a toolchain file that asks for another version names both versions and the
       {
         code: "ToolchainMismatch",
         field: ".nvmrc",
-        detail: ".nvmrc asks for Node 24.1.0, and the guest image carries Node 26.13.1",
-        fix: "set .nvmrc to 26.13.1",
+        detail: ".nvmrc asks for Node 24.1.0, and the guest image carries Node 26.15.1",
+        fix: "set .nvmrc to 26.15.1",
       },
       {
         code: "ToolchainMismatch",

@@ -1,0 +1,11 @@
+{
+  "name": "npm",
+  "onCreateCommand": "npm ci",
+  "customizations": {
+    "tumpel": {
+      "prebuild": {
+        "cacheKey": { "files": ["package.json", "package-lock.json", ".nvmrc"] }
+      }
+    }
+  }
+}

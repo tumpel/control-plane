@@ -37,6 +37,7 @@ import { UBUNTU_PACKAGES } from "./guest-packages.mjs";
 import { installNpmNative } from "./harness-layer.mjs";
 import { layerRecipe } from "./harness-recipes.mjs";
 import { disabledReason, RELEASE_ARCHITECTURES } from "./release-architectures.mjs";
+import { unpackDeb } from "./unpack-deb.mjs";
 
 const OUT = resolve(process.env.TUMPEL_IMAGE_DIR ?? join(homedir(), "development", ".tmp", "tumpel-images"));
 const FIRECRACKER_CI = "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261111-778a26c0594c-0";
@@ -74,7 +75,7 @@ const PINS = {
     gh: "4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d",
     recall: "63c2e089b8623b1a0e9711c658d60d9a6aa210ebc64d87f68e4a651110533212",
     shed: "76719fe0223cc2baef531477ad6a13160bcda60894da0e5a251efe5ec5505022",
-    ltsNode: "5c063e46bab0fbc1c17cc445d7ff129cbdcd0471be6ed83b6ab864f8143bc864",
+    ltsNode: "382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae",
     fnm: "7807664f39d39fc518da1c35ba0181e4b3267603c4b1dedeb4b5fc6ae440a224",
     rustup: "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55",
     python: "ad23d1b73fac26440b0306ae06911031344c49a90ec19716c8362e7fa40cae43",
@@ -88,7 +89,7 @@ const PINS = {
     gh: "ee32df2323c8847f5fac6cb6b4b69ca75828e9329a8f22f677021f7b3306ce63",
     recall: "a6409e67ca07b8d003f2e0855bb3a5e531c51dbee0be9944c18b1bc49c2f76ca",
     shed: "7ca36d8d74a80468e630724638464857362f31e54c62e3010cfb4398d3f77972",
-    ltsNode: "89e1853138db51e8b82d3e98ba9c0d3f2956a28e5e55ea1b7e12d25aae92d5dd",
+    ltsNode: "47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420",
     fnm: "4eaff58b2c5bf30d0934027572dd0b5bbb60d2a1af309230b53662d4b1d45599",
     rustup: "9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282",
     python: "d1367a6c3cd86a9e35712072841f1376859f3b47a2a54e224421a0f9fd169047",
@@ -273,8 +274,7 @@ const download = async ({ url, digest, mirrors = [] }) => {
 };
 
 const installGit = async (tree, pins) => {
-  const dpkgDeb = tool("dpkg-deb");
-  for (const deb of [pins.git, pins.libcurl]) run(dpkgDeb, ["-x", await download(deb), tree]);
+  for (const deb of [pins.git, pins.libcurl]) unpackDeb(await download(deb), tree);
   writeFileSync(join(tree, "etc/gitconfig"), GITCONFIG);
   const local = join(tree, "usr", "local");
   for (const { pin, compression, destination, member } of [
@@ -321,8 +321,7 @@ const hostPins = () => {
 };
 
 const installPackages = async (tree, pins) => {
-  const dpkgDeb = tool("dpkg-deb");
-  for (const deb of pins.packages) run(dpkgDeb, ["-x", await download(deb), tree]);
+  for (const deb of pins.packages) unpackDeb(await download(deb), tree);
   for (const [link, target] of [
     ["cc", "gcc"],
     ["c++", "g++"],

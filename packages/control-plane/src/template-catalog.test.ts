@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { catalog, findVersion, type PrebuildTemplateVersion, recordProblems } from "./template-catalog.ts";
 
-const GUEST = { Node: "26.13.1", Rust: "1.100.0", Python: "3.15.2" };
-const NODE = [{ toolchain: "Node" as const, toolchainVersion: "26.13.1" }];
+const GUEST = { Node: "26.15.1", Rust: "1.100.0", Python: "3.15.2" };
+const NODE = [{ toolchain: "Node" as const, toolchainVersion: "26.15.1" }];
 
 const version = (prebuildTemplateVersion: number): PrebuildTemplateVersion => ({
   prebuildTemplateId: "npm",
@@ -84,6 +84,6 @@ test("the newest version must pin the guest image's toolchain, and an older one 
     [],
   );
   assert.deepEqual(recordProblems([recorded(1, "a".repeat(64))], [onDisk(1, "a".repeat(64), old)], GUEST), [
-    "the newest npm version, 1, pins Node 24.0.0 and the guest image carries Node 26.13.1; add a version that pins 26.13.1",
+    "the newest npm version, 1, pins Node 24.0.0 and the guest image carries Node 26.15.1; add a version that pins 26.15.1",
   ]);
 });
