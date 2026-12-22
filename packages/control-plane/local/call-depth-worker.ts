@@ -39,7 +39,7 @@ class OpenRequests {
       });
     return new Proxy(namespace, {
       get: (target, name) => {
-        const own = Reflect.get(target, name).bind(target);
+        const own = Reflect.get<object, string | symbol>(target, name).bind(target);
         return name === "get" || name === "getByName" ? (id: unknown) => counted(own(id)) : own;
       },
     });

@@ -57,7 +57,7 @@ import { alias } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
-import { HOLDS_CHANNEL_PROTOCOL } from "./channel/control.ts";
+import { HOLDS_CHANNEL_PROTOCOL, preparedOffer } from "./channel/control.ts";
 import type {
   BootImage,
   BoxHold,
@@ -1845,20 +1845,26 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (turn.model_source === "Harness" && !(await this.unnamedModelHost(session.host_id))) return "Refused";
     const offer = await this.composeOffer(tenantId, session, turn, prompt);
     if (offer === null) return null;
-    return this.reportRefusesOffer(session.host_id) ?? this.sendOffer(turn.turn_id, session.host_id, offer);
+    return this.reportRefusesOffer(session.host_id) ?? this.sendOffer(tenantId, turn.turn_id, session.host_id, offer);
   }
 
   private async dispatchOffer(tenantId: string, turnId: string, hostId: string, offer: StoredTurnOffer): Promise<void> {
-    await this.sendSettled(tenantId, turnId, hostId, await this.sendOffer(turnId, hostId, offer));
+    await this.sendSettled(tenantId, turnId, hostId, await this.sendOffer(tenantId, turnId, hostId, offer));
   }
 
-  private sendOffer(turnId: string, hostId: string, offer: StoredTurnOffer): Promise<OfferSent> {
+  private async sendOffer(
+    tenantId: string,
+    turnId: string,
+    hostId: string,
+    offer: StoredTurnOffer,
+  ): Promise<OfferSent> {
     this.dispatchingOffers.add(turnId);
-    return this.host(hostId)
-      .send(offer)
-      .finally(() => {
-        this.dispatchingOffers.delete(turnId);
-      });
+    try {
+      const prepared = await this.prepareOffer(tenantId, turnId, hostId, offer.boxId, Date.now());
+      return await this.host(hostId).send(offer, preparedOffer(offer, prepared));
+    } finally {
+      this.dispatchingOffers.delete(turnId);
+    }
   }
 
   private async dispatchAttempt(

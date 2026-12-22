@@ -1,9 +1,12 @@
 import { storageFailed } from "../storage.ts";
 import { TenantSkew } from "../tenant-api.ts";
 
+const callDepthReached = (error: unknown): boolean => error instanceof Error && /subrequest depth/i.test(error.message);
+
 export const resendable = (error: unknown): boolean =>
   error instanceof TenantSkew ||
   storageFailed(error) ||
+  callDepthReached(error) ||
   (typeof error === "object" && error !== null && "retryable" in error && error.retryable === true);
 
 export const durableObjectReset = (error: unknown): boolean =>

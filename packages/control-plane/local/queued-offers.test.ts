@@ -52,7 +52,12 @@ const store = async (statement: string): Promise<Record<string, unknown>[]> =>
     unknown
   >[];
 
-const SESSION_DETAILS = { ...emptySessionDetails, endpoint: "http://api.localhost", modelSource: "Call", boxRetention: "Off" };
+const SESSION_DETAILS = {
+  ...emptySessionDetails,
+  endpoint: "http://api.localhost",
+  modelSource: "Call",
+  boxRetention: "Off",
+};
 const TURN_DETAILS = { ...emptyTurnDetails, model: "model", modelSource: "Call" };
 
 const storeTurn = async (id: string, hostId: string, state: "Running" | "Offered", memoryMib: number, at: number) => {
@@ -69,10 +74,11 @@ const storeTurn = async (id: string, hostId: string, state: "Running" | "Offered
   );
 };
 
-const call = async (operation: string, input: object): Promise<void> => {
+const call = async (operation: string, input: object): Promise<object> => {
   const request = { tenantApiVersion: TenantApiProtocol.Version, operation, input: { tenantId: "tenant", ...input } };
   const answer = await env.TENANT.getByName("tenant").handle(request);
   assert.ok("result" in answer, JSON.stringify(answer));
+  return answer.result as object;
 };
 
 before(async () => {
@@ -114,7 +120,9 @@ before(async () => {
 
 after(() => harness.close());
 
-test("two hosts that free room at once start every queued session and keep every transcript line", { timeout: 30_000 }, async (t) => {
+test("two hosts that free room at once start every queued session and keep every transcript line", {
+  timeout: 30_000,
+}, async (t) => {
   const channels = new Map<string, Channel>();
   for (const hostId of HOSTS) {
     await storeTurn(`full-${hostId}`, hostId, "Running", 14_000, 1);
@@ -135,8 +143,20 @@ test("two hosts that free room at once start every queued session and keep every
     await Promise.all(frames);
   };
   await Promise.all([...channels].map(([hostId, channel]) => talk(hostId, channel)));
+
+  for (const { host_id: hostId } of await store("SELECT host_id FROM turn_records WHERE turn_id LIKE 'queued-%'")) {
+    const channel = channels.get(String(hostId));
+    assert.ok(channel);
+    const { turnId, boxId } = await channel.next("TurnOffer");
+    await channel.send({ type: "TurnClaim", turnId, boxId });
+    await channel.next("TurnClaimed");
+  }
   assert.deepEqual(
     await store("SELECT state, count(*) AS turns FROM turn_records WHERE turn_id LIKE 'queued-%' GROUP BY state"),
-    [{ state: "Offered", turns: QUEUED }],
+    [{ state: "Running", turns: QUEUED }],
   );
+  for (const hostId of HOSTS) {
+    const { turn } = (await call("getTurn", { turnId: `talking-${hostId}` })) as { turn: { lineCount: number } };
+    assert.equal(turn.lineCount, LINES);
+  }
 });

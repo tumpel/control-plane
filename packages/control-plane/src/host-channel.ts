@@ -11,6 +11,7 @@ import type {
   BoxHold,
   BoxOrder,
   ControlEnvelope,
+  ControlMessage,
   Frame,
   HostDiskFree,
   HostMessage,
@@ -186,7 +187,7 @@ export class HostChannel extends DurableObject<Env> {
     }
   }
 
-  async send(message: StoredControlMessage): Promise<OfferSent> {
+  async send(message: StoredControlMessage, prepared?: ControlMessage): Promise<OfferSent> {
     const host = this.host();
     if (host === null) throw new Error(`a ${message.type} reached a host object that was never registered`);
     if (host.revoked === 1) return "Offline";
@@ -197,7 +198,7 @@ export class HostChannel extends DurableObject<Env> {
       await control.send({ phase: "Closed" }, message, this.context(null, host, null));
       return this.revokedMark() ? "Offline" : "Sent";
     }
-    const spoken = await control.prepare(message, this.context(null, host, null));
+    const spoken = prepared ?? (await control.prepare(message, this.context(null, host, null)));
     const read = this.openSocket();
     const guest =
       read !== undefined &&
