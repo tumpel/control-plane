@@ -127,6 +127,7 @@ INSERT INTO trigger_github_events VALUES ('tenant', 'push'), ('hook', 'check_sui
 INSERT INTO trigger_connector_events VALUES ('linear', 'c2', 'issue.updated');
 INSERT INTO trigger_start_repositories VALUES ('linear', 'https://github.com/o/r'), ('at', 'https://github.com/o/r');
 INSERT INTO trigger_conditions VALUES ('hook', 1, 'conclusion', 'success'), ('hook', 0, 'branch', 'main'), ('hook', 1, 'conclusion', 'failure');
+INSERT INTO cancelled_start_deliveries VALUES ('cancelled', 'tenant', 'delivery-8');
 INSERT INTO trigger_session_targets VALUES ('hook', 'running'), ('linear', 'running'), ('cron', 'suspended');
 INSERT INTO trigger_handovers VALUES ('at', 'idle');
 INSERT INTO trigger_armers VALUES ('hook', 'idle');

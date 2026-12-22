@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { after, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
-import { apiUrl, done, must } from "@tumpel/control-plane-seed/client";
+import { apiUrl, done, fromEnv, must } from "@tumpel/control-plane-seed/client";
 import { profile, seed } from "@tumpel/control-plane-seed/seed";
 import type { components, paths } from "@tumpel/openapi/paths";
 import { GuestProtocol, SessionPrebuildLayerSchema } from "@tumpel/schemas";
@@ -641,7 +642,7 @@ test("a start and a warm session that nobody names a model for both wait for a n
   );
 });
 
-test("an Owner creates the GitHub App, installs it on an account and lists the repositories it covers", async () => {
+test("an Owner installs the GitHub App, and an event that fires a trigger while the only host is full starts one session once a box is freed", async () => {
   const { principal } = must(await run.api.GET("/v1/whoami"), "GET /v1/whoami");
   const cookie = await accessCookie(principal.email);
   const page = (path: string): Promise<Response> => fetch(new URL(path, apiUrl), { headers: { cookie } });
@@ -685,6 +686,108 @@ test("an Owner creates the GitHub App, installs it on an account and lists the r
     repositories.items.map(({ owner, name, defaultBranch }) => ({ owner, name, defaultBranch })),
     [{ owner: "local-user", name: "sandbox", defaultBranch: "main" }],
   );
+
+  const persona = must(
+    await run.api.POST("/v1/personas", {
+      body: {
+        name: `${run.prefix}whole-host`,
+        harness: "ClaudeCode",
+        secretSetId: secretSets.agent?.secretSetId ?? "",
+        connectorIds: [],
+        boxMemoryMib: 16_384,
+      },
+    }),
+    "POST /v1/personas",
+  );
+  run.ledger.record("Persona", persona.personaId);
+  const target = { personaId: persona.personaId, model: "haiku" };
+  const filler = must(
+    await run.api.POST("/v1/sessions", {
+      body: { ...target, repository: "ct-owner/sandbox", prompt: "Fill", tags: [run.prefix.slice(0, -1)] },
+    }),
+    "POST /v1/sessions",
+  ).session;
+  run.ledger.record("Session", filler.sessionId);
+  const filling = await claimTurn(channel);
+  assert.equal(filling.sessionId, filler.sessionId);
+
+  const { triggerId } = must(
+    await run.api.POST("/v1/triggers", {
+      body: {
+        ...target,
+        name: `${run.prefix}review`,
+        source: { kind: "GitHub", event: "pull_request", conditions: [{ field: "action", values: ["opened"] }] },
+        prompt: "Review {{number}}",
+      },
+    }),
+    "POST /v1/triggers",
+  );
+  const body = JSON.stringify({
+    action: "opened",
+    number: 7,
+    installation: { id: INSTALLATION_ID },
+    repository: { html_url: "https://github.com/local-user/sandbox" },
+  });
+  const signature = createHmac("sha256", fromEnv("TUMPEL_GITHUB_WEBHOOK_SECRET")).update(body).digest("hex");
+  const deliver = async (name: string) => {
+    const delivered = await fetch(new URL("/github/webhook", apiUrl), {
+      method: "POST",
+      headers: {
+        "x-github-event": "pull_request",
+        "x-github-delivery": `${run.prefix}${name}`,
+        "x-hub-signature-256": `sha256=${signature}`,
+      },
+      body,
+    });
+    assert.equal(delivered.status, 204, await delivered.text());
+  };
+  const triggered = async () =>
+    must(
+      await run.api.GET("/v1/sessions", { params: { query: { triggerId, limit: 10 } } }),
+      "GET /v1/sessions",
+    ).items.map(({ sessionId, state }) => ({ sessionId, state }));
+
+  await deliver("cancelled");
+  const [cancelled] = await triggered();
+  if (cancelled === undefined) assert.fail("the trigger started no session");
+  must(
+    await run.api.POST("/v1/sessions/{sessionId}/archive", { params: { path: { sessionId: cancelled.sessionId } } }),
+    "POST /v1/sessions/{sessionId}/archive",
+  );
+  await deliver("cancelled");
+  assert.deepEqual(await triggered(), []);
+
+  await deliver("review");
+  await deliver("review");
+  const [queued, ...others] = await triggered();
+  if (queued === undefined) assert.fail("the trigger started no session");
+  run.ledger.record("Session", queued.sessionId);
+  assert.deepEqual({ state: queued.state, others }, { state: "Queued", others: [] });
+
+  await finishTurn(filling, channel);
+  const stopped = { params: { path: { sessionId: filler.sessionId } } };
+  must(await run.api.POST("/v1/sessions/{sessionId}/stop", stopped), "POST /v1/sessions/{sessionId}/stop");
+  const { boxId } = await channel.next("BoxTeardown");
+  await channel.send({ type: "BoxGone", sessionId: filler.sessionId, boxId });
+  const offer = await runTurn(channel);
+  assert.deepEqual(
+    { sessionId: offer.sessionId, prompt: offer.prompt },
+    { sessionId: queued.sessionId, prompt: "Review 7" },
+  );
+  await deliver("review");
+  assert.deepEqual(await triggered(), [{ sessionId: queued.sessionId, state: "Idle" }]);
+
+  done(
+    await run.api.DELETE("/v1/triggers/{triggerId}", { params: { path: { triggerId } } }),
+    "DELETE /v1/triggers/{triggerId}",
+  );
+  must(await run.api.POST("/v1/sessions/{sessionId}/archive", stopped), "POST /v1/sessions/{sessionId}/archive");
+  must(
+    await run.api.POST("/v1/sessions/{sessionId}/archive", { params: { path: { sessionId: queued.sessionId } } }),
+    "POST /v1/sessions/{sessionId}/archive",
+  );
+  await channel.next("BoxDiscard");
+  await channel.send({ type: "BoxGone", sessionId: queued.sessionId, boxId: offer.boxId });
 });
 
 test("a woken session keeps its Hit on its retained disk and reads the offered boot on a fresh one", async () => {
@@ -802,6 +905,88 @@ test("a woken session keeps its Hit on its retained disk and reads the offered b
   await place("Open");
 });
 
+test("a turn waits while its host has no slot, and a host that refused it gets it once more after a box goes", async () => {
+  const start = async (prompt: string) => {
+    const { session } = must(
+      await run.api.POST("/v1/sessions", {
+        body: {
+          personaId: personas.agent?.personaId ?? "",
+          repository: "ct-owner/sandbox",
+          model: "haiku",
+          prompt,
+          tags: [run.prefix.slice(0, -1)],
+        },
+      }),
+      "POST /v1/sessions",
+    );
+    run.ledger.record("Session", session.sessionId);
+    return session;
+  };
+  const refuse = async () => {
+    const { turnId } = await channel.next("TurnOffer");
+    await channel.send({
+      type: "TurnFailed",
+      turnId,
+      reason: "PoolExhausted",
+      detail: "all 2 TAP devices of this host are held by boxes",
+      failedAt: new Date().toISOString(),
+    });
+    return turnId;
+  };
+  const turns = async (sessionId: string) =>
+    must(
+      await run.api.GET("/v1/sessions/{sessionId}/turns", { params: { path: { sessionId } } }),
+      "GET /v1/sessions/{sessionId}/turns",
+    ).items.map(({ turnId, state }) => ({ turnId, state }));
+  const archive = async (sessionId: string, boxId: string) => {
+    must(
+      await run.api.POST("/v1/sessions/{sessionId}/archive", { params: { path: { sessionId } } }),
+      "POST /v1/sessions/{sessionId}/archive",
+    );
+    await channel.next("BoxDiscard");
+    await channel.send({ type: "BoxGone", sessionId, boxId });
+  };
+
+  await channel.beat({ sessionIds: ["first-box"], turnIds: [], claudeSetupIds: ["second-box"] });
+  const waiting = await start("Wait for a slot");
+  assert.equal(waiting.state, "Queued");
+
+  const oneFree = { sessionIds: ["first-box"], turnIds: [] };
+  await channel.beat(oneFree);
+  const refused = await refuse();
+  const received = channel.received();
+  await channel.beat(oneFree);
+  assert.equal(channel.received(), received);
+  assert.deepEqual(await turns(waiting.sessionId), [{ turnId: refused, state: "Offered" }]);
+
+  const empty = { sessionIds: [], turnIds: [] };
+  await channel.beat(empty);
+  const ran = await runTurn(channel);
+  assert.deepEqual(await turns(waiting.sessionId), [{ turnId: refused, state: "Completed" }]);
+  await archive(waiting.sessionId, ran.boxId);
+
+  const unclonable = await start("Fail to clone");
+  const cloning = await claimTurn(channel);
+  await channel.send({
+    type: "TurnRepositoryCloneFailed",
+    turnId: cloning.turnId,
+    cause: "Other",
+    detail: "the repository is gone",
+    failedAt: new Date().toISOString(),
+  });
+  await channel.next("BoxDiscard");
+  const next = await start("Wait for the failed box");
+  const refusedNext = await refuse();
+  const receivedNext = channel.received();
+  await channel.beat(empty);
+  await channel.beat(empty);
+  assert.equal(channel.received(), receivedNext);
+  await channel.send({ type: "BoxGone", sessionId: unclonable.sessionId, boxId: cloning.boxId });
+  const ranNext = await runTurn(channel);
+  assert.equal(ranNext.turnId, refusedNext);
+  await archive(next.sessionId, ranNext.boxId);
+});
+
 test("a session finds its newest work on a host that refused its wake and lost the first discard", async (t) => {
   const refusedWake = await startOwnTenantRun("refused-wake");
   const { api, ledger, prefix } = refusedWake;
@@ -860,16 +1045,18 @@ test("a session finds its newest work on a host that refused its wake and lost t
     const { turnId } = await on.next("TurnOffer");
     const failedAt = new Date().toISOString();
     await on.send({ type: "TurnFailed", turnId, reason, detail: "this host took no turn", failedAt });
+    return turnId;
   };
 
   const kept = await runTurn(before);
   await suspend(before, kept.boxId);
-  await send("Refused");
+  await send("Newer");
   await place(first.hostId, "Paused");
   await place(second.hostId, "Open");
-  await refuse(before, "PoolExhausted");
-  await send("Newer");
+  const refused = await refuse(before, "PoolExhausted");
+  await other.beat({ sessionIds: [], turnIds: [] });
   const newer = await other.next("TurnOffer");
+  assert.equal(newer.turnId, refused);
   const lost = await before.next("BoxDiscard");
   assert.equal(lost.boxId, kept.boxId);
 

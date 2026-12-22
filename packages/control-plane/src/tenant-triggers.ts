@@ -29,7 +29,7 @@ import { apiOriginOf } from "./settings.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";
 import { nextScheduleDue, type ScheduleWhen } from "./tenant-schedules.ts";
-import type { Claim, StartInput, TurnSettled } from "./tenant-sessions.ts";
+import type { Claim, NewSession, TurnSettled } from "./tenant-sessions.ts";
 import { TenantWebhooks } from "./tenant-webhooks.ts";
 import { type ConditionRow, conditionRows, conditionsOf } from "./trigger-match.ts";
 import { REPEATED_NON_TRANSIENT_FAILURE_LIMIT, triggerFailureRefusal } from "./turn-failures.ts";
@@ -729,7 +729,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       handover === undefined
         ? basePrompt
         : `${basePrompt}\n\nTake over from session ${handover.sessionId}. Read the old session's transcript with tumpel_transcript_read.`;
-    const session: StartInput = {
+    const session: NewSession = {
       principalId: trigger.principalId,
       startedBy: origin,
       harness: entry.harness,
@@ -743,10 +743,8 @@ export abstract class TenantTriggers extends TenantWebhooks {
         tags,
       },
     };
-    const begun =
-      trigger.source.kind === "Schedule"
-        ? await this.startSession(tenantId, session, now, this.scheduleClaim(trigger, deliveryId, now))
-        : await this.begin(tenantId, { ...session, hosts: await this.hostRecords(tenantId) }, now);
+    const claim = trigger.source.kind === "Schedule" ? this.scheduleClaim(trigger, deliveryId, now) : null;
+    const begun = await this.startSession(tenantId, session, now, claim);
     if (begun.kind === "NotFound") {
       const sessionId = this.startedFor({ triggerId: trigger.triggerId, deliveryId });
       return sessionId === null ? { kind: "NotFound" } : { kind: "Repeated", sessionId };

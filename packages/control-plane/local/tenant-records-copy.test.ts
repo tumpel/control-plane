@@ -12,7 +12,7 @@ import {
 import { WakeScheduleDetailsSchema, WakeTriggerDetailsSchema } from "../src/wake-records.ts";
 
 const migrations = new URL("../migrations/tenant/", import.meta.url);
-const COPY = "0163_tenant_records.sql";
+const COPY = "0165_tenant_records.sql";
 
 const databaseBefore = (migration: string): DatabaseSync => {
   const db = new DatabaseSync(":memory:");
@@ -362,8 +362,12 @@ test("the copy carries every value of the tables it replaces and leaves them as 
     assert.deepEqual(read(db, now), read(db, was), table);
   }
   assert.deepEqual(
-    read(db, "SELECT trigger_id, delivery_id FROM trigger_firings WHERE trigger_id = 'hook'"),
-    read(db, "SELECT trigger_id, delivery_id FROM queued_start_deliveries"),
+    read(db, "SELECT trigger_id, delivery_id FROM trigger_firings WHERE trigger_id IN ('hook', 'tenant')"),
+    read(
+      db,
+      `SELECT trigger_id, delivery_id FROM cancelled_start_deliveries
+        UNION SELECT trigger_id, delivery_id FROM queued_start_deliveries`,
+    ),
   );
 });
 

@@ -30,11 +30,12 @@ const reply = (outgoing: ServerResponse, status: number, body: unknown): void =>
   outgoing.end(JSON.stringify(body));
 };
 
-export const listenGitHubStub = async (): Promise<string> => {
+export const listenGitHubStub = async (): Promise<{ origin: string; webhookSecret: string }> => {
   const keys = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const pem = keys.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
   const userToken = newId();
   const installationToken = newId();
+  const webhookSecret = newId();
   let origin = "";
 
   const signedByApp = (incoming: IncomingMessage): boolean => {
@@ -59,7 +60,7 @@ export const listenGitHubStub = async (): Promise<string> => {
         slug: APP.slug,
         client_id: APP.clientId,
         client_secret: newId(),
-        webhook_secret: newId(),
+        webhook_secret: webhookSecret,
         pem,
         owner: { login: USER.login },
         html_url: `${origin}/apps/${APP.slug}`,
@@ -106,5 +107,5 @@ export const listenGitHubStub = async (): Promise<string> => {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   server.unref();
   origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  return origin;
+  return { origin, webhookSecret };
 };

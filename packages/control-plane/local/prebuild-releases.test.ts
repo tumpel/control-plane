@@ -29,7 +29,7 @@ const keys = generateKeyPairSync("ed25519");
 const publicKey = Buffer.from(keys.publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
 const buckets = Promise.withResolvers<Record<string, Bucket>>();
 const blockStore = await listenBlockStore(buckets.promise);
-const gitHub = await listenGitHubStub();
+const { origin: gitHub } = await listenGitHubStub();
 const config = unstable_readConfig({ config: `${root}/wrangler.jsonc` });
 const harness = createTestHarness({
   root,

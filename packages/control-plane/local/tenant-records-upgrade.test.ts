@@ -7,7 +7,7 @@ import type { Migration } from "../src/durable-migrate.ts";
 
 type Row = Record<string, unknown>;
 
-const COPY = "0163_tenant_records.sql";
+const COPY = "0165_tenant_records.sql";
 const directory = new URL("../migrations/tenant/", import.meta.url);
 const local = (file: string): string => readFileSync(new URL(file, import.meta.url), "utf8");
 const copyRelease = readdirSync(directory)

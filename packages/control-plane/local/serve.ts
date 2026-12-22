@@ -31,8 +31,8 @@ const harness = createTestHarness({
         API_ORIGIN: edge.origin,
         DASHBOARD_ORIGIN: "http://dashboard.localhost",
         R2_STUB_ORIGIN: blockStore,
-        GITHUB_API_ORIGIN: gitHub,
-        GITHUB_WEB_ORIGIN: gitHub,
+        GITHUB_API_ORIGIN: gitHub.origin,
+        GITHUB_WEB_ORIGIN: gitHub.origin,
         OPENROUTER_ORIGIN: providers,
         MISTRAL_CONSOLE_ORIGIN: providers,
       },
@@ -56,6 +56,7 @@ console.log(`TUMPEL_ROW_COUNTER=${rowCounter}`);
 console.log(`TUMPEL_PROOF_CLIENT_ID=${edge.clientId}`);
 console.log(`TUMPEL_PROOF_CLIENT_SECRET=${edge.clientSecret}`);
 console.log(`TUMPEL_PROOF_TENANT_ID=${await derivedId("tenant", edge.clientId)}`);
+console.log(`TUMPEL_GITHUB_WEBHOOK_SECRET=${gitHub.webhookSecret}`);
 console.log(`TUMPEL_API_URL=${edge.origin}`);
 
 setInterval(() => {

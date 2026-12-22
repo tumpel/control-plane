@@ -35,6 +35,7 @@ export type Unplaceable =
   | { kind: "Unplaceable"; host: Host; reason: "NotOnline" }
   | { kind: "Unplaceable"; host: Host; reason: "NotHealthy" }
   | { kind: "Unplaceable"; host: Host; reason: "NoImage"; image: ImageAvailability }
+  | { kind: "Unplaceable"; host: Host; reason: "Full"; usage: ReportedHostUsage }
   | { kind: "Unplaceable"; host: Host; reason: "MemoryFull"; usage: ReportedHostUsage; boxMemoryMib: number }
   | { kind: "Unplaceable"; host: Host; reason: "NoDisk"; usage: ReportedHostUsage; boxDiskMib: number }
   | { kind: "Unplaceable"; host: Host; reason: "UnderPressure"; usage: ReportedHostUsage }
@@ -84,6 +85,9 @@ export const pressureOn = (pressure: ReportedPressure): string | null => {
 };
 
 const boxSlots = (usage: ReportedHostUsage): number => usage.boxCapacity - usage.boxesRunning - usage.boxesWarm;
+
+export const slotsHeldDetail = ({ boxCapacity }: ReportedHostUsage): string =>
+  `has ${boxCapacity} box slots, and boxes hold all of them`;
 
 export const oversubscribes = (channelProtocol: number): boolean => channelProtocol >= 43;
 
@@ -203,14 +207,19 @@ const busyness = ({ host, usage }: Candidate): number =>
 
 const weighted = (candidate: Candidate): number => busyness(candidate) - (candidate.host.weight ?? 0) * 0.4;
 
+type Shortage = "Memory" | "Disk" | "Slots";
+
+const SHORT_REASON = { Memory: "MemoryFull", Disk: "NoDisk", Slots: "Full" } as const;
+
 export const shortOf = (
   usage: ReportedHostUsage,
   policy: AdmissionPolicy,
   { boxMemoryMib, boxDiskMib }: BoxSize,
-): "Memory" | "Disk" | null => {
+): Shortage | null => {
   if (boxMemoryMib > freeMemoryMib(usage, policy.memoryOversubscriptionPercent)) return "Memory";
   if (overDiskBudget(usage, policy.diskOversubscriptionPercent, boxDiskMib)) return "Disk";
   if (underDiskFloor(usage, boxDiskMib)) return "Disk";
+  if (boxSlots(usage) < 1) return "Slots";
   return null;
 };
 
@@ -218,13 +227,14 @@ export const shortDetail = (
   host: Pick<Host, "name"> & AdmissionPolicy,
   usage: ReportedHostUsage,
   box: BoxSize,
-  short: "Memory" | "Disk",
+  short: Shortage,
   subject: string,
 ): string => {
-  const held =
-    short === "Memory"
-      ? `it has ${reservationLimit(usage, host.memoryOversubscriptionPercent)}, and its other boxes reserve ${usage.memoryHeldMib} MiB of it, so ${subject}'s box of ${box.boxMemoryMib} MiB does not fit`
-      : `it ${diskShortDetail(usage, host.diskOversubscriptionPercent, box.boxDiskMib)}`;
+  const held = {
+    Memory: `it has ${reservationLimit(usage, host.memoryOversubscriptionPercent)}, and its other boxes reserve ${usage.memoryHeldMib} MiB of it, so ${subject}'s box of ${box.boxMemoryMib} MiB does not fit`,
+    Disk: `it ${diskShortDetail(usage, host.diskOversubscriptionPercent, box.boxDiskMib)}`,
+    Slots: `it ${slotsHeldDetail(usage)}`,
+  }[short];
   return `the idle boxes were asked to make room for ${subject}, and host ${host.name} is still short of ${short.toLowerCase()}: ${held}`;
 };
 
@@ -233,7 +243,9 @@ export const placeOn = (
   policy: AdmissionPolicy,
   box: BoxSize,
   victims: readonly HeldBox[],
-): { evict: HeldBox[] } | { reason: "NotOnline" | "NotHealthy" | "UnderPressure" | "MemoryFull" | "NoDisk" } => {
+):
+  | { evict: HeldBox[] }
+  | { reason: "NotOnline" | "NotHealthy" | "UnderPressure" | (typeof SHORT_REASON)[Shortage] } => {
   if (usage === undefined || !usage.present) return { reason: "NotOnline" };
   if (usage.reportedHealth !== "Healthy") return { reason: "NotHealthy" };
   if (pressureOn(usage) !== null) return { reason: "UnderPressure" };
@@ -243,10 +255,10 @@ export const placeOn = (
     if (short === null) return { evict };
     const left = victims.filter((each) => !evict.includes(each));
     const next =
-      short === "Memory"
-        ? left.find((each) => !each.retained)
-        : (left.find((each) => each.retained) ?? left.find((each) => !each.retained));
-    if (next === undefined) return { reason: shortOf(usage, policy, box) === "Disk" ? "NoDisk" : "MemoryFull" };
+      short === "Disk"
+        ? (left.find((each) => each.retained) ?? left.find((each) => !each.retained))
+        : left.find((each) => !each.retained);
+    if (next === undefined) return { reason: SHORT_REASON[shortOf(usage, policy, box) ?? short] };
     evict.push(next);
   }
 };
@@ -282,8 +294,8 @@ const assess = (
   if ("reason" in placed && placed.reason === "NotHealthy")
     return { kind: "Unplaceable", host: { ...host, reportedHealth: usage.reportedHealth }, reason: "NotHealthy" };
   if (!image.architectures.includes(host.architecture)) return { kind: "Unplaceable", host, reason: "NoImage", image };
-  if ("reason" in placed && placed.reason === "UnderPressure")
-    return { kind: "Unplaceable", host, reason: "UnderPressure", usage };
+  if ("reason" in placed && (placed.reason === "UnderPressure" || placed.reason === "Full"))
+    return { kind: "Unplaceable", host, reason: placed.reason, usage };
   if ("reason" in placed && placed.reason === "MemoryFull")
     return { kind: "Unplaceable", host, reason: "MemoryFull", usage, boxMemoryMib };
   if ("reason" in placed) return { kind: "Unplaceable", host, reason: "NoDisk", usage, boxDiskMib };
@@ -291,7 +303,6 @@ const assess = (
 };
 
 const isPlacementRefusal = (refused: TenantUnplaceable): refused is Unplaceable =>
-  refused.reason !== "Full" &&
   refused.reason !== "NoMemory" &&
   (!("usage" in refused) ||
     (refused.usage.memoryBudgetMib !== undefined &&
@@ -403,7 +414,8 @@ export const placeSession = (
   ];
   for (const hostId of new Set(order.map((each) => each.hostId))) {
     const short = assessed.find((each) => each.host.hostId === hostId);
-    if (short?.kind !== "Unplaceable" || (short.reason !== "MemoryFull" && short.reason !== "NoDisk")) continue;
+    if (short?.kind !== "Unplaceable") continue;
+    if (short.reason !== "MemoryFull" && short.reason !== "NoDisk" && short.reason !== "Full") continue;
     const box = sizeOn(short.usage.channelProtocol);
     const victims = victimsOn(hostId, held, retained);
     const placed = placeOn(short.usage, short.host, box, victims);

@@ -572,7 +572,9 @@ SELECT trigger_id, delivery_id FROM session_trigger_origins
 UNION
 SELECT trigger_id, delivery_id FROM turn_trigger_origins
 UNION
-SELECT trigger_id, delivery_id FROM queued_start_deliveries;
+SELECT trigger_id, delivery_id FROM queued_start_deliveries
+UNION
+SELECT trigger_id, delivery_id FROM cancelled_start_deliveries;
 
 INSERT INTO box_discards
 SELECT session_id, host_id, box_id FROM pending_discards;
