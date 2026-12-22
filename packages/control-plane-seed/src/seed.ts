@@ -14,8 +14,8 @@ const ProfileSchema = z.object({
     z.object({
       secrets: z.array(
         z.discriminatedUnion("kind", [
-          SecretVariableValueSchema.omit({ value: true }),
-          ApiKeyValueSchema.omit({ value: true }),
+          SecretVariableValueSchema.omit({ value: true }).extend({ valuePrefix: z.string().optional() }),
+          ApiKeyValueSchema.omit({ value: true }).extend({ valuePrefix: z.string().optional() }),
         ]),
       ),
     }),
@@ -51,7 +51,13 @@ export const seed = async (run: Run, wanted: Profile): Promise<Seeded> => {
   for (const [key, set] of Object.entries(wanted.secretSets)) {
     const created = must(
       await run.api.POST("/v1/secret-sets", {
-        body: { name: `${run.prefix}${key}`, secrets: set.secrets.map((secret) => ({ ...secret, value: draw() })) },
+        body: {
+          name: `${run.prefix}${key}`,
+          secrets: set.secrets.map(({ valuePrefix = "", ...secret }) => ({
+            ...secret,
+            value: `${valuePrefix}${draw()}`,
+          })),
+        },
       }),
       "POST /v1/secret-sets",
     );

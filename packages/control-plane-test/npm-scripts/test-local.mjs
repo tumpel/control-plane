@@ -28,10 +28,13 @@ const minted = spawnSync(
       RECEIVER.TUMPEL_RECEIVER_CERT,
     ],
   ],
-  { stdio: ["ignore", "ignore", "inherit"] },
+  { stdio: ["ignore", "ignore", "pipe"], encoding: "utf8" },
 );
-if (minted.status !== 0)
-  throw new Error(`openssl exited with ${minted.status} while it minted the local receiver certificate`);
+if (minted.status !== 0) {
+  throw new Error(
+    `openssl exited with ${minted.status} while it minted the local receiver certificate: ${minted.stderr}`,
+  );
+}
 
 const server = spawn(process.execPath, [SERVE], {
   stdio: ["ignore", "pipe", "inherit"],
