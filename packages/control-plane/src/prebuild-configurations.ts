@@ -4,9 +4,10 @@ import {
   PrebuildConfigurationPathSchema,
   PrebuildConfigurationStatusSetSchema,
   PrebuildSettingsPatchSchema,
+  SecretSetPathSchema,
 } from "@tumpel/schemas";
 import { githubRepository, repositoryUrl } from "./github.ts";
-import { issues, json, noContent, parseBody, problem, queryOf } from "./http";
+import { decodedSegment, issues, json, noContent, parseBody, problem, queryOf } from "./http";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
 import { ownerRequired } from "./members.ts";
@@ -18,10 +19,12 @@ import { PagedPrebuildConfigurationListQuerySchema, type TenantResult, tenantApi
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 type Written =
   | TenantResult<"updatePrebuildConfiguration">["updated"]
+  | TenantResult<"attachPrebuildConfigurationSecretSet">["attached"]
   | TenantResult<"createPrebuildConfiguration">["created"];
 
 const CONFIGURATIONS_PATH = "/v1/prebuild-configurations";
 const CONFIGURATION_PATH = /^\/v1\/prebuild-configurations\/([^/]+)(\/status)?$/;
+const CONFIGURATION_SECRET_SET_PATH = /^\/v1\/prebuild-configurations\/([^/]+)\/secret-sets\/([^/]+)$/;
 const SETTINGS_PATH = "/v1/prebuild-settings";
 
 const notFound = (prebuildConfigurationId: string): Response =>
@@ -182,6 +185,43 @@ const one = async (
   return written(updated, prebuildConfigurationId);
 };
 
+const secretSet = async (
+  request: Request,
+  env: Env,
+  caller: Caller,
+  configurationSegment: string,
+  secretSetSegment: string,
+): Promise<Response> => {
+  const attaching = request.method === "PUT";
+  const owner = ownerRequired(caller, `prebuildConfigurationSecretSets.${attaching ? "attach" : "detach"}`);
+  if (owner !== null) return owner;
+  const rawConfigurationId = decodedSegment(configurationSegment);
+  const rawSecretSetId = decodedSegment(secretSetSegment);
+  if (rawConfigurationId === null || rawSecretSetId === null) {
+    return problem(400, {
+      code: "InvalidRequest",
+      title: "Not an id",
+      detail: "the path holds an id with malformed percent-encoding",
+      fix: "Use the ids from your lists of prebuild configurations and secret sets",
+    });
+  }
+  const configuration = PrebuildConfigurationPathSchema.safeParse({ prebuildConfigurationId: rawConfigurationId });
+  if (!configuration.success) return notFound(rawConfigurationId);
+  const { prebuildConfigurationId } = configuration.data;
+  const set = SecretSetPathSchema.safeParse({ secretSetId: rawSecretSetId });
+  if (!set.success)
+    return written({ kind: "SecretSetNotFound", secretSetIds: [rawSecretSetId] }, prebuildConfigurationId);
+  const { tenantId } = caller;
+  const tenant = tenantApi(env.TENANT, tenantId);
+  const input = { tenantId, prebuildConfigurationId, secretSetId: set.data.secretSetId, now: Date.now() };
+  if (attaching) {
+    const { attached } = await tenant.call("attachPrebuildConfigurationSecretSet", input);
+    return written(attached, prebuildConfigurationId);
+  }
+  const { detached } = await tenant.call("detachPrebuildConfigurationSecretSet", input);
+  return written(detached, prebuildConfigurationId);
+};
+
 const settings = async (request: Request, env: Env, caller: Caller): Promise<Response> => {
   const { tenantId } = caller;
   const tenant = tenantApi(env.TENANT, tenantId);
@@ -211,10 +251,12 @@ export const handlePrebuildConfigurations = async (
   const status = match?.[2] === "/status";
   const item =
     match !== null && (status ? request.method === "PUT" : ["GET", "PATCH", "DELETE"].includes(request.method));
-  if (!collection && !settingsRoute && !item) return null;
+  const setMatch = ["PUT", "DELETE"].includes(request.method) ? CONFIGURATION_SECRET_SET_PATH.exec(pathname) : null;
+  if (!collection && !settingsRoute && !item && setMatch === null) return null;
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
   if (settingsRoute) return settings(request, env, caller);
+  if (setMatch !== null) return secretSet(request, env, caller, setMatch[1] ?? "", setMatch[2] ?? "");
   if (collection && request.method === "GET") return list(url, env, caller);
   if (collection) {
     const owner = ownerRequired(caller, "prebuildConfigurations.create");

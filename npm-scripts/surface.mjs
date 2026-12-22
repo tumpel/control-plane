@@ -33,6 +33,7 @@ const NOUNS = {
   Prebuilds: "prebuild",
   PrebuildTemplates: "prebuild-template",
   PrebuildConfigurations: "prebuild-configuration",
+  PrebuildConfigurationSecretSets: "prebuild-secret-set",
   PrebuildSettingsOperations: "prebuild-settings",
   Connections: "connection",
   GitHubActionsConnections: "github-actions",
@@ -295,6 +296,16 @@ const MCP_ONLY = {
     tool: "tumpel_prebuild_configuration_delete",
     reason:
       "the pinned CLI has no tumpel prebuild-configuration delete yet; it leaves this list when the CLI ships the command",
+  },
+  PrebuildConfigurationSecretSets_attach: {
+    tool: "tumpel_prebuild_secret_set_attach",
+    reason:
+      "the pinned CLI has no tumpel prebuild-secret-set attach yet; it leaves this list when the CLI ships the command",
+  },
+  PrebuildConfigurationSecretSets_detach: {
+    tool: "tumpel_prebuild_secret_set_detach",
+    reason:
+      "the pinned CLI has no tumpel prebuild-secret-set detach yet; it leaves this list when the CLI ships the command",
   },
   PrebuildSettingsOperations_get: {
     tool: "tumpel_prebuild_settings_get",
