@@ -18,20 +18,20 @@ const USAGE = `usage:
     build's commit. Reads .devcontainer/devcontainer.json or .devcontainer.json; with neither,
     fails DevcontainerMissing. Runs onCreateCommand, updateContentCommand and postCreateCommand in
     the workspace with the environment tumpel-guest starts it with plus containerEnv, then records
-    the input digest of the cache key files at HEAD in .git/tumpel-prebuild-input, so the layer
-    the box's snapshot becomes holds it.
+    the input digest of the cache key files in .git/tumpel-prebuild-input, so the layer the box's
+    snapshot becomes holds it.
   prebuild.mjs start
     Runs in a box booted from a prebuild layer, right after tumpel-guest pulls the session's
-    branch. Computes the input digest of the cache key files at HEAD the way the control plane
-    does. When it differs from the digest the layer recorded, runs the setup commands again with
+    branch and restores its work. Computes the input digest of the cache key files in the worktree
+    the way the control plane does at a commit; with no devcontainer.json, fails
+    DevcontainerMissing. When it differs from the digest the layer recorded, runs the setup commands again with
     the session's environment, so the install matches the checkout. Then runs postStartCommand
     and writes the checkout digest to .git/tumpel-prebuild-digest, where tumpel-guest reads it.
-  TUMPEL_PREBUILD_SECONDS bounds the commands of one step, 3600 by default.`;
+  The guest bounds each step and stops it with the commands it started.`;
 
 const WORKSPACE = "root/workspace";
 const RECORDED_DIGEST = ".git/tumpel-prebuild-input";
 const CHECKOUT_DIGEST = ".git/tumpel-prebuild-digest";
-const BUILD_SECONDS = Number(process.env.TUMPEL_PREBUILD_SECONDS ?? 3600);
 
 const die = (message) => {
   console.error(`prebuild: ${message}`);
@@ -57,46 +57,23 @@ const requiredDevcontainer = (workspace) => {
   return loadDevcontainer(path);
 };
 
-const killGroup = (pid) => {
-  try {
-    process.kill(-pid, "SIGKILL");
-  } catch (error) {
-    if (error.code !== "ESRCH") throw error;
-  }
-};
-
-const runCommand = (command, cwd, env, deadline) =>
+const runCommand = (command, cwd, env) =>
   new Promise((resolveRun) => {
     console.log(`prebuild: running ${command.label}`);
-    const child = spawn(command.file, command.args, {
-      cwd,
-      env,
-      detached: true,
-      stdio: ["ignore", "inherit", "inherit"],
-    });
-    const timer = setTimeout(() => killGroup(child.pid), Math.max(deadline - Date.now(), 0));
-    child.on("error", (error) => {
-      clearTimeout(timer);
-      resolveRun(`${command.label} could not start (${error.message})`);
-    });
-    child.on("exit", (code, signal) => {
-      clearTimeout(timer);
-      killGroup(child.pid);
-      if (code === 0) resolveRun(undefined);
-      else if (Date.now() >= deadline)
-        resolveRun(`${command.label} ran past the ${BUILD_SECONDS} s budget (TUMPEL_PREBUILD_SECONDS)`);
-      else resolveRun(`${command.label} exited with ${code ?? signal}`);
-    });
+    const child = spawn(command.file, command.args, { cwd, env, stdio: ["ignore", "inherit", "inherit"] });
+    child.on("error", (error) => resolveRun(`${command.label} could not start (${error.message})`));
+    child.on("exit", (code, signal) =>
+      resolveRun(code === 0 ? undefined : `${command.label} exited with ${code ?? signal}`),
+    );
   });
 
 const runLifecycle = async (workspace, env, devcontainer, names, prefix) => {
-  const deadline = Date.now() + BUILD_SECONDS * 1000;
   for (const name of names) {
     const failures = (
       await Promise.all(
         devcontainer.commands
           .filter((command) => command.lifecycle === name)
-          .map((command) => runCommand(command, workspace, env, deadline)),
+          .map((command) => runCommand(command, workspace, env)),
       )
     ).filter(Boolean);
     if (failures.length > 0) die(`${prefix}: ${failures.join("; ")}; fix ${name} in ${devcontainer.path}`);
@@ -111,24 +88,29 @@ const checkout = (workspace) => {
     );
 };
 
-const headFiles = (workspace) => {
-  const listed = spawnSync("git", ["ls-tree", "-r", "-z", "HEAD"], { cwd: workspace, encoding: "utf8" });
-  if (listed.error) die(`git could not run (${listed.error.message}); run the prebuild in a tumpel guest image`);
-  if (listed.status !== 0) die(`git ls-tree -r HEAD in ${workspace} failed: ${listed.stderr.trim()}`);
-  return listed.stdout
-    .split("\0")
-    .filter(Boolean)
-    .map((entry) => {
-      const tab = entry.indexOf("\t");
-      const [, type, blobSha] = entry.slice(0, tab).split(" ");
-      return { type, path: entry.slice(tab + 1), blobSha };
-    })
-    .filter((entry) => entry.type === "blob")
-    .map(({ path, blobSha }) => ({ path, blobSha }));
+const git = (workspace, args, input) => {
+  const result = spawnSync("git", args, { cwd: workspace, input, encoding: "utf8", maxBuffer: Infinity });
+  if (result.error) die(`git ${args.join(" ")} could not run (${result.error.message}) in ${workspace}`);
+  if (result.status !== 0) die(`git ${args.join(" ")} in ${workspace} failed: ${result.stderr.trim()}`);
+  return result.stdout;
 };
 
-const checkoutDigest = (workspace, devcontainer) =>
-  inputDigest(devcontainer?.cacheKey ? keyFiles(headFiles(workspace), devcontainer.cacheKey) : []);
+const checkoutDigest = async (workspace, devcontainer) => {
+  const paths = git(workspace, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+    .split("\0")
+    .filter((path) => path !== "" && existsSync(join(workspace, path)));
+  const matched = keyFiles(
+    [...new Set(paths)].map((path) => ({ path, blobSha: "" })),
+    devcontainer.cacheKey ?? [],
+  ).map(({ path }) => path);
+  const blobShas =
+    matched.length === 0
+      ? []
+      : git(workspace, ["hash-object", "--stdin-paths"], `${matched.join("\n")}\n`)
+          .trim()
+          .split("\n");
+  return inputDigest(matched.map((path, index) => ({ path, blobSha: blobShas[index] })));
+};
 
 const workspaceOf = () => {
   const workspace = join(resolve(process.env.TUMPEL_PREBUILD_ROOT ?? "/"), WORKSPACE);
@@ -153,18 +135,15 @@ const start = async () => {
   if (!existsSync(recordedPath))
     die(`NoRecordedDigest: ${recordedPath} is missing, so ${workspace} was not set up by prebuild.mjs run`);
   const recorded = readFileSync(recordedPath, "utf8").trim();
-  const path = devcontainerPath(workspace);
-  const devcontainer = path === undefined ? null : loadDevcontainer(path);
+  const devcontainer = requiredDevcontainer(workspace);
   const digest = await checkoutDigest(workspace, devcontainer);
-  if (devcontainer !== null) {
-    const env = resolveContainerEnv(process.env, devcontainer.containerEnv);
-    if (digest === recorded) console.log(`prebuild: the key files match the prebuild (${digest}), so no install runs`);
-    else {
-      console.log(`prebuild: the key files changed from ${recorded} to ${digest}, so the setup commands run again`);
-      await runLifecycle(workspace, env, devcontainer, SETUP_COMMANDS, "InstallFailed");
-    }
-    await runLifecycle(workspace, env, devcontainer, START_COMMANDS, "PostStartFailed");
+  const env = resolveContainerEnv(process.env, devcontainer.containerEnv);
+  if (digest === recorded) console.log(`prebuild: the key files match the prebuild (${digest}), so no install runs`);
+  else {
+    console.log(`prebuild: the key files changed from ${recorded} to ${digest}, so the setup commands run again`);
+    await runLifecycle(workspace, env, devcontainer, SETUP_COMMANDS, "InstallFailed");
   }
+  await runLifecycle(workspace, env, devcontainer, START_COMMANDS, "PostStartFailed");
   writeFileSync(join(workspace, CHECKOUT_DIGEST), `${digest}\n`);
 };
 

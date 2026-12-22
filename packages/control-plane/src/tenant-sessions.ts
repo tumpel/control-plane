@@ -6982,7 +6982,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async turnEvent(tenantId: string, { turn, session }: OfferedTurn, message: TurnEvent): Promise<void> {
     const now = Date.now();
-    if (message.type === "TurnRepositoryReady") return this.recordCheckout(session.session_id, message);
+    if (message.type === "TurnRepositoryReady") return this.recordCheckout(turn, session, message);
     if (message.type === "TurnImageFetching") return;
     if (turn.state !== "Running") return;
     if (message.type === "TurnLines")
@@ -7013,16 +7013,26 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private recordCheckout(
-    sessionId: string,
+    turn: TurnRow,
+    session: SessionRow,
     { prebuildInputDigest }: Extract<TurnEvent, { type: "TurnRepositoryReady" }>,
   ): void {
-    if (prebuildInputDigest === undefined) return;
-    const { sessionPrebuildCheckouts } = tenantSchema;
-    durableDb(this.ctx.storage, tenantSchema)
-      .insert(sessionPrebuildCheckouts)
-      .values({ sessionId, inputDigest: prebuildInputDigest })
-      .onConflictDoUpdate({ target: sessionPrebuildCheckouts.sessionId, set: { inputDigest: prebuildInputDigest } })
-      .run();
+    if (prebuildInputDigest === undefined || !IN_FLIGHT.includes(turn.state) || turn.box_id !== session.box_id) return;
+    const { sessionPrebuildBoots, sessionPrebuildCheckouts } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const sessionId = session.session_id;
+    this.ctx.storage.transactionSync(() => {
+      const booted = db
+        .select({ sessionId: sessionPrebuildBoots.sessionId })
+        .from(sessionPrebuildBoots)
+        .where(eq(sessionPrebuildBoots.sessionId, sessionId))
+        .get();
+      if (booted === undefined) return;
+      db.insert(sessionPrebuildCheckouts)
+        .values({ sessionId, inputDigest: prebuildInputDigest })
+        .onConflictDoUpdate({ target: sessionPrebuildCheckouts.sessionId, set: { inputDigest: prebuildInputDigest } })
+        .run();
+    });
   }
 
   private snapshotAsked(turnId: string): boolean {
