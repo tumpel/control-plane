@@ -70,6 +70,7 @@ type SavedBatch = { kind: "Saved"; prompt: string; lastEventId: number; failedTu
 type SubscriptionDb = DurableDb<typeof tenantSchema>;
 
 const {
+  crews,
   events,
   eventSessions,
   sessions,
@@ -451,6 +452,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (session === undefined) return { kind: "NotFound" };
     if (session.state === "Archived") return { kind: "Archived" };
     if (session.state === "Failed") return { kind: "Failed" };
+    if (create.crewId !== undefined) {
+      const crew = db.select({ present }).from(crews).where(eq(crews.crewId, create.crewId)).get();
+      if (crew === undefined) return { kind: "NotFound" };
+    }
     if (create.crewTags.length > 0) {
       const persona = this.sessionPersona(create.sessionId);
       if (persona === null) throw new Error(`session ${create.sessionId} has no persona`);

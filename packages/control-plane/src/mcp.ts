@@ -169,7 +169,7 @@ interface ToolDefinition {
   description: string;
   input: z.ZodType<Record<string, unknown>>;
   request: { method: Method; path: string; query?: string[] } | null;
-  answer: "rest" | "transcript" | "configSecretSet" | "memberCommand" | "connectorTokenCommand";
+  answer: "rest" | "configSecretSet" | "memberCommand" | "connectorTokenCommand";
 }
 
 const DONE: Record<string, string> = {
@@ -1233,7 +1233,7 @@ export const TOOLS: ToolDefinition[] = [
       "Read a page of a session's harness-native JSONL transcript; turnId keeps one turn's lines, limit and maxBytes cap the page (by default the transcript chunk size, no line cap with compact, and 32768 bytes). Pass compact true to poll a live turn of a harness that tumpel_harness_list shows with compactTranscript true: it keeps the text the assistant wrote, shows each tool call as one line naming the tool and its first argument, keeps one line per token, cost or error report, drops tool results, and names the session once and each turn once above its lines. Pass the cursor of the previous page as after to read on; finished is true when no turn is in flight and no line follows. Returns {form: Raw, sessionState, lines, cursor, finished}, or with compact {form: Compact, sessionId, sessionState, turns, cursor, finished}.",
     input: SessionPathSchema.extend(TranscriptQuerySchema.shape),
     request: { method: "GET", path: "/v1/sessions/{sessionId}/transcript" },
-    answer: "transcript",
+    answer: "rest",
   },
   rest(
     "tumpel_session_handovers",
@@ -1317,9 +1317,6 @@ const refusalText = async (answer: Response): Promise<string> => {
   return `${problem.data.code}: ${problem.data.title}: ${problem.data.detail}. ${problem.data.fix}`;
 };
 
-const withoutParts = (page: string): string =>
-  JSON.stringify(JSON.parse(page, (key, value) => (key === "parts" ? undefined : value)));
-
 const runTool = async (
   tool: ToolDefinition,
   args: Record<string, unknown>,
@@ -1329,7 +1326,6 @@ const runTool = async (
   if (tool.request !== null) {
     const answer = await dispatch(toolRequest(tool, tool.request, args, origin));
     if (!answer.ok) return { ok: false, error: await refusalText(answer) };
-    if (tool.answer === "transcript") return { ok: true, text: withoutParts(await answer.text()) };
     if (tool.answer === "rest") {
       const text = answer.status === 204 ? "" : await answer.text();
       return { ok: true, text: text || (DONE[tool.name] ?? "Done") };

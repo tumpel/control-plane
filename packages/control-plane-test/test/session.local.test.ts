@@ -388,6 +388,7 @@ test("a crew's work reads its goal and work item, and stays without a crew once 
     }),
     "POST /v1/crews",
   );
+  run.ledger.record("Crew", crewId);
   const subscribe = (crew: string) =>
     run.api.POST("/v1/subscriptions", {
       body: {
@@ -413,7 +414,7 @@ test("a crew's work reads its goal and work item, and stays without a crew once 
   };
   assert.deepEqual(await listed(), [{ subscriptionId, goal: "The issue is closed", spineItem }]);
 
-  done(await run.api.DELETE("/v1/crews/{crewId}", { params: { path: { crewId } } }), "DELETE /v1/crews/{crewId}");
+  await run.ledger.remove(run.api, "Crew", crewId);
   assert.deepEqual(await listed(), []);
   const kept = must(
     await run.api.GET("/v1/subscriptions/{subscriptionId}", { params: { path: { subscriptionId } } }),

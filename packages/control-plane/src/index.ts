@@ -2418,7 +2418,7 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
     (await handleUnpin(request, url, env));
   if (resource) return resource;
   const sessions =
-    (await handleSessions(request, url, env, deviceCaller)) ??
+    (await handleSessions(request, url, env, deviceCaller, !connectorTokens.has(request))) ??
     (await handleSubscriptions(request, url, env, deviceCaller)) ??
     (await handlePushSubscriptions(request, url, env, deviceCaller)) ??
     (await handleArbiters(request, url, env, deviceCaller)) ??

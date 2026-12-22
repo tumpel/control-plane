@@ -152,11 +152,15 @@ const parsedJson = (text: string): { ok: true; value: unknown } | { ok: false } 
   }
 };
 
-const compacted = (compact: Compactor, line: TranscriptLine): Compacted => {
+const PARTS_PER_LINE = 1000;
+
+const compacted = (compact: Compactor, line: TranscriptLine, withParts: boolean): Compacted => {
   const parsed = parsedJson(line.text);
   if (!parsed.ok) return parsed;
   const parts = compact(parsed.value);
-  return { ok: true, line: parts.length === 0 ? null : { ...line, text: compactText(parts), parts } };
+  if (parts.length === 0) return { ok: true, line: null };
+  const kept = { ...line, text: compactText(parts) };
+  return { ok: true, line: withParts && parts.length <= PARTS_PER_LINE ? { ...kept, parts } : kept };
 };
 
 export const pageOf = (
@@ -165,16 +169,19 @@ export const pageOf = (
   compact: Compactor | null,
   limit: number | null,
   maxBytes: number,
+  withParts = true,
 ): PageRead => {
   const encoder = new TextEncoder();
+  const compactBytes = ({ text, parts }: PageLine): number =>
+    encoder.encode(parts === undefined ? text : text + JSON.stringify(parts)).byteLength;
   const lines = [...page.lines];
   let { bytes, cursor } = page;
   const done = (full: boolean): PageRead => ({ ok: true, page: { lines, cursor, bytes, full } });
   for (const line of read) {
-    const kept = compact === null ? { ok: true as const, line } : compacted(compact, line);
+    const kept = compact === null ? { ok: true as const, line } : compacted(compact, line, withParts);
     if (!kept.ok) return { ok: false, lineSeq: line.lineSeq };
     if (kept.line !== null) {
-      const size = compact === null ? encodeLine(line).byteLength : encoder.encode(kept.line.text).byteLength;
+      const size = compact === null ? encodeLine(line).byteLength : compactBytes(kept.line);
       if (lines.length > 0 && bytes + size > maxBytes) return done(true);
       bytes += size;
       lines.push(kept.line);
