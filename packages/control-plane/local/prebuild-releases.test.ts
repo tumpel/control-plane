@@ -53,7 +53,7 @@ const harness = createTestHarness({
 });
 const worker = harness.getWorker();
 let env: LocalEnv;
-let host: Channel;
+let origin: string;
 
 const store = async (statement: string): Promise<unknown[]> =>
   (await worker.getDurableObjectStorage("TENANT", { name: "tenant" })).exec(statement);
@@ -88,15 +88,15 @@ const release = async (releaseVersion: string, imageDigest: string): Promise<voi
   await env.TENANT.getByName("tenant").ring();
 };
 
-const finishBuild = async (): Promise<void> => {
-  await runTurn(host);
-  await storeSnapshot(host);
-  const { sessionId, boxId } = await host.next("BoxTeardown");
-  await host.send({ type: "BoxGone", sessionId, boxId });
+const finishBuild = async (on: Channel): Promise<void> => {
+  await runTurn(on);
+  await storeSnapshot(on);
+  const { sessionId, boxId } = await on.next("BoxTeardown");
+  await on.send({ type: "BoxGone", sessionId, boxId });
 };
 
 before(async () => {
-  const { url } = await harness.listen();
+  origin = (await harness.listen()).url.href;
   await worker.applyD1Migrations("DB");
   env = (await worker.getEnv()) as LocalEnv;
   buckets.resolve({ [env.R2_BUCKET_NAME]: env.STORE });
@@ -113,18 +113,17 @@ before(async () => {
   const app = await (await fetch(`${gitHub}/app-manifests/code/conversions`, { method: "POST" })).json();
   await storeApp(env.DB, keyStoreOf({ SECRETS_KEK }), app, null, 1);
   await linkInstallation(env.DB, "tenant", { id: 2001, account: { id: 1001, login: "local-user", type: "User" } }, 1);
+});
+
+after(() => harness.close());
+
+test("a release builds what the newest prebuild lacks, keeps a waiting Owner rebuild and retries what a full host refused", async (t) => {
   const guestProtocol = { guestProtocolOldest: GuestProtocol.Oldest, guestProtocolVersion: GuestProtocol.Version };
-  host = dial({ origin: url.href, hostId: "host", key: keys.privateKey, guestProtocol });
+  const host = dial({ origin, hostId: "host", key: keys.privateKey, guestProtocol });
+  t.after(() => host.close());
   await host.welcome;
-});
 
-after(async () => {
-  host.close();
-  await harness.close();
-});
-
-test("a release builds each configuration once per new base image, and none for the same one", async () => {
-  const [first, second] = ["a".repeat(64), "b".repeat(64)];
+  const [first, second, third] = ["a".repeat(64), "b".repeat(64), "c".repeat(64)];
   await publish("0.0.1", first);
   for (const repository of ["local-user/sandbox", "local-user/workshop"]) {
     await call("createPrebuildConfiguration", {
@@ -142,8 +141,8 @@ test("a release builds each configuration once per new base image, and none for 
     { repository: "local-user/workshop", base: first, startedBy: "Onboarding" },
   ];
   assert.deepEqual(await builds(), onboarding);
-  await finishBuild();
-  await finishBuild();
+  await finishBuild(host);
+  await finishBuild(host);
 
   await release("0.0.2", first);
   await release("0.0.3", first);
@@ -155,23 +154,18 @@ test("a release builds each configuration once per new base image, and none for 
     { repository: "local-user/sandbox", base: second, startedBy: "BaseImageRelease" },
     { repository: "local-user/workshop", base: second, startedBy: "BaseImageRelease" },
   ]);
-});
 
-test("a release keeps the rebuild an Owner asked for while it waits", async () => {
-  await finishBuild();
-  await finishBuild();
+  await finishBuild(host);
+  await finishBuild(host);
   const [sandbox] = await store(
     "SELECT prebuild_configuration_id AS prebuildConfigurationId FROM prebuild_configurations WHERE repository = 'local-user/sandbox'",
   );
   await call("setPrebuildConfigurationStatus", { ...(sandbox as object), status: "Active", principalId: "principal" });
-  await release("0.0.5", "b".repeat(64));
+  await release("0.0.5", second);
   const running = await store("SELECT started_by FROM configuration_prebuilds WHERE state <> 'Done'");
   assert.deepEqual(running, [{ started_by: '{"kind":"Person","principalId":"principal"}' }]);
-});
 
-test("a release rebuilds what a full host refused, on a base image an earlier release brought", async () => {
-  await finishBuild();
-  const third = "c".repeat(64);
+  await finishBuild(host);
   const onThird = async () => (await builds()).filter((build) => (build as { base: string }).base === third);
 
   await store("UPDATE host_reports SET memory_held_mib = memory_budget_mib * 2");
