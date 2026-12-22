@@ -35,13 +35,16 @@ test("judges the last verdict on the head commit and skips the replies after it"
   assert.equal(latestVerdict([approval, old], "new", agentVerdict), undefined);
 });
 
-test("moves the status with the verdict and keeps a failure or an error while there is none", () => {
+test("moves the status with the verdict and keeps only the reviewer's own failure or error", () => {
+  const workflow = { login: "github-actions[bot]" };
   assert.equal(keeps(undefined, "pending"), false);
-  assert.equal(keeps("success", "pending"), false);
-  assert.equal(keeps("success", "failure"), false);
-  assert.equal(keeps("error", "success"), false);
-  assert.equal(keeps("error", "failure"), true);
-  assert.equal(keeps("error", "pending"), true);
+  assert.equal(keeps({ state: "success", creator: reviewer }, "pending"), false);
+  assert.equal(keeps({ state: "success", creator: workflow }, "failure"), false);
+  assert.equal(keeps({ state: "failure", creator: workflow }, "pending"), false);
+  assert.equal(keeps({ state: "failure", creator: workflow }, "failure"), true);
+  assert.equal(keeps({ state: "error", creator: reviewer }, "pending"), true);
+  assert.equal(keeps({ state: "error", creator: reviewer }, "failure"), true);
+  assert.equal(keeps({ state: "error", creator: reviewer }, "success"), false);
 });
 
 test("counts a pull request as docs only when every file is markdown or an image under doc", () => {
