@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { PersonaFileLimit } from "@tumpel/schemas";
-import { CLAUDE_CODE_VERSION, catalogEntry } from "./harness-catalog.ts";
+import { CLAUDE_CODE_VERSION, defaultEntry } from "./harness-catalog.ts";
 import {
   type BlobStore,
   checkFiles,
@@ -13,8 +13,8 @@ import {
   storeFiles,
 } from "./persona-files.ts";
 
-const claudeCode = catalogEntry("ClaudeCode", CLAUDE_CODE_VERSION);
-if (claudeCode === undefined) throw new Error(`the catalog lists no ClaudeCode ${CLAUDE_CODE_VERSION}`);
+const claudeCode = defaultEntry("ClaudeCode");
+if (claudeCode === undefined) throw new Error(`the catalog lists no ClaudeCode`);
 
 const inline = (path: string, bytes: number): PersonaFileWrite => ({
   source: "Inline",

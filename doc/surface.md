@@ -60,9 +60,6 @@ nothing: the server cannot read your environment, so they return the config entr
 | `GitHubConnections_listRepositories`     | `tumpel_github_list_repositories`            | `tumpel github list-repositories`            |
 | `GitHubConnections_start`                | `tumpel_github_start`                        | `tumpel github start`                        |
 | `HarnessCatalog_list`                    | `tumpel_harness_list`                        | `tumpel harness list`                        |
-| `HarnessCatalog_listPins`                | `tumpel_harness_list_pins`                   | `tumpel harness list-pins`                   |
-| `HarnessCatalog_pin`                     | `tumpel_harness_pin`                         | `tumpel harness pin`                         |
-| `HarnessCatalog_unpin`                   | `tumpel_harness_unpin`                       | `tumpel harness unpin`                       |
 | `Hosts_get`                              | `tumpel_host_get`                            | `tumpel host get`                            |
 | `Hosts_list`                             | `tumpel_host_list`                           | `tumpel host list`                           |
 | `Hosts_listUsage`                        | `tumpel_host_list_usage`                     | `tumpel host list-usage`                     |

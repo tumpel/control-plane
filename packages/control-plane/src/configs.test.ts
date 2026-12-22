@@ -1,14 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
-import {
-  BoxDiskLimit,
-  EffectiveHarnessVersionSchema,
-  HostRecordSchema,
-  PersonaFileLimit,
-  SecretSetSchema,
-  TenantConfigSchema,
-} from "@tumpel/schemas";
+import { BoxDiskLimit, HostRecordSchema, PersonaFileLimit, SecretSetSchema, TenantConfigSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import { changeOf, type Desired, type Live, type Planned, planOf, type SentFile, type Step } from "./configs.ts";
 import { StoredPersonaSchema } from "./persona-files.ts";
@@ -40,7 +33,6 @@ const config = (parts: Partial<Omit<TenantConfig, "$schema">> = {}): TenantConfi
     $schema: "https://example.test/TenantConfig.json",
     personas: [persona("Default", "ClaudeCode", "prod")],
     secretSets: [secretSet("prod", ["ANTHROPIC_API_KEY"])],
-    harnessPins: [{ harness: "ClaudeCode", harnessVersion: "2.0.0" }],
     hosts: [{ hostId: "h1", labels: ["gpu"] }],
     ...parts,
   });
@@ -104,7 +96,6 @@ const steady = (parts: Partial<Live> = {}): Live => ({
   personas: [livePersona("p1", "Default", "ClaudeCode", "s1")],
   connectors: [],
   secretSets: [liveSecretSet("s1", "prod", ["ANTHROPIC_API_KEY"])],
-  pins: EffectiveHarnessVersionSchema.array().parse([{ harness: "ClaudeCode", harnessVersion: "2.0.0", pinned: true }]),
   hosts: [liveHost("h1", "Online", ["gpu"])],
   openSessions: [],
   triggers: [],
@@ -153,10 +144,6 @@ const moved = config({
 const differs = config({
   personas: [persona("Default", "ClaudeCode", "prod"), persona("Reviewer", "ClaudeCode", "ci")],
   secretSets: [secretSet("prod", ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]), secretSet("ci", ["CI_KEY"])],
-  harnessPins: [
-    { harness: "ClaudeCode", harnessVersion: "2.1.0" },
-    { harness: "Codex", harnessVersion: "0.9.0" },
-  ],
   hosts: [],
 });
 
@@ -199,21 +186,11 @@ const cases: { name: string; desired: Desired; live: Live; planned: Planned }[] 
     planned: steps(),
   },
   {
-    name: "a config without the pin list keeps the tenant's pins",
-    desired: desired({ ...config(), harnessPins: undefined }),
-    live: steady(),
-    planned: steps(),
-  },
-  {
     name: "a config that differs plans creates, updates and deletes in dependency order",
     desired: desired(differs),
     live: steady({
       personas: [livePersona("p1", "Default", "ClaudeCode", "s2"), livePersona("p2", "Old", "ClaudeCode", "s2")],
       secretSets: [liveSecretSet("s1", "prod", ["ANTHROPIC_API_KEY"]), liveSecretSet("s2", "stale", ["X"])],
-      pins: EffectiveHarnessVersionSchema.array().parse([
-        { harness: "ClaudeCode", harnessVersion: "2.0.0", pinned: true },
-        { harness: "PiDev", harnessVersion: "1.0.0", pinned: true },
-      ]),
       hosts: [liveHost("h1", "Online", ["gpu"]), liveHost("h2", "Offline", []), liveHost("h3", "Revoked", ["old"])],
     }),
     planned: steps(
@@ -233,9 +210,6 @@ const cases: { name: string; desired: Desired; live: Live; planned: Planned }[] 
       { kind: "CreatePersona", persona: persona("Reviewer", "ClaudeCode", "ci"), files: [] },
       { kind: "DeletePersona", personaId: "p2", name: "Old" },
       { kind: "DeleteSecretSet", secretSetId: "s2", name: "stale" },
-      { kind: "UpdatePin", pin: { harness: "ClaudeCode", harnessVersion: "2.1.0" }, from: "2.0.0" },
-      { kind: "CreatePin", pin: { harness: "Codex", harnessVersion: "0.9.0" } },
-      { kind: "DeletePin", harness: "PiDev" },
       { kind: "LabelHost", host: { hostId: "h1", labels: [] } },
     ),
   },
