@@ -5698,6 +5698,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return snapshot === undefined ? null : toSnapshot(tenantId, session.sessionId, snapshot);
   }
 
+  private queuedCursor(tenantId: string, sessionId: string, after: number): TranscriptCursor | null {
+    const queued = this.queuedRead(tenantId, sessionId);
+    if (queued === null) return null;
+    const { state, harness, lastTurn } = queued.session;
+    const inFlight = lastTurn.state === "Offered";
+    return { kind: "Lines", sessionState: state, harness, start: after, lastLineSeq: 0, inFlight };
+  }
+
   protected async transcriptCursor(
     tenantId: string,
     sessionId: string,
@@ -5728,14 +5736,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (chunk !== null && (turnId === null || chunk.turnId === turnId))
       return { ...known, kind: "Chunk", storageKey: chunk.storageKey, range: { offset: 0, length: chunk.size } };
     return { ...known, kind: "Lines" };
-  }
-
-  private queuedCursor(tenantId: string, sessionId: string, after: number): TranscriptCursor | null {
-    const queued = this.queuedRead(tenantId, sessionId);
-    if (queued === null) return null;
-    const { state, harness, lastTurn } = queued.session;
-    const inFlight = lastTurn.state === "Offered";
-    return { kind: "Lines", sessionState: state, harness, start: after, lastLineSeq: 0, inFlight };
   }
 
   protected async prepareOffer(
