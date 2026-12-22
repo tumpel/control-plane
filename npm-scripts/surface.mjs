@@ -93,7 +93,7 @@ const DEVICE_WIRE = "device-code wire the CLI signs in with before it holds a to
 const RELEASE_DOWNLOAD = "release download the installer and the supervisor fetch without sign-in";
 const DELIVERY_CHANNEL = "delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19";
 const TOOLS_LATER = "tool management of #236: served from task 4, CLI in task 7";
-const OLD_PREBUILDS = "old prebuild contract the control plane no longer serves; the next protocol release drops it";
+const PREBUILDS_LATER = "prebuild contract the control plane does not serve yet; #636 serves it with its MCP tools";
 
 const ALLOWLIST = {
   DeviceFlow_approve: BROWSER_ONLY,
@@ -138,21 +138,22 @@ const ALLOWLIST = {
   Tools_list: TOOLS_LATER,
   Tools_listVersions: TOOLS_LATER,
   Tools_patch: TOOLS_LATER,
-  PrebuildRepositories_create: OLD_PREBUILDS,
-  PrebuildRepositories_delete: OLD_PREBUILDS,
-  PrebuildRepositories_get: OLD_PREBUILDS,
-  PrebuildRepositories_list: OLD_PREBUILDS,
-  PrebuildRepositories_update: OLD_PREBUILDS,
-  PrebuildTemplates_get: OLD_PREBUILDS,
-  PrebuildTemplates_getPullRequest: OLD_PREBUILDS,
-  PrebuildTemplates_list: OLD_PREBUILDS,
-  PrebuildTemplates_openPullRequest: OLD_PREBUILDS,
-  Prebuilds_get: OLD_PREBUILDS,
-  Prebuilds_getFailure: OLD_PREBUILDS,
-  Prebuilds_list: OLD_PREBUILDS,
-  Prebuilds_listLatest: OLD_PREBUILDS,
-  Prebuilds_preview: OLD_PREBUILDS,
-  Prebuilds_start: OLD_PREBUILDS,
+  PrebuildConfigurations_create: PREBUILDS_LATER,
+  PrebuildConfigurations_delete: PREBUILDS_LATER,
+  PrebuildConfigurations_get: PREBUILDS_LATER,
+  PrebuildConfigurations_list: PREBUILDS_LATER,
+  PrebuildConfigurations_setStatus: PREBUILDS_LATER,
+  PrebuildConfigurations_update: PREBUILDS_LATER,
+  PrebuildSettingsOperations_get: PREBUILDS_LATER,
+  PrebuildSettingsOperations_update: PREBUILDS_LATER,
+  PrebuildTemplates_get: PREBUILDS_LATER,
+  PrebuildTemplates_getPullRequest: PREBUILDS_LATER,
+  PrebuildTemplates_list: PREBUILDS_LATER,
+  PrebuildTemplates_openPullRequest: PREBUILDS_LATER,
+  Prebuilds_get: PREBUILDS_LATER,
+  Prebuilds_getFailure: PREBUILDS_LATER,
+  Prebuilds_list: PREBUILDS_LATER,
+  Prebuilds_preview: PREBUILDS_LATER,
 };
 
 const CLI_ONLY = {
@@ -252,6 +253,11 @@ const MCP_ONLY = {
     tool: "tumpel_session_lifecycle_set",
     reason:
       "the pinned CLI has no tumpel session-lifecycle set yet; it leaves this list when the CLI ships the command",
+  },
+  Sessions_bulkEdit: {
+    tool: "tumpel_session_bulk_edit",
+    reason:
+      "the pinned CLI has no tumpel session bulk-edit yet; tumpel/cli#116 adds it, and it leaves this list when the CLI ships the command",
   },
   MistralConnections_getSignIn: {
     tool: "tumpel_mistral_get_sign_in",

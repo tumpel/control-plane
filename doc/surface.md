@@ -114,7 +114,7 @@ nothing: the server cannot read your environment, so they return the config entr
 | `SessionLifecycle_get`                   | `tumpel_session_lifecycle_get`        | `(none)`                              |
 | `SessionLifecycle_set`                   | `tumpel_session_lifecycle_set`        | `(none)`                              |
 | `Sessions_archive`                       | `tumpel_session_archive`              | `tumpel session archive`              |
-| `Sessions_bulkEdit`                      | `tumpel_session_bulk_edit`            | `tumpel session bulk-edit`            |
+| `Sessions_bulkEdit`                      | `tumpel_session_bulk_edit`            | `(none)`                              |
 | `Sessions_delete`                        | `tumpel_session_delete`               | `tumpel session delete`               |
 | `Sessions_get`                           | `tumpel_session_get`                  | `tumpel session get`                  |
 | `Sessions_list`                          | `tumpel_session_list`                 | `tumpel session list`                 |
@@ -184,6 +184,7 @@ MCP only: tenant operations with an MCP tool and no CLI command:
 - `Rulings_recordOutcome`: the pinned CLI has no tumpel ruling record-outcome yet; it leaves this list when the CLI ships the command.
 - `SessionLifecycle_get`: the pinned CLI has no tumpel session-lifecycle get yet; it leaves this list when the CLI ships the command.
 - `SessionLifecycle_set`: the pinned CLI has no tumpel session-lifecycle set yet; it leaves this list when the CLI ships the command.
+- `Sessions_bulkEdit`: the pinned CLI has no tumpel session bulk-edit yet; tumpel/cli#116 adds it, and it leaves this list when the CLI ships the command.
 - `MistralConnections_getSignIn`: the pinned CLI has no tumpel mistral get-sign-in yet; it leaves this list when the CLI ships the command.
 
 Allowlist: operations that are not tenant operations, with no tool or command:
@@ -228,18 +229,19 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `Tools_list`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_listVersions`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_patch`: tool management of #236: served from task 4, CLI in task 7.
-- `PrebuildRepositories_create`: old prebuild contract the control plane no longer serves; the next protocol release drops it.
-- `PrebuildRepositories_delete`: old prebuild contract the control plane no longer serves; the next protocol release drops it.
-- `PrebuildRepositories_get`: old prebuild contract the control plane no longer serves; the next protocol release drops it.
-- `PrebuildRepositories_list`: old prebuild contract the control plane no longer serves; the next protocol release drops it.
-- `PrebuildRepositories_update`: old prebuild contract the control plane no longer serves; the next protocol release drops it.
-- `PrebuildTemplates_get`: old prebuild contract the control plane no longer serves; the next protocol release drops it.
-- `PrebuildTemplates_getPullRequest`: old prebuild contract the control plane no longer serves; the next protocol release drops it.
-- `PrebuildTemplates_list`: old prebuild contract the control plane no longer serves; the next protocol release drops it.
-- `PrebuildTemplates_openPullRequest`: old prebuild contract the control plane no longer serves; the next protocol release drops it.
-- `Prebuilds_get`: old prebuild contract the control plane no longer serves; the next protocol release drops it.
-- `Prebuilds_getFailure`: old prebuild contract the control plane no longer serves; the next protocol release drops it.
-- `Prebuilds_list`: old prebuild contract the control plane no longer serves; the next protocol release drops it.
-- `Prebuilds_listLatest`: old prebuild contract the control plane no longer serves; the next protocol release drops it.
-- `Prebuilds_preview`: old prebuild contract the control plane no longer serves; the next protocol release drops it.
-- `Prebuilds_start`: old prebuild contract the control plane no longer serves; the next protocol release drops it.
+- `PrebuildConfigurations_create`: prebuild contract the control plane does not serve yet; #636 serves it with its MCP tools.
+- `PrebuildConfigurations_delete`: prebuild contract the control plane does not serve yet; #636 serves it with its MCP tools.
+- `PrebuildConfigurations_get`: prebuild contract the control plane does not serve yet; #636 serves it with its MCP tools.
+- `PrebuildConfigurations_list`: prebuild contract the control plane does not serve yet; #636 serves it with its MCP tools.
+- `PrebuildConfigurations_setStatus`: prebuild contract the control plane does not serve yet; #636 serves it with its MCP tools.
+- `PrebuildConfigurations_update`: prebuild contract the control plane does not serve yet; #636 serves it with its MCP tools.
+- `PrebuildSettingsOperations_get`: prebuild contract the control plane does not serve yet; #636 serves it with its MCP tools.
+- `PrebuildSettingsOperations_update`: prebuild contract the control plane does not serve yet; #636 serves it with its MCP tools.
+- `PrebuildTemplates_get`: prebuild contract the control plane does not serve yet; #636 serves it with its MCP tools.
+- `PrebuildTemplates_getPullRequest`: prebuild contract the control plane does not serve yet; #636 serves it with its MCP tools.
+- `PrebuildTemplates_list`: prebuild contract the control plane does not serve yet; #636 serves it with its MCP tools.
+- `PrebuildTemplates_openPullRequest`: prebuild contract the control plane does not serve yet; #636 serves it with its MCP tools.
+- `Prebuilds_get`: prebuild contract the control plane does not serve yet; #636 serves it with its MCP tools.
+- `Prebuilds_getFailure`: prebuild contract the control plane does not serve yet; #636 serves it with its MCP tools.
+- `Prebuilds_list`: prebuild contract the control plane does not serve yet; #636 serves it with its MCP tools.
+- `Prebuilds_preview`: prebuild contract the control plane does not serve yet; #636 serves it with its MCP tools.
