@@ -71,6 +71,11 @@ const release = async (releaseVersion: string, imageDigest: string): Promise<voi
   await env.TENANT.getByName("tenant").ring();
 };
 
+const finishBuilds = async (): Promise<void> => {
+  await store("DELETE FROM configuration_prebuilds WHERE state = 'Done'");
+  await store("UPDATE configuration_prebuilds SET state = 'Done'");
+};
+
 before(async () => {
   await harness.listen();
   await worker.applyD1Migrations("DB");
@@ -119,7 +124,7 @@ test("a release builds each configuration once per new base image, and none for 
     { repository: "local-user/workshop", base: first, startedBy: "Onboarding" },
   ];
   assert.deepEqual(await builds(), onboarding);
-  await store("UPDATE configuration_prebuilds SET state = 'Done'");
+  await finishBuilds();
   await store("UPDATE prebuild_configurations SET state = 'Active'");
 
   await release("0.0.2", first);
@@ -135,7 +140,7 @@ test("a release builds each configuration once per new base image, and none for 
 });
 
 test("a release keeps the rebuild an Owner asked for while it waits", async () => {
-  await store("UPDATE configuration_prebuilds SET state = 'Done'");
+  await finishBuilds();
   const [sandbox] = await store(
     "SELECT prebuild_configuration_id AS prebuildConfigurationId FROM prebuild_configurations WHERE repository = 'local-user/sandbox'",
   );
