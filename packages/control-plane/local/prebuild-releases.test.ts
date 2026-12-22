@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { execFile } from "node:child_process";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import type { D1Database } from "@cloudflare/workers-types/index.ts";
 import { GuestProtocol, TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
@@ -169,22 +177,43 @@ test("a release keeps the rebuild an Owner asked for while it waits", async () =
   assert.deepEqual(running, [{ started_by: '{"kind":"Person","principalId":"principal"}' }]);
 });
 
-test("a host that asks right after a release is published gets that release and its supervisor", async () => {
+test("a release published right after another is the one its host and its supervisor download get", async () => {
   const release = localRelease();
   const [supervisor] = release.supervisors;
-  const publishSupervisor = (version: string) => {
-    const supervisors = [{ ...supervisor, downloadUrl: `https://releases.example/${version}` }];
-    const manifest = { ...release, releaseVersion: version, supervisors };
-    return env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify(manifest)));
-  };
-  const ask = async (): Promise<unknown[]> => {
+  for (const [releaseVersion, downloadUrl] of [
+    ["0.1.0", "https://releases.example/supervisor-1"],
+    ["0.2.0", "https://releases.example/supervisor-2"],
+  ]) {
+    const manifest = JSON.stringify({ ...release, releaseVersion, supervisors: [{ ...supervisor, downloadUrl }] });
+    await env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(manifest));
     const current = await worker.fetch("http://api.localhost/v1/releases/current");
-    const { releaseVersion } = (await current.json()) as { releaseVersion: string };
+    assert.equal(await current.text(), manifest);
     const download = await worker.fetch("http://api.localhost/v1/releases/supervisor/Amd64", { redirect: "manual" });
-    return [releaseVersion, download.headers.get("location")];
+    assert.equal(download.headers.get("location"), downloadUrl);
+  }
+});
+
+test("an install script installs the CLI of the release it was served from after a newer one comes out", async (t) => {
+  const downloads = createServer((request, response) => response.end(`binary of ${request.url}`));
+  await once(downloads.listen(0, "127.0.0.1"), "listening");
+  t.after(() => downloads.close());
+  const directory = await mkdtemp(join(tmpdir(), "tumpel-install-"));
+  t.after(() => rm(directory, { recursive: true }));
+  const origin = `http://127.0.0.1:${(downloads.address() as AddressInfo).port}`;
+  const release = localRelease();
+  const [cli] = release.clis;
+  const sha256 = (binary: string): string => createHash("sha256").update(binary).digest("hex");
+  const first = {
+    ...cli,
+    downloadUrl: `${origin}/first?'$(false)$&`,
+    sha256: sha256("binary of /first?'$(false)$&"),
   };
-  await publishSupervisor("0.1.0");
-  assert.deepEqual(await ask(), ["0.1.0", "https://releases.example/0.1.0"]);
-  await publishSupervisor("0.2.0");
-  assert.deepEqual(await ask(), ["0.2.0", "https://releases.example/0.2.0"]);
+  await env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify({ ...release, clis: [first] })));
+  const script = await (await worker.fetch("http://api.localhost/v1/releases/install.sh")).text();
+  const second = { ...cli, downloadUrl: `${origin}/second`, sha256: sha256("binary of /second") };
+  await env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify({ ...release, clis: [second] })));
+  await promisify(execFile)("sh", ["-c", script], {
+    env: { PATH: process.env.PATH, TUMPEL_INSTALL_DIR: directory },
+  });
+  assert.equal(await readFile(join(directory, "tumpel"), "utf8"), "binary of /first?'$(false)$&");
 });
