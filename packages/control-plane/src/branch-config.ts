@@ -1,6 +1,6 @@
 import { type Devcontainer, type Finding, readDevcontainer } from "./devcontainer.ts";
 import type { Fetch, GitHubRepository } from "./github.ts";
-import { GUEST_TOOLCHAINS } from "./guest-toolchains.ts";
+import type { Toolchain } from "./guest-toolchains.ts";
 import { type InputFile, inputDigest, keyFiles } from "./input-digest.ts";
 import { configFile, gitBlobSha, readBlobText, readBranchTree, TOOLCHAIN_FILES } from "./prebuild-inputs.ts";
 import { TEMPLATE_PATH } from "./template-pull-request.ts";
@@ -45,6 +45,7 @@ export const readBranchConfig = async (
   token: string,
   branch: string,
   supplied: Supplied,
+  toolchains: Readonly<Record<Toolchain, string>>,
 ): Promise<BranchConfig> => {
   const tree = await readBranchTree(fetcher, api, target, token, branch);
   if (tree.kind !== "Read") return tree;
@@ -78,7 +79,7 @@ export const readBranchConfig = async (
       ...devcontainer.findings,
       ...toolchainFindings(
         toolchainTexts.flatMap((text) => (text.kind === "Text" ? [{ path: text.path, text: text.text }] : [])),
-        GUEST_TOOLCHAINS,
+        toolchains,
       ),
     ],
     keyFiles: matched,

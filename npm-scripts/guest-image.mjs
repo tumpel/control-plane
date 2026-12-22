@@ -274,7 +274,7 @@ const download = async ({ url, digest, mirrors = [] }) => {
 };
 
 const installGit = async (tree, pins) => {
-  for (const deb of [pins.git, pins.libcurl]) unpackDeb(await download(deb), tree);
+  for (const deb of [pins.git, pins.libcurl]) unpackDeb(deb, await download(deb), tree);
   writeFileSync(join(tree, "etc/gitconfig"), GITCONFIG);
   const local = join(tree, "usr", "local");
   for (const { pin, compression, destination, member } of [
@@ -321,7 +321,7 @@ const hostPins = () => {
 };
 
 const installPackages = async (tree, pins) => {
-  for (const deb of pins.packages) unpackDeb(await download(deb), tree);
+  for (const deb of pins.packages) unpackDeb(deb, await download(deb), tree);
   for (const [link, target] of [
     ["cc", "gcc"],
     ["c++", "g++"],

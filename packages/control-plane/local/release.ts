@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { ChannelProtocol, GuestProtocol } from "@tumpel/schemas";
+import { BaseLayout, ChannelProtocol, GuestProtocol } from "@tumpel/schemas";
+import { GUEST_TOOLCHAINS } from "../src/guest-toolchains.ts";
 import { HARNESS_CATALOG } from "../src/harness-catalog.ts";
 import type { ReleaseManifest } from "../src/releases.ts";
 
@@ -55,4 +56,18 @@ export const localRelease = (): ReleaseManifest => ({
       manifestDigest: digest("base manifest"),
     },
   ],
+});
+
+export const localBaseManifest = () => ({
+  imageDigest: digest("base image"),
+  kernelUrl: `${DOWNLOADS}/kernel`,
+  kernelDigest: digest("kernel"),
+  baseRootfsUrl: `${DOWNLOADS}/rootfs`,
+  baseRootfsDigest: digest("rootfs"),
+  baseLayoutVersion: BaseLayout.Version,
+  components: [
+    { name: "node", version: GUEST_TOOLCHAINS.Node },
+    { name: "rust", version: GUEST_TOOLCHAINS.Rust },
+    { name: "cpython", version: GUEST_TOOLCHAINS.Python },
+  ].map(({ name, version }) => ({ name, version, url: `${DOWNLOADS}/${name}`, digest: digest(name) })),
 });

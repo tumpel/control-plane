@@ -38,7 +38,7 @@ import {
   startRefusal,
 } from "./prebuild-rules.ts";
 import { baseHoldKey } from "./release-prune.ts";
-import { readRelease } from "./releases.ts";
+import { baseToolchains, readRelease } from "./releases.ts";
 import { apiOriginOf, settingsOf, turnCredentialSeconds } from "./settings.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { TenantPushSubscriptions } from "./tenant-push-subscriptions.ts";
@@ -660,7 +660,16 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       return;
     }
     const fetcher = (url: string, init: RequestInit) => fetch(url, init);
-    const config = await readBranchConfig(fetcher, this.env.GITHUB_API_ORIGIN, target, minted.token, row.branch, null);
+    const toolchains = await baseToolchains(this.env.RELEASES, base);
+    const config = await readBranchConfig(
+      fetcher,
+      this.env.GITHUB_API_ORIGIN,
+      target,
+      minted.token,
+      row.branch,
+      null,
+      toolchains,
+    );
     if (config.kind === "BranchNotFound") return refuse("BranchNotFound", config.detail);
     if (config.kind === "Truncated") return refuse("RepositoryTreeTruncated", config.detail);
     if (config.kind === "Unreadable") return refuse("RepositoryUnreadable", config.detail);

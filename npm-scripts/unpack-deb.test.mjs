@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { unpackDeb } from "./unpack-deb.mjs";
 
+const PIN = { name: "liblzo2-2", version: "2.10-2build4" };
+
 const setup = (t, writePayload) => {
   const work = mkdtempSync(join(tmpdir(), "unpack-deb-"));
   t.after(() => rmSync(work, { recursive: true }));
@@ -16,7 +18,7 @@ const setup = (t, writePayload) => {
     "Package: fixture\nVersion: 1\nArchitecture: all\nMaintainer: none\nDescription: fixture\n",
   );
   writePayload(payload);
-  const deb = join(work, "fixture.deb");
+  const deb = join(work, "e859aca2");
   assert.equal(spawnSync("dpkg-deb", ["--root-owner-group", "--build", payload, deb]).status, 0);
   const tree = join(work, "tree");
   mkdirSync(join(tree, "usr/lib"), { recursive: true });
@@ -29,12 +31,12 @@ test("a package that ships files under /lib lands in /usr/lib and keeps the syml
     mkdirSync(join(payload, "lib"));
     writeFileSync(join(payload, "lib/liblzo2.so.2"), "");
   });
-  unpackDeb(deb, tree);
+  unpackDeb(PIN, deb, tree);
   assert.equal(readlinkSync(join(tree, "lib")), "usr/lib");
   assert.deepEqual(readdirSync(join(tree, "usr/lib")), ["liblzo2.so.2"]);
 });
 
 test("a package that replaces a root symlink fails the build", (t) => {
   const { deb, tree } = setup(t, (payload) => symlinkSync("opt/lib", join(payload, "lib")));
-  assert.throws(() => unpackDeb(deb, tree), /fixture\.deb replaced \/lib -> usr\/lib/);
+  assert.throws(() => unpackDeb(PIN, deb, tree), /liblzo2-2 2\.10-2build4 replaced \/lib -> usr\/lib/);
 });

@@ -15,7 +15,7 @@ import type { Caller } from "./identity";
 import type { Env } from "./index";
 import { PREBUILD_ARCHITECTURE } from "./prebuild-rules.ts";
 import { installationToken, SHIPPED_TEMPLATES, targetBranch } from "./prebuild-templates.ts";
-import { type ReleaseBaseImage, readRelease, releaseUnreadable } from "./releases";
+import { baseToolchains, type ReleaseBaseImage, readRelease, releaseUnreadable } from "./releases";
 import { TEMPLATE_PATH } from "./template-pull-request.ts";
 import { PagedPrebuildListQuerySchema, type TenantResult, tenantApi } from "./tenant-api.ts";
 
@@ -119,9 +119,13 @@ const readPreview = async (
   target: GitHubRepository,
   branch: string,
   supplied: Supplied,
+  now: number,
 ): Promise<Outcome<PrebuildPreview>> => {
+  const base = await amd64Base(env, now);
+  if (!base.ok) return base;
+  const toolchains = await baseToolchains(env.RELEASES, base.value);
   const fetcher = (url: string, init: RequestInit) => fetch(url, init);
-  const config = await readBranchConfig(fetcher, env.GITHUB_API_ORIGIN, target, token, branch, supplied);
+  const config = await readBranchConfig(fetcher, env.GITHUB_API_ORIGIN, target, token, branch, supplied, toolchains);
   if (config.kind === "BranchNotFound") return branchNotFound(config.detail);
   if (config.kind === "Truncated") return treeTruncated(config.detail);
   if (config.kind === "Unreadable") return repositoryUnreadable(config.detail);
@@ -151,12 +155,13 @@ export const checkOnboarding = async (
   url: URL,
   repository: string,
   branch: string | undefined,
+  now: number,
 ): Promise<Outcome<OnboardingCheck> | { ok: false; response: Response }> => {
   const token = await installationToken(env, caller, url, repository, { contents: "read" });
   if (!token.ok) return token;
   const resolved = await targetBranch(env, token.token, token.target, branch);
   if (!resolved.ok) return resolved;
-  const preview = await readPreview(env, token.token, token.target, resolved.branch, null);
+  const preview = await readPreview(env, token.token, token.target, resolved.branch, null, now);
   if (!preview.ok) return preview;
   if (preview.value.findings.length > 0) {
     return refuse(409, {
@@ -184,14 +189,12 @@ export const previewPrebuild = async (
   request: PrebuildPreviewRequest,
   now: number,
 ): Promise<Outcome<PrebuildPreview> | { ok: false; response: Response }> => {
-  const base = await amd64Base(env, now);
-  if (!base.ok) return base;
   const token = await installationToken(env, caller, url, request.repository, { contents: "read" });
   if (!token.ok) return token;
   const branch = await targetBranch(env, token.token, token.target, request.branch);
   if (!branch.ok) return branch;
   const supplied = request.source === "Supplied" ? { path: TEMPLATE_PATH, text: request.devcontainer } : null;
-  return readPreview(env, token.token, token.target, branch.branch, supplied);
+  return readPreview(env, token.token, token.target, branch.branch, supplied, now);
 };
 
 export const listPrebuilds = async (

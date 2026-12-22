@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ChannelProtocol } from "@tumpel/schemas";
-import { bootArchitectures, bootFor, parseRelease, type ReleaseManifest } from "./releases.ts";
+import { baseToolchains, bootArchitectures, bootFor, parseRelease, type ReleaseManifest } from "./releases.ts";
 
 const SUPERVISOR_SHA = "a".repeat(64);
 const CLI_SHA = "f".repeat(64);
@@ -115,4 +115,31 @@ test("a turn boots layered where the release carries a base and the harness laye
   const layerOnly = { kind: "Published" as const, manifest: { ...RELEASE, images: [] } };
   assert.deepEqual(bootArchitectures(layerOnly, "ClaudeCode", "2.0.0"), ["Amd64"]);
   assert.deepEqual(bootArchitectures(layerOnly, "OpenCode", "1.0.0"), []);
+});
+
+test("the toolchain versions come from the released base image's manifest", async () => {
+  const component = (name: string, version: string) => ({
+    name,
+    version,
+    url: `https://example.com/${name}`,
+    digest: IMAGE,
+  });
+  const manifest = {
+    imageDigest: IMAGE,
+    kernelUrl: "https://example.com/kernel",
+    kernelDigest: KERNEL,
+    baseRootfsUrl: "https://example.com/rootfs",
+    baseRootfsDigest: IMAGE,
+    baseLayoutVersion: 1,
+    components: [
+      component("git", "2.43.0"),
+      component("node", "26.1.0"),
+      component("rust", "1.90.0"),
+      component("cpython", "3.14.0"),
+    ],
+  };
+  const stored: Record<string, string> = { [`images/base/amd64/${MANIFEST}`]: JSON.stringify(manifest) };
+  const bucket = { get: async (key: string) => (key in stored ? { text: async () => stored[key] ?? "" } : null) };
+  const base = { architecture: "Amd64" as const, imageDigest: IMAGE, kernelDigest: KERNEL, manifestDigest: MANIFEST };
+  assert.deepEqual(await baseToolchains(bucket, base), { Node: "26.1.0", Rust: "1.90.0", Python: "3.14.0" });
 });

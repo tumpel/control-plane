@@ -1,6 +1,7 @@
-import { type HostArchitectureSchema, ReleaseManifestSchema } from "@tumpel/schemas";
+import { BaseImageManifestSchema, type HostArchitectureSchema, ReleaseManifestSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import type { BootImage } from "./channel/protocol.ts";
+import type { Toolchain } from "./guest-toolchains.ts";
 import { issues, type Problem } from "./http.ts";
 import type { Signer } from "./presign.ts";
 
@@ -39,6 +40,8 @@ export const kernelKey = (image: ReleaseImage | ReleaseBaseImage): string =>
 export const basePrefix = (base: ReleaseBaseImage): string => `images/base/${arch(base.architecture)}`;
 
 export const rootfsKey = (base: ReleaseBaseImage): string => `${basePrefix(base)}/${base.imageDigest}`;
+
+export const baseManifestKey = (base: ReleaseBaseImage): string => `${basePrefix(base)}/${base.manifestDigest}`;
 
 export const layerPrefix = (layer: ReleaseHarnessLayer): string =>
   `layers/${layer.harness}/${layer.harnessVersion}/${arch(layer.architecture)}`;
@@ -98,6 +101,22 @@ export const readRelease = async (bucket: ReleaseBucket, now: number): Promise<R
   const release = await readPublishedRelease(bucket);
   if (release.kind === "Published") cached = { readAt: now, manifest: release.manifest, stored: release.stored };
   return release;
+};
+
+export const baseToolchains = async (
+  bucket: ReleaseBucket,
+  base: ReleaseBaseImage,
+): Promise<Record<Toolchain, string>> => {
+  const key = baseManifestKey(base);
+  const object = await bucket.get(key);
+  if (object === null) throw new Error(`the release bucket holds no base image manifest at ${key}`);
+  const { components } = BaseImageManifestSchema.parse(JSON.parse(await object.text()));
+  const versionOf = (name: string): string => {
+    const component = components.find((each) => each.name === name);
+    if (component === undefined) throw new Error(`the base image manifest at ${key} lists no ${name}`);
+    return component.version;
+  };
+  return { Node: versionOf("node"), Rust: versionOf("rust"), Python: versionOf("cpython") };
 };
 
 export const releaseUnreadable = (detail: string, retry: string): Problem => ({
@@ -185,7 +204,7 @@ export const bootImage = async (
       manifestDigest: base.manifestDigest,
       imageUrl: await get(`${basePrefix(base)}/${base.imageDigest}`),
       kernelUrl: await get(kernelKey(base)),
-      manifestUrl: await get(`${basePrefix(base)}/${base.manifestDigest}`),
+      manifestUrl: await get(baseManifestKey(base)),
     },
     layer: {
       layer,
