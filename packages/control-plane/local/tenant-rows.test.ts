@@ -16,6 +16,10 @@ type TenantAnswer = { result: Record<string, unknown> };
 type TenantStub = { handle(request: object): Promise<TenantAnswer> };
 type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown> } };
+  STORE: {
+    put(key: string, value: string): Promise<unknown>;
+    list(options: { prefix: string }): Promise<{ objects: { key: string }[] }>;
+  };
   RELEASES: { put(key: string, value: Uint8Array): Promise<unknown> };
   TENANT: { getByName(name: string): TenantStub };
 };
@@ -155,6 +159,14 @@ const storeSessions = async (
     FROM session_records WHERE session_id LIKE '${prefix}-%'`);
 };
 
+const storeOldSession = (sessionId: string): Promise<unknown> =>
+  store(`
+    INSERT INTO sessions (session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state,
+      last_line_seq, endpoint, created_at, updated_at)
+    SELECT session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state,
+      last_line_seq, 'http://api.localhost', created_at, updated_at
+    FROM session_records WHERE session_id = '${sessionId}'`);
+
 before(async () => {
   await harness.listen();
   await worker.applyD1Migrations("DB");
@@ -256,12 +268,7 @@ test("operations that interleave and finish in the order they started each repor
 });
 
 test("a push delivery reports its rows once it has stored the outcome of its request", async () => {
-  await store(`
-    INSERT INTO sessions (session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state,
-      last_line_seq, endpoint, created_at, updated_at)
-    SELECT session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state,
-      last_line_seq, 'http://api.localhost', created_at, updated_at
-    FROM session_records WHERE session_id = 'running-1'`);
+  await storeOldSession("running-1");
   const now = Date.now();
   await call("createPushSubscription", {
     principalId: "principal",
@@ -293,4 +300,43 @@ test("a push delivery reports its rows once it has stored the outcome of its req
   const [stored] = await store("SELECT attempts FROM push_event_deliveries");
   assert.equal((stored as { attempts: number }).attempts, 1);
   assert.ok(delivery.written >= 2, `the delivery stored two updates and reported ${delivery.written} rows`);
+});
+
+test("a stored snapshot deletes the one it replaces, unless the old table still names it", async () => {
+  await storeSessions("replacing", 2, "Idle", "Completed");
+  const key = (index: number, snapshotSeq: number): string => `tenant/replacing-${index}/work/${snapshotSeq}`;
+  for (const index of [1, 2]) {
+    for (const snapshotSeq of [1, 2]) await env.STORE.put(key(index, snapshotSeq), "snapshot");
+    const snapshot = { boxId: `box-replacing-${index}`, createdAt: 1 };
+    const older = {
+      ...snapshot,
+      turnId: "turn",
+      snapshotSeq: 1,
+      storageKey: key(index, 1),
+      sizeBytes: 8,
+      updatedAt: 1,
+    };
+    const asked = { ...snapshot, snapshotId: `new-${index}`, snapshotSeq: 2, storageKey: key(index, 2) };
+    await store(`
+      UPDATE turn_records SET is_open = 1, details = json_set(details, '$.snapshotRequests', json('${JSON.stringify([asked])}'))
+      WHERE session_id = 'replacing-${index}'`);
+    await store(`
+      UPDATE session_records SET details = json_set(details, '$.openTurnIds', json_array(last_turn_id),
+        '$.snapshots', json('${JSON.stringify([{ snapshotId: `old-${index}`, ...older }])}'))
+      WHERE session_id = 'replacing-${index}'`);
+  }
+  await storeOldSession("replacing-1");
+  await store(`
+    INSERT INTO snapshots (snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, size_bytes, created_at, updated_at)
+    VALUES ('old-1', 'replacing-1', 'box-replacing-1', 'turn', 1, '${key(1, 1)}', 8, 1, 1)`);
+
+  for (const index of [1, 2]) {
+    const message = { type: "SnapshotDone", snapshotId: `new-${index}`, sizeBytes: 8, digest: "0".repeat(64) };
+    await call("hostMessage", { hostId: "host", message });
+  }
+  const stored = await env.STORE.list({ prefix: "tenant/replacing-" });
+  assert.deepEqual(
+    stored.objects.map((object) => object.key),
+    [key(1, 1), key(1, 2), key(2, 2)],
+  );
 });

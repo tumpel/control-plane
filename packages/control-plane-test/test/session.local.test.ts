@@ -183,6 +183,22 @@ test("a start writes one row per name and tag, a warm turn writes 9 rows, and a 
   const ended = ["session_records", "turn_records", "event_pages"];
   assert.deepEqual(await rowsOf(sessionId), [...harnessDone, ...ended]);
 
+  must(
+    await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt: "Third" } }),
+    "POST /v1/sessions/{sessionId}/turns",
+  );
+  const failing = await claimTurn();
+  await rowsOf(sessionId);
+  await channel.send({
+    type: "TurnFailed",
+    turnId: failing.turnId,
+    reason: "HarnessExited",
+    detail: "the harness exited",
+    failedAt: new Date().toISOString(),
+  });
+  assert.deepEqual(await rowsOf(sessionId), ended);
+  await storeSnapshot();
+
   done(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
   await channel.next("BoxDiscard");
   await channel.send({ type: "BoxGone", sessionId, boxId: offer.boxId });
