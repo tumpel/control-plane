@@ -2,26 +2,22 @@ name: mark-agent-review
 
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review, edited, closed]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   workflow_run:
     workflows: [agent-review-submitted]
     types: [completed]
-  status:
 
 permissions:
   contents: read
   pull-requests: read
   statuses: write
 
+concurrency:
+  group: mark-agent-review-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
+
 jobs:
   mark-agent-review:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        sha: ${{ fromJSON(github.event.before && format('["{0}","{1}"]', github.event.before, github.event.after) || format('["{0}"]', github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.event.sha)) }}
-    concurrency:
-      group: mark-agent-review-${{ matrix.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -30,4 +26,4 @@ jobs:
       - run: node npm-scripts/agent-review.mjs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SHA: ${{ matrix.sha }}
+          SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
