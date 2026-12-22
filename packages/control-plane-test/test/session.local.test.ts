@@ -8,6 +8,7 @@ import { enrolTestHost } from "./test-host.ts";
 
 const run = await startRun(import.meta.filename);
 after(() => run.ledger.clear(run.api));
+
 const { personas } = await seed(run, profile("session"));
 const host = await enrolTestHost(run, "Open");
 const channel = host.dial();
@@ -20,24 +21,25 @@ const LINES = [
   JSON.stringify({ type: "result", subtype: "success", is_error: false, stop_reason: "end_turn", result: "Hello" }),
 ];
 
-const runTurn = async () => {
+const startSession = async (prompt: string) => {
   const started = must(
     await run.api.POST("/v1/sessions", {
       body: {
         personaId: personas.agent?.personaId ?? "",
         repository: "ct-owner/sandbox",
         model: "haiku",
-        prompt: "Say hello",
+        prompt,
         tags: [run.prefix.slice(0, -1)],
       },
     }),
     "POST /v1/sessions",
   );
-  const { sessionId } = started.session;
-  run.ledger.record("Session", sessionId);
+  run.ledger.record("Session", started.session.sessionId);
+  return started;
+};
 
+const runTurn = async () => {
   const offer = await channel.next("TurnOffer");
-  assert.deepEqual({ sessionId: offer.sessionId, turnId: offer.turnId }, { sessionId, turnId: started.turn.turnId });
   await channel.send({ type: "TurnClaim", turnId: offer.turnId, boxId: offer.boxId });
   await channel.next("TurnClaimed");
   await channel.send({ type: "TurnLines", turnId: offer.turnId, firstLineSeq: offer.lastLineSeq + 1, lines: LINES });
@@ -47,10 +49,10 @@ const runTurn = async () => {
     lastLineSeq: offer.lastLineSeq + LINES.length,
     completedAt: new Date().toISOString(),
   });
-  return { sessionId, turnId: offer.turnId, boxId: offer.boxId };
+  return offer;
 };
 
-const storeSnapshot = async (): Promise<void> => {
+const storeSnapshot = async () => {
   const snapshot = await channel.next("SnapshotRequest");
   const bytes = Buffer.from("ct snapshot");
   assert.equal((await fetch(snapshot.uploadUrl, { method: "PUT", body: bytes })).status, 200);
@@ -62,7 +64,7 @@ const storeSnapshot = async (): Promise<void> => {
   });
 };
 
-const failSnapshot = async (sessionId: string): Promise<void> => {
+const failSnapshot = async (sessionId: string) => {
   const snapshot = await channel.next("SnapshotRequest");
   assert.equal(snapshot.sessionId, sessionId);
   await channel.send({
@@ -74,7 +76,7 @@ const failSnapshot = async (sessionId: string): Promise<void> => {
   });
 };
 
-const archive = async ({ sessionId, boxId }: { sessionId: string; boxId: string }): Promise<void> => {
+const archive = async ({ sessionId, boxId }: { sessionId: string; boxId: string }) => {
   const archived = must(
     await run.api.POST("/v1/sessions/{sessionId}/archive", { params: { path: { sessionId } } }),
     "POST /v1/sessions/{sessionId}/archive",
@@ -86,16 +88,19 @@ const archive = async ({ sessionId, boxId }: { sessionId: string; boxId: string 
 };
 
 test("a session runs its turn on the test host, snapshots its box and ends archived", async () => {
-  const ran = await runTurn();
+  const started = await startSession("Say hello");
+  const { sessionId } = started.session;
+  const offer = await runTurn();
+  assert.deepEqual({ sessionId: offer.sessionId, turnId: offer.turnId }, { sessionId, turnId: started.turn.turnId });
   await storeSnapshot();
 
   const turn = must(
-    await run.api.GET("/v1/turns/{turnId}", { params: { path: { turnId: ran.turnId } } }),
+    await run.api.GET("/v1/turns/{turnId}", { params: { path: { turnId: offer.turnId } } }),
     "GET /v1/turns/{turnId}",
   );
   assert.equal(turn.state, "Completed");
   const transcript = must(
-    await run.api.GET("/v1/sessions/{sessionId}/transcript", { params: { path: { sessionId: ran.sessionId } } }),
+    await run.api.GET("/v1/sessions/{sessionId}/transcript", { params: { path: { sessionId } } }),
     "GET /v1/sessions/{sessionId}/transcript",
   );
   if (transcript.form !== "Raw") assert.fail(`the transcript reads ${transcript.form}`);
@@ -103,12 +108,43 @@ test("a session runs its turn on the test host, snapshots its box and ends archi
     transcript.lines.map(({ text }) => text),
     LINES,
   );
-  await archive(ran);
+  await archive(offer);
+});
+
+test("turns that wait behind another each run on the model they were sent with", async () => {
+  const { sessionId } = (await startSession("First")).session;
+  const session = { params: { path: { sessionId } } };
+  for (const body of [
+    { prompt: "Second", model: "sonnet" },
+    { prompt: "Third" },
+    { prompt: "Fourth", model: "opus" },
+  ]) {
+    must(
+      await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body }),
+      "POST /v1/sessions/{sessionId}/turns",
+    );
+  }
+
+  const first = await runTurn();
+  await storeSnapshot();
+  const second = await runTurn();
+  await storeSnapshot();
+  const fourth = await runTurn();
+  await storeSnapshot();
+  assert.deepEqual([first.model, second.model, fourth.model], ["haiku", "sonnet", "opus"]);
+  assert.match(second.prompt, /Second[\s\S]*Third/);
+  assert.equal(fourth.prompt, "Fourth");
+  const read = must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET /v1/sessions/{sessionId}");
+  assert.equal(read.model, "opus");
+
+  await archive(fourth);
 });
 
 test("a host short of memory frees the next idle box when the oldest one fails its snapshot", async () => {
+  await startSession("Oldest");
   const oldest = await runTurn();
   await failSnapshot(oldest.sessionId);
+  await startSession("Next");
   const next = await runTurn();
   await storeSnapshot();
   const held = { sessionIds: [oldest.sessionId, next.sessionId], turnIds: [] };

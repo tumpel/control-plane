@@ -1686,6 +1686,14 @@ export const turnLayeredImages = sqliteTable("turn_layered_images", {
   createdAt: integer("created_at").notNull(),
 });
 
+export const turnModels = sqliteTable("turn_models", {
+  turnId: text("turn_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => turns.turnId, { onDelete: "cascade" }),
+  model: text("model").notNull(),
+});
+
 export const turnResends = sqliteTable(
   "turn_resends",
   {

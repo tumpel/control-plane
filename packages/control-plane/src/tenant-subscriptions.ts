@@ -1106,7 +1106,12 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const row = db
       .select({
         sessionId: subscriptions.sessionId,
-        session: { hostId: sessions.hostId, boxId: sessions.boxId, principalId: sessions.principalId },
+        session: {
+          hostId: sessions.hostId,
+          boxId: sessions.boxId,
+          principalId: sessions.principalId,
+          model: sessions.model,
+        },
         prompt: subscriptions.prompt,
         cursorEventId: subscriptions.cursorEventId,
         saved: saved.mapWith(Boolean),
@@ -1120,7 +1125,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (!row.saved && matchedEvents(db, subscriptionId, row.cursorEventId).limit(1).get() === undefined) return null;
     if (row.session === null) throw new Error(`subscription ${subscriptionId} lost its session while it queued a turn`);
     const turn = this.newTurn(
-      { session_id: row.sessionId, principal_id: row.session.principalId },
+      { session_id: row.sessionId, principal_id: row.session.principalId, model: row.session.model },
       row.session.hostId,
       row.session.boxId,
       { prompt: row.prompt },

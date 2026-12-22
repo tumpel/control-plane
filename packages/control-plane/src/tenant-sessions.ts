@@ -123,7 +123,13 @@ import {
 } from "./github.ts";
 import { appKey, installationOn, installationsOf, storeBotUserId, storedApp } from "./github-store.ts";
 import { defaultEntry, GOAL_FOLDS, GOAL_TURN_CAP, type HarnessCatalogEntry, pinnedEntry } from "./harness-catalog";
-import { type CredentialRefusal, dispatchVariables, harnessCredentialOf } from "./harness-credentials.ts";
+import {
+  type CredentialRefusal,
+  dispatchVariables,
+  harnessCredentialOf,
+  type ModelRefusal,
+  unsupportedModel,
+} from "./harness-credentials.ts";
 import {
   type HostEntry,
   type HostRecord,
@@ -377,7 +383,7 @@ export type Sent =
   | { kind: "NotFound" }
   | { kind: "Archived" }
   | { kind: "Failed"; reason: TurnFailureReason; detail: string }
-  | { kind: "CredentialRefused"; personaId: string; refusal: CredentialRefusal }
+  | { kind: "CredentialRefused"; personaId: string; refusal: CredentialRefusal | ModelRefusal }
   | SecretSetUnionRefused;
 
 type SendRefusal = Exclude<Sent, { kind: "Sent" }>;
@@ -512,6 +518,7 @@ export type TurnRow = {
   box_id: string;
   prompt: string;
   goal: string | null;
+  model: string;
   warning: string | null;
   state: string;
   offer_sent: number;
@@ -912,7 +919,7 @@ const prebuildLayerOf = (row: SessionViewRow): z.infer<typeof SessionPrebuildLay
 const unknownTurnDetail = (hostId: string, heardAt: number): string =>
   `host ${hostId} has not reported to the control plane since ${iso(heardAt)}, so the state of this turn is unknown until it reports again; check that its supervisor runs and reaches the control plane`;
 
-const turnState = (row: TurnRow, stale: StaleHosts): Record<string, unknown> => {
+const turnState = (row: Omit<TurnRow, "model">, stale: StaleHosts): Record<string, unknown> => {
   const heardAt = IN_FLIGHT.includes(row.state) ? stale.get(row.host_id) : undefined;
   if (heardAt !== undefined)
     return { state: "Unknown", heardAt: iso(heardAt), detail: unknownTurnDetail(row.host_id, heardAt) };
@@ -930,7 +937,7 @@ const turnState = (row: TurnRow, stale: StaleHosts): Record<string, unknown> => 
 const turnSummary = ({ prompt: _prompt, goal: _goal, ...summary }: Turn): TurnSummary =>
   TurnSummarySchema.parse(summary);
 
-const toTurn = (tenantId: string, row: TurnRow, image: TurnImage | null, stale: StaleHosts): Turn =>
+const toTurn = (tenantId: string, row: Omit<TurnRow, "model">, image: TurnImage | null, stale: StaleHosts): Turn =>
   TurnSchema.parse({
     turnId: row.turn_id,
     tenantId,
@@ -1213,7 +1220,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private selectTurns() {
-    const { turnFailures, turnGoals, turnWarnings } = tenantSchema;
+    const { sessions, turnFailures, turnGoals, turnModels, turnWarnings } = tenantSchema;
     return durableDb(this.ctx.storage, tenantSchema)
       .select({
         turn_id: turns.turnId,
@@ -1222,6 +1229,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         box_id: turns.boxId,
         prompt: turns.prompt,
         goal: turnGoals.goal,
+        model: query<string>`COALESCE(${turnModels.model}, ${sessions.model})`,
         warning: turnWarnings.warning,
         state: turns.state,
         offer_sent: turns.offerSent,
@@ -1233,8 +1241,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
         failed_at: turnFailures.failedAt,
       })
       .from(turns)
+      .innerJoin(sessions, eq(sessions.sessionId, turns.sessionId))
       .leftJoin(turnFailures, eq(turnFailures.turnId, turns.turnId))
       .leftJoin(turnGoals, eq(turnGoals.turnId, turns.turnId))
+      .leftJoin(turnModels, eq(turnModels.turnId, turns.turnId))
       .leftJoin(turnWarnings, eq(turnWarnings.turnId, turns.turnId));
   }
 
@@ -1383,7 +1393,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .limit(1)
         .get();
       const turn = row === undefined ? null : this.turnRow(row.turn_id);
-      if (turn === null) return null;
+      if (turn === null || turn.model !== head.model) return null;
       behind = turn.turn_id;
       const fragment = this.fragmentPrompt(turn);
       if (fragment.kind === "Uncomposable") return null;
@@ -2711,7 +2721,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       repository: session.repository,
       harness: HarnessSchema.parse(session.harness),
       harnessVersion: session.harness_version,
-      model: session.model,
+      model: turn.model,
       prompt: prompt.prompt,
       boxMemoryMib: session.box_memory_mib,
       boxDiskMib: session.box_disk_mib,
@@ -2723,8 +2733,24 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Composed", offer };
   }
 
+  private moveModel(sessionId: string, model: string): void {
+    const { sessions, turnModels } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    db.insert(turnModels)
+      .select(
+        db
+          .select({ turnId: turns.turnId, model: sessions.model })
+          .from(turns)
+          .innerJoin(sessions, eq(sessions.sessionId, turns.sessionId))
+          .where(and(eq(turns.sessionId, sessionId), inArray(turns.state, IN_FLIGHT), ne(sessions.model, model))),
+      )
+      .onConflictDoNothing()
+      .run();
+    db.update(sessions).set({ model }).where(eq(sessions.sessionId, sessionId)).run();
+  }
+
   protected newTurn(
-    session: Pick<SessionRow, "session_id" | "principal_id">,
+    session: Pick<SessionRow, "session_id" | "principal_id" | "model">,
     hostId: string,
     boxId: string,
     send: TurnSend,
@@ -2741,6 +2767,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       box_id: boxId,
       prompt,
       goal: send.goal ?? null,
+      model: send.model ?? session.model,
       warning: notice,
       state: "Offered",
       offer_sent: 0,
@@ -2753,6 +2780,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
 
     const db = durableDb(this.ctx.storage, tenantSchema);
+    if (send.model !== undefined) this.moveModel(turn.session_id, send.model);
     db.insert(turns)
       .values({
         turnId: turn.turn_id,
@@ -4496,9 +4524,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
           : { state: "Failed", reason: row.failure_reason, detail: row.failure_detail, failedAt: row.failed_at }),
       });
     const first = queuedTurn(row.turn_id, { prompt: input.start.prompt }, row.created_at);
-    const sends = this.queuedSends(sessionId).map((send) =>
-      queuedTurn(send.turn_id, JSON.parse(send.send), send.created_at),
-    );
+    const queuedSends = this.queuedSends(sessionId);
+    const sends = queuedSends.map((send) => queuedTurn(send.turn_id, JSON.parse(send.send), send.created_at));
+    const models = queuedSends.flatMap((send) => {
+      const { model }: TurnSend = JSON.parse(send.send);
+      return model === undefined ? [] : [model];
+    });
     const lastTurn = sends.at(-1) ?? first;
     const session = SessionSchema.parse({
       sessionId,
@@ -4511,7 +4542,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       origin: issue === null ? { kind: "Prompt" } : { kind: "Issue", ...issue },
       harness: input.harness,
       harnessVersion: input.harnessVersion,
-      model: input.start.model,
+      model: models.at(-1) ?? input.start.model,
       boxRetention,
       state: "Queued",
       lastTurnId: lastTurn.turnId,
@@ -4668,7 +4699,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const union = this.secretUnionKeys(this.personaSecretSets(session.persona_id));
     if (union.kind === "SecretSetUnionRefused") return union;
     if (union.kind === "Unreadable") throw new Error(unreadableSecretSet("turns.send", union).detail);
-    const credential = harnessCredentialOf(this.bootEntry(session.harness), union.members, session.model, now);
+    const credential = harnessCredentialOf(
+      this.bootEntry(session.harness),
+      union.members,
+      send.model ?? session.model,
+      now,
+    );
     if (credential?.kind === "Expired") {
       return {
         kind: "CredentialRefused",
@@ -4676,6 +4712,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         refusal: credential,
       };
     }
+    const unsupported = send.model === undefined ? null : unsupportedModel(credential, send.model);
+    if (unsupported !== null) return { kind: "CredentialRefused", personaId: session.persona_id, refusal: unsupported };
     if (draining) return { kind: "Draining" };
     if (placed === null) return this.sendQueued(tenantId, sessionId, send, caller, now, claim);
     if (session.state === "Stopping" || this.inFlightTurns(sessionId).length > 0)
@@ -6385,7 +6423,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { kind: "Withdrawn" };
     }
     const members = await this.unsealMembers(union.members);
-    const dispatch = dispatchVariables(entry, members, session.model, now);
+    const dispatch = dispatchVariables(entry, members, turn.model, now);
     const memberName = dispatch.kind === "Expired" ? dispatch.name : dispatch.memberName;
     const harnessHolder = union.members.find(({ row }) => row.name === memberName);
     if (dispatch.kind === "Expired") {

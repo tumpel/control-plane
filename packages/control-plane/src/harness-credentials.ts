@@ -1,4 +1,4 @@
-import type { ExpiredCredentialRefusalSchema } from "@tumpel/schemas";
+import type { ExpiredCredentialRefusalSchema, ModelUnsupportedCredentialRefusalSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import {
   type DispatchFile,
@@ -17,6 +17,7 @@ const legacyFile = (name: string): boolean => name === "CODEX_AUTH_JSON" || name
 const credentialFile = ({ kind, name }: Member): boolean =>
   kind === "CredentialFile" || (kind === "Variable" && legacyFile(name));
 export type CredentialRefusal = z.infer<typeof ExpiredCredentialRefusalSchema>;
+export type ModelRefusal = z.infer<typeof ModelUnsupportedCredentialRefusalSchema>;
 
 export const harnessCredentialOf = <T extends Member>(
   entry: Catalog,
@@ -46,6 +47,21 @@ export const harnessCredentialOf = <T extends Member>(
     return { kind: "Matched", credential, member };
   }
   return undefined;
+};
+
+export const unsupportedModel = (
+  matched: { credential: Catalog["credentials"][number]; member: Member } | undefined,
+  model: string,
+): ModelRefusal | null => {
+  const support = matched?.credential.modelSupport;
+  if (matched === undefined || support?.kind !== "Listed" || support.models.includes(model)) return null;
+  return {
+    kind: "ModelUnsupported",
+    model,
+    name: String(matched.member.name),
+    credentialKind: matched.credential.kind,
+    allowed: support.models,
+  };
 };
 
 export const dispatchVariables = (
