@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createTestHarness } from "wrangler";
 import { derivedId } from "../src/id.ts";
@@ -50,8 +51,10 @@ console.log(`TUMPEL_PROOF_TENANT_ID=${await derivedId("tenant", edge.clientId)}`
 console.log(`TUMPEL_API_URL=${edge.origin}`);
 
 const stop = (): void => {
-  for (const { level, message } of harness.getLogs()) {
-    if (level === "error" || level === "warn") process.stderr.write(`[worker ${level}] ${message}\n`);
+  const logs = harness.getLogs();
+  writeSync(2, `the local Worker logged ${logs.length} lines\n`);
+  for (const { level, message } of logs) {
+    if (level === "error" || level === "warn") writeSync(2, `[worker ${level}] ${message}\n`);
   }
   harness.close().then(() => process.exit(0));
 };
