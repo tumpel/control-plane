@@ -1,8 +1,10 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
-import { and, type Column, eq, isNull, lt, ne, type SQL, sql } from "drizzle-orm";
+import { and, type Column, eq, inArray, isNull, lt, ne, notExists, type SQL, sql } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
 import {
+  configurationPrebuilds,
   hostDrains,
+  prebuildKeyReads,
   pushDeliveries,
   pushEventDeliveries,
   rateLimitWakeRetries,
@@ -14,6 +16,7 @@ import {
   triggerScheduleDues,
   turnResends,
 } from "./db/tenant-schema.ts";
+import { RUNNING_BUILD_STATES } from "./prebuild-rules.ts";
 
 export const MAX_DELETION_SEND_ATTEMPTS = 10;
 
@@ -98,7 +101,27 @@ export const armTenantAlarm = async (
     .orderBy(sessionLifecycleDues.dueAt)
     .limit(1)
     .get();
+  const keyRead = db
+    .select({ dueAt: prebuildKeyReads.dueAt })
+    .from(prebuildKeyReads)
+    .where(
+      notExists(
+        db
+          .select({ prebuildId: configurationPrebuilds.prebuildId })
+          .from(configurationPrebuilds)
+          .where(
+            and(
+              eq(configurationPrebuilds.prebuildConfigurationId, prebuildKeyReads.prebuildConfigurationId),
+              inArray(configurationPrebuilds.state, RUNNING_BUILD_STATES),
+            ),
+          ),
+      ),
+    )
+    .orderBy(prebuildKeyReads.dueAt)
+    .limit(1)
+    .get();
   const at = Math.min(
+    keyRead === undefined ? Number.POSITIVE_INFINITY : keyRead.dueAt,
     lifecycle === undefined ? Number.POSITIVE_INFINITY : lifecycle.dueAt,
     drain === undefined ? Number.POSITIVE_INFINITY : drain.revokeAt,
     resend === undefined ? Number.POSITIVE_INFINITY : Date.parse(resend.resendAt),

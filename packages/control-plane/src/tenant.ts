@@ -289,6 +289,7 @@ export class Tenant extends TenantArbiters {
     this.expireSubscriptions(now);
     await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
     await this.takeDueSteps(tenantId, now);
+    await this.takeDueKeyReads(tenantId, now);
     this.takeScheduleAlarmDirty();
     this.takeLifecycleAlarmDirty();
     this.takePushDirty();
@@ -932,6 +933,21 @@ export class Tenant extends TenantArbiters {
     prepareClaudeSetup: async ({ tenantId, stored, hostId, now }) => ({
       prepared: await this.prepareClaudeSetup(tenantId, stored, hostId, now),
     }),
+    listPrebuilds: (input) => this.listPrebuilds(input),
+    getPrebuild: ({ tenantId, prebuildId }) => ({ prebuild: this.getPrebuild(tenantId, prebuildId) }),
+    getPrebuildFailure: ({ tenantId, prebuildId }) => ({ failure: this.getPrebuildFailure(tenantId, prebuildId) }),
+    createPrebuildConfiguration: async (input) => ({ created: await this.createPrebuildConfiguration(input) }),
+    listPrebuildConfigurations: (input) => this.listPrebuildConfigurations(input),
+    getPrebuildConfiguration: ({ prebuildConfigurationId }) => ({
+      prebuildConfiguration: this.getPrebuildConfiguration(prebuildConfigurationId),
+    }),
+    updatePrebuildConfiguration: (input) => ({ updated: this.updatePrebuildConfiguration(input) }),
+    setPrebuildConfigurationStatus: async (input) => ({ updated: await this.setPrebuildConfigurationStatus(input) }),
+    deletePrebuildConfiguration: async (input) => ({ deleted: await this.deletePrebuildConfiguration(input) }),
+    getPrebuildSettings: () => ({ settings: this.prebuildSettingsOf() }),
+    updatePrebuildSettings: (input) => ({ settings: this.updatePrebuildSettings(input) }),
+    prebuildPushed: async (input) => ({ queued: await this.prebuildPushed(input) }),
+    baseImageReleased: async (input) => ({ keyReadsWritten: await this.baseImageReleased(input) }),
     repositoryReadToken: async ({ tenantId, personaId, repository, now, permissions }) => ({
       read: await this.repositoryReadToken(tenantId, personaId, repository, now, permissions),
     }),

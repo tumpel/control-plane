@@ -12,6 +12,7 @@ export type PrebuildStartedBy = z.infer<typeof PrebuildStartedBySchema>;
 export type LayerAbsence = z.infer<typeof PrebuildLayerAbsenceSchema>;
 
 export const PREBUILD_ARCHITECTURE = "Amd64";
+export const RUNNING_BUILD_STATES = ["Dispatched", "Building", "Converting"];
 
 const sameKey = (left: PrebuildKey | null, right: PrebuildKey): boolean =>
   left !== null && left.inputDigest === right.inputDigest && left.guestImageDigest === right.guestImageDigest;
