@@ -792,7 +792,12 @@ test("a session finds its newest work on a host that refused its wake and lost t
   assert.equal(returned.snapshots.at(-1)?.snapshotId, stored?.snapshotId ?? "no snapshot of the newer turn");
 
   await finishTurn(returned, again);
+  await suspend(again, returned.boxId);
+  await send("Refused again");
+  await refuse(again, "PoolExhausted");
   must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
+  const archived = await again.next("BoxDiscard");
+  assert.equal(archived.boxId, returned.boxId);
   await again.send({ type: "BoxGone", sessionId, boxId: returned.boxId });
 });
 

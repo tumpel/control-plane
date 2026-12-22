@@ -5163,16 +5163,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { hostId, offer };
   }
 
-  private async discardLeftDisk(sessionId: string, movedTo: string): Promise<void> {
+  private keptDisk(sessionId: string): { hostId: string; boxId: string } | undefined {
     const { suspendedDisks } = tenantSchema;
-    const left = durableDb(this.ctx.storage, tenantSchema)
+    return durableDb(this.ctx.storage, tenantSchema)
       .select({ hostId: turns.hostId, boxId: turns.boxId })
       .from(suspendedDisks)
       .innerJoin(turns, and(eq(turns.sessionId, suspendedDisks.sessionId), eq(turns.boxId, suspendedDisks.boxId)))
-      .where(and(eq(suspendedDisks.sessionId, sessionId), ne(turns.hostId, movedTo)))
+      .where(eq(suspendedDisks.sessionId, sessionId))
       .limit(1)
       .get();
-    if (left !== undefined) await this.discardBox(sessionId, left.hostId, left.boxId);
+  }
+
+  private async discardLeftDisk(sessionId: string, movedTo: string): Promise<void> {
+    const kept = this.keptDisk(sessionId);
+    if (kept !== undefined && kept.hostId !== movedTo) await this.discardBox(sessionId, kept.hostId, kept.boxId);
   }
 
   private async discardBox(sessionId: string, hostId: string, boxId: string): Promise<void> {
@@ -5517,19 +5521,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const db = durableDb(this.ctx.storage, tenantSchema);
     const detail = "the session was archived while the turn waited for a box, so the turn never ran";
-    const discards = session.state === "Idle" || session.state === "Suspended";
+    const kept = this.keptDisk(sessionId);
+    const discards = kept === undefined ? [] : [kept];
+    if ((session.state === "Idle" || session.state === "Suspended") && kept?.boxId !== session.box_id)
+      discards.push({ hostId: session.host_id, boxId: session.box_id });
     const storageKeys = this.ctx.storage.transactionSync(() => {
       for (const turnId of this.waitingTurns(sessionId)) {
         if (this.survivesArchive(turnId)) continue;
         this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
       }
       if (by === "Person") this.retireSession(sessionId, "Archive");
-      if (discards) {
-        durableDb(this.ctx.storage, tenantSchema)
-          .insert(tenantSchema.pendingDiscards)
-          .values({ sessionId, hostId: session.host_id, boxId: session.box_id })
-          .onConflictDoNothing()
-          .run();
+      for (const { hostId, boxId } of discards) {
+        db.insert(tenantSchema.pendingDiscards).values({ sessionId, hostId, boxId }).onConflictDoNothing().run();
       }
       const unstored = db
         .select({ storageKey: snapshotRequests.storageKey })
@@ -5566,7 +5569,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return storageKeys;
     });
     if (storageKeys.length > 0) await this.armAlarm();
-    if (discards) await this.host(session.host_id).send({ type: "BoxDiscard", sessionId, boxId: session.box_id });
+    for (const { hostId, boxId } of discards) await this.host(hostId).send({ type: "BoxDiscard", sessionId, boxId });
     if (storageKeys.length > 0) await this.flushSnapshotDeletions(tenantId, now);
     return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };
   }
