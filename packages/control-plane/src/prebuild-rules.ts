@@ -25,7 +25,11 @@ export const keyReadBuilds = (
   key: PrebuildKey,
   newest: PrebuildKey | null,
   failed: PrebuildKey | null,
-): boolean => startedBy.kind !== "Merge" || !(sameKey(newest, key) || sameKey(failed, key));
+): boolean => {
+  if (startedBy.kind === "Merge") return !(sameKey(newest, key) || sameKey(failed, key));
+  if (startedBy.kind === "BaseImageRelease") return !sameKey(newest, key);
+  return true;
+};
 
 export const restoresActive = (state: ConfigurationState, key: PrebuildKey, newest: PrebuildKey | null): boolean =>
   state === "Failing" && sameKey(newest, key);

@@ -7,7 +7,7 @@ import {
   baseManifestKey,
   type ReleaseBaseImage,
   type ReleaseBucket,
-  readRelease,
+  readPublishedRelease,
   releaseUnreadable,
 } from "./releases.ts";
 
@@ -42,8 +42,8 @@ const parseToolchains = (key: string, text: string): ToolchainsRead => {
   return { ok: true, toolchains: { Node, Rust, Python } };
 };
 
-export const readPrebuildBase = async (bucket: ReleaseBucket, now: number): Promise<Outcome<PrebuildBase>> => {
-  const release = await readRelease(bucket, now);
+export const readPrebuildBase = async (bucket: ReleaseBucket): Promise<Outcome<PrebuildBase>> => {
+  const release = await readPublishedRelease(bucket);
   if (release.kind === "Unreadable") return refuse(422, releaseUnreadable(release.detail, "try again"));
   if (release.kind === "Unpublished") {
     return refuse(409, {
