@@ -327,7 +327,7 @@ export interface NewSession {
   start: SessionStart;
 }
 
-export type StartInput = Omit<NewSession, "hosts"> & { runs?: RunModel };
+export type StartInput = Omit<NewSession, "hosts">;
 
 export type SessionFilter = TenantInput<"listSessions">["filter"];
 type SessionStartedBy = Session["startedBy"];
@@ -4387,7 +4387,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     input: StartInput,
     now: number,
-    claim: Claim,
+    claim: Claim | null,
   ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }>;
   protected async startSession(
     tenantId: string,
@@ -4395,8 +4395,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
     claim: Claim | null = null,
   ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }> {
-    if (claim !== null) return this.queueStart(tenantId, input, null, now, claim);
-    return this.queueStart(tenantId, input, null, now);
+    return this.queueStart(tenantId, input, null, now, claim);
   }
 
   protected async startSessionFromIssue(
@@ -4463,12 +4462,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const image = await this.imageAvailability(input.harness, input.harnessVersion, now);
     if (image.kind === "ReleaseUnreadable") return image;
     if (await deployDraining(this.env.RELEASES)) return { kind: "Draining" };
-    const { hosts: _hosts, runs: admittedRuns, ...rest } = input;
+    const { hosts: _hosts, ...rest } = input;
     const runs: RunModel =
-      admittedRuns ??
-      (start.model === undefined
+      start.model === undefined
         ? await this.followedModel(tenantId, start.personaId, input.harness)
-        : { model: start.model, model_source: "Call" });
+        : { model: start.model, model_source: "Call" };
     if (runs.model_source !== "Call") {
       const refused = this.credentialRefusal(start.personaId, input.harness, runs, true, now);
       if (refused !== null) return refused;
@@ -4517,14 +4515,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const admitted = await this.admitStart(tenantId, input, now, eligible);
     if (admitted.kind !== "Admitted") return admitted;
     const { start, placement } = admitted;
-    if (placement.kind === "Refused" && start.modelSource === "Harness")
-      return this.queueStart(tenantId, { ...input, runs: HARNESS_DEFAULT }, null, now);
     if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
     const session = startRow(newId(), start, placement.host.hostId, newId(), now);
     const stored = this.ctx.storage.transactionSync(() => {
       const refused = this.prebuildStartRefusal(input.start.repository, input.start.noPrebuild === true);
       if (refused !== null) return { kind: "Refused" as const, refused };
-      if (!current() || this.deliveryStarted(input.startedBy)) return { kind: "Superseded" as const };
+      if (!current()) return { kind: "Superseded" as const };
       return { kind: "Stored" as const, turn: this.insertStart(session, newId(), start, record) };
     });
     if (stored.kind === "Refused") return stored.refused;
@@ -4551,7 +4547,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     input: StartInput,
     issue: IssueOfSession | null,
     now: number,
-    claim: Claim,
+    claim: Claim | null,
   ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }>;
   private async queueStart(
     tenantId: string,
