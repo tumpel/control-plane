@@ -164,6 +164,7 @@ import tenant0157 from "../migrations/tenant/0157_session_prebuild_checkouts.sql
 import tenant0158 from "../migrations/tenant/0158_turn_models.sql";
 import tenant0159 from "../migrations/tenant/0159_model_sources.sql";
 import tenant0160 from "../migrations/tenant/0160_queued_start_deliveries.sql";
+import tenant0161 from "../migrations/tenant/0161_tenant_records.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -333,4 +334,5 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0158_turn_models", sql: tenant0158 },
   { name: "0159_model_sources", sql: tenant0159 },
   { name: "0160_queued_start_deliveries", sql: tenant0160 },
+  { name: "0161_tenant_records", sql: tenant0161 },
 ];
