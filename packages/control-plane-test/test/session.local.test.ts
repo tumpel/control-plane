@@ -813,47 +813,83 @@ test("a woken session keeps its Hit on its retained disk and reads the offered b
   await place("Open");
 });
 
-test("a turn the host has no slot for waits, and one it refuses for lack of room runs once after a box is freed", async () => {
-  await channel.beat({ sessionIds: ["first-box", "second-box"], turnIds: [] });
-  const { session } = must(
-    await run.api.POST("/v1/sessions", {
-      body: {
-        personaId: personas.agent?.personaId ?? "",
-        repository: "ct-owner/sandbox",
-        model: "haiku",
-        prompt: "Wait for a slot",
-        tags: [run.prefix.slice(0, -1)],
-      },
-    }),
-    "POST /v1/sessions",
-  );
-  run.ledger.record("Session", session.sessionId);
-  assert.equal(session.state, "Queued");
+test("a turn waits while its host has no slot, and a host that refused it gets it once more after a box goes", async () => {
+  const start = async (prompt: string) => {
+    const { session } = must(
+      await run.api.POST("/v1/sessions", {
+        body: {
+          personaId: personas.agent?.personaId ?? "",
+          repository: "ct-owner/sandbox",
+          model: "haiku",
+          prompt,
+          tags: [run.prefix.slice(0, -1)],
+        },
+      }),
+      "POST /v1/sessions",
+    );
+    run.ledger.record("Session", session.sessionId);
+    return session;
+  };
+  const refuse = async () => {
+    const { turnId } = await channel.next("TurnOffer");
+    await channel.send({
+      type: "TurnFailed",
+      turnId,
+      reason: "PoolExhausted",
+      detail: "all 2 TAP devices of this host are held by boxes",
+      failedAt: new Date().toISOString(),
+    });
+    return turnId;
+  };
+  const turns = async (sessionId: string) =>
+    must(
+      await run.api.GET("/v1/sessions/{sessionId}/turns", { params: { path: { sessionId } } }),
+      "GET /v1/sessions/{sessionId}/turns",
+    ).items.map(({ turnId, state }) => ({ turnId, state }));
+  const archive = async (sessionId: string, boxId: string) => {
+    must(
+      await run.api.POST("/v1/sessions/{sessionId}/archive", { params: { path: { sessionId } } }),
+      "POST /v1/sessions/{sessionId}/archive",
+    );
+    await channel.next("BoxDiscard");
+    await channel.send({ type: "BoxGone", sessionId, boxId });
+  };
 
-  await channel.beat({ sessionIds: ["first-box"], turnIds: [] });
-  const refused = await channel.next("TurnOffer");
+  await channel.beat({ sessionIds: ["first-box"], turnIds: [], claudeSetupIds: ["second-box"] });
+  const waiting = await start("Wait for a slot");
+  assert.equal(waiting.state, "Queued");
+
+  const oneFree = { sessionIds: ["first-box"], turnIds: [] };
+  await channel.beat(oneFree);
+  const refused = await refuse();
+  const received = channel.received();
+  await channel.beat(oneFree);
+  assert.equal(channel.received(), received);
+  assert.deepEqual(await turns(waiting.sessionId), [{ turnId: refused, state: "Offered" }]);
+
+  const empty = { sessionIds: [], turnIds: [] };
+  await channel.beat(empty);
+  const ran = await runTurn(channel);
+  assert.deepEqual(await turns(waiting.sessionId), [{ turnId: refused, state: "Completed" }]);
+  await archive(waiting.sessionId, ran.boxId);
+
+  const unclonable = await start("Fail to clone");
+  const cloning = await claimTurn(channel);
   await channel.send({
-    type: "TurnFailed",
-    turnId: refused.turnId,
-    reason: "PoolExhausted",
-    detail: "all 2 TAP devices of this host are held by boxes",
+    type: "TurnRepositoryCloneFailed",
+    turnId: cloning.turnId,
+    cause: "Other",
+    detail: "the repository is gone",
     failedAt: new Date().toISOString(),
   });
-  const path = { params: { path: { sessionId: session.sessionId } } };
-  const turns = async () =>
-    must(await run.api.GET("/v1/sessions/{sessionId}/turns", path), "GET /v1/sessions/{sessionId}/turns").items.map(
-      ({ turnId, state }) => ({ turnId, state }),
-    );
-  assert.deepEqual(await turns(), [{ turnId: refused.turnId, state: "Offered" }]);
-
-  await channel.beat({ sessionIds: [], turnIds: [] });
-  const ran = await runTurn(channel);
-  assert.deepEqual(await turns(), [{ turnId: ran.turnId, state: "Completed" }]);
-  assert.equal(ran.turnId, refused.turnId);
-
-  must(await run.api.POST("/v1/sessions/{sessionId}/archive", path), "POST /v1/sessions/{sessionId}/archive");
   await channel.next("BoxDiscard");
-  await channel.send({ type: "BoxGone", sessionId: session.sessionId, boxId: ran.boxId });
+  const next = await start("Wait for the failed box");
+  const refusedNext = await refuse();
+  await channel.send({ type: "BoxGone", sessionId: unclonable.sessionId, boxId: cloning.boxId });
+  await channel.beat(empty);
+  const ranNext = await runTurn(channel);
+  assert.equal(ranNext.turnId, refusedNext);
+  await archive(next.sessionId, ranNext.boxId);
 });
 
 test("a session finds its newest work on a host that refused its wake and lost the first discard", async (t) => {

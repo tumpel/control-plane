@@ -751,6 +751,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }
 
   protected override releaseRoom(hostId: string, code: ReleaseCode): void {
+    this.refusedTurns.delete(hostId);
     if (!this.released.has(hostId)) this.released.set(hostId, code);
   }
 

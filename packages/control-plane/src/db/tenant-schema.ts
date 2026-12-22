@@ -353,15 +353,15 @@ export const hostDrains = sqliteTable("host_drains", {
   settlesAs: text("settles_as").notNull(),
 });
 
-export const hostHeldSessions = sqliteTable(
-  "host_held_sessions",
+export const hostHeldBoxes = sqliteTable(
+  "host_held_boxes",
   {
     hostId: text("host_id")
       .notNull()
       .references((): AnySQLiteColumn => hostReports.hostId, { onDelete: "cascade" }),
-    sessionId: text("session_id").notNull(),
+    holderId: text("holder_id").notNull(),
   },
-  (table) => [primaryKey({ columns: [table.hostId, table.sessionId] })],
+  (table) => [primaryKey({ columns: [table.hostId, table.holderId] })],
 );
 
 export const hostReports = sqliteTable("host_reports", {
