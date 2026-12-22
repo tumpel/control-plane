@@ -433,12 +433,6 @@ const CreateTriggerOrConnectorNotAttachedResultSchema = z.object({
     z.object({ kind: z.literal("ConnectorNotAttached") }),
   ]),
 });
-const CreateSubscriptionOrCrewNotFoundResultSchema = z.object({
-  created: z.union([
-    ...CreateSubscriptionResultSchema.shape.created.options,
-    z.object({ kind: z.literal("CrewNotFound"), crewId: CrewSchema.shape.crewId }),
-  ]),
-});
 export const MAX_CONFIG_CHANGES = 5000;
 
 const ApplyConfigWithConfigWritesInputSchema = ApplyConfigInputSchema.extend({
@@ -669,7 +663,7 @@ export const TENANT_OPERATIONS = {
   takeSteers: { input: TakeSteersInputSchema, result: TakeSteersResultSchema },
   archiveSession: { input: ArchiveSessionInputSchema, result: ArchiveSessionResultSchema },
   archiveBulkSessions: { input: ArchiveBulkSessionsInputSchema, result: ArchiveBulkSessionsResultSchema },
-  createSubscription: { input: CreateSubscriptionInputSchema, result: CreateSubscriptionOrCrewNotFoundResultSchema },
+  createSubscription: { input: CreateSubscriptionInputSchema, result: CreateSubscriptionResultSchema },
   listSubscriptions: { input: ListSubscriptionsInputSchema, result: ListSubscriptionsResultSchema },
   getSubscription: { input: GetSubscriptionInputSchema, result: GetSubscriptionResultSchema },
   pauseSubscription: { input: PauseSubscriptionInputSchema, result: PauseSubscriptionResultSchema },

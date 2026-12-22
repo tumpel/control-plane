@@ -175,8 +175,7 @@ export const pageOf = (
   const bytesOf = (line: PageLine): number => {
     if (maxBytes === Infinity) return 0;
     if (compact === null) return encodeLine(line).byteLength;
-    const { text, parts } = line;
-    return encoder.encode(withParts ? JSON.stringify({ text, parts }) : text).byteLength;
+    return encoder.encode(line.text).byteLength;
   };
   const lines = [...page.lines];
   let { bytes, cursor } = page;
