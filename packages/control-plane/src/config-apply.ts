@@ -39,7 +39,6 @@ import { ownerRequired } from "./members.ts";
 import { everyPage } from "./paging.ts";
 import { type PersonaFileWrite, type StoredFile, sha256Hex } from "./persona-files.ts";
 import { keyPrefixMismatch, unreadableSecretSet } from "./secret-members.ts";
-import { everySession } from "./sessions.ts";
 import type { ConfigApplied } from "./tenant.ts";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
 import { dropRoute, projectRoute } from "./trigger-routes.ts";
@@ -281,7 +280,7 @@ const prepared = async (
     values,
     setIds: new Map(live.secretSets.map((set) => [set.name, set.secretSetId])),
     connectorIds: new Map(live.connectors.map((connector) => [connector.name, connector.connectorId])),
-    pins: config.harnessPins,
+    pins: config.harnessPins ?? live.pins,
   };
   for (const step of steps) {
     if (step.kind === "CreateSecretSet") prepare.setIds.set(step.secretSet.name, newId());
@@ -311,8 +310,6 @@ const readLive = async (env: Env, tenantId: string, operation: string): Promise<
     secretSets.push(...read.secretSets);
     after = read.nextCursor;
   } while (after !== null);
-  const sessions = await everySession(env, tenantId, operation);
-  if (!sessions.ok) return sessions;
   return {
     ok: true,
     value: {
@@ -330,7 +327,7 @@ const readLive = async (env: Env, tenantId: string, operation: string): Promise<
       secretSets,
       pins: effectiveVersions((await api.call("listPins", {})).pins),
       hosts: await listHostRecords(env, tenantId),
-      sessions: sessions.value,
+      openSessions: resources.openSessions,
       triggers: resources.triggers,
       arbiters: resources.arbiters,
       crews: resources.crews,
@@ -410,6 +407,14 @@ const refusedPlan = (planned: Extract<Planned, { ok: false }>, action: "Plan" | 
 const committed = (applied: ConfigApplied): Response | null => {
   if (applied.kind === "Applied") return null;
   if (applied.kind === "PersonaRefused") return configPersonaConflict(applied.detail, applied.reason);
+  if (applied.kind === "PersonaInUse") {
+    return problem(409, {
+      code: "Conflict",
+      title: "Persona in use",
+      detail: `${OPERATION} would delete persona ${applied.personaId}, which session ${applied.sessions.join(", ")} uses; nothing was changed`,
+      fix: "Archive those sessions or keep the persona in the config, then apply again",
+    });
+  }
   if (applied.kind === "InCrew") {
     return problem(409, {
       code: "Conflict",

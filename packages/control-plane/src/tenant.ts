@@ -799,6 +799,7 @@ export class Tenant extends TenantArbiters {
       triggers: this.allTriggers(tenantId),
       sessionLifecycle: tenantTimeouts(this.tenantDb),
       onboardedSecretSetIds: this.onboardedSecretSetIds(),
+      openSessions: this.openSessions(),
     }),
     readSessionLifecycle: () => ({ lifecycle: this.sessionLifecycleRead() }),
     setSessionLifecycle: ({ timeouts }) => ({ lifecycle: this.setSessionLifecycle(timeouts) }),
@@ -1969,6 +1970,20 @@ export class Tenant extends TenantArbiters {
     return outcome.removed ? { kind: "Removed", secretSet: read.secretSet } : { kind: "MemberNotFound" };
   }
 
+  private openSessions(): { sessionId: string; personaId: string }[] {
+    const { queuedStarts } = tenantSchema;
+    const queued = this.tenantDb
+      .select({
+        sessionId: queuedStarts.sessionId,
+        personaId: sql<string>`json_extract(${queuedStarts.input}, '$.input.start.personaId')`,
+      })
+      .from(queuedStarts)
+      .all();
+    return [...this.records.openSessions().filter(({ state }) => state !== "Failed"), ...queued].map(
+      ({ sessionId, personaId }) => ({ sessionId, personaId }),
+    );
+  }
+
   private onboardedSecretSetIds(): string[] {
     const { prebuildConfigurationSecretSets } = tenantSchema;
     return this.tenantDb
@@ -2200,6 +2215,14 @@ export class Tenant extends TenantArbiters {
     }
     const deleted = this.deletedDuringApply(tenantId, writes);
     if (deleted !== null) return { kind: "Deleted", resource: deleted };
+    const open = this.openSessions();
+    for (const write of writes) {
+      if (write.kind !== "DeletePersona") continue;
+      const held = open.filter((session) => session.personaId === write.personaId);
+      if (held.length > 0) {
+        return { kind: "PersonaInUse", personaId: write.personaId, sessions: held.map(({ sessionId }) => sessionId) };
+      }
+    }
     const changedCrews = new Set(
       writes.flatMap((write) => (write.kind === "UpdateCrew" || write.kind === "DeleteCrew" ? [write.crewId] : [])),
     );

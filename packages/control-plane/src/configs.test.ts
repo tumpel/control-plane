@@ -7,7 +7,6 @@ import {
   HostRecordSchema,
   PersonaFileLimit,
   SecretSetSchema,
-  SessionSchema,
   TenantConfigSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
@@ -101,48 +100,13 @@ const liveHost = (hostId: string, state: string, labels: string[]) =>
     updatedAt: 1,
   });
 
-const liveSession = (sessionId: string, personaId: string, state: string) =>
-  SessionSchema.parse({
-    sessionId,
-    tenantId: "t1",
-    principalId: "u1",
-    hostId: "h1",
-    boxId: "b1",
-    personaId,
-    boxRetention: "Auto",
-    startedBy: { kind: "Person", principalId: "u1" },
-    tags: [],
-    repository: "https://github.com/acme/app.git",
-    origin: { kind: "Prompt" },
-    harness: "ClaudeCode",
-    harnessVersion: "2.0.0",
-    model: "claude-test",
-    state,
-    lastTurnId: "turn1",
-    lastTurnState: "Completed",
-    lastTurnAt: "2026-11-15T12:00:00+01:00",
-    lastTurn: {
-      turnId: "turn1",
-      tenantId: "t1",
-      sessionId,
-      boxId: "b1",
-      prompt: "work",
-      state: "Completed",
-      lineCount: 1,
-      createdAt: 1,
-      updatedAt: 1,
-    },
-    createdAt: 1,
-    updatedAt: 1,
-  });
-
 const steady = (parts: Partial<Live> = {}): Live => ({
   personas: [livePersona("p1", "Default", "ClaudeCode", "s1")],
   connectors: [],
   secretSets: [liveSecretSet("s1", "prod", ["ANTHROPIC_API_KEY"])],
   pins: EffectiveHarnessVersionSchema.array().parse([{ harness: "ClaudeCode", harnessVersion: "2.0.0", pinned: true }]),
   hosts: [liveHost("h1", "Online", ["gpu"])],
-  sessions: [],
+  openSessions: [],
   triggers: [],
   arbiters: [],
   crews: [],
@@ -235,6 +199,12 @@ const cases: { name: string; desired: Desired; live: Live; planned: Planned }[] 
     planned: steps(),
   },
   {
+    name: "a config without the pin list keeps the tenant's pins",
+    desired: desired({ ...config(), harnessPins: undefined }),
+    live: steady(),
+    planned: steps(),
+  },
+  {
     name: "a config that differs plans creates, updates and deletes in dependency order",
     desired: desired(differs),
     live: steady({
@@ -278,15 +248,13 @@ const cases: { name: string; desired: Desired; live: Live; planned: Planned }[] 
     ),
   },
   {
-    name: "a persona left out with a session that is neither Failed nor Archived stops the plan",
+    name: "a persona left out with an open session stops the plan",
     desired: desired(config()),
     live: steady({
       personas: [livePersona("p1", "Default", "ClaudeCode", "s1"), livePersona("p2", "Old", "ClaudeCode", "s1")],
-      sessions: [
-        liveSession("a1", "p2", "Archived"),
-        liveSession("i1", "p2", "Idle"),
-        liveSession("f1", "p2", "Failed"),
-        liveSession("o1", "p1", "Running"),
+      openSessions: [
+        { sessionId: "i1", personaId: "p2" },
+        { sessionId: "o1", personaId: "p1" },
       ],
     }),
     planned: problems(

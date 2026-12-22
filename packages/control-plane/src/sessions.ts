@@ -12,7 +12,6 @@ import {
   SessionStartFromIssueSchema,
   SessionStartSchema,
   SessionStopQuerySchema,
-  type SessionSummarySchema,
   SessionTagsPatchSchema,
   SessionTagsSchema,
   SnapshotListQuerySchema,
@@ -48,7 +47,7 @@ import {
 } from "./harness-catalog.ts";
 import { type CredentialRefusal, harnessCredentialOf, unsupportedModel } from "./harness-credentials.ts";
 import { type HostRecord, hostOf, listHostRecords, type Outcome } from "./hosts.ts";
-import { issues, json, noContent, type Parsed, parseBody, problem, queryOf, type Refused, refuse } from "./http.ts";
+import { issues, json, noContent, parseBody, problem, queryOf, type Refused, refuse } from "./http.ts";
 import { type Caller, whoamiOf } from "./identity.ts";
 import type { Env } from "./index.ts";
 import { listQuery, pagedQuery } from "./paging.ts";
@@ -118,7 +117,7 @@ const malformedPersonaId: z.core.$ZodErrorMap = (issue) =>
     : undefined;
 const STARTED_RANGE = z.string().datetime({ offset: true });
 
-export const SessionListQueryWithLegacyFilters = SessionListQuerySchema.extend({
+export const SessionListQueryWithLegacyFilters = SessionListQuerySchema.omit({ withTotal: true }).extend({
   hostId: HOST_ID.clone({
     ...HOST_ID.def,
     error: malformedHostId,
@@ -133,7 +132,6 @@ export const SessionListQueryWithLegacyFilters = SessionListQuerySchema.extend({
   limit: PAGE_LIMIT.clone({ ...PAGE_LIMIT.def, error: unpagedList }),
 });
 export type SessionListQuery = z.infer<typeof SessionListQueryWithLegacyFilters>;
-type SessionSummary = z.infer<typeof SessionSummarySchema>;
 type SessionPage = z.infer<typeof SessionPageSchema>;
 type Steer = z.infer<typeof SteerSchema>;
 type SessionStopQuery = z.infer<typeof SessionStopQuerySchema>;
@@ -809,40 +807,6 @@ export const listSessions = async (
     detail: `after names ${query.after}, which is not a \`<key>:<sessionId>\` cursor of a previous page`,
     fix: "Send after as the `<key>:<sessionId>` cursor of the last session of the previous page, or leave it out for the first page",
   });
-};
-
-const SESSION_PAGE = 50;
-
-export const everySession = async (
-  env: Env,
-  tenantId: string,
-  operation: string,
-): Promise<Parsed<SessionSummary[]>> => {
-  const tenant = tenantApi(env.TENANT, tenantId);
-  const sessions: SessionSummary[] = [];
-  let after: string | null = null;
-  do {
-    const filter: SessionFilter = {
-      limit: SESSION_PAGE,
-      order: "CreatedAscending",
-      ...(after === null ? {} : { after }),
-    };
-    const { sessions: page, nextCursor } = await tenant.call("listSessions", { tenantId, filter });
-    if (page === null) {
-      return {
-        ok: false,
-        response: problem(409, {
-          code: "Conflict",
-          title: "Invalid session page cursor",
-          detail: `${operation} read the sessions page by page, and the continuation cursor ${after} was invalid`,
-          fix: "Run it again",
-        }),
-      };
-    }
-    sessions.push(...page);
-    after = nextCursor;
-  } while (after !== null);
-  return { ok: true, value: sessions };
 };
 
 export const refusedGoal = (session: Session, send: TurnSend): Refused | null => {
