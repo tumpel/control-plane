@@ -1,4 +1,8 @@
-import { HostChannel as LiveHostChannel, Tenant as LiveTenant } from "../src/index.ts";
+import {
+  HostChannel as LiveHostChannel,
+  Tenant as LiveTenant,
+  TenantMetrics as LiveTenantMetrics,
+} from "../src/index.ts";
 
 export * from "../src/index.ts";
 export { default } from "../src/index.ts";
@@ -33,6 +37,27 @@ export class HostChannel extends LiveHostChannel {
     if (alarm === null || alarm > now) return;
     await this.ctx.storage.deleteAlarm();
     await this.alarm();
+  }
+}
+
+export class TenantMetrics extends LiveTenantMetrics {
+  private readonly batches: unknown[] = [];
+  private stored: () => void = () => undefined;
+
+  override record(batch: unknown): { metric: string; kind: string }[] {
+    const kinds = super.record(batch);
+    this.batches.push(batch);
+    this.stored();
+    return kinds;
+  }
+
+  async recorded(count: number): Promise<unknown[]> {
+    while (this.batches.length < count) {
+      await new Promise<void>((resolve) => {
+        this.stored = resolve;
+      });
+    }
+    return this.batches;
   }
 }
 
