@@ -360,6 +360,9 @@ export class HostChannel extends DurableObject<Env> {
   }
 
   private async gone(heardAt: number): Promise<void> {
+    for (const socket of this.ctx.getWebSockets()) {
+      socket.serializeAttachment({ ...this.attachment(socket), forwarded: null, heardAt: null });
+    }
     const host = this.host();
     if (host === null) throw new Error("a host channel alarm fired on a host object that was never registered");
     const tenantId = await this.tenantOf(host.hostId);
@@ -368,9 +371,6 @@ export class HostChannel extends DurableObject<Env> {
       hostId: host.hostId,
       heardAt: new Date(heardAt).toISOString(),
     });
-    for (const socket of this.ctx.getWebSockets()) {
-      socket.serializeAttachment({ ...this.attachment(socket), forwarded: null, heardAt: null });
-    }
   }
 
   private async heard(socket: WebSocket, now: number): Promise<void> {

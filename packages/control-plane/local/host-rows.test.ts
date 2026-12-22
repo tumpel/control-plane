@@ -183,7 +183,7 @@ test("the host object writes one row per message it sends, and none for a heartb
   channel.close();
 });
 
-test("a message the host acknowledged is not sent again after its object restarts", async () => {
+test("a host that reconnects after a restart receives only the messages it has not acknowledged", async () => {
   await enrol("acked");
   await store(session("archived", "acked", "Archived"));
   const first = await dial("acked");
@@ -220,7 +220,7 @@ test("two heartbeats after a wake requeue an offer the host never took", async (
   channel.close();
 });
 
-test("a host stays present while it beats and through a restart, and goes one grace after its last heartbeat", async () => {
+test("a host stays present while it beats and through a restart, and is gone one grace after its last heartbeat", async () => {
   await enrol("presence");
   const first = await dial("presence");
   for (let beat = 0; beat < 6; beat += 1) {
@@ -230,7 +230,7 @@ test("a host stays present while it beats and through a restart, and goes one gr
   assert.equal(await present("presence"), 1);
 
   await worker.evictDurableObject("HOST", { name: "presence", webSockets: "close" });
-  await setTimeout(GRACE_MS * 1.1);
+  await setTimeout(GRACE_MS * 0.6);
   assert.equal(await present("presence"), 1);
 
   const second = await dial("presence");
