@@ -1191,6 +1191,61 @@ test("a session finds its newest work on a host that refused its wake and lost t
   await again.send({ type: "BoxGone", sessionId, boxId: returned.boxId });
 });
 
+test("a turn that lost transcript lines is cancelled on its host, so its session stops and starts the turn that waited", async () => {
+  const { session } = must(
+    await run.api.POST("/v1/sessions", {
+      body: {
+        personaId: personas.agent?.personaId ?? "",
+        repository: "ct-owner/sandbox",
+        model: "haiku",
+        prompt: "Lose lines",
+        tags: [run.prefix.slice(0, -1)],
+      },
+    }),
+    "POST /v1/sessions",
+  );
+  const { sessionId } = session;
+  run.ledger.record("Session", sessionId);
+  const path = { params: { path: { sessionId } } };
+  const { turnId, boxId, lastLineSeq } = await claimTurn(channel);
+  const lines = [JSON.stringify({ type: "assistant", text: "Working" })];
+  await channel.send({ type: "TurnLines", turnId, firstLineSeq: lastLineSeq + 1, lines });
+  await channel.send({ type: "TurnLines", turnId, firstLineSeq: lastLineSeq + 3, lines });
+
+  const stopping = must(
+    await run.api.POST("/v1/sessions/{sessionId}/stop", path),
+    "POST /v1/sessions/{sessionId}/stop",
+  );
+  assert.equal(stopping.state, "Stopping");
+  const waiting = must(
+    await run.api.POST("/v1/sessions/{sessionId}/turns", { ...path, body: { prompt: "Go on" } }),
+    "POST /v1/sessions/{sessionId}/turns",
+  );
+  assert.equal(waiting.state, "Offered");
+
+  const cancel = await Promise.race([channel.next("TurnCancel"), setTimeout(5_000, null, { ref: false })]);
+  assert.equal(cancel?.turnId, turnId, "the host was never told to end the failed turn, so its harness keeps the box");
+  await channel.send({
+    type: "TurnFailed",
+    turnId,
+    reason: "Cancelled",
+    detail: "the harness ended on the cancel",
+    failedAt: new Date().toISOString(),
+  });
+  await storeSnapshot(channel);
+  assert.equal((await channel.next("BoxTeardown")).boxId, boxId);
+  await channel.send({ type: "BoxGone", sessionId, boxId });
+
+  const next = await claimTurn(channel);
+  assert.equal(next.turnId, waiting.turnId);
+  const running = must(await run.api.GET("/v1/sessions/{sessionId}", path), "GET /v1/sessions/{sessionId}");
+  assert.equal(running.state, "Running");
+  await finishTurn(next, channel);
+  must(await run.api.POST("/v1/sessions/{sessionId}/archive", path), "POST /v1/sessions/{sessionId}/archive");
+  assert.equal((await channel.next("BoxDiscard")).boxId, next.boxId);
+  await channel.send({ type: "BoxGone", sessionId, boxId: next.boxId });
+});
+
 test("a host short of memory frees the next idle box when the oldest one cannot store its snapshot", async () => {
   const start = async (prompt: string) => {
     const { session } = must(
@@ -1245,59 +1300,4 @@ test("a host short of memory frees the next idle box when the oldest one cannot 
     assert.deepEqual({ sessionId: discard.sessionId, boxId: discard.boxId }, { sessionId, boxId });
     await channel.send({ type: "BoxGone", sessionId, boxId });
   }
-});
-
-test("a turn that lost transcript lines is cancelled on its host, so its session stops and starts the turn that waited", async () => {
-  const { session } = must(
-    await run.api.POST("/v1/sessions", {
-      body: {
-        personaId: personas.agent?.personaId ?? "",
-        repository: "ct-owner/sandbox",
-        model: "haiku",
-        prompt: "Lose lines",
-        tags: [run.prefix.slice(0, -1)],
-      },
-    }),
-    "POST /v1/sessions",
-  );
-  const { sessionId } = session;
-  run.ledger.record("Session", sessionId);
-  const path = { params: { path: { sessionId } } };
-  const { turnId, boxId, lastLineSeq } = await claimTurn(channel);
-  const lines = [JSON.stringify({ type: "assistant", text: "Working" })];
-  await channel.send({ type: "TurnLines", turnId, firstLineSeq: lastLineSeq + 1, lines });
-  await channel.send({ type: "TurnLines", turnId, firstLineSeq: lastLineSeq + 3, lines });
-
-  const stopping = must(
-    await run.api.POST("/v1/sessions/{sessionId}/stop", path),
-    "POST /v1/sessions/{sessionId}/stop",
-  );
-  assert.equal(stopping.state, "Stopping");
-  const waiting = must(
-    await run.api.POST("/v1/sessions/{sessionId}/turns", { ...path, body: { prompt: "Go on" } }),
-    "POST /v1/sessions/{sessionId}/turns",
-  );
-  assert.equal(waiting.state, "Offered");
-
-  const cancel = await Promise.race([channel.next("TurnCancel"), setTimeout(5_000, null, { ref: false })]);
-  assert.equal(cancel?.turnId, turnId, "the host was never told to end the failed turn, so its harness keeps the box");
-  await channel.send({
-    type: "TurnFailed",
-    turnId,
-    reason: "Cancelled",
-    detail: "the harness ended on the cancel",
-    failedAt: new Date().toISOString(),
-  });
-  await storeSnapshot(channel);
-  assert.equal((await channel.next("BoxTeardown")).boxId, boxId);
-  await channel.send({ type: "BoxGone", sessionId, boxId });
-
-  const next = await claimTurn(channel);
-  assert.equal(next.turnId, waiting.turnId);
-  const running = must(await run.api.GET("/v1/sessions/{sessionId}", path), "GET /v1/sessions/{sessionId}");
-  assert.equal(running.state, "Running");
-  await finishTurn(next, channel);
-  must(await run.api.POST("/v1/sessions/{sessionId}/archive", path), "POST /v1/sessions/{sessionId}/archive");
-  assert.equal((await channel.next("BoxDiscard")).boxId, next.boxId);
-  await channel.send({ type: "BoxGone", sessionId, boxId: next.boxId });
 });
