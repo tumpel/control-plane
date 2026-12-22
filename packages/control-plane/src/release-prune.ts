@@ -6,6 +6,7 @@ import {
 } from "@tumpel/schemas";
 import { z } from "zod";
 import {
+  baseManifestKey,
   basePrefix,
   imageKey,
   imagePrefix,
@@ -94,7 +95,7 @@ const releasedKeys = async (bucket: PrunedBucket, releases: Released[]): Promise
     ...releases.flatMap((release) =>
       release.bases.flatMap((base) => [
         `${basePrefix(base)}/${base.imageDigest}`,
-        `${basePrefix(base)}/${base.manifestDigest}`,
+        baseManifestKey(base),
         kernelKey(base),
       ]),
     ),

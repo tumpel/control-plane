@@ -20,8 +20,9 @@ import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { CONTENTS_READ, githubRepository } from "./github.ts";
 import { HARNESS_CATALOG, pinnedEntry } from "./harness-catalog.ts";
-import type { HostRecord } from "./hosts.ts";
+import type { HostRecord, Outcome } from "./hosts.ts";
 import { newId, prebuildConfigurationIdOf } from "./id.ts";
+import { type PrebuildBase, readPrebuildBase } from "./prebuild-base.ts";
 import {
   type ConfigurationState,
   droppedBases,
@@ -38,7 +39,6 @@ import {
   startRefusal,
 } from "./prebuild-rules.ts";
 import { baseHoldKey } from "./release-prune.ts";
-import { readRelease } from "./releases.ts";
 import { apiOriginOf, settingsOf, turnCredentialSeconds } from "./settings.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { TenantPushSubscriptions } from "./tenant-push-subscriptions.ts";
@@ -589,7 +589,9 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       )
       .orderBy(asc(keyReads.dueAt))
       .all();
-    for (const read of due) await this.takeKeyRead(tenantId, read, now);
+    if (due.length === 0) return;
+    const base = await readPrebuildBase(this.env.RELEASES, now);
+    for (const read of due) await this.takeKeyRead(tenantId, read, base, now);
   }
 
   private refuseKeyRead(
@@ -625,7 +627,12 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     return current !== null && current.updatedAt === row.updatedAt;
   }
 
-  private async takeKeyRead(tenantId: string, read: typeof keyReads.$inferSelect, now: number): Promise<void> {
+  private async takeKeyRead(
+    tenantId: string,
+    read: typeof keyReads.$inferSelect,
+    prebuildBase: Outcome<PrebuildBase>,
+    now: number,
+  ): Promise<void> {
     const id = read.prebuildConfigurationId;
     const startedBy = PrebuildStartedBySchema.parse(JSON.parse(read.startedBy));
     const row = this.records.transaction(() => {
@@ -638,19 +645,8 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     });
     if (row === null || !this.readEligible(startedBy, row)) return;
     const refuse = (code: ProblemCode, detail: string): void => this.refuseKeyRead(id, startedBy, code, detail);
-    const release = await readRelease(this.env.RELEASES, now);
-    if (release.kind !== "Published") {
-      refuse("NoRelease", "no release is published, so no base image exists to build a prebuild on");
-      return;
-    }
-    const base = release.manifest.bases.find((each) => each.architecture === PREBUILD_ARCHITECTURE);
-    if (base === undefined) {
-      refuse(
-        "ImageNotReleased",
-        `release ${release.manifest.releaseVersion} carries no ${PREBUILD_ARCHITECTURE} base image`,
-      );
-      return;
-    }
+    if (!prebuildBase.ok) return refuse(prebuildBase.problem.code, prebuildBase.problem.detail);
+    const { image: base, toolchains } = prebuildBase.value;
     const target = githubRepository(row.repository);
     if (target === null)
       throw new Error(`prebuild configuration ${id} holds ${row.repository}, which is not on GitHub`);
@@ -661,7 +657,15 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       return;
     }
     const fetcher = (url: string, init: RequestInit) => fetch(url, init);
-    const config = await readBranchConfig(fetcher, this.env.GITHUB_API_ORIGIN, target, minted.token, row.branch, null);
+    const config = await readBranchConfig(
+      fetcher,
+      this.env.GITHUB_API_ORIGIN,
+      target,
+      minted.token,
+      row.branch,
+      null,
+      toolchains,
+    );
     if (config.kind === "BranchNotFound") return refuse("BranchNotFound", config.detail);
     if (config.kind === "Truncated") return refuse("RepositoryTreeTruncated", config.detail);
     if (config.kind === "Unreadable") return refuse("RepositoryUnreadable", config.detail);
