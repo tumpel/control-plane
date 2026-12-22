@@ -423,7 +423,13 @@ test("changes to different secret sets of a prebuild configuration at the same m
   const attached = async (): Promise<number> => (await rowsOf("attachPrebuildConfigurationSecretSet")).written;
   const detached = async (): Promise<number> => (await rowsOf("detachPrebuildConfigurationSecretSet")).written;
 
-  await Promise.all([1, 2, 3].flatMap((set) => [change("DELETE", `old-${set}`), change("PUT", `new-${set}`)]));
+  const answers = await Promise.all(
+    [1, 2, 3].flatMap((set) => [change("DELETE", `old-${set}`), change("PUT", `new-${set}`)]),
+  );
+  assert.deepEqual(
+    answers.map(({ status }) => status),
+    Array(6).fill(200),
+  );
   const changed = await read();
   assert.equal(changed.secretSetIds[0], "kept");
   assert.deepEqual(changed.secretSetIds.toSorted(), ["kept", "new-1", "new-2", "new-3"]);
@@ -435,6 +441,7 @@ test("changes to different secret sets of a prebuild configuration at the same m
   const refused = await change("PUT", "old-1");
   assert.deepEqual([refused.status, refused.body.code], [400, "InvalidRequest"]);
   assert.deepEqual([await attached(), await detached(), await attached()], [0, 0, 0]);
+  assert.equal((await change("PUT", "%zz")).status, 400);
   assert.deepEqual(await read(), changed);
 });
 

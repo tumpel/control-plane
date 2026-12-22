@@ -178,3 +178,11 @@ export const withinBodyBound = async (request: Request, bound: number): Promise<
     ? bodyTooLarge(`the body runs past the ${bound}-byte bound on ${where}; reading stopped there`)
     : new Request(request, { body });
 };
+
+export const decodedSegment = (segment: string): string | null => {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return null;
+  }
+};

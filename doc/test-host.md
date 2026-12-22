@@ -69,7 +69,7 @@ tumpel host mint-token --expires-in 600 | ssh "$TUMPEL_PROOF_HOST" ./tumpel-supe
 
 The installer:
 
-1. checks that the user can open `/dev/kvm`; when not, it adds the user to group `kvm`, restarts the user manager so the supervisor runs with that group, and checks the access once with `sg kvm`. When the seed already puts the user in `kvm`, this step does nothing;
+1. checks that the user's services can open `/dev/kvm`, not only this login; when not, it adds the user to group `kvm` and stops. Drain the host if it is enrolled, restart the user manager or reboot, and run install again. When the seed already puts the user in `kvm`, this step changes nothing;
 2. writes `~/.local/state/tumpel-supervisor/runtime.json` (`SupervisorRuntime`) with defaults when the file is missing, and brings an older one to the current schema: it adds missing fields with their defaults and drops fields the schema no longer has;
 3. downloads Firecracker v1.18.0 to `firecrackerPath`, checked against the digest the supervisor pins;
 4. writes the guest filter `/etc/tumpel-guest-filter.nft` and the unit `tumpel-guest-filter.service` that loads it at boot;

@@ -11,7 +11,7 @@ import {
   ProblemSchema,
   type ReleaseBaseImageSchema,
 } from "@tumpel/schemas";
-import { and, asc, desc, eq, gt, inArray, lt, lte, ne, notExists, or, type SQL } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, inArray, lt, lte, max, ne, notExists, or, type SQL, sql } from "drizzle-orm";
 import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
@@ -340,15 +340,18 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       if (this.configRow(prebuildConfigurationId) === null) return { kind: "NotFound" as const };
       const db = this.prebuildDb();
       const attached = db
-        .select({ secretSetId: configSets.secretSetId, position: configSets.position })
+        .select({
+          sets: count(),
+          lastPosition: max(configSets.position),
+          holdsSet: sql<number | null>`max(${configSets.secretSetId} = ${secretSetId})`,
+        })
         .from(configSets)
         .where(eq(configSets.prebuildConfigurationId, prebuildConfigurationId))
-        .orderBy(asc(configSets.position))
-        .all();
-      if (!attached.some((set) => set.secretSetId === secretSetId)) {
-        const refused = this.configurationSecretSetRefusal([secretSetId], attached.length);
+        .get();
+      if (!attached?.holdsSet) {
+        const refused = this.configurationSecretSetRefusal([secretSetId], attached?.sets);
         if (refused !== null) return refused;
-        const position = (attached.at(-1)?.position ?? -1) + 1;
+        const position = (attached?.lastPosition ?? -1) + 1;
         db.insert(configSets).values({ prebuildConfigurationId, secretSetId, position }).run();
         this.touchConfiguration(prebuildConfigurationId, now);
       }

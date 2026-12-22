@@ -47,7 +47,7 @@ import {
 } from "./harness-catalog.ts";
 import { type CredentialRefusal, harnessCredentialOf, unsupportedModel } from "./harness-credentials.ts";
 import { type HostRecord, hostOf, listHostRecords, type Outcome } from "./hosts.ts";
-import { issues, json, noContent, parseBody, problem, queryOf, type Refused, refuse } from "./http.ts";
+import { decodedSegment, issues, json, noContent, parseBody, problem, queryOf, type Refused, refuse } from "./http.ts";
 import { type Caller, whoamiOf } from "./identity.ts";
 import type { Env } from "./index.ts";
 import { listQuery, pagedQuery } from "./paging.ts";
@@ -152,14 +152,6 @@ export const sessionNotFound = (sessionId: string): Refused =>
 const SessionNameSchema = SessionBaseSchema.shape.name.unwrap();
 
 const SESSION_SEGMENT_MAX = 64 * 12;
-
-const decodedSegment = (segment: string): string | null => {
-  try {
-    return decodeURIComponent(segment);
-  } catch {
-    return null;
-  }
-};
 
 const malformedSessionReference = (detail: string): Refused =>
   refuse(400, {
