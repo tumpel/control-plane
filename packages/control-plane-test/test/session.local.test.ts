@@ -1067,17 +1067,16 @@ test("a turn waits while its host has no slot, and a host that refused it gets i
   );
   const inTurn = { params: { path: { turnId: lastTurnId } } };
   assert.deepEqual(must(await run.api.GET("/v1/turns/{turnId}/steers", inTurn), "GET steers").items, []);
-  const transcript = await run.api.GET("/v1/sessions/{sessionId}/transcript", {
-    params: { path: { sessionId: name }, query: { turnId: lastTurnId, compact: true } },
-  });
-  assert.deepEqual(must(transcript, "GET transcript"), {
-    form: "Compact",
-    sessionId: waiting.sessionId,
-    sessionState: "Queued",
-    turns: [],
-    cursor: 0,
-    finished: false,
-  });
+  const transcript = async (turnId: string) =>
+    must(
+      await run.api.GET("/v1/sessions/{sessionId}/transcript", {
+        params: { path: { sessionId: name }, query: { turnId, compact: true } },
+      }),
+      "GET transcript",
+    );
+  const unwritten = { form: "Compact", sessionId: waiting.sessionId, sessionState: "Queued", turns: [], cursor: 0 };
+  assert.deepEqual(await transcript(lastTurnId), { ...unwritten, finished: false });
+  assert.deepEqual(await transcript("another-turn"), { ...unwritten, finished: true });
   const inSession = { params: { path: { sessionId: waiting.sessionId } } };
   for (const path of ["snapshots", "credential-handovers", "stop-failures"] as const) {
     assert.deepEqual(must(await run.api.GET(`/v1/sessions/{sessionId}/${path}`, inSession), `GET ${path}`).items, []);

@@ -4084,7 +4084,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .all();
   }
 
-  private queuedTurn(tenantId: string, turnId: string): Turn | null {
+  private queuedOwner(turnId: string): string | null {
     const { queuedStarts, queuedStartSends } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const owner = db
@@ -4098,8 +4098,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
           .where(eq(queuedStartSends.turnId, turnId)),
       )
       .get();
-    if (owner === undefined) return null;
-    return this.queuedRead(tenantId, owner.session_id)?.turns.find((turn) => turn.turnId === turnId) ?? null;
+    return owner?.session_id ?? null;
+  }
+
+  private queuedTurn(tenantId: string, turnId: string): Turn | null {
+    const owner = this.queuedOwner(turnId);
+    if (owner === null) return null;
+    return this.queuedRead(tenantId, owner)?.turns.find((turn) => turn.turnId === turnId) ?? null;
   }
 
   private queuedRead(tenantId: string, sessionId: string): QueuedRead | null {
@@ -4599,8 +4604,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     after,
     state,
   }: TenantInput<"listSteers">): TenantResult<"listSteers"> {
-    const turn = this.getTurn(tenantId, turnId) ?? this.queuedTurn(tenantId, turnId);
-    if (turn === null) return { steers: null, nextCursor: null };
+    const turn = this.getTurn(tenantId, turnId);
+    if (turn === null) return { steers: this.queuedOwner(turnId) === null ? null : [], nextCursor: null };
     const ended = turn.state !== "Running" && turn.state !== "Offered";
     const steerOf = this.steerProjection(turnId, ended);
     const { turnSteers: steers } = tenantSchema;
@@ -5328,9 +5333,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private getSession(tenantId: string, sessionId: string, stale: StaleHosts = NONE_STALE): Session | null {
     const session = this.records.session(sessionId) ?? this.records.sessionNamed(sessionId);
-    return session === null
-      ? (this.queuedRead(tenantId, this.queuedNamed(sessionId) ?? sessionId)?.session ?? null)
-      : toSession(tenantId, this.sessionView(session), stale);
+    if (session !== null) return toSession(tenantId, this.sessionView(session), stale);
+    const queuedId = this.queuesStart(sessionId) ? sessionId : this.queuedNamed(sessionId);
+    return queuedId === null ? null : (this.queuedRead(tenantId, queuedId)?.session ?? null);
   }
 
   protected listSessionStatuses({
@@ -5364,8 +5369,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const column = byCreated ? sessionRecords.createdAt : sessionRecords.updatedAt;
     const placedOrder = byName ? [sessionRecords.sessionId] : [column, sessionRecords.sessionId];
     const none = query`0`;
-    const queuedName = query<string>`coalesce(json_extract(${queuedStarts.input}, '$.name'), '~')`;
-    const queuedColumn = byName ? queuedName : byCreated ? queuedStarts.createdAt : queuedStarts.updatedAt;
+    const queuedName = query<string | null>`json_extract(${queuedStarts.input}, '$.name')`;
+    const queuedColumn = byName
+      ? query<string>`coalesce(${queuedName}, '~')`
+      : byCreated
+        ? queuedStarts.createdAt
+        : queuedStarts.updatedAt;
     const orderBy = ascending ? asc : desc;
     const cursor =
       filter.after === undefined ? null : (byName ? /^([a-z]+ [a-z]+|~):(.+)$/ : /^(\d+):(.+)$/).exec(filter.after);
@@ -5462,7 +5471,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .from(query`json_each(${queuedStarts.input}, '$.tags')`);
     const queuedTitle = query<string>`lower(coalesce(json_extract(${queuedStarts.input}, '$.issue.title'), ''))`;
     const queuedTitled = (text: string): SQL =>
-      query`(instr(${queuedName}, ${text}) > 0 or instr(${queuedTitle}, ${text}) > 0)`;
+      query`(instr(coalesce(${queuedName}, ''), ${text}) > 0 or instr(${queuedTitle}, ${text}) > 0)`;
     const queuedWhere = and(
       lastTurn === undefined ? undefined : lte(queuedStarts.updatedAt, lastTurn),
       ...(filter.tags ?? []).map((tag) => inArray(query`${tag}`, queuedTags)),
@@ -5786,11 +5795,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return snapshot === undefined ? null : toSnapshot(tenantId, session.sessionId, snapshot);
   }
 
-  private queuedCursor(tenantId: string, sessionId: string, after: number): TranscriptCursor | null {
+  private queuedCursor(
+    tenantId: string,
+    sessionId: string,
+    after: number,
+    turnId: string | null,
+  ): TranscriptCursor | null {
     const queued = this.queuedRead(tenantId, sessionId);
     if (queued === null) return null;
-    const { state, harness, lastTurn } = queued.session;
-    const inFlight = lastTurn.state === "Offered";
+    const { state, harness } = queued.session;
+    const read = queued.turns.filter((turn) => turnId === null || turn.turnId === turnId);
+    const inFlight = read.some((turn) => turn.state === "Offered");
     return { kind: "Lines", sessionState: state, harness, start: after, lastLineSeq: 0, inFlight };
   }
 
@@ -5801,7 +5816,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     turnId: string | null,
   ): Promise<TranscriptCursor | null> {
     const session = this.sessionRow(sessionId);
-    if (session === null) return this.queuedCursor(tenantId, sessionId, after);
+    if (session === null) return this.queuedCursor(tenantId, sessionId, after, turnId);
     const asked = turnId === null ? null : this.records.turnIn(sessionId, turnId);
     const read =
       turnId === null ? this.inFlightTurns(sessionId) : [asked ?? []].flat().map((turn) => this.turnOf(turn));
