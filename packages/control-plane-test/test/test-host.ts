@@ -28,7 +28,7 @@ export type Channel = {
   closed: Promise<{ code: number; reason: string }>;
   next<T extends ControlMessage["type"]>(type: T): Promise<Extract<ControlMessage, { type: T }>>;
   send(message: HostMessage): Promise<void>;
-  beat(held: Held): void;
+  beat(held: Held, memoryAvailableMib?: number): void;
   close(): void;
 };
 
@@ -110,11 +110,11 @@ const dial = (hostId: string, key: KeyObject, guestProtocol?: GuestRange): Chann
       write({ type: "Frame", seq: sent, ack: received, message });
       return frame.promise;
     },
-    beat: ({ sessionIds, turnIds }) =>
+    beat: ({ sessionIds, turnIds }, memoryAvailableMib = USAGE.memoryAvailableMib) =>
       write({
         type: "Heartbeat",
         sentAt: new Date().toISOString(),
-        usage: USAGE,
+        usage: { ...USAGE, memoryAvailableMib },
         heldSessionIds: sessionIds,
         heldTurnIds: turnIds,
         heldClaudeSetupIds: [],
