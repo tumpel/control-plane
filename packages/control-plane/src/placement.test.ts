@@ -136,7 +136,6 @@ test("a host whose architecture has no image of the session's harness version in
   const arm: ImageAvailability = { harness: "ClaudeCode", harnessVersion: "2.0.0", architectures: ["Arm64"] };
   const cases: [ImageAvailability, string[]][] = [
     [arm, ["Arm64"]],
-    [{ harness: "ClaudeCode", harnessVersion: "1.9.0", architectures: [] }, []],
     [{ harness: "ClaudeCode", harnessVersion: "2.0.0", architectures: [] }, []],
   ];
   for (const [image, architectures] of cases) {

@@ -122,7 +122,7 @@ import {
   withOwnerTokens,
 } from "./github.ts";
 import { appKey, installationOn, installationsOf, storeBotUserId, storedApp } from "./github-store.ts";
-import { catalogEntry, GOAL_FOLDS, GOAL_TURN_CAP } from "./harness-catalog";
+import { defaultEntry, GOAL_FOLDS, GOAL_TURN_CAP, type HarnessCatalogEntry, pinnedEntry } from "./harness-catalog";
 import { type CredentialRefusal, dispatchVariables, harnessCredentialOf } from "./harness-credentials.ts";
 import {
   type HostEntry,
@@ -230,6 +230,7 @@ import {
 import { STEER_CONNECTOR_ID, STEER_SETTINGS_PATH, steerSettings } from "./steer.ts";
 import { storageFailed } from "./storage.ts";
 import { clearSupersededFailure, forgetSupervisorUpdates, type SupervisorUpdateMessage } from "./supervisor-updates";
+import type { HarnessPin } from "./tenant.ts";
 import { armTenantAlarm } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { appendEvent, type NewTenantEvent } from "./tenant-events.ts";
@@ -1098,6 +1099,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private readonly dispatchingOffers = new Set<string>();
 
   protected abstract storedConnectorToken(connectorId: string, now: number): Promise<string | null>;
+
+  protected abstract listPins(): HarnessPin[];
 
   protected abstract setupBuild(sessionId: string): SetupBuild | null;
 
@@ -2255,7 +2258,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return this.commitAttempt(tenantId, session, turnId, { kind: "Warm" }, drain, now);
     }
     if (!isCold(session.state)) return null;
-    const image = await this.imageAvailability(session.harness, session.harness_version, now);
+    const image = await this.imageAvailability(session.harness, this.bootEntry(session.harness).harnessVersion, now);
     const { hosts: fleet, usages, held } = await this.drainReads(tenantId, drain);
     const hosts = this.harnessHosts(session.harness, fleet, usages);
     const currentState = this.sessionRow(session.session_id)?.state;
@@ -4071,6 +4074,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
+  private bootEntry(harness: string): HarnessCatalogEntry {
+    const entry = pinnedEntry(this.listPins(), harness) ?? defaultEntry(harness);
+    if (entry === undefined) throw new Error(`the harness catalog lists no ${harness}`);
+    return entry;
+  }
+
   protected async imageAvailability(harness: string, harnessVersion: string, now: number): Promise<ImageLookup> {
     const release = await readRelease(this.env.RELEASES, now);
     if (release.kind === "Unreadable") return { kind: "ReleaseUnreadable", detail: release.detail };
@@ -4083,12 +4092,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private async guestImage(
     tenantId: string,
     session: SessionRow,
+    bootVersion: string | null,
     hostId: string,
     offerSeconds: number,
     fetchSeconds: number,
     now: number,
     base: ReleaseBaseImage | null = null,
-  ): Promise<{ kind: "Released"; image: BootImage; host: HostEntry } | { kind: "NotReleased"; detail: string }> {
+  ): Promise<
+    | { kind: "Released"; image: BootImage; harnessVersion: string; host: HostEntry }
+    | { kind: "NotReleased"; detail: string }
+  > {
     const host = await hostOf(this.env.DB, tenantId, hostId);
     if (host === null)
       throw new Error(
@@ -4101,18 +4114,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
         detail: `the published release is unreadable: ${release.detail}; ask the operator to publish a release with the release workflow, then send the turn again`,
       };
     }
-    const released = bootFor(release, session.harness, session.harness_version, host.architecture);
+    const released = bootFor(release, session.harness, bootVersion, host.architecture);
+    const wanted = bootVersion === null ? session.harness : `${session.harness} ${bootVersion}`;
     if (base !== null && released?.kind !== "Layered") {
       return {
         kind: "NotReleased",
-        detail: `the current release carries no ${session.harness} ${session.harness_version} harness layer for ${host.architecture}, so the prebuild of ${session.repository} cannot boot on its base image; pin a harness version the current release layers, or start the session with noPrebuild`,
+        detail: `the current release carries no ${wanted} harness layer for ${host.architecture}, so the prebuild of ${session.repository} cannot boot on its base image; pin a harness version the current release layers, or start the session with noPrebuild`,
       };
     }
     const boot = base === null || released?.kind !== "Layered" ? released : { ...released, base };
     if (boot === undefined) {
       return {
         kind: "NotReleased",
-        detail: `the current release carries no ${session.harness} ${session.harness_version} guest image for ${host.architecture}, the architecture of host ${host.name}; pin a harness version the current release carries for ${host.architecture}, then send the turn again`,
+        detail: `the current release carries no ${wanted} guest image for ${host.architecture}, the architecture of host ${host.name}; pin a harness version the current release carries for ${host.architecture}, then send the turn again`,
       };
     }
     const signer = signerOf(
@@ -4124,6 +4138,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return {
       kind: "Released",
       image: await bootImage(signer, boot, offerSeconds + fetchSeconds, fetchSeconds, now),
+      harnessVersion: (boot.kind === "Layered" ? boot.layer : boot.image).harnessVersion,
       host,
     };
   }
@@ -4647,9 +4662,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const union = this.secretUnionKeys(this.personaSecretSets(session.persona_id));
     if (union.kind === "SecretSetUnionRefused") return union;
     if (union.kind === "Unreadable") throw new Error(unreadableSecretSet("turns.send", union).detail);
-    const entry = catalogEntry(session.harness, session.harness_version);
-    if (entry === undefined) throw new Error(`${session.harness} ${session.harness_version} left the harness catalog`);
-    const credential = harnessCredentialOf(entry, union.members, session.model, now);
+    const credential = harnessCredentialOf(this.bootEntry(session.harness), union.members, session.model, now);
     if (credential?.kind === "Expired") {
       return {
         kind: "CredentialRefused",
@@ -4686,7 +4699,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       onRefused({ hostId: session.host_id }, session, stranded);
       return stranded;
     }
-    const image = await this.imageAvailability(session.harness, session.harness_version, now);
+    const image = await this.imageAvailability(session.harness, this.bootEntry(session.harness).harnessVersion, now);
     if (image.kind === "ReleaseUnreadable") return image;
     const former = await hostOf(this.env.DB, tenantId, session.host_id);
     const from = former === null ? "a removed host" : `host ${former.name}`;
@@ -4772,7 +4785,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private async placeElsewhere(tenantId: string, session: SessionRow, turn: TurnRow): Promise<Handoff | null> {
     const now = Date.now();
     const movable = this.unsnapshottedTurns(session.session_id).length === 0;
-    const image = await this.imageAvailability(session.harness, session.harness_version, now);
+    const image = await this.imageAvailability(session.harness, this.bootEntry(session.harness).harnessVersion, now);
     if (image.kind === "ReleaseUnreadable") {
       await this.failTurn(tenantId, turn.turn_id, "ImageNotReleased", image.detail, iso(now));
       return null;
@@ -6317,12 +6330,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const session = this.sessionRow(turn.session_id);
     if (session === null) return { kind: "Withdrawn" };
     if (session.harness === "Antigravity" && !(await this.antigravityHost(hostId))) return { kind: "Withdrawn" };
-    const entry = catalogEntry(session.harness, session.harness_version);
-    if (entry === undefined) {
-      const detail = `the session runs ${session.harness} ${session.harness_version}, which left the harness catalog, so no image runs the turn; start a new session on a listed version`;
-      await this.failTurn(tenantId, turnId, "ImageNotReleased", detail, iso(now));
-      return { kind: "Withdrawn" };
-    }
+    const entry = this.bootEntry(session.harness);
+    const boots = this.boxUnborn(turn);
+    const bootVersion = boots ? entry.harnessVersion : null;
     const build = this.setupBuild(session.session_id);
     const persona = this.personaRow(session.persona_id);
     if (persona === null && build === null) {
@@ -6387,6 +6397,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const plain = await this.guestImage(
       tenantId,
       session,
+      bootVersion,
       hostId,
       settings.turnOfferTtlSeconds,
       settings.turnImageFetchBudgetSeconds,
@@ -6396,7 +6407,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.failTurn(tenantId, turnId, "ImageNotReleased", plain.detail, iso(now));
       return { kind: "Withdrawn" };
     }
-    const boot = this.boxUnborn(turn) ? await this.chooseBoot(tenantId, session, build !== null, plain.host) : null;
+    const boot = boots ? await this.chooseBoot(tenantId, session, build !== null, plain.host) : null;
     if (boot?.kind === "BaseImageGone") {
       this.ctx.storage.transactionSync(() =>
         this.setPrebuildConfigurationFailing(boot.prebuildConfigurationId, "BaseImageGone", boot.detail, now),
@@ -6416,6 +6427,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         : await this.guestImage(
             tenantId,
             session,
+            bootVersion,
             hostId,
             settings.turnOfferTtlSeconds,
             settings.turnImageFetchBudgetSeconds,
@@ -6553,7 +6565,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .limit(1)
       .all();
     this.recordImage(turnId, guest.image, now);
-    if (boot !== null) this.recordBoot(session.session_id, boot, now);
+    if (boot !== null) this.recordBoot(session.session_id, guest.harnessVersion, boot, now);
     const credentialSeconds = turnCredentialSeconds(settings);
     const snapshots = await this.downloads(stored, credentialSeconds, now);
     const prebuildLayers =
@@ -6576,6 +6588,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (inbox !== null) connectors.push(inbox.connector);
     return {
       kind: "Ready",
+      harnessVersion: guest.harnessVersion,
       credential: {
         credentialHandoverId: handover.credentialHandoverId,
         ...(harnessHolder === undefined ? {} : { secretSetId: harnessHolder.set.secretSetId }),
@@ -6699,10 +6712,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  private recordBoot(sessionId: string, boot: Exclude<BootDecision, { kind: "BaseImageGone" }>, now: number): void {
-    const { sessionPrebuildBoots, sessionPrebuildAbsences } = tenantSchema;
+  private recordBoot(
+    sessionId: string,
+    harnessVersion: string,
+    boot: Exclude<BootDecision, { kind: "BaseImageGone" }>,
+    now: number,
+  ): void {
+    const { sessions, sessionPrebuildBoots, sessionPrebuildAbsences } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     this.ctx.storage.transactionSync(() => {
+      db.update(sessions).set({ harnessVersion }).where(eq(sessions.sessionId, sessionId)).run();
       db.delete(sessionPrebuildBoots).where(eq(sessionPrebuildBoots.sessionId, sessionId)).run();
       db.delete(sessionPrebuildAbsences).where(eq(sessionPrebuildAbsences.sessionId, sessionId)).run();
       if (boot.kind === "Layer") {

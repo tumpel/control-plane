@@ -40,7 +40,6 @@ import {
 import { baseHoldKey } from "./release-prune.ts";
 import { readRelease } from "./releases.ts";
 import { apiOriginOf, settingsOf, turnCredentialSeconds } from "./settings.ts";
-import type { HarnessPin } from "./tenant.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { TenantPushSubscriptions } from "./tenant-push-subscriptions.ts";
 import type { SetupBuild } from "./tenant-sessions.ts";
@@ -87,8 +86,6 @@ const pastCursor = (after: string, column: SQLiteColumn, id: SQLiteColumn, beyon
 };
 
 export abstract class TenantPrebuilds extends TenantPushSubscriptions {
-  protected abstract listPins(): HarnessPin[];
-
   private prebuildDb(): DurableDb<typeof tenantSchema> {
     return durableDb(this.ctx.storage, tenantSchema);
   }

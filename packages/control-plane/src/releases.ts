@@ -118,11 +118,6 @@ export const imageNotReleased = (
   fix: `Pin a harness version the current release carries, or ask the operator to publish the guest image, then ${retry}`,
 });
 
-export const imagesFor = (release: ReleaseRead, harness: string, harnessVersion: string): ReleaseImage[] =>
-  release.kind === "Published"
-    ? release.manifest.images.filter((image) => image.harness === harness && image.harnessVersion === harnessVersion)
-    : [];
-
 export type ReleasedBoot =
   | { kind: "Layered"; base: ReleaseBaseImage; layer: ReleaseHarnessLayer }
   | { kind: "Full"; image: ReleaseImage };
@@ -130,16 +125,18 @@ export type ReleasedBoot =
 export const bootFor = (
   release: ReleaseRead,
   harness: string,
-  harnessVersion: string,
+  harnessVersion: string | null,
   architecture: HostArchitecture,
 ): ReleasedBoot | undefined => {
   if (release.kind !== "Published") return undefined;
+  const boots = (each: ReleaseImage | ReleaseHarnessLayer): boolean =>
+    each.harness === harness &&
+    (harnessVersion === null || each.harnessVersion === harnessVersion) &&
+    each.architecture === architecture;
   const base = release.manifest.bases.find((each) => each.architecture === architecture);
-  const layer = release.manifest.harnessLayers.find(
-    (each) => each.harness === harness && each.harnessVersion === harnessVersion && each.architecture === architecture,
-  );
+  const layer = release.manifest.harnessLayers.find(boots);
   if (base !== undefined && layer !== undefined) return { kind: "Layered", base, layer };
-  const image = imagesFor(release, harness, harnessVersion).find((each) => each.architecture === architecture);
+  const image = release.manifest.images.find(boots);
   return image === undefined ? undefined : { kind: "Full", image };
 };
 
