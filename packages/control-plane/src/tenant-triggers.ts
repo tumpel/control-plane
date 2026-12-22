@@ -459,10 +459,10 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (session === undefined) return { kind: "NotFound" };
     if (session.state === "Archived") return { kind: "Archived" };
     if (session.state === "Failed") return { kind: "Failed" };
-    const otherModel =
-      session.modelSource !== "Harness" && create.model !== undefined && create.model !== session.model;
+    const model = session.modelSource === "Harness" ? undefined : session.model;
+    const otherModel = model !== undefined && create.model !== undefined && create.model !== model;
     if (session.personaId !== create.personaId || otherModel) {
-      return { kind: "SessionMismatch", personaId: session.personaId, model: session.model };
+      return { kind: "SessionMismatch", personaId: session.personaId, model };
     }
     const { source } = create;
     if (source.kind === "Connector") {
