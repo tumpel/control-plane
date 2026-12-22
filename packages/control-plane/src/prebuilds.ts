@@ -6,29 +6,18 @@ import {
   PrebuildPreviewRequestSchema as PreviewRequestSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
-import { type LifecycleCommand, readDevcontainer } from "./devcontainer.ts";
+import { readBranchConfig, type Supplied } from "./branch-config.ts";
+import type { LifecycleCommand } from "./devcontainer.ts";
 import { type GitHubRepository, githubRepository, notARepository, repositoryUrl } from "./github.ts";
-import { GUEST_TOOLCHAINS } from "./guest-toolchains.ts";
 import type { Outcome } from "./hosts";
 import { issues, json, parseBody, problem, queryOf, type Refused } from "./http";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
-import {
-  configFile,
-  gitBlobSha,
-  type InputFile,
-  inputDigest,
-  keyFiles,
-  readBlobText,
-  readBranchTree,
-  TOOLCHAIN_FILES,
-} from "./prebuild-inputs.ts";
 import { PREBUILD_ARCHITECTURE } from "./prebuild-rules.ts";
 import { installationToken, SHIPPED_TEMPLATES, targetBranch } from "./prebuild-templates.ts";
 import { type ReleaseBaseImage, readRelease, releaseUnreadable } from "./releases";
 import { TEMPLATE_PATH } from "./template-pull-request.ts";
 import { PagedPrebuildListQuerySchema, type TenantResult, tenantApi } from "./tenant-api.ts";
-import { toolchainFindings } from "./toolchain-files.ts";
 
 export type PrebuildPreviewRequest = z.infer<typeof PrebuildPreviewRequestSchema>;
 export type PrebuildPreview = z.infer<typeof PrebuildPreviewSchema>;
@@ -124,8 +113,6 @@ const LIFECYCLE_NAMES: Record<LifecycleCommand, PrebuildPreview["commands"][numb
   postStartCommand: "PostStartCommand",
 };
 
-type Supplied = { path: string; text: string } | null;
-
 const readPreview = async (
   env: Env,
   token: string,
@@ -134,38 +121,12 @@ const readPreview = async (
   supplied: Supplied,
 ): Promise<Outcome<PrebuildPreview>> => {
   const fetcher = (url: string, init: RequestInit) => fetch(url, init);
-  const api = env.GITHUB_API_ORIGIN;
-  const tree = await readBranchTree(fetcher, api, target, token, branch);
-  if (tree.kind === "BranchNotFound") return branchNotFound(tree.detail);
-  if (tree.kind === "Truncated") return treeTruncated(tree.detail);
-  if (tree.kind === "Unreadable") return repositoryUnreadable(tree.detail);
-  const repositoryFile = configFile(tree.files);
-  const read = async (file: InputFile) => ({
-    ...(await readBlobText(fetcher, api, target, token, file)),
-    path: file.path,
-  });
-  const config =
-    supplied !== null
-      ? { kind: "Text" as const, ...supplied }
-      : repositoryFile === undefined
-        ? { kind: "Missing" as const }
-        : await read(repositoryFile);
-  if (config.kind === "Missing") return devcontainerMissing(target, branch);
+  const config = await readBranchConfig(fetcher, env.GITHUB_API_ORIGIN, target, token, branch, supplied);
+  if (config.kind === "BranchNotFound") return branchNotFound(config.detail);
+  if (config.kind === "Truncated") return treeTruncated(config.detail);
   if (config.kind === "Unreadable") return repositoryUnreadable(config.detail);
-  const files =
-    supplied === null
-      ? tree.files
-      : [
-          ...tree.files.filter((file) => file.path !== TEMPLATE_PATH),
-          { path: TEMPLATE_PATH, blobSha: await gitBlobSha(supplied.text) },
-        ];
-  const toolchainTexts = await Promise.all(
-    tree.files.filter((file) => TOOLCHAIN_FILES.includes(file.path)).map(async (file) => await read(file)),
-  );
-  const unreadableToolchain = toolchainTexts.find((text) => text.kind === "Unreadable");
-  if (unreadableToolchain?.kind === "Unreadable") return repositoryUnreadable(unreadableToolchain.detail);
-  const devcontainer = readDevcontainer(config.text, config.path);
-  const matched = devcontainer.cacheKey === null ? [] : keyFiles(files, devcontainer.cacheKey);
+  if (config.kind === "Missing") return devcontainerMissing(target, branch);
+  const { devcontainer } = config;
   return ok({
     repository: repositoryUrl(target),
     configSource: supplied === null ? "RepositoryFile" : "Supplied",
@@ -176,15 +137,9 @@ const readPreview = async (
     })),
     containerEnv: devcontainer.containerEnv,
     branch,
-    inputDigest: await inputDigest(matched),
-    findings: [
-      ...devcontainer.findings,
-      ...toolchainFindings(
-        toolchainTexts.flatMap((text) => (text.kind === "Text" ? [{ path: text.path, text: text.text }] : [])),
-        GUEST_TOOLCHAINS,
-      ),
-    ],
-    keyFiles: matched.map((file) => file.path),
+    inputDigest: config.inputDigest,
+    findings: config.findings,
+    keyFiles: config.keyFiles.map((file) => file.path),
   });
 };
 

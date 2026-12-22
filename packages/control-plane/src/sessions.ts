@@ -1041,6 +1041,14 @@ export const deleteSession = async (env: Env, caller: Caller, sessionId: string)
     return ok(null);
   }
   if (deleted.kind === "NotFound") return sessionNotFound(sessionId);
+  if (deleted.state === "Archived") {
+    return refuse(409, {
+      code: "SessionNotStopped",
+      title: "Session builds a prebuild",
+      detail: `session ${sessionId} is the setup session of a prebuild, and the prebuild's build log reads its transcript, so it stays while the prebuild does`,
+      fix: "Offboard the repository's prebuild configuration, or wait until a newer prebuild replaces this one, then delete the session again",
+    });
+  }
   return refuse(409, {
     code: "SessionNotStopped",
     title: "Session not stopped",

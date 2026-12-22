@@ -12,6 +12,7 @@ const API_MEDIA_TYPE = "application/vnd.github+json";
 const SHA = z.string().regex(/^[0-9a-f]{40}$/);
 const ShaSchema = z.object({ sha: SHA });
 const RefSchema = z.object({ object: z.object({ sha: SHA }) });
+const CommitSchema = z.object({ sha: SHA, tree: z.object({ sha: SHA }) });
 const PullSchema = z.object({
   number: z.number().int().min(1),
   html_url: z.url(),
@@ -81,7 +82,7 @@ const describe = (template: PrebuildTemplateVersion, replaced: string[]) => {
     body: [
       `Adds the tumpel ${name} as ${TEMPLATE_PATH}. ${template.summary}`,
       ...(replaced.length > 0 ? [`It replaces the existing ${replaced.join(" and ")}.`] : []),
-      "Edit the commands in this pull request if the repository needs more, then merge it and start a prebuild.",
+      "Edit the commands in this pull request if the repository needs more, then merge it and onboard the repository for prebuilds.",
     ].join("\n\n"),
   };
 };
@@ -117,13 +118,19 @@ export const openTemplatePullRequest = async (
   const base = repositoryPath(api, target);
   const text = describe(request.template, existing);
   const removed = existing.filter((path) => path !== TEMPLATE_PATH);
+  const ref = await call(fetcher, token, "GET", `${base}/git/ref/heads/${branch}`, null, RefSchema, "git ref");
+  if (!ref.ok && ref.status !== 404) return { kind: "Refused", detail: ref.detail };
+  const parent = ref.ok
+    ? await call(fetcher, token, "GET", `${base}/git/commits/${ref.value.object.sha}`, null, CommitSchema, "git commit")
+    : { ok: true as const, value: { sha: inputs.headSha, tree: { sha: inputs.treeSha } } };
+  if (!parent.ok) return { kind: "Refused", detail: parent.detail };
   const tree = await call(
     fetcher,
     token,
     "POST",
     `${base}/git/trees`,
     {
-      base_tree: inputs.treeSha,
+      base_tree: parent.value.tree.sha,
       tree: [
         { path: TEMPLATE_PATH, mode: "100644", type: "blob", content: request.template.devcontainer },
         ...removed.map((path) => ({ path, mode: "100644", type: "blob", sha: null })),
@@ -138,20 +145,18 @@ export const openTemplatePullRequest = async (
     token,
     "POST",
     `${base}/git/commits`,
-    { message: text.message, tree: tree.value.sha, parents: [inputs.headSha] },
+    { message: text.message, tree: tree.value.sha, parents: [parent.value.sha] },
     ShaSchema,
     "git commit",
   );
   if (!commit.ok) return { kind: "Refused", detail: commit.detail };
-  const ref = await call(fetcher, token, "GET", `${base}/git/ref/heads/${branch}`, null, RefSchema, "git ref");
-  if (!ref.ok && ref.status !== 404) return { kind: "Refused", detail: ref.detail };
   const moved = ref.ok
     ? await call(
         fetcher,
         token,
         "PATCH",
         `${base}/git/refs/heads/${branch}`,
-        { sha: commit.value.sha, force: true },
+        { sha: commit.value.sha, force: false },
         RefSchema,
         "git ref",
       )

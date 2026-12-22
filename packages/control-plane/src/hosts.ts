@@ -18,6 +18,7 @@ import { newId } from "./id.ts";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
 import { oversubscribes } from "./placement.ts";
+import { LAYER_GUEST_PROTOCOL } from "./prebuild-rules.ts";
 import { NO_SUPERVISOR_UPDATES } from "./supervisor-updates";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
 
@@ -251,18 +252,13 @@ export const supportsAntigravityGuest = async (db: D1Database, hostId: string): 
     .where(and(eq(hostGuestProtocols.hostId, hostId), antigravityGuestRange))
     .get()) !== undefined;
 
-const LAYER_CHANNEL_PROTOCOL = 59;
-const LAYER_GUEST_PROTOCOL = 22;
-
-export const takesPrebuildLayers = async (db: D1Database, hostId: string): Promise<boolean> =>
+export const takesPrebuildGuest = async (db: D1Database, hostId: string): Promise<boolean> =>
   (await centralDb(db)
     .select({ hostId: hostGuestProtocols.hostId })
     .from(hostGuestProtocols)
-    .innerJoin(hostChannelProtocols, eq(hostChannelProtocols.hostId, hostGuestProtocols.hostId))
     .where(
       and(
         eq(hostGuestProtocols.hostId, hostId),
-        gte(hostChannelProtocols.channelProtocolVersion, LAYER_CHANNEL_PROTOCOL),
         gte(hostGuestProtocols.guestProtocolVersion, LAYER_GUEST_PROTOCOL),
         lte(hostGuestProtocols.guestProtocolOldest, LAYER_GUEST_PROTOCOL),
       ),

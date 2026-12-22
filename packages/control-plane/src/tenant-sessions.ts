@@ -131,7 +131,7 @@ import {
   listHosts,
   type OfferSent,
   supportsAntigravityGuest,
-  takesPrebuildLayers,
+  takesPrebuildGuest,
   withReportedHealth,
 } from "./hosts";
 import { newId } from "./id.ts";
@@ -176,7 +176,7 @@ import {
   shortOf,
   type Unplaceable,
 } from "./placement";
-import { bootChoice, type LayerAbsence, PREBUILD_ARCHITECTURE } from "./prebuild-rules.ts";
+import { bootChoice, LAYER_CHANNEL_PROTOCOL, type LayerAbsence, PREBUILD_ARCHITECTURE } from "./prebuild-rules.ts";
 import { signerOf } from "./presign";
 import { cancelWakes } from "./rate-limit-wake.ts";
 import {
@@ -315,6 +315,7 @@ export type SetupBuild = {
   headSha: string;
   prebuildConfigurationId: string;
   secretSets: SecretSetBinding[];
+  base: ReleaseBaseImage | null;
 };
 
 type PrebuildFailurePhase = z.infer<typeof PrebuildFailurePhaseSchema>;
@@ -1077,19 +1078,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected abstract prebuildBuilding(sessionId: string, now: number): void;
 
-  protected abstract prebuildLayerStored(
-    tenantId: string,
+  protected abstract publishLayer(
     sessionId: string,
     stored: { storageKey: string; digest: string; sizeBytes: number },
     now: number,
-  ): Promise<boolean>;
+  ): boolean;
 
-  protected abstract prebuildBuildFailed(
+  protected abstract recordBuildFailure(
     sessionId: string,
     phase: PrebuildFailurePhase,
     detail: string,
     now: number,
-  ): Promise<void>;
+  ): boolean;
 
   protected abstract prebuildStartRefusal(repository: string, noPrebuild: boolean): StartPrebuildRefused | null;
 
@@ -4171,7 +4171,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
     eligible: ReadonlySet<string> | null = null,
     record?: (sessionId: string) => void,
-  ): Promise<SessionStarted<StartedSession>> {
+    current: () => boolean = () => true,
+  ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }> {
     const admitted = await this.admitStart(tenantId, input, now, eligible);
     if (admitted.kind !== "Admitted") return admitted;
     const { start, placement } = admitted;
@@ -4180,9 +4181,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const stored = this.ctx.storage.transactionSync(() => {
       const refused = this.prebuildStartRefusal(input.start.repository, input.start.noPrebuild === true);
       if (refused !== null) return { kind: "Refused" as const, refused };
+      if (!current()) return { kind: "Superseded" as const };
       return { kind: "Stored" as const, turn: this.insertStart(session, newId(), start, record) };
     });
     if (stored.kind === "Refused") return stored.refused;
+    if (stored.kind === "Superseded") return { kind: "NotFound" };
     const { turn } = stored;
     await this.offerAfter(tenantId, session, turn, placement.evict);
     return {
@@ -4748,8 +4751,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return null;
     }
     const from = `host ${await this.hostName(tenantId, session.host_id)}`;
+    const layered = this.setupBuild(session.session_id) === null ? null : await this.layerHostIds(tenantId);
     const hosts = (await this.hostRecords(tenantId, session.harness)).filter(
-      (host) => host.hostId !== session.host_id && movable,
+      (host) =>
+        host.hostId !== session.host_id &&
+        movable &&
+        (layered === null || (layered.has(host.hostId) && host.architecture === PREBUILD_ARCHITECTURE)),
     );
     const usages = this.listHostUsage(tenantId);
     const placement = placeSession(
@@ -5254,6 +5261,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async deleteArchived(tenantId: string, sessionId: string, now: number): Promise<SessionDeleted> {
+    if (this.setupBuild(sessionId) !== null) return { kind: "NotStopped", state: "Archived" };
     const archived = await this.archiveSession(tenantId, sessionId, now);
     if (archived.kind !== "Archived") return archived;
     const db = durableDb(this.ctx.storage, tenantSchema);
@@ -6361,7 +6369,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.failTurn(tenantId, turnId, "ImageNotReleased", plain.detail, iso(now));
       return { kind: "Withdrawn" };
     }
-    const boot = this.boxUnborn(turn) ? await this.chooseBoot(session, build !== null, plain.host) : null;
+    const boot = this.boxUnborn(turn) ? await this.chooseBoot(tenantId, session, build !== null, plain.host) : null;
     if (boot?.kind === "BaseImageGone") {
       this.ctx.storage.transactionSync(() =>
         this.setPrebuildConfigurationFailing(boot.prebuildConfigurationId, "BaseImageGone", boot.detail, now),
@@ -6369,18 +6377,24 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.failTurn(tenantId, turnId, "BaseImageGone", boot.detail, iso(now));
       return { kind: "Withdrawn" };
     }
+    if (build !== null && build.base === null) {
+      const detail = `prebuild ${build.prebuildId} was keyed on a base image the tenant no longer keeps, so its setup turn cannot boot it; set the configuration Active to build on the current base image`;
+      await this.failTurn(tenantId, turnId, "BaseImageGone", detail, iso(now));
+      return { kind: "Withdrawn" };
+    }
+    const base = boot?.kind === "Layer" ? boot.layer.base : (build?.base ?? null);
     const guest =
-      boot?.kind === "Layer"
-        ? await this.guestImage(
+      base === null
+        ? plain
+        : await this.guestImage(
             tenantId,
             session,
             hostId,
             settings.turnOfferTtlSeconds,
             settings.turnImageFetchBudgetSeconds,
             now,
-            boot.layer.base,
-          )
-        : plain;
+            base,
+          );
     if (guest.kind === "NotReleased") {
       await this.failTurn(tenantId, turnId, "ImageNotReleased", guest.detail, iso(now));
       return { kind: "Withdrawn" };
@@ -6556,7 +6570,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  private async chooseBoot(session: SessionRow, buildsPrebuild: boolean, host: HostEntry): Promise<BootDecision> {
+  protected async layerHostIds(tenantId: string): Promise<Set<string>> {
+    const hostIds = new Set<string>();
+    for (const report of this.listHostUsage(tenantId)) {
+      if (report.channelProtocol < LAYER_CHANNEL_PROTOCOL) continue;
+      if (await takesPrebuildGuest(this.env.DB, report.hostId)) hostIds.add(report.hostId);
+    }
+    return hostIds;
+  }
+
+  private async chooseBoot(
+    tenantId: string,
+    session: SessionRow,
+    buildsPrebuild: boolean,
+    host: HostEntry,
+  ): Promise<BootDecision> {
     const { prebuildConfigurations, configurationPrebuilds, configurationPrebuildLayers, prebuildBaseImages } =
       tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
@@ -6609,7 +6637,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       state: config === undefined ? null : PrebuildConfigurationStateSchema.parse(config.state),
       newest: newest === undefined ? null : { baseKept: newest.kernelDigest !== null },
       hostArchitecture: host.architecture,
-      hostTakesLayers: newest !== undefined && amd64 && (await takesPrebuildLayers(this.env.DB, host.hostId)),
+      hostTakesLayers: newest !== undefined && amd64 && (await this.layerHostIds(tenantId)).has(host.hostId),
     });
     if (choice.kind === "Plain") {
       return {
@@ -7174,6 +7202,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         }
       : { reason, detail, advancesStreak: streak };
     const now = Date.now();
+    let buildFailed = false;
     await this.endTurn(tenantId, turn, now, cancel, (ended) => {
       this.recordTurnFailure(
         turn.session_id,
@@ -7197,19 +7226,25 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .where(eq(sessions.sessionId, turn.session_id))
         .run();
       if (entered === "Failed") this.recordSessionFailure(turn.session_id, failure.reason, failure.detail);
+      buildFailed = this.recordBuildFailure(
+        turn.session_id,
+        turn.state === "Offered" ? "Dispatch" : "Build",
+        `turn ${turnId} failed ${failure.reason}: ${failure.detail}`,
+        now,
+      );
       return {
         entered,
         emit: entered !== before || (entered !== "Archived" && entered !== "Suspended"),
         resetsAt: failure.reason === "PlanLimitReached" && entered === "Idle" ? resetsAt : undefined,
       };
     });
-    const phase = turn.state === "Offered" ? "Dispatch" : "Build";
-    await this.prebuildBuildFailed(
-      turn.session_id,
-      phase,
-      `turn ${turnId} failed ${failure.reason}: ${failure.detail}`,
-      now,
-    );
+    if (buildFailed) await this.armAlarm();
+  }
+
+  private async failBuild(sessionId: string, detail: string): Promise<void> {
+    const now = Date.now();
+    if (this.ctx.storage.transactionSync(() => this.recordBuildFailure(sessionId, "Upload", detail, now)))
+      await this.armAlarm();
   }
 
   private boxUnborn(turn: TurnRow): boolean {
@@ -7320,7 +7355,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): Promise<
     | { kind: "Rejected"; detail: string }
     | { kind: "Answered" }
-    | { kind: "Stored"; now: number; completes: boolean; next: string | null }
+    | { kind: "Stored"; now: number; completes: boolean; next: string | null; layered: boolean }
   > {
     const rejected = async (detail: string) => ({
       kind: "Rejected" as const,
@@ -7351,7 +7386,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .where(eq(snapshotRequests.snapshotId, request.snapshotId))
         .get();
       if (stillPending === undefined) return { kind: "Answered" };
-      return { kind: "Stored", ...this.storeSnapshot(request, message.sizeBytes, ended) };
+      return { kind: "Stored", ...this.storeSnapshot(request, message.sizeBytes, message.digest, ended) };
     });
   }
 
@@ -7411,7 +7446,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (message.type === "SnapshotFailed") {
       this.recordSnapshotFailure(request, message.reason, message.detail, message.failedAt);
       const detail = `snapshot ${request.snapshotId} failed ${message.reason}: ${message.detail}`;
-      await this.prebuildBuildFailed(session.session_id, "Upload", detail, Date.now());
+      await this.failBuild(session.session_id, detail);
       const boxless = session.state === "Stopping" && message.reason === "BoxNotFound";
       await this.snapshotNotStored(tenantId, request, detail, boxless ? "Stopped" : "Idle");
       if (boxless) {
@@ -7427,15 +7462,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (outcome.kind === "Answered") return answered();
     if (outcome.kind === "Rejected") {
       if (!this.recordSnapshotFailure(request, "UploadRejected", outcome.detail, iso(Date.now()))) return answered();
-      await this.prebuildBuildFailed(session.session_id, "Upload", outcome.detail, Date.now());
+      await this.failBuild(session.session_id, outcome.detail);
       await this.snapshotNotStored(tenantId, request, outcome.detail);
       if (session.state === "Stopping") await this.returnToIdle(tenantId, session.session_id);
       return notStored("Rejected");
     }
-    const { now, next } = outcome;
-    const layer = { storageKey: request.storageKey, digest: message.digest, sizeBytes: message.sizeBytes };
-    if (await this.prebuildLayerStored(tenantId, session.session_id, layer, now)) {
-      this.setSessionState(session.session_id, "Stopping", now);
+    const { now, next, layered } = outcome;
+    if (layered) {
+      await this.armAlarm();
+      await this.flushSnapshotDeletions(tenantId, now);
     }
     if (next !== null) await this.startWaiting(tenantId, request.sessionId, next);
     if (this.sessionRow(session.session_id)?.state === "Stopping") {
@@ -7448,34 +7483,41 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private storeSnapshot(
     request: SnapshotRequestRow,
     sizeBytes: number,
+    digest: string,
     ended: EndedTranscript | null,
-  ): { now: number; completes: boolean; next: string | null } {
+  ): { now: number; completes: boolean; next: string | null; layered: boolean } {
     const { sessions, turns } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const now = Date.now();
     const completes = this.turnRow(request.turnId)?.state === "Running";
+    let layered = false;
     const next = this.ctx.storage.transactionSync(() => {
       db.delete(snapshotRequests).where(eq(snapshotRequests.snapshotId, request.snapshotId)).run();
       db.insert(snapshotTable)
         .values({ ...request, sizeBytes, createdAt: now, updatedAt: now })
         .run();
-      if (!completes || ended === null) return null;
+      layered = this.publishLayer(request.sessionId, { storageKey: request.storageKey, digest, sizeBytes }, now);
+      const state = layered ? "Stopping" : "Idle";
+      if (!completes || ended === null) {
+        if (layered) this.setSessionState(request.sessionId, state, now);
+        return null;
+      }
       db.update(turns)
         .set({ state: "Completed", lineCount: ended.lineCount, updatedAt: now })
         .where(eq(turns.turnId, request.turnId))
         .run();
       db.update(sessions)
-        .set({ state: "Idle", lastLineSeq: ended.lastLineSeq, updatedAt: now })
+        .set({ state, lastLineSeq: ended.lastLineSeq, updatedAt: now })
         .where(eq(sessions.sessionId, request.sessionId))
         .run();
       this.appendEvent({ event: "TurnCompleted", turnId: request.turnId, sessionId: request.sessionId }, now);
       this.turnSettled({ kind: "Completed", sessionId: request.sessionId, turnId: request.turnId }, now);
-      this.sessionEntered(request.sessionId, "Idle", now, request.turnId);
+      this.sessionEntered(request.sessionId, state, now, request.turnId);
       releaseConnectorCredentials(this.ctx.storage);
       return this.takeNextWaiting(request.sessionId, now);
     });
     if (completes) this.runningTails.delete(request.turnId);
     this.touchDrain(request.sessionId);
-    return { now, completes, next };
+    return { now, completes, next, layered };
   }
 }

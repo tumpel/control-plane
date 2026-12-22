@@ -12,6 +12,8 @@ export type PrebuildStartedBy = z.infer<typeof PrebuildStartedBySchema>;
 export type LayerAbsence = z.infer<typeof PrebuildLayerAbsenceSchema>;
 
 export const PREBUILD_ARCHITECTURE = "Amd64";
+export const LAYER_CHANNEL_PROTOCOL = 59;
+export const LAYER_GUEST_PROTOCOL = 22;
 export const RUNNING_BUILD_STATES = ["Dispatched", "Building", "Converting"];
 
 const sameKey = (left: PrebuildKey | null, right: PrebuildKey): boolean =>
@@ -29,8 +31,10 @@ export type ReadTrigger = { automaticBuilds: boolean; rebuildOnBaseImageChange: 
 export const pushWritesRead = ({ automaticBuilds, state }: ReadTrigger): boolean =>
   automaticBuilds && state !== "Inactive" && state !== "Failed";
 
+export const REBUILT_STATES: readonly ConfigurationState[] = ["Active", "Pending", "Failing"];
+
 export const releaseWritesRead = ({ rebuildOnBaseImageChange, state }: ReadTrigger): boolean =>
-  rebuildOnBaseImageChange && (state === "Active" || state === "Pending" || state === "Failing");
+  rebuildOnBaseImageChange && REBUILT_STATES.includes(state);
 
 export const failedRun = (failedBuilds: number, failureLimit: number): { state: "Failing" | "Failed"; run: number } => {
   const run = failedBuilds + 1;

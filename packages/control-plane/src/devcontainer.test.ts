@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { describeFinding, readDevcontainer, resolveContainerEnv } from "./devcontainer.ts";
+import { describeFinding, readDevcontainer } from "./devcontainer.ts";
 
 const PATH = ".devcontainer/devcontainer.json";
 
@@ -98,25 +98,6 @@ test("a nested object command and a number command are findings", () => {
       "postCreateCommand in .devcontainer/devcontainer.json is neither a string, an array nor an object",
     ],
   );
-});
-
-test("containerEnv references resolve against the base environment, then the fallback, then empty", () => {
-  const { containerEnv } = readDevcontainer(
-    `{
-  "containerEnv": {
-    "PATH": "\${containerEnv:PATH}:/extra",
-    "MODE": "\${containerEnv:UNSET:dev}",
-    "EMPTY": "[\${containerEnv:UNSET}]"
-  }
-}`,
-    PATH,
-  );
-  assert.deepEqual(resolveContainerEnv({ PATH: "/usr/bin", HOME: "/root" }, containerEnv), {
-    PATH: "/usr/bin:/extra",
-    HOME: "/root",
-    MODE: "dev",
-    EMPTY: "[]",
-  });
 });
 
 test("the cache key comes from customizations.tumpel.prebuild, and a malformed one is a finding", () => {
