@@ -89,12 +89,12 @@ const checkout = (workspace) => {
     );
 };
 
-const matchedPaths = (workspace, patterns) =>
+const matchedFiles = (workspace, patterns) =>
   new Promise((resolveList) => {
     const matches = keyMatcher(patterns);
-    const matched = new Set();
+    const matched = new Map();
     let pending = "";
-    const listing = spawn("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+    const listing = spawn("git", ["ls-files", "-z", "-t", "--stage", "--cached", "--others", "--exclude-standard"], {
       cwd: workspace,
       stdio: ["ignore", "pipe", "inherit"],
     });
@@ -102,7 +102,11 @@ const matchedPaths = (workspace, patterns) =>
     listing.stdout.on("data", (chunk) => {
       const entries = (pending + chunk).split("\0");
       pending = entries.pop();
-      for (const path of entries) if (matches(path)) matched.add(path);
+      for (const entry of entries) {
+        const untracked = entry.startsWith("? ");
+        const path = entry.slice(untracked ? 2 : entry.indexOf("\t") + 1);
+        if (matches(path)) matched.set(path, untracked ? undefined : entry.split(" ")[2]);
+      }
     });
     listing.on("error", (error) => die(`git ls-files could not run (${error.message}) in ${workspace}`));
     listing.on("close", (code) => {
@@ -120,15 +124,8 @@ const worktreeStat = (path) => {
   }
 };
 
-const blobSha = (workspace, path) => {
-  const absolute = join(workspace, path);
-  const stat = worktreeStat(absolute);
-  if (stat === undefined || stat.isDirectory()) return undefined;
-  if (stat.isSymbolicLink()) {
-    const link = readlinkSync(absolute, { encoding: "buffer" });
-    return createHash("sha1").update(`blob ${link.length}\0`).update(link).digest("hex");
-  }
-  const hashed = spawnSync("git", ["hash-object", `--path=${path}`, "--", absolute], {
+const hashObject = (workspace, path, filter) => {
+  const hashed = spawnSync("git", ["hash-object", filter, "--", join(workspace, path)], {
     cwd: workspace,
     encoding: "utf8",
   });
@@ -137,10 +134,22 @@ const blobSha = (workspace, path) => {
   return hashed.stdout.trim();
 };
 
+const blobSha = (workspace, path, indexSha) => {
+  const absolute = join(workspace, path);
+  const stat = worktreeStat(absolute);
+  if (stat === undefined || stat.isDirectory()) return undefined;
+  if (stat.isSymbolicLink()) {
+    const link = readlinkSync(absolute, { encoding: "buffer" });
+    return createHash("sha1").update(`blob ${link.length}\0`).update(link).digest("hex");
+  }
+  if (indexSha !== undefined && hashObject(workspace, path, "--no-filters") === indexSha) return indexSha;
+  return hashObject(workspace, path, `--path=${path}`);
+};
+
 const checkoutDigest = async (workspace, devcontainer) => {
-  const paths = await matchedPaths(workspace, devcontainer.cacheKey ?? []);
-  const files = paths.flatMap((path) => {
-    const sha = blobSha(workspace, path);
+  const matched = await matchedFiles(workspace, devcontainer.cacheKey ?? []);
+  const files = [...matched].flatMap(([path, indexSha]) => {
+    const sha = blobSha(workspace, path, indexSha);
     return sha === undefined ? [] : [{ path, blobSha: sha }];
   });
   return inputDigest(files);
