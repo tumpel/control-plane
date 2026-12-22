@@ -2327,7 +2327,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         : this.queuedAttempt(turnId) !== null;
     if (!waits) return null;
     if (image.kind === "ReleaseUnreadable") {
-      if (leaves) return null;
+      if (!isCold(session.state)) return null;
       if (queued !== null) return this.failQueued(turnId, "ImageNotReleased", image.detail, now);
       await this.failTurn(tenantId, turnId, "ImageNotReleased", image.detail, iso(now), session.state);
       return null;
@@ -2345,7 +2345,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         ? null
         : place(open.filter((host) => host.hostId === session.host_id && host.state === "Online"));
     const placement = stays?.kind === "Placed" && stays.evict.length === 0 ? stays : place(open);
-    if (leaves) {
+    if (!isCold(session.state)) {
       if (placement.kind === "Refused" || placement.evict.length > 0) return null;
       return this.leaveHost(tenantId, session.session_id, runs, drain, now);
     }
