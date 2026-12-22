@@ -81,7 +81,6 @@ import type {
 import {
   ANTIGRAVITY_CHANNEL_PROTOCOL,
   PREBUILD_CHANNEL_PROTOCOL,
-  RETAINED_DISK_CHANNEL_PROTOCOL,
   UNNAMED_MODEL_CHANNEL_PROTOCOL,
 } from "./channel/protocol.ts";
 import { SETUP_BOX } from "./claude-setup.ts";
@@ -6014,7 +6013,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
-  private ranBox(session: Pick<SessionRow, "session_id">, boxId: string, hostId: string): boolean {
+  private ranBox(session: SessionRow, boxId: string, hostId: string): boolean {
     return (
       durableDb(this.ctx.storage, tenantSchema)
         .select({ turnId: turns.turnId })
@@ -7358,24 +7357,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { type: "TurnWithdrawn", turnId: turn.turn_id };
     }
     const now = Date.now();
-    const reportsDisk = (this.hostHeadroom(hostId)?.channel_protocol ?? 0) >= RETAINED_DISK_CHANNEL_PROTOCOL;
     this.ctx.storage.transactionSync(() => {
-      const { sessions, suspendedDisks } = tenantSchema;
+      const { sessions } = tenantSchema;
       const db = durableDb(this.ctx.storage, tenantSchema);
       db.update(turns).set({ state: "Running", updatedAt: now }).where(eq(turns.turnId, turn.turn_id)).run();
       db.update(sessions)
         .set({ state: "Running", updatedAt: now })
         .where(eq(sessions.sessionId, turn.session_id))
         .run();
-      const suspended = db
-        .delete(suspendedDisks)
-        .where(eq(suspendedDisks.sessionId, turn.session_id))
-        .returning({ boxId: suspendedDisks.boxId })
-        .get();
-      const retained = reportsDisk
-        ? message.retainedDisk === true
-        : suspended !== undefined && this.ranBox(turn, suspended.boxId, hostId);
-      this.recordBoot(turn, retained, now);
+      this.recordBoot(turn, message.retainedDisk === true, now);
       this.appendEvent({ event: "TurnStarted", turnId: turn.turn_id, sessionId: turn.session_id }, now);
       this.prebuildBuilding(turn.session_id, now);
     });
@@ -7419,9 +7409,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     session: SessionRow,
     { prebuildInputDigest }: Extract<TurnEvent, { type: "TurnRepositoryReady" }>,
   ): void {
-    if (prebuildInputDigest === undefined || !IN_FLIGHT.includes(turn.state) || turn.box_id !== session.box_id) return;
-    const { sessionPrebuildBoots, sessionPrebuildCheckouts } = tenantSchema;
+    if (!IN_FLIGHT.includes(turn.state) || turn.box_id !== session.box_id) return;
+    const { sessionPrebuildBoots, sessionPrebuildCheckouts, suspendedDisks } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
+    db.delete(suspendedDisks).where(eq(suspendedDisks.sessionId, session.session_id)).run();
+    if (prebuildInputDigest === undefined) return;
     db.insert(sessionPrebuildCheckouts)
       .select(
         db
