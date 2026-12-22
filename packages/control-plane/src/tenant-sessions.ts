@@ -59,7 +59,7 @@ import {
   sql as query,
   type SQL,
 } from "drizzle-orm";
-import { alias } from "drizzle-orm/sqlite-core";
+import { alias, type SQLiteSelect } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
@@ -157,6 +157,7 @@ import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
 import { metricSink } from "./metrics-sink.ts";
 import { CHANGE_MERGED_METRIC, changeMergedPointOf } from "./metrics-store.ts";
+import { reportingRows } from "./operation-rows.ts";
 import {
   CREATED_ORDER,
   keyset,
@@ -2412,15 +2413,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.failTurn(tenantId, turnId, "ImageNotReleased", image.detail, iso(now), session.state);
       return null;
     }
+    const retained = this.retainedDisks().filter((each) => each.sessionId !== session.session_id);
     const place = (candidates: HostRecord[]) =>
-      placeSession(
-        candidates,
-        usages,
-        image.image,
-        () => boxSizeOf(session),
-        held,
-        this.retainedDisks().filter((each) => each.sessionId !== session.session_id),
-      );
+      placeSession(candidates, usages, image.image, () => boxSizeOf(session), held, retained);
     const discarding = this.discardingHosts(session.session_id);
     const open = this.takingHosts(runs, hosts, usages).filter(
       (host) => !drain.refused.has(host.hostId) && !discarding.has(host.hostId),
@@ -2741,9 +2736,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return db
       .select({ turn_id: turns.turnId })
       .from(turns)
-      .innerJoin(sessions, eq(sessions.sessionId, turns.sessionId))
+      .crossJoin(sessions)
       .where(
         and(
+          eq(sessions.sessionId, turns.sessionId),
           eq(turns.hostId, hostId),
           eq(turns.state, "Offered"),
           eq(turns.offerSent, 0),
@@ -3498,8 +3494,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const requests = db
       .select(getTableColumns(snapshotRequests))
       .from(snapshotRequests)
-      .innerJoin(sessions, eq(sessions.sessionId, snapshotRequests.sessionId))
-      .where(and(eq(sessions.hostId, hostId), not(inJsonList(snapshotRequests.sessionId, heldSessionIds))))
+      .crossJoin(sessions)
+      .where(
+        and(
+          eq(sessions.sessionId, snapshotRequests.sessionId),
+          eq(sessions.hostId, hostId),
+          not(inJsonList(snapshotRequests.sessionId, heldSessionIds)),
+        ),
+      )
       .all();
     if (requests.length > 0) {
       const host = await this.hostName(tenantId, hostId);
@@ -3511,17 +3513,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async releaseUnneededBoxes(hostId: string, heldSessionIds: string[]): Promise<void> {
-    const unneeded = selectSessions(durableDb(this.ctx.storage, tenantSchema))
+    const unneeded = durableDb(this.ctx.storage, tenantSchema)
+      .selectDistinct({ sessionId: sessions.sessionId, boxId: sessions.boxId })
+      .from(query`json_each(${JSON.stringify(heldSessionIds)}) as held`)
+      .crossJoin(sessions)
       .where(
         and(
-          eq(listedSession.hostId, hostId),
-          inJsonList(listedSession.sessionId, heldSessionIds),
-          inArray(listedSession.state, ["Stopped", "Archived"]),
+          eq(sessions.sessionId, query`held.value`),
+          eq(sessions.hostId, hostId),
+          inArray(sessions.state, ["Stopped", "Archived"]),
         ),
       )
       .all();
-    for (const session of unneeded) {
-      await this.host(hostId).send({ type: "BoxDiscard", sessionId: session.session_id, boxId: session.box_id });
+    for (const { sessionId, boxId } of unneeded) {
+      await this.host(hostId).send({ type: "BoxDiscard", sessionId, boxId });
     }
   }
 
@@ -3925,7 +3930,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .where(
         and(
           inArray(sessions.state, ["Idle", "Stopping"]),
-          sessionId === null ? undefined : eq(sessions.sessionId, sessionId),
+          sessionId === null ? this.onReportedHost(sessions.hostId) : eq(sessions.sessionId, sessionId),
           idleOn === null ? undefined : and(eq(sessions.hostId, idleOn), evictable),
         ),
       )
@@ -3939,6 +3944,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       stopping: row.stopping === 1,
       retained: retainedDiskBytes !== null,
     }));
+  }
+
+  private onReportedHost(hostId: Column): SQL {
+    const { hostReports } = tenantSchema;
+    const reported = durableDb(this.ctx.storage, tenantSchema).select({ hostId: hostReports.hostId }).from(hostReports);
+    return inArray(hostId, reported);
   }
 
   private unresolvedStopFailure() {
@@ -3993,7 +4004,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         and(
           eq(sessions.state, "Suspended"),
           notExists(this.unresolvedStopFailure()),
-          earliestOn === null ? undefined : eq(sessions.hostId, earliestOn),
+          earliestOn === null ? this.onReportedHost(sessions.hostId) : eq(sessions.hostId, earliestOn),
         ),
       )
       .orderBy(asc(suspendedDisks.retainedAt), asc(sessions.sessionId));
@@ -4149,7 +4160,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         and(
           inArray(sessions.state, ["Starting", "Running", "Idle", "Stopping"]),
           query`${sessions.sessionId} is not ${sessionId}`,
-          hostIds === null ? undefined : inJsonList(sessions.hostId, hostIds),
+          hostIds === null ? this.onReportedHost(sessions.hostId) : inJsonList(sessions.hostId, hostIds),
           notExists(
             db
               .select({ sessionId: suspendedDisks.sessionId })
@@ -4202,28 +4213,29 @@ export abstract class TenantSessions extends DurableObject<Env> {
       query<number>`sum(case when ${suspendedDisks.retainedAt} >= ${hostReports.heardAt} then ${mib} else 0 end)`;
     const retained = db
       .select({
-        hostId: sessions.hostId,
+        hostId: hostReports.hostId,
         diskMib: query<number>`sum(cast((${suspendedDisks.diskBytes} + ${MIB} - 1) / ${MIB} as integer))`.as(
           "retained_disk_mib",
         ),
         unreportedMemoryMib: unreported(boxMemory).as("unreported_memory_mib"),
         unreportedDiskMib: unreported(boxDisk).as("unreported_disk_mib"),
       })
-      .from(suspendedDisks)
+      .from(hostReports)
+      .crossJoin(sessions)
       .innerJoin(
-        sessions,
-        and(eq(sessions.sessionId, suspendedDisks.sessionId), eq(sessions.boxId, suspendedDisks.boxId)),
+        suspendedDisks,
+        and(eq(suspendedDisks.sessionId, sessions.sessionId), eq(suspendedDisks.boxId, sessions.boxId)),
       )
-      .innerJoin(hostReports, eq(hostReports.hostId, sessions.hostId))
       .leftJoin(sessionBoxMemory, eq(sessionBoxMemory.sessionId, sessions.sessionId))
       .leftJoin(sessionBoxDisk, eq(sessionBoxDisk.sessionId, sessions.sessionId))
       .where(
         and(
+          eq(sessions.hostId, hostReports.hostId),
           inArray(sessions.state, ["Suspended", "Stopping"]),
-          hostIds === null ? undefined : inJsonList(sessions.hostId, hostIds),
+          hostIds === null ? undefined : inJsonList(hostReports.hostId, hostIds),
         ),
       )
-      .groupBy(sessions.hostId)
+      .groupBy(hostReports.hostId)
       .as("retained_totals");
     return db
       .select({
@@ -6139,17 +6151,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
             );
     const wanted = query`json_each(${tags}) as wanted`;
     const wantedTag = query<string>`wanted.value`;
-    const placedTags = db
-      .select({ tag: sessionTags.tag })
-      .from(sessionTags)
-      .where(eq(sessionTags.sessionId, listedSession.sessionId));
+    const tagged = [...new Set(filter.tags)].map((tag) =>
+      inArray(
+        listedSession.sessionId,
+        db.select({ sessionId: sessionTags.sessionId }).from(sessionTags).where(eq(sessionTags.tag, tag)),
+      ),
+    );
     const matchesText = (text: string): SQL => query`(instr(lower(coalesce(${listedSession.name}, '')), ${text}) > 0
       or instr(lower(coalesce(${listedIssue.title}, '')), ${text}) > 0)`;
     const placedWhere = and(
       stateFilter,
       host === undefined ? undefined : eq(listedSession.hostId, host),
       lastTurn === undefined ? undefined : lte(listedTurn.updatedAt, lastTurn),
-      notExists(db.select({ tag: wantedTag }).from(wanted).where(notInArray(wantedTag, placedTags))),
+      ...tagged,
       notExists(
         db
           .select({ sessionId: tenantSchema.configurationPrebuilds.sessionId })
@@ -6164,6 +6178,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
       harness === undefined ? undefined : eq(listedSession.harness, harness),
       search === undefined ? undefined : matchesText(search),
     );
+    const filterJoins = <Select extends SQLiteSelect>(select: Select): Select => {
+      if (lastTurn !== undefined) select.innerJoin(listedTurn, sessionLatestTurn(db));
+      if (title !== undefined || search !== undefined)
+        select.leftJoin(listedIssue, eq(listedIssue.sessionId, listedSession.sessionId));
+      if (trigger !== undefined) select.innerJoin(listedTrigger, eq(listedTrigger.sessionId, listedSession.sessionId));
+      return select;
+    };
     const includeQueued = host === undefined && (state === undefined || state === "Queued");
     const queuedTags = db
       .select({ value: query<string>`value` })
@@ -6186,10 +6207,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
 
     const stale = this.staleHosts();
+    const placedIds = filterJoins(
+      db
+        .select({ sessionId: listedSession.sessionId })
+        .from(listedSession)
+        .where(and(placedWhere, placedSeek))
+        .orderBy(orderBy(column), orderBy(listedSession.sessionId))
+        .limit(filter.limit + 1)
+        .$dynamic(),
+    )
+      .all()
+      .map(({ sessionId }) => sessionId);
     const placed = selectSessionView(db)
-      .where(and(placedWhere, placedSeek))
-      .orderBy(orderBy(column), orderBy(listedSession.sessionId))
-      .limit(filter.limit + 1)
+      .where(inJsonList(listedSession.sessionId, placedIds))
       .all()
       .map((row) => toSession(tenantId, row, stale));
     const queued = includeQueued
@@ -6206,13 +6236,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
             return queued.session;
           })
       : [];
-    const placedCount = db
-      .select({ total: count() })
-      .from(listedSession)
-      .innerJoin(listedTurn, sessionLatestTurn(db))
-      .leftJoin(listedIssue, eq(listedIssue.sessionId, listedSession.sessionId))
-      .leftJoin(listedTrigger, eq(listedTrigger.sessionId, listedSession.sessionId))
-      .where(placedWhere);
+    const placedCount = filterJoins(db.select({ total: count() }).from(listedSession).where(placedWhere).$dynamic());
     const queuedCount = db.select({ total: count() }).from(queuedStarts).where(queuedWhere);
     const counted = db
       .select({ total: query<number>`${placedCount} + ${includeQueued ? queuedCount : 0}` })
@@ -6667,7 +6691,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (!storageFailed(error)) throw error;
       if (pending(this.turnRow(turnId))) {
         const detail = `object storage failed while the control plane prepared the turn's offer: ${error.message}; send the turn again`;
-        this.ctx.waitUntil(this.failTurn(tenantId, turnId, "StorageFailed", detail, iso(now)));
+        this.ctx.waitUntil(
+          reportingRows(this.env, tenantId, { operation: "failTurn" }, () =>
+            this.failTurn(tenantId, turnId, "StorageFailed", detail, iso(now)),
+          ),
+        );
       }
       return { kind: "Withdrawn" };
     });
