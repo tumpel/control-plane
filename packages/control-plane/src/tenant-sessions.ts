@@ -973,7 +973,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private readonly harnessResults = new Map<string, HarnessResult>();
   private readonly dispatchingOffers = new Set<string>();
   private readonly offeringTurns = new Set<string>();
-  protected readonly records = new TenantRecords(this.ctx.storage);
+  protected readonly records = new TenantRecords(() => this.ctx.storage);
 
   protected abstract storedConnectorToken(connectorId: string, now: number): Promise<string | null>;
 

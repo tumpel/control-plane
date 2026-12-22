@@ -298,22 +298,22 @@ class Unit {
 }
 
 export class TenantRecords {
-  private readonly storage: DurableStorage;
+  private readonly storage: () => DurableStorage;
   private unit: Unit | null = null;
 
-  constructor(storage: DurableStorage) {
+  constructor(storage: () => DurableStorage) {
     this.storage = storage;
   }
 
   private db() {
-    return durableDb(this.storage, tenantSchema);
+    return durableDb(this.storage(), tenantSchema);
   }
 
   transaction<Result>(run: () => Result): Result {
     if (this.unit !== null) return run();
     this.unit = new Unit();
     try {
-      return this.storage.transactionSync(() => {
+      return this.storage().transactionSync(() => {
         const result = run();
         this.write();
         return result;
