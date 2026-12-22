@@ -278,6 +278,7 @@ import {
   type TurnDetails,
   type TurnRecord,
   toBoot,
+  toPlan,
   UNKNOWN_SESSION_STATES,
   withBoot,
 } from "./tenant-records.ts";
@@ -6598,7 +6599,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     this.records.transaction(() => {
       this.records.updateTurn(turn.turn_id, {
         state: "Running",
-        plannedSnapshot: JSON.stringify(this.nextSnapshot(tenantId, turn.session_id)),
+        plannedSnapshot: toPlan({ state: "Planned", snapshot: this.nextSnapshot(tenantId, turn.session_id) }),
         updatedAt: now,
         details: message.retainedDisk === true ? { offeredBoot: undefined } : {},
       });
@@ -6617,6 +6618,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (turn.state !== "Running") return;
     if (message.type === "TurnLines")
       return this.appendLines(tenantId, session, turn, message.firstLineSeq, message.lines, now);
+    await this.readAskedSnapshots(turn.host_id);
     const held = await this.lastLineSeq(tenantId, session, turn);
     if (message.lastLineSeq !== held) {
       return this.failTurn(
@@ -6631,7 +6633,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (incomplete !== null) {
       return this.failTurn(tenantId, turn.turn_id, "HarnessExitedWithoutResult", incomplete, iso(now));
     }
-    if (this.records.presentTurn(turn.turn_id).details.snapshotRequests.length > 0) return;
+    if (this.snapshotAsked(turn.turn_id)) return;
 
     await this.requestSnapshot(tenantId, session, turn.turn_id, message.warning);
   }
@@ -6931,6 +6933,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async sendSnapshotRequest(hostId: string, request: SnapshotRequest): Promise<void> {
+    this.records.askedSnapshots.get(hostId)?.set(request.snapshotId, request.createdAt);
     await this.host(hostId).send(await this.snapshotOrder(request, request.createdAt));
   }
 

@@ -4,7 +4,6 @@ import { test } from "node:test";
 import { CloseCode } from "@tumpel/schemas";
 import * as control from "./control.ts";
 import {
-  type BoxOrder,
   CHANNEL_PROTOCOL_NEWEST,
   CHANNEL_PROTOCOL_OLDEST,
   type ControlEnvelope,
@@ -57,7 +56,7 @@ interface Closed {
   reason: string;
 }
 
-const snapshotRequest = (snapshotId: string): Extract<BoxOrder, { type: "SnapshotRequest" }> => ({
+const snapshotRequest = (snapshotId: string): StoredControlMessage => ({
   type: "SnapshotRequest",
   snapshotId,
   sessionId: "session-1",
@@ -710,29 +709,6 @@ test("a frame below resendFrom is a duplicate acked again, the next is acked onc
   assert.deepEqual(frames(link.sent).at(-1), { type: "Frame", seq: 1, ack: 3, message: snapshotRequest("snap-4") });
   await link.deliver(frame(4, 1, snapshotDone("snap-4")));
   assert.deepEqual(control.unackedLedger(link.connection, link.context).unacked, []);
-});
-
-test("the ledger names an acknowledged snapshot order until its box gets another order or a Welcome no longer carries it", async () => {
-  const channel = setup();
-  const link = channel.connect();
-  const asked = (): string[] => channel.ledger.current.asked.map(({ snapshotId }) => snapshotId);
-  const order = async (message: StoredControlMessage): Promise<string[]> => {
-    await control.send(link.connection, message, link.context);
-    return asked();
-  };
-  const welcome = async (orders: BoxOrder[]): Promise<string[]> => {
-    const { sent } = channel.ledger.current;
-    link.connection = { phase: "Welcoming", protocolVersion: CHANNEL_PROTOCOL_NEWEST, cursor: 0, acked: sent };
-    await control.welcome([], link.context, orders);
-    return asked();
-  };
-  const elsewhere = { ...snapshotRequest("snap-2"), boxId: "box-2" };
-  assert.deepEqual(await order(snapshotRequest("snap-1")), ["snap-1"]);
-  assert.deepEqual(await order(elsewhere), ["snap-1", "snap-2"]);
-  assert.deepEqual(await order({ type: "BoxDiscard", sessionId: "session-1", boxId: "box-0" }), ["snap-1", "snap-2"]);
-  assert.deepEqual(await welcome([snapshotRequest("snap-1"), elsewhere]), ["snap-1", "snap-2"]);
-  assert.deepEqual(await order(turnOffer), ["snap-2"]);
-  assert.deepEqual(await welcome([]), []);
 });
 
 test("an ack beyond the last sent frame closes the connection, and the frame sent next stays stored", async () => {

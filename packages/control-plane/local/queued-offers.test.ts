@@ -248,8 +248,13 @@ test("a turn keeps every line when the tenant runs out of call depth while it ha
 });
 
 for (const messageType of ["TurnLines", "TurnComplete", "SnapshotDone"] as const) {
-  for (const when of ["Before", "After"] as const) {
-    test(`a turn completes with every line when a release resets the tenant ${when.toLowerCase()} it handles ${messageType}`, async (t) => {
+  for (const when of ["Before", "After", "OutOfDepth"] as const) {
+    const failure = {
+      Before: "a release resets the tenant before it handles",
+      After: "a release resets the tenant after it handles",
+      OutOfDepth: "the tenant runs out of call depth while it handles",
+    }[when];
+    test(`a turn completes with every line when ${failure} ${messageType}`, async (t) => {
       const id = `ends-${messageType}-${when}`;
       const { tenant, store, runTurn, connect, turnOf } = await openTenant(id, [id]);
       await runTurn("ending", id, 64);
@@ -257,7 +262,8 @@ for (const messageType of ["TurnLines", "TurnComplete", "SnapshotDone"] as const
       t.after(() => channel.close());
       const deliver = async (message: HostMessage): Promise<void> => {
         if (message.type !== messageType) return channel.send(message);
-        await tenant().resetOn({ messageType, when });
+        if (when === "OutOfDepth") await tenant().failNext("Depth");
+        else await tenant().resetOn({ messageType, when });
         void channel.send(message);
         assert.equal((await channel.closed).code, CloseCode.StoreFailed);
         const unacked = channel.unacked();
@@ -280,48 +286,70 @@ for (const messageType of ["TurnLines", "TurnComplete", "SnapshotDone"] as const
   }
 }
 
-test("a turn whose row does not name its asked snapshot survives a release that resets the tenant, because the host object still names the order", async (t) => {
-  const { tenant, call, store, runTurn, connect, turnOf } = await openTenant("asked", ["asked"]);
-  for (const id of ["stored", "stopped", "unasked"]) await runTurn(id, "asked", 64);
-  await store("UPDATE turn_records SET state = 'Offered', phase = 'Offered'");
-  const { beat, close, next, send } = await connect("asked", ["stored", "stopped", "unasked"]);
-  t.after(close);
-  for (const id of ["stored", "stopped", "unasked"]) {
-    await send({ type: "TurnClaim", turnId: id, boxId: id });
-    await next("TurnClaimed");
-  }
-  const plans = (await store("SELECT turn_id AS id, planned_snapshot AS plan FROM turn_records")) as {
-    id: string;
-    plan: string;
-  }[];
-  const planned: Record<string, { snapshotId: string; storageKey: string }> = Object.fromEntries(
-    plans.map(({ id, plan }) => [id, JSON.parse(plan)]),
-  );
-  for (const id of ["stored", "stopped"]) {
-    await send({ type: "TurnLines", turnId: id, firstLineSeq: 1, lines: [RESULT] });
-    await send({ type: "TurnComplete", turnId: id, lastLineSeq: 1, completedAt: new Date().toISOString() });
-    assert.equal((await next("SnapshotRequest")).snapshotId, planned[id]?.snapshotId);
-  }
-  await store("UPDATE turn_records SET details = json_set(details, '$.snapshotRequests', json('[]'))");
-  await assert.rejects(tenant().reset());
-
-  const outcomes = async (): Promise<string[]> =>
-    Promise.all(["stored", "stopped", "unasked"].map(turnOf)).then((turns) =>
-      turns.map(({ state, reason }) => reason ?? state),
+for (const [when, restarts] of [
+  ["after the tenant read the orders before this one", false],
+  ["when a release resets the tenant after the order", true],
+] as const) {
+  test(`a turn whose row does not name its asked snapshot keeps that snapshot ${when}`, async (t) => {
+    const id = restarts ? "asked-reset" : "asked-live";
+    const turnIds = ["stored", "stopped", "unasked"];
+    const { tenant, call, store, runTurn, connect, turnOf } = await openTenant(id, [id]);
+    for (const turnId of turnIds) await runTurn(turnId, id, 64);
+    await store("UPDATE turn_records SET state = 'Offered', phase = 'Offered'");
+    const first = await connect(id, turnIds);
+    t.after(first.close);
+    for (const turnId of turnIds) {
+      await first.send({ type: "TurnClaim", turnId, boxId: turnId });
+      await first.next("TurnClaimed");
+    }
+    await first.beat({ sessionIds: turnIds, turnIds });
+    const complete = (turnId: string): HostMessage => ({
+      type: "TurnComplete",
+      turnId,
+      lastLineSeq: 1,
+      completedAt: new Date().toISOString(),
+    });
+    const asked: Record<string, { snapshotId: string; storageKey: string; uploadExpiresAt: string }> = {};
+    for (const turnId of ["stored", "stopped"]) {
+      await first.send({ type: "TurnLines", turnId, firstLineSeq: 1, lines: [RESULT] });
+      await first.send(complete(turnId));
+      const { snapshotId, storageKey, uploadExpiresAt } = await first.next("SnapshotRequest");
+      asked[turnId] = { snapshotId, storageKey, uploadExpiresAt };
+    }
+    const plans = await store(
+      `SELECT turn_id AS id, json_extract(planned_snapshot, '$.snapshot.snapshotId') AS planned FROM turn_records
+       WHERE turn_id != 'unasked' ORDER BY turn_id`,
     );
-  await beat({ sessionIds: ["stored", "stopped", "unasked"], turnIds: [] });
-  assert.deepEqual(await outcomes(), ["Running", "Running", "HostDropped"]);
-  await call("stopSession", { sessionId: "stopped", cancelledBy: "principal", now: Date.now() });
-  for (const id of ["stored", "stopped"]) {
-    const { snapshotId = "", storageKey = "" } = planned[id] ?? {};
-    await env.STORE.put(storageKey, "snapshot");
-    await send({ type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
-  }
-  assert.deepEqual(await outcomes(), ["Completed", "SnapshotNotStored", "HostDropped"]);
-  const kept =
-    "SELECT json_extract(details, '$.snapshots[0].snapshotId') AS id FROM session_records WHERE session_id = 'stopped'";
-  assert.deepEqual(await store(kept), [{ id: planned.stopped?.snapshotId }]);
-});
+    assert.deepEqual(
+      plans,
+      ["stopped", "stored"].map((turnId) => ({ id: turnId, planned: asked[turnId]?.snapshotId })),
+    );
+    await store("UPDATE turn_records SET details = json_set(details, '$.snapshotRequests', json('[]'))");
+    if (restarts) await assert.rejects(tenant().reset());
+    await first.send(complete("stored"));
+    first.close();
+
+    const { beat, close, next, send } = await connect(id, turnIds, first.received());
+    t.after(close);
+    for (const _ of ["stored", "stopped"]) {
+      const { turnId, snapshotId, storageKey, uploadExpiresAt } = await next("SnapshotRequest");
+      assert.deepEqual({ snapshotId, storageKey, uploadExpiresAt }, asked[turnId]);
+    }
+    const outcomes = async (): Promise<string[]> =>
+      Promise.all(turnIds.map(turnOf)).then((turns) => turns.map(({ state, reason }) => reason ?? state));
+    await beat({ sessionIds: turnIds, turnIds: [] });
+    assert.deepEqual(await outcomes(), ["Running", "Running", "HostDropped"]);
+    await call("stopSession", { sessionId: "stopped", cancelledBy: "principal", now: Date.now() });
+    for (const { snapshotId, storageKey } of Object.values(asked)) {
+      await env.STORE.put(storageKey, "snapshot");
+      await send({ type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
+    }
+    assert.deepEqual(await outcomes(), ["Completed", "SnapshotNotStored", "HostDropped"]);
+    const kept =
+      "SELECT json_extract(details, '$.snapshots[0].snapshotId') AS id FROM session_records WHERE session_id = 'stopped'";
+    assert.deepEqual(await store(kept), [{ id: asked.stopped?.snapshotId }]);
+  });
+}
 
 for (const failure of ["Read", "Lookup"] as const) {
   test(`a queued turn starts on the next heartbeat when its preparation runs out of call depth at a ${failure}`, async (t) => {

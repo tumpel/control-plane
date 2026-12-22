@@ -82,6 +82,19 @@ const session = (sessionId: string, hostId: string, state: string): string =>
 const report = (hostId: string): Promise<Record<string, unknown>> =>
   rowsIn("TENANT", "tenant", `SELECT present, heard_at FROM host_reports WHERE host_id = '${hostId}'`);
 
+const snapshotRequest = (snapshotId: string, boxId: string) => ({
+  type: "SnapshotRequest",
+  snapshotId,
+  sessionId: "session",
+  boxId,
+  turnId: "turn",
+  snapshotSeq: 1,
+  storageKey: snapshotId,
+  uploadUrl: `https://storage.localhost/${snapshotId}`,
+  uploadExpiresAt: "2100-01-01T00:00:00.000Z",
+  capture: "Work",
+});
+
 const pass = (hostId: string, ms: number): Promise<number> => env.HOST.getByName("clock").pass(ms, hostId);
 
 const enrol = async (hostId: string): Promise<void> => {
@@ -134,18 +147,7 @@ test("the host object writes two rows when it sets its alarm on a Hello and one 
   });
   const acknowledgement = await written(() => beat(IDLE));
   const order = await written(async () => {
-    await host.send({
-      type: "SnapshotRequest",
-      snapshotId: "snapshot",
-      sessionId: "session",
-      boxId: "box",
-      turnId: "turn",
-      snapshotSeq: 1,
-      storageKey: "snapshot",
-      uploadUrl: "https://storage.localhost/snapshot",
-      uploadExpiresAt: "2100-01-01T00:00:00.000Z",
-      capture: "Work",
-    });
+    await host.send(snapshotRequest("snapshot", "box"));
     await next("SnapshotRequest");
   });
   const frame = await written(() => send({ type: "BoxGone", sessionId: "session", boxId: "box" }));
@@ -154,6 +156,35 @@ test("the host object writes two rows when it sets its alarm on a Hello and one 
     { hello: 2, heartbeat: 0, wake: 0, message: 1, acknowledgement: 0, order: 1, frame: 0 },
   );
   close();
+});
+
+test("the host object names an acknowledged snapshot order until its box gets another order or a Welcome no longer carries it", async () => {
+  await enrol("asked");
+  const host = env.HOST.getByName("asked");
+  const ledger = async (): Promise<{ asked: string[]; unacked: number }> => {
+    const { asked, unacked } = await rowsIn("HOST", "asked", "SELECT asked, unacked FROM ledger");
+    const orders: { snapshotId: string }[] = JSON.parse(String(asked));
+    return { asked: orders.map(({ snapshotId }) => snapshotId), unacked: JSON.parse(String(unacked)).length };
+  };
+  const channel = await dial("asked");
+  await host.send(snapshotRequest("first", "box-1"));
+  await host.send(snapshotRequest("second", "box-2"));
+  for (const snapshotId of ["first", "second"])
+    assert.equal((await channel.next("SnapshotRequest")).snapshotId, snapshotId);
+  await channel.beat(IDLE);
+  await host.send({ type: "BoxDiscard", sessionId: "session", boxId: "box-0" });
+  assert.deepEqual(await ledger(), { asked: ["first", "second"], unacked: 1 });
+  await host.send({ type: "BoxDiscard", sessionId: "session", boxId: "box-1" });
+  await channel.next("BoxDiscard");
+  await channel.next("BoxDiscard");
+  await channel.beat(IDLE);
+  await host.send({ type: "TurnCancel", turnId: "turn" });
+  assert.deepEqual(await ledger(), { asked: ["second"], unacked: 1 });
+  channel.close();
+
+  const again = await dial("asked", channel.received());
+  assert.deepEqual((await ledger()).asked, []);
+  again.close();
 });
 
 test("a host that reconnects after a restart receives only the messages it has not acknowledged", async () => {

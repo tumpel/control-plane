@@ -70,6 +70,10 @@ const SnapshotRequestSchema = z.strictObject({
 });
 
 const PlannedSnapshotSchema = SnapshotRequestSchema.pick({ snapshotId: true, snapshotSeq: true, storageKey: true });
+const SnapshotPlanSchema = z.discriminatedUnion("state", [
+  z.strictObject({ state: z.literal("NotPlanned") }),
+  z.strictObject({ state: z.literal("Planned"), snapshot: PlannedSnapshotSchema }),
+]);
 
 const HandoverSchema = z.strictObject({
   credentialHandoverId: z.string(),
@@ -236,6 +240,7 @@ export type TriggerFiring = z.infer<typeof TriggerFiringSchema>;
 export type StoredSnapshot = z.infer<typeof StoredSnapshotSchema>;
 export type FailedSnapshot = z.infer<typeof FailedSnapshotSchema>;
 export type PlannedSnapshot = z.infer<typeof PlannedSnapshotSchema>;
+type SnapshotPlan = z.infer<typeof SnapshotPlanSchema>;
 export type SnapshotRequest = z.infer<typeof SnapshotRequestSchema> & { sessionId: string; turnId: string };
 
 type SessionColumns = Omit<typeof sessionRecords.$inferSelect, "details" | "state">;
@@ -370,10 +375,13 @@ export const bootOf = ({ boot }: { boot: string }): Boot => BootSchema.parse(JSO
 
 export const toBoot = (boot: Boot): string => JSON.stringify(boot);
 
-export const NO_PLAN = "{}";
+export const toPlan = (plan: SnapshotPlan): string => JSON.stringify(plan);
 
-export const plannedOf = ({ state, plannedSnapshot }: TurnRecord): PlannedSnapshot | null =>
-  state !== "Running" || plannedSnapshot === NO_PLAN ? null : PlannedSnapshotSchema.parse(JSON.parse(plannedSnapshot));
+export const plannedOf = ({ state, plannedSnapshot }: TurnRecord): PlannedSnapshot | null => {
+  if (state !== "Running") return null;
+  const plan = SnapshotPlanSchema.parse(JSON.parse(plannedSnapshot));
+  return plan.state === "Planned" ? plan.snapshot : null;
+};
 
 const bootedBy = (turn: TurnRecord): SessionPatch => {
   const { disk, checkoutDigest } = bootOf(turn);
@@ -912,7 +920,7 @@ export class TenantRecords {
     const turn = this.presentTurn(turnId);
     const { snapshotRequests } = turn.details;
     this.updateTurn(turnId, {
-      ...(plannedOf(turn)?.snapshotId === snapshotId ? { plannedSnapshot: NO_PLAN } : {}),
+      ...(plannedOf(turn)?.snapshotId === snapshotId ? { plannedSnapshot: toPlan({ state: "NotPlanned" }) } : {}),
       details: { snapshotRequests: snapshotRequests.filter((request) => request.snapshotId !== snapshotId) },
     });
   }
@@ -1089,7 +1097,7 @@ export class TenantRecords {
         costBasis: "NotReported",
         costMicroUsd: 0,
         boot: toBoot({}),
-        plannedSnapshot: NO_PLAN,
+        plannedSnapshot: toPlan({ state: "NotPlanned" }),
         updatedAt: turn.createdAt,
       };
       this.held().turns.set(turn.turnId, { stored: null, current });
@@ -1119,7 +1127,7 @@ export class TenantRecords {
       const settled = stopsRunning
         ? {
             boot: toBoot({}),
-            plannedSnapshot: NO_PLAN,
+            plannedSnapshot: toPlan({ state: "NotPlanned" }),
             details: { offeredBoot: undefined, snapshotRequests: this.openRequests(before) },
           }
         : {};

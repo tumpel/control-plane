@@ -7,6 +7,8 @@ const HANDLED_TWICE_SAFELY: ReadonlySet<HostMessage["type"]> = new Set([
   "TurnClaim",
   "BoxGone",
   "BoxSuspended",
+  "TurnComplete",
+  "SnapshotDone",
 ]);
 
 export const durableObjectReset = (error: unknown): boolean =>

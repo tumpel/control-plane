@@ -1193,7 +1193,7 @@ export const turnRecords = sqliteTable("turn_records", {
   costBasis: text("cost_basis").notNull().default(sql`'NotReported'`),
   costMicroUsd: integer("cost_micro_usd").notNull().default(sql`0`),
   boot: text("boot").notNull().default(sql`'{}'`),
-  plannedSnapshot: text("planned_snapshot").notNull().default(sql`'{}'`),
+  plannedSnapshot: text("planned_snapshot").notNull().default(sql`'{"state":"NotPlanned"}'`),
 });
 
 export const turnSteers = sqliteTable(

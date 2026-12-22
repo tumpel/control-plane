@@ -10,6 +10,7 @@ const DEPTH_REACHED = "Subrequest depth limit exceeded.";
 const READ_DEPTH_REACHED = "get: The request exceeded the maximum Workers subrequest depth. (10034)";
 
 type Failure = "Depth" | "Read" | "Lookup";
+const HOST_WORK = ["TurnLines", "TurnComplete", "SnapshotDone"].map((messageType) => `"${messageType}"`);
 type Reset = { messageType: string; when: "Before" | "After" };
 
 class Gate {
@@ -183,7 +184,8 @@ export class Tenant extends LiveTenant {
   override handle(...input: Parameters<LiveTenant["handle"]>): ReturnType<LiveTenant["handle"]> {
     const handled = this.requests.run(input, async (...own) => {
       const request = JSON.stringify(own);
-      if (request.includes('"TurnLines"') && this.fails("Depth")) throw new Error(DEPTH_REACHED);
+      if (HOST_WORK.some((messageType) => request.includes(messageType)) && this.fails("Depth"))
+        throw new Error(DEPTH_REACHED);
       const { resets } = this;
       if (resets === null || !request.includes(`"${resets.messageType}"`)) return super.handle(...own);
       this.resets = null;
