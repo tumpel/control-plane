@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { after, test } from "node:test";
-import { must } from "@tumpel/control-plane-seed/client";
+import { setTimeout } from "node:timers/promises";
+import { done, must } from "@tumpel/control-plane-seed/client";
 import { startRun } from "@tumpel/control-plane-seed/run";
 import { profile, seed } from "@tumpel/control-plane-seed/seed";
 import { enrolTestHost } from "./test-host.ts";
@@ -9,7 +10,7 @@ import { enrolTestHost } from "./test-host.ts";
 const run = await startRun(import.meta.filename);
 after(() => run.ledger.clear(run.api));
 
-const { personas } = await seed(run, profile("session"));
+const { personas, secretSets } = await seed(run, profile("session"));
 const host = await enrolTestHost(run, "Open");
 const channel = host.dial();
 after(() => channel.close());
@@ -86,6 +87,86 @@ test("a session runs its turn on the test host, snapshots its box and ends archi
   const discard = await channel.next("BoxDiscard");
   assert.deepEqual({ sessionId: discard.sessionId, boxId: discard.boxId }, { sessionId, boxId: offer.boxId });
   await channel.send({ type: "BoxGone", sessionId, boxId: offer.boxId });
+});
+
+test("a stopped session takes its scheduled turn from its snapshot, and is archived after its last trigger goes", async () => {
+  const persona = must(
+    await run.api.POST("/v1/personas", {
+      body: {
+        name: `${run.prefix}lifecycle`,
+        harness: "ClaudeCode",
+        secretSetId: secretSets.agent?.secretSetId ?? "",
+        connectorIds: [],
+        sessionLifecycle: { idleSeconds: 1, suspendedSeconds: 1, stoppedSeconds: 1 },
+      },
+    }),
+    "POST /v1/personas",
+  );
+  run.ledger.record("Persona", persona.personaId);
+  const target = { personaId: persona.personaId, model: "haiku" };
+  const started = must(
+    await run.api.POST("/v1/sessions", {
+      body: { ...target, repository: "ct-owner/sandbox", prompt: "First", tags: [run.prefix.slice(0, -1)] },
+    }),
+    "POST /v1/sessions",
+  );
+  const { sessionId } = started.session;
+  run.ledger.record("Session", sessionId);
+
+  const armAndStop = async (name: string, at: Date) => {
+    const offer = await channel.next("TurnOffer");
+    await channel.send({ type: "TurnClaim", turnId: offer.turnId, boxId: offer.boxId });
+    await channel.next("TurnClaimed");
+    const trigger = must(
+      await run.api.POST("/v1/triggers", {
+        body: {
+          ...target,
+          name: `${run.prefix}${name}`,
+          source: { kind: "Schedule", when: { kind: "At", at: at.toISOString() } },
+          prompt: "Wake up",
+          sessionId,
+        },
+      }),
+      "POST /v1/triggers",
+    );
+    const lines = [
+      JSON.stringify({ type: "result", subtype: "success", is_error: false, stop_reason: "end_turn", result: "Done" }),
+    ];
+    await channel.send({ type: "TurnLines", turnId: offer.turnId, firstLineSeq: offer.lastLineSeq + 1, lines });
+    await channel.send({
+      type: "TurnComplete",
+      turnId: offer.turnId,
+      lastLineSeq: offer.lastLineSeq + lines.length,
+      completedAt: new Date().toISOString(),
+    });
+    await storeSnapshot();
+    const { boxId } = await channel.next("BoxSuspend");
+    await channel.send({ type: "BoxSuspended", sessionId, boxId, diskBytes: 1 });
+    await channel.next("BoxTeardown");
+    await channel.send({ type: "BoxGone", sessionId, boxId });
+    return { offer, trigger };
+  };
+
+  await armAndStop("wake", new Date(Date.now() + 10_000));
+  const { offer: wake, trigger: last } = await armAndStop("last", new Date(Date.now() + 3_600_000));
+  assert.deepEqual(
+    { sessionId: wake.sessionId, prompt: wake.prompt, snapshots: wake.snapshots.length },
+    { sessionId, prompt: "Wake up", snapshots: 1 },
+  );
+
+  const session = { params: { path: { sessionId } } };
+  await setTimeout(2000);
+  assert.equal(must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET session").state, "Stopped");
+  done(
+    await run.api.DELETE("/v1/triggers/{triggerId}", { params: { path: { triggerId: last.triggerId } } }),
+    "DELETE /v1/triggers/{triggerId}",
+  );
+  let state = "Stopped";
+  for (let attempt = 1; attempt <= 10 && state !== "Archived"; attempt += 1) {
+    await setTimeout(attempt * 100);
+    state = must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET session").state;
+  }
+  assert.equal(state, "Archived");
 });
 
 test("turns that wait behind another each run on the model they were sent with", async () => {
