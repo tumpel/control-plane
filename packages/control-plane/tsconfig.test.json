@@ -12,5 +12,6 @@
     "types": ["node"],
     "allowImportingTsExtensions": true
   },
-  "include": ["src/**/*.test.ts", "local/**/*.ts"]
+  "include": ["src/**/*.test.ts", "local/**/*.ts"],
+  "exclude": ["local/clocked-worker.ts"]
 }
