@@ -168,7 +168,7 @@ const storeSessions = async (
   await store(`
     INSERT INTO turn_records
     SELECT last_turn_id, session_id, ${isOpen}, '${turnState}', '${phase}', created_at, 0, host_id, box_id, 0, created_at, updated_at,
-      'prompt', '${TURN_DETAILS}'
+      'prompt', '${TURN_DETAILS}', 'NotReported', 0
     FROM session_records WHERE session_id LIKE '${prefix}-%'`);
 };
 
@@ -710,7 +710,7 @@ test("the view of a session with 1,004 turns reads the newest and equals the fir
           'previousHandoverTurnId', iif(i > ${carriesEach}, '${sessionId}-' || ((i - 1) / ${carriesEach} * ${carriesEach}), NULL),
           'handovers', iif(i % ${carriesEach} = 0, json_array(json_object(
             'credentialHandoverId', '${sessionId}-handover-' || i, 'hostId', host_id, 'variableNames', json_array('TOKEN'),
-            'createdAt', i, 'repositoryCredentialSource', 'None')), json_array())))
+            'createdAt', i, 'repositoryCredentialSource', 'None')), json_array()))), 'NotReported', 0
       FROM n, session_records WHERE session_id = '${sessionId}'`);
     await store(`
       UPDATE turn_records SET created_at = 1004, details = json_set(details, '$.previousTurnId', '${sessionId}-1003',
@@ -968,7 +968,7 @@ test("a page of a long session's turns or handovers reads about its own rows, an
         'previousHandoverTurnId', iif(i > 100, 'long-' || ((i - 1) / 100 * 100), NULL),
         'handovers', iif(i % 100 = 0,
           json_array(json_patch('${JSON.stringify(handover)}', json_object('credentialHandoverId', 'handover-' || (1000 - i), 'createdAt', max(i, 300)))),
-          json_array())))
+          json_array()))), 'NotReported', 0
     FROM n`);
   await store(`
     UPDATE turn_records SET created_at = 401, details = json_set(details, '$.previousTurnId', 'long-400',

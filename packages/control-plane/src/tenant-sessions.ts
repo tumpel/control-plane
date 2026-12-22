@@ -78,7 +78,7 @@ import {
   UNNAMED_MODEL_CHANNEL_PROTOCOL,
 } from "./channel/protocol.ts";
 import { SETUP_BOX } from "./claude-setup.ts";
-import { compactorOf, type HarnessResult, harnessResultOf, type ReadHarnessResult } from "./compact.ts";
+import { compactorOf, type HarnessResult, harnessResultOf, type ReadHarnessResult, reportedCost } from "./compact.ts";
 import { TURN_TOKEN_PURPOSE, turnToken } from "./connector-oauth.ts";
 import {
   connectorUses,
@@ -279,6 +279,7 @@ import {
   transcriptPrefix,
 } from "./transcript";
 import { advancesStreak as reasonAdvancesStreak } from "./turn-failures.ts";
+import { costBasisOf } from "./turn-metrics.ts";
 import { mintTurnToken, TUMPEL_CONNECTOR_ID, TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
 
 export type Session = z.infer<typeof SessionSchema>;
@@ -513,6 +514,8 @@ export type TurnRow = {
   reason: string | null;
   detail: string | null;
   failed_at: string | null;
+  cost_basis: string;
+  cost_micro_usd: number;
   details: TurnDetails;
 };
 
@@ -556,9 +559,14 @@ export type HostReport = {
 
 type TurnSpan = { first: number; last: number };
 
-type RunningTail = { span: TurnSpan | null; last: number; result: HarnessResult | null };
+type RunningTail = {
+  span: TurnSpan | null;
+  last: number;
+  result: HarnessResult | null;
+  costMicroUsd: number | undefined;
+};
 
-type EndedTranscript = { lineCount: number; lastLineSeq: number };
+type EndedTranscript = { lineCount: number; lastLineSeq: number; costMicroUsd: number | undefined };
 
 type SnapshotStored = {
   now: number;
@@ -569,7 +577,7 @@ type SnapshotStored = {
 
 const withChunk = (
   tail: RunningTail,
-  { firstLineSeq: first, lastLineSeq: last, result }: Pick<ResultChunk, "firstLineSeq" | "lastLineSeq" | "result">,
+  { firstLineSeq: first, lastLineSeq: last, result, costMicroUsd }: Omit<ResultChunk, "storageKey" | "turnId" | "size">,
 ): RunningTail => ({
   span:
     tail.span === null
@@ -577,6 +585,7 @@ const withChunk = (
       : { first: Math.min(tail.span.first, first), last: Math.max(tail.span.last, last) },
   last: Math.max(tail.last, last),
   result: result ?? tail.result,
+  costMicroUsd: costMicroUsd === undefined ? tail.costMicroUsd : (tail.costMicroUsd ?? 0) + costMicroUsd,
 });
 
 const sumOf = <Each>(each: readonly Each[], amount: (one: Each) => number): number =>
@@ -627,6 +636,8 @@ const toTurnRow = (turn: TurnRecord, offering = false): TurnRow => ({
   reason: turn.details.failure?.reason ?? null,
   detail: turn.details.failure?.detail ?? null,
   failed_at: turn.details.failure?.failedAt ?? null,
+  cost_basis: turn.costBasis,
+  cost_micro_usd: turn.costMicroUsd,
   details: turn.details,
 });
 
@@ -676,9 +687,9 @@ type StaleHosts = ReadonlyMap<string, number>;
 const NONE_STALE: StaleHosts = new Map();
 type ColdSessionState = "Stopped" | "Suspended" | "Archived";
 type Placed = Pick<SessionRow, "host_id" | "box_id">;
-const lastResult = (readResult: ReadHarnessResult, texts: readonly string[]): HarnessResult | null => {
-  for (const text of texts.toReversed()) {
-    const result = readResult(parseJson(text));
+const lastResult = (readResult: ReadHarnessResult, lines: readonly unknown[]): HarnessResult | null => {
+  for (const line of lines.toReversed()) {
+    const result = readResult(line);
     if (result !== null) return result;
   }
   return null;
@@ -801,6 +812,8 @@ const toTurn = (tenantId: string, row: TurnRow, stale: StaleHosts): Turn =>
     ...turnState(row, stale),
     lineCount: row.line_count,
     image: row.details.image,
+    cost:
+      row.cost_basis === "NotReported" ? undefined : { costBasis: row.cost_basis, costMicroUsd: row.cost_micro_usd },
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
@@ -1069,7 +1082,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       transcriptPrefix(tenantId, turn.session_id),
       session.last_line_seq,
     );
-    let tail: RunningTail = { span: null, last: session.last_line_seq, result: turn.details.result ?? null };
+    let tail: RunningTail = {
+      span: null,
+      last: session.last_line_seq,
+      result: turn.details.result ?? null,
+      costMicroUsd: undefined,
+    };
     for (const chunk of chunks) {
       tail =
         chunk.turnId === turn.turn_id
@@ -1093,10 +1111,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (turn.state !== "Running") {
       const session = this.sessionRow(turn.session_id);
       if (session === null) throw new Error(`turn ${turn.turn_id} ends in session ${turn.session_id}, which is gone`);
-      return { lineCount: turn.line_count, lastLineSeq: session.last_line_seq };
+      return { lineCount: turn.line_count, lastLineSeq: session.last_line_seq, costMicroUsd: undefined };
     }
     const tail = await this.runningTail(tenantId, turn);
-    return { lineCount: linesIn(tail), lastLineSeq: tail.last };
+    return { lineCount: linesIn(tail), lastLineSeq: tail.last, costMicroUsd: tail.costMicroUsd };
+  }
+
+  private recordCost(turnId: string, costMicroUsd: number | undefined): void {
+    if (costMicroUsd === undefined) return;
+    const { sessionId, hostId, details } = this.records.presentTurn(turnId);
+    const handed = details.handovers.findLast((handover) => handover.hostId === hostId)?.variableNames ?? [];
+    const costBasis = costBasisOf(this.records.presentSession(sessionId).harness, handed);
+    if (costBasis === undefined || costBasis === "NotReported") return;
+    this.records.updateTurn(turnId, { costBasis, costMicroUsd });
   }
 
   private presentSession(tenantId: string, sessionId: string): Session {
@@ -6488,6 +6515,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const current = this.turnRow(turn.turn_id);
       if (current === null || !IN_FLIGHT.includes(current.state) || current.host_id !== turn.host_id) return null;
       const { entered, emit, resetsAt } = record(ended);
+      this.recordCost(turn.turn_id, ended.costMicroUsd);
       const reset = resetsAt === undefined ? null : Date.parse(resetsAt);
       const resendScheduled =
         reset !== null && reset > Date.now() && this.nextQueued(turn.session_id) === null && this.resends(turn.turn_id);
@@ -6549,12 +6577,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const storageKey = chunkKey(tenantId, session.session_id, turn.turn_id, last + 1, lastLineSeq);
     const harness = HarnessSchema.parse(session.harness);
     const readResult = harnessResultOf(harness);
-    const result = readResult === null ? null : lastResult(readResult, fresh);
-    await this.env.STORE.put(storageKey, encodeChunk(lines).body, { customMetadata: resultMetadata(result) });
+    const compactor = compactorOf(harness);
+    const printed = fresh.map(parseJson);
+    const result = readResult === null ? null : lastResult(readResult, printed);
+    const costMicroUsd = compactor === null ? undefined : reportedCost(compactor, printed);
+    await this.env.STORE.put(storageKey, encodeChunk(lines).body, {
+      customMetadata: resultMetadata(result, costMicroUsd),
+    });
     this.rememberTail(
       turn.turn_id,
       this.runningTail(tenantId, turn).then((tail) =>
-        withChunk(tail, { firstLineSeq: last + 1, lastLineSeq, result: result ?? undefined }),
+        withChunk(tail, { firstLineSeq: last + 1, lastLineSeq, result: result ?? undefined, costMicroUsd }),
       ),
     );
 
@@ -6578,7 +6611,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       sessionState: SessionStateSchema.parse(session.state),
       lastLineSeq,
     };
-    const compactor = compact.size === 0 ? null : compactorOf(harness);
     for (const [isCompact, followers] of [
       [false, raw],
       [true, compact],
@@ -6887,6 +6919,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         return null;
       }
       this.records.updateTurn(turnId, { state: "Completed", lineCount: ended.lineCount, updatedAt: now });
+      this.recordCost(turnId, ended.costMicroUsd);
       this.records.updateSession(sessionId, { state, lastLineSeq: ended.lastLineSeq, updatedAt: now });
       this.appendEvent({ event: "TurnCompleted", turnId: request.turnId, sessionId: request.sessionId }, now);
       this.turnSettled({ kind: "Completed", sessionId: request.sessionId, turnId: request.turnId }, now);
