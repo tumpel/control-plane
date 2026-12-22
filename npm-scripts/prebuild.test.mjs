@@ -81,6 +81,7 @@ test("start skips the install on the recorded digest and installs again once the
 test("start treats a key whose parent directory a restored edit replaced with a file as absent", async () => {
   const root = mkdtempSync(join(tmpdir(), "prebuild-"));
   const workspace = join(root, "root/workspace");
+  mkdirSync(join(workspace, ".devcontainer"), { recursive: true });
   mkdirSync(join(workspace, "config"), { recursive: true });
   git(workspace, "init", "--quiet");
   writeFileSync(
