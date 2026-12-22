@@ -421,7 +421,7 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/harnesses/pins",
     HarnessPinListQuerySchema,
-    "List every harness of the catalog with the version its sessions boot next and whether the tenant pins it.",
+    "List every harness of the catalog with its pinned or default version and whether the tenant pins it.",
   ),
   rest(
     "tumpel_harness_pin",

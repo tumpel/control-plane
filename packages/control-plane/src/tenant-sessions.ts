@@ -4092,12 +4092,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private async guestImage(
     tenantId: string,
     session: SessionRow,
+    harnessVersions: string[],
     hostId: string,
     offerSeconds: number,
     fetchSeconds: number,
     now: number,
     base: ReleaseBaseImage | null = null,
-  ): Promise<{ kind: "Released"; image: BootImage; host: HostEntry } | { kind: "NotReleased"; detail: string }> {
+  ): Promise<
+    | { kind: "Released"; image: BootImage; harnessVersion: string; host: HostEntry }
+    | { kind: "NotReleased"; detail: string }
+  > {
     const host = await hostOf(this.env.DB, tenantId, hostId);
     if (host === null)
       throw new Error(
@@ -4110,18 +4114,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
         detail: `the published release is unreadable: ${release.detail}; ask the operator to publish a release with the release workflow, then send the turn again`,
       };
     }
-    const released = bootFor(release, session.harness, session.harness_version, host.architecture);
+    const harnessVersion =
+      harnessVersions.find((each) => bootFor(release, session.harness, each, host.architecture) !== undefined) ??
+      harnessVersions.join(" or ");
+    const released = bootFor(release, session.harness, harnessVersion, host.architecture);
     if (base !== null && released?.kind !== "Layered") {
       return {
         kind: "NotReleased",
-        detail: `the current release carries no ${session.harness} ${session.harness_version} harness layer for ${host.architecture}, so the prebuild of ${session.repository} cannot boot on its base image; pin a harness version the current release layers, or start the session with noPrebuild`,
+        detail: `the current release carries no ${session.harness} ${harnessVersion} harness layer for ${host.architecture}, so the prebuild of ${session.repository} cannot boot on its base image; pin a harness version the current release layers, or start the session with noPrebuild`,
       };
     }
     const boot = base === null || released?.kind !== "Layered" ? released : { ...released, base };
     if (boot === undefined) {
       return {
         kind: "NotReleased",
-        detail: `the current release carries no ${session.harness} ${session.harness_version} guest image for ${host.architecture}, the architecture of host ${host.name}; pin a harness version the current release carries for ${host.architecture}, then send the turn again`,
+        detail: `the current release carries no ${session.harness} ${harnessVersion} guest image for ${host.architecture}, the architecture of host ${host.name}; pin a harness version the current release carries for ${host.architecture}, then send the turn again`,
       };
     }
     const signer = signerOf(
@@ -4133,6 +4140,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return {
       kind: "Released",
       image: await bootImage(signer, boot, offerSeconds + fetchSeconds, fetchSeconds, now),
+      harnessVersion,
       host,
     };
   }
@@ -6321,11 +6329,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async preparePending(tenantId: string, turn: TurnRow, hostId: string, now: number): Promise<PreparedOffer> {
     const turnId = turn.turn_id;
-    const found = this.sessionRow(turn.session_id);
-    if (found === null) return { kind: "Withdrawn" };
-    if (found.harness === "Antigravity" && !(await this.antigravityHost(hostId))) return { kind: "Withdrawn" };
-    const entry = this.bootEntry(found.harness);
-    const session: SessionRow = { ...found, harness_version: entry.harnessVersion };
+    const session = this.sessionRow(turn.session_id);
+    if (session === null) return { kind: "Withdrawn" };
+    if (session.harness === "Antigravity" && !(await this.antigravityHost(hostId))) return { kind: "Withdrawn" };
+    const entry = this.bootEntry(session.harness);
+    const boots = this.boxUnborn(turn);
+    const harnessVersions = boots ? [entry.harnessVersion] : [session.harness_version, entry.harnessVersion];
     const build = this.setupBuild(session.session_id);
     const persona = this.personaRow(session.persona_id);
     if (persona === null && build === null) {
@@ -6390,6 +6399,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const plain = await this.guestImage(
       tenantId,
       session,
+      harnessVersions,
       hostId,
       settings.turnOfferTtlSeconds,
       settings.turnImageFetchBudgetSeconds,
@@ -6399,7 +6409,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.failTurn(tenantId, turnId, "ImageNotReleased", plain.detail, iso(now));
       return { kind: "Withdrawn" };
     }
-    const boot = this.boxUnborn(turn) ? await this.chooseBoot(tenantId, session, build !== null, plain.host) : null;
+    const boot = boots ? await this.chooseBoot(tenantId, session, build !== null, plain.host) : null;
     if (boot?.kind === "BaseImageGone") {
       this.ctx.storage.transactionSync(() =>
         this.setPrebuildConfigurationFailing(boot.prebuildConfigurationId, "BaseImageGone", boot.detail, now),
@@ -6419,6 +6429,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         : await this.guestImage(
             tenantId,
             session,
+            harnessVersions,
             hostId,
             settings.turnOfferTtlSeconds,
             settings.turnImageFetchBudgetSeconds,
@@ -6556,7 +6567,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .limit(1)
       .all();
     this.recordImage(turnId, guest.image, now);
-    if (boot !== null) this.recordBoot(session, boot, now);
     const credentialSeconds = turnCredentialSeconds(settings);
     const snapshots = await this.downloads(stored, credentialSeconds, now);
     const prebuildLayers =
@@ -6577,9 +6587,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       build === null ? await this.steerInbox(tenantId, session, turnId, files, turnKey, credentialSeconds, now) : null;
     const personaFiles = inbox === null ? files : inbox.personaFiles;
     if (inbox !== null) connectors.push(inbox.connector);
+    if (boot !== null) this.recordBoot(session.session_id, guest.harnessVersion, boot, now);
     return {
       kind: "Ready",
-      harnessVersion: session.harness_version,
+      harnessVersion: guest.harnessVersion,
       credential: {
         credentialHandoverId: handover.credentialHandoverId,
         ...(harnessHolder === undefined ? {} : { secretSetId: harnessHolder.set.secretSetId }),
@@ -6704,7 +6715,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private recordBoot(
-    { session_id: sessionId, harness_version: harnessVersion }: SessionRow,
+    sessionId: string,
+    harnessVersion: string,
     boot: Exclude<BootDecision, { kind: "BaseImageGone" }>,
     now: number,
   ): void {
