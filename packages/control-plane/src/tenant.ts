@@ -936,6 +936,8 @@ export class Tenant extends TenantArbiters {
       prebuildConfiguration: this.getPrebuildConfiguration(prebuildConfigurationId),
     }),
     updatePrebuildConfiguration: (input) => ({ updated: this.updatePrebuildConfiguration(input) }),
+    attachPrebuildConfigurationSecretSet: (input) => ({ attached: this.attachPrebuildConfigurationSecretSet(input) }),
+    detachPrebuildConfigurationSecretSet: (input) => ({ detached: this.detachPrebuildConfigurationSecretSet(input) }),
     setPrebuildConfigurationStatus: async (input) => ({ updated: await this.setPrebuildConfigurationStatus(input) }),
     deletePrebuildConfiguration: async (input) => ({ deleted: await this.deletePrebuildConfiguration(input) }),
     getPrebuildSettings: () => ({ settings: this.prebuildSettingsOf() }),
