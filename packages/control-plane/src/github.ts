@@ -498,6 +498,11 @@ export const readAppPermissions = async (
   return answer.ok ? { ok: true, value: answer.value.permissions } : answer;
 };
 
+export interface InstallationToken {
+  token: string;
+  expiresAt: string;
+}
+
 export const mintInstallationWideToken = async (
   fetcher: Fetch,
   api: string,
@@ -505,9 +510,9 @@ export const mintInstallationWideToken = async (
   installationId: number,
   now: number,
   scope: TokenScope,
-): Promise<GitHubAnswer<string>> => {
+): Promise<GitHubAnswer<InstallationToken>> => {
   const answer = await accessToken(fetcher, api, app, installationId, now, scope, null);
-  return answer.ok ? { ok: true, value: answer.value.token } : answer;
+  return answer.ok ? { ok: true, value: { token: answer.value.token, expiresAt: answer.value.expires_at } } : answer;
 };
 
 export const RELEASE_TARGET: GitHubRepository = { owner: "tumpel", name: "deploy" };
@@ -947,9 +952,8 @@ export const mintOwnerTokens = async (
   target: GitHubRepository,
   now: number,
 ): Promise<GitHubAnswer<OwnerToken[]>> => {
-  const active = installations.filter((installation) => installation.status === "Active");
   const answers = await Promise.all(
-    active.map(async (installation) => ({
+    installations.map(async (installation) => ({
       owner: installation.accountLogin.toLowerCase(),
       answer: await mintInstallationWideToken(fetcher, api, app, installation.installationId, now, AGENT_SCOPE),
     })),
@@ -960,7 +964,7 @@ export const mintOwnerTokens = async (
       return { ...answer, detail: `the installation token for ${owner}: ${answer.detail}` };
     }
     if (!answer.ok) continue;
-    tokens.push({ owner, token: answer.value });
+    tokens.push({ owner, token: answer.value.token });
   }
   return { ok: true, value: tokens };
 };
