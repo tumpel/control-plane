@@ -12,6 +12,7 @@ import {
   TenantTierSchema,
   type TenantUsageWindowSchema,
   type UsageBudgetSchema,
+  type WakeTriggerLimitSchema,
 } from "@tumpel/schemas";
 import { eq, sql } from "drizzle-orm";
 import type { z } from "zod";
@@ -56,7 +57,7 @@ export const LIMIT_OF = {
 const RATES = Object.values(LIMIT_OF);
 const WAKE_TRIGGERS = ["wakeTriggersPerSession", "wakeTriggersPerTenant"] as const;
 
-type Count = { soft: number; hard: number };
+type Count = z.infer<typeof WakeTriggerLimitSchema>;
 
 export const LIMITS_MAX_AGE_MS = 60_000;
 

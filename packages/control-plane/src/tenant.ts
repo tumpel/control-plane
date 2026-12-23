@@ -10,6 +10,7 @@ import {
   type SecretSetUpdateSchema,
   TranscriptFollowingSchema,
   TranscriptFollowSchema,
+  type TriggerLimitScopeSchema,
 } from "@tumpel/schemas";
 import { and, asc, desc, eq, exists, getTableColumns, getTableName, gt, lt, ne, or, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
@@ -531,7 +532,7 @@ export class Tenant extends TenantArbiters {
   }
 
   private countWakeRefused(
-    { scope }: { scope: "Session" | "Tenant" },
+    { scope }: { scope: z.infer<typeof TriggerLimitScopeSchema> },
     { kind }: TenantInput<"setWakeTriggers">["caller"],
     now: number,
   ): void {

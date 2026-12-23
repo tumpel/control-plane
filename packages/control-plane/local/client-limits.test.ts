@@ -457,13 +457,16 @@ test("a tenant past its lowered limit on wake-up triggers renews a list, refuses
     });
   assert.equal((await setWakes(others, other, ["1", "2", "3"])).status, 200);
   assert.equal((await setWakes(mine, session, ["1", "2"])).status, 200);
-  await setLimits(device, { wakeTriggersPerTenant: { soft: 2, hard: 2 } });
+  await setLimits(device, {
+    wakeTriggersPerSession: { soft: 3, hard: 3 },
+    wakeTriggersPerTenant: { soft: 2, hard: 2 },
+  });
 
-  assert.deepEqual(await refusal(await setWakes(mine, session, ["1", "2", "3"])), {
+  assert.deepEqual(await refusal(await setWakes(mine, session, ["1", "2", "3", "4"])), {
     status: 409,
     code: "TriggerLimitReached",
     detail:
-      "your tenant may have at most 2 wake-up triggers and holds 3 without the ones this list replaces, so there is room for 0 and the list has 3. Trigger 1 of the list is the first that does not fit. Nothing changed for pr-1, so this list wakes nobody",
+      "your tenant may have at most 2 wake-up triggers and holds 3 without the ones this list replaces, so there is room for 0 and the list has 4. Trigger 1 of the list is the first that does not fit. Nothing changed for pr-1, so this list wakes nobody",
   });
   assert.equal((await setWakes(mine, session, ["3", "4"])).status, 200);
 
