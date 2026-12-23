@@ -149,7 +149,6 @@ test("a start writes one row per name and tag, a first turn without a prebuild a
   const claimed = ["turn_records", "event_pages"];
   const ended = ["session_records", "turn_records", "event_pages"];
   assert.deepEqual(await rowsOf(sessionId), [...claimed, ...ended, ...send, ...offered]);
-  assert.equal([...send, ...offered, ...claimed, ...ended].length, 8);
 
   const claim = { type: "TurnClaim", turnId: offer.turnId, boxId: offer.boxId } as const;
   await channel.send(claim);

@@ -58,7 +58,6 @@ import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
 import { HOLDS_CHANNEL_PROTOCOL, preparedOffer } from "./channel/control.ts";
-import { resendable } from "./channel/failure.ts";
 import type {
   BootImage,
   BoxHold,
@@ -3773,7 +3772,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async ordersOut(hostId: string): Promise<SnapshotRequest[]> {
     if (this.unheldRunningTurns(hostId, []).length === 0) return [];
-    const asked = await this.host(hostId).askedSnapshots();
+    const asked = await this.host(hostId)
+      .askedSnapshots()
+      .catch((error: unknown) => {
+        throw Object.assign(errorOf(error), { retryable: true });
+      });
     return asked.filter(
       (request) => this.records.turn(request.turnId)?.hostId === hostId && this.askedByHostOnly(request),
     );
@@ -3801,18 +3804,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async adoptOrderOf(sessionId: string): Promise<void> {
     const running = this.inFlightTurns(sessionId).find((turn) => turn.state === "Running");
-    if (running === undefined || running.details.snapshotRequests.length > 0) return;
-    const orders = await this.ordersOut(running.host_id);
-    for (const order of orders) if (order.turnId === running.turn_id) this.adopt(order);
+    if (running !== undefined) await this.adoptOrderOfTurn(running);
   }
 
-  private async adoptOrderOfFailed({ turn_id: turnId, session_id: sessionId }: TurnRow): Promise<void> {
-    await this.adoptOrderOf(sessionId).catch((error: unknown) => {
-      if (resendable(error, "TurnFailed")) throw error;
-      console.error(
-        `SnapshotOrderUnread: turn ${turnId} ends with the reason its host sent: ${errorOf(error).message}`,
-      );
-    });
+  private async adoptOrderOfTurn({ turn_id: turnId, host_id: hostId, details }: TurnRow): Promise<void> {
+    if (details.snapshotRequests.length > 0) return;
+    const orders = await this.ordersOut(hostId);
+    for (const order of orders) if (order.turnId === turnId) this.adopt(order);
   }
 
   private settleSnapshotRequests(session: SessionRow, from: string, to: string, failedAt: string): void {
@@ -6601,7 +6599,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       message.reason === "CredentialRefused"
         ? this.refusedSetDetail(session, turn.turn_id, hostId, message.detail)
         : message.detail;
-    await this.adoptOrderOfFailed(turn);
+    if (turn.state === "Running") await this.adoptOrderOfTurn(turn);
     await this.failTurn(tenantId, turn.turn_id, message.reason, detail, message.failedAt, "Idle", message.resetsAt);
     return null;
   }

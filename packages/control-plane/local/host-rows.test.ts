@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CloseCode } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { type Channel, dial as dialHost, type HostMessage } from "../../control-plane-test/test/channel.ts";
 import { turnSnapshotIdOf } from "../src/id.ts";
@@ -154,6 +155,14 @@ const runFinished = async (id: string): Promise<Channel> => {
   const channel = await dial(id);
   await channel.beat({ sessionIds: [id], turnIds: [id] });
   return channel;
+};
+
+const resent = async (id: string, first: Channel): Promise<Channel> => {
+  assert.equal((await first.closed).code, CloseCode.StoreFailed);
+  assert.equal((await turnRow(id)).state, "Running");
+  const second = await dial(id, first.received());
+  await Promise.all(first.unacked().map(second.send));
+  return second;
 };
 
 const answerSnapshot = async (
@@ -500,13 +509,17 @@ test("a finished turn writes one host row for its snapshot order and no tenant r
 test("a repeated TurnComplete changes nothing about the snapshot order that is out", async (t) => {
   const channel = await runFinished("repeated");
   t.after(channel.close);
-  const request = await askSnapshot("repeated", channel);
+  const host = env.HOST.getByName("repeated");
+  await channel.send(complete("repeated"));
+  const order = await channel.next("SnapshotRequest");
+  const asked = await host.askedSnapshots();
   const received = channel.received();
   await pass("repeated", 60_000);
+  await channel.beat({ sessionIds: ["repeated"], turnIds: ["repeated"] });
   assert.deepEqual(await rowsAt("repeated", () => channel.send(complete("repeated"))), { tenant: 0, host: 0 });
   assert.equal(channel.received(), received);
-  assert.deepEqual(await env.HOST.getByName("repeated").askedSnapshots(), [request]);
-  await answerSnapshot(request, channel);
+  assert.deepEqual(await host.askedSnapshots(), asked);
+  await answerSnapshot(order, channel);
   assert.deepEqual(await ended("repeated"), { state: "Completed", reason: undefined, stored: 1, failed: 0 });
 });
 
@@ -581,6 +594,51 @@ test("a completed turn that its host then reports failed ends SnapshotNotStored 
   assert.deepEqual(await ended("crashed"), { state: "Failed", reason: "SnapshotNotStored", stored: 0, failed: 0 });
   await answerSnapshot(order, second);
   assert.equal((await ended("crashed")).stored, 1);
+});
+
+test("a completed turn that its host then reports failed keeps its snapshot when the host object cannot be asked", async (t) => {
+  const first = await runFinished("unread");
+  await first.send(complete("unread"));
+  const order = await first.next("SnapshotRequest");
+  await env.HOST.getByName("unread").refuseAsk();
+  void first.send({ type: "TurnFailed", turnId: "unread", reason: "HarnessExited", detail: "crashed", failedAt });
+  const second = await resent("unread", first);
+  t.after(second.close);
+  assert.deepEqual(await ended("unread"), { state: "Failed", reason: "SnapshotNotStored", stored: 0, failed: 0 });
+  await answerSnapshot(order, second);
+  assert.equal((await ended("unread")).stored, 1);
+});
+
+test("a stored snapshot completes its turn when the host object cannot be asked at first", async (t) => {
+  const first = await runFinished("unmatched");
+  await first.send(complete("unmatched"));
+  const order = await first.next("SnapshotRequest");
+  await env.HOST.getByName("unmatched").refuseAsk();
+  void answerSnapshot(order, first);
+  const second = await resent("unmatched", first);
+  t.after(second.close);
+  assert.deepEqual(await ended("unmatched"), { state: "Completed", reason: undefined, stored: 1, failed: 0 });
+});
+
+test("a repeated TurnFailed of an ended turn leaves the order of the running turn with the host object", async (t) => {
+  const channel = await runFinished("current");
+  t.after(channel.close);
+  await store(
+    `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
+     VALUES ('earlier', 'current', 0, 'Failed', 'Ended', 1, 'current', 'box', 0, 0, 'prompt', '${TURN_DETAILS}')`,
+  );
+  await channel.send(complete("current"));
+  const order = await channel.next("SnapshotRequest");
+  const failed = {
+    type: "TurnFailed",
+    turnId: "earlier",
+    reason: "HarnessExited",
+    detail: "crashed",
+    failedAt,
+  } as const;
+  assert.deepEqual(await rowsAt("current", () => channel.send(failed)), { tenant: 0, host: 0 });
+  await answerSnapshot(order, channel);
+  assert.deepEqual(await ended("current"), { state: "Completed", reason: undefined, stored: 1, failed: 0 });
 });
 
 test("a turn that completes with a warning still shows it", async (t) => {
@@ -702,14 +760,13 @@ test("a snapshot that arrives while a stop takes over its order is stored", asyn
   assert.deepEqual(await ended("crossed-stop"), { state: "Failed", reason: "SnapshotNotStored", stored: 1, failed: 0 });
 });
 
-test("a turn that hits its plan limit keeps its reason and is sent again at the reset while its host object cannot be asked", async (t) => {
+test("a turn that hits its plan limit keeps its reason and is sent again at the reset when its host object cannot be asked at first", async (t) => {
   await enrol("limited");
   await runTurn("limited", "limited");
   const channel = await dial("limited");
-  t.after(channel.close);
   await env.HOST.getByName("limited").refuseAsk();
   const resetsAt = new Date((await pass("limited", 0)) + 3_600_000).toISOString();
-  await channel.send({
+  void channel.send({
     type: "TurnFailed",
     turnId: "limited",
     reason: "PlanLimitReached",
@@ -717,6 +774,8 @@ test("a turn that hits its plan limit keeps its reason and is sent again at the 
     failedAt,
     resetsAt,
   });
+  const second = await resent("limited", channel);
+  t.after(second.close);
   assert.deepEqual(await ended("limited"), { state: "Failed", reason: "PlanLimitReached", stored: 0, failed: 0 });
   const { resendAt } = await rowsIn(
     "TENANT",
