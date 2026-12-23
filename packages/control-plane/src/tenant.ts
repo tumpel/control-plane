@@ -294,6 +294,7 @@ export class Tenant extends TenantArbiters {
     await this.resendDue(tenantId, now);
     await this.wakeDue(tenantId, now);
     this.expireSubscriptions(now);
+    this.expireQueuedSubscriptions(now);
     await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
     await this.takeDueKeyReads(tenantId, now);
     this.takeLifecycleAlarmDirty();

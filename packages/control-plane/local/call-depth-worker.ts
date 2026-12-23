@@ -9,6 +9,10 @@ const HOST_LOOKUP = '"hosts"."host_id" = ?';
 const DEPTH_REACHED = "Subrequest depth limit exceeded.";
 const READ_DEPTH_REACHED = "get: The request exceeded the maximum Workers subrequest depth. (10034)";
 
+const wallClock = Date.now;
+let passed = 0;
+Date.now = () => wallClock() + passed;
+
 type Failure = "Depth" | "Read" | "Lookup";
 type Reset = { messageType: string; when: "Before" | "After" };
 
@@ -166,6 +170,18 @@ export class Tenant extends LiveTenant {
   async finishLookup(): Promise<void> {
     this.lookupEnds.resolve();
     await Promise.allSettled(this.handling);
+  }
+
+  pass(ms: number): number {
+    passed += ms;
+    return Date.now();
+  }
+
+  async ring(): Promise<void> {
+    const alarm = await this.ctx.storage.getAlarm();
+    if (alarm === null || alarm > Date.now()) return;
+    await this.ctx.storage.deleteAlarm();
+    await this.alarm();
   }
 
   reset(): never {

@@ -271,6 +271,7 @@ import {
   type SessionRecord,
   type SnapshotRequest,
   type StoredSnapshot,
+  type SubscriptionRecord,
   TenantRecords,
   type TriggerFiring,
   type TurnDetails,
@@ -1120,6 +1121,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return session === null ? null : toSessionRow(session);
   }
 
+  protected sessionOrStart(sessionId: string): SessionRow | null {
+    return this.sessionRow(sessionId) ?? this.queuedStartRow("session_id", sessionId)?.session ?? null;
+  }
+
   private turnOf(turn: TurnRecord): TurnRow {
     return toTurnRow(turn, this.offeringTurns.has(turn.turnId));
   }
@@ -1426,10 +1431,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected sessionPersona(sessionId: string): SessionPersona | null {
-    const session = this.records.session(sessionId);
-    const persona = session === null ? null : this.personaRow(session.personaId);
+    const session = this.sessionOrStart(sessionId);
+    const persona = session === null ? null : this.personaRow(session.persona_id);
     if (session === null || persona === null) return null;
-    return { personaId: session.personaId, name: persona.name, tumpelMcp: persona.tumpelMcp };
+    return { personaId: session.persona_id, name: persona.name, tumpelMcp: persona.tumpelMcp };
   }
 
   protected tumpelMcp(sessionId: string): boolean {
@@ -2229,6 +2234,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return;
   }
 
+  protected startPlaced(_sessionId: string, _subscriptions: SubscriptionRecord[], _now: number): void {
+    return;
+  }
+
+  protected startEnded(_sessionId: string, _reason: "SessionArchived" | "SessionFailed", _now: number): void {
+    return;
+  }
+
   private failQueued(turnId: string, reason: TurnFailureReason, fullDetail: string, now: number): null {
     this.records.transaction(() => {
       const { queuedStarts } = tenantSchema;
@@ -2239,6 +2252,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .returning({ session_id: queuedStarts.sessionId })
         .get();
       if (failed === undefined) return;
+      this.startEnded(failed.session_id, "SessionFailed", now);
       this.forgetFailedTries(turnId);
       for (const failedId of [turnId, ...this.queuedSends(failed.session_id).map((send) => send.turn_id)]) {
         this.appendTurnFailed(failed.session_id, failedId, reason, fullDetail, now, reasonAdvancesStreak(reason));
@@ -2452,6 +2466,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }
       if (queued !== null) {
         const sends = this.queuedSends(session.session_id);
+        const subscriptions = this.records.queuedSubscriptions(session.session_id);
         if (!queued.take()) return null;
         this.insertStart({ ...moved, ...runs, updated_at: now }, turnId, queued.start);
         const prompt = this.fold(session.harness, this.markOffered(turnId), true);
@@ -2466,6 +2481,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
             send.turn_id,
           );
         }
+        this.startPlaced(session.session_id, subscriptions, now);
         return { prompt, turn: this.presentTurnRow(turnId) };
       }
       const turn = this.turnRow(turnId);
@@ -4210,12 +4226,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
         if (turn.state === "Offered") this.appendTurnFailed(sessionId, turn.turnId, "Cancelled", detail, now, false);
       }
       this.appendEvent({ event: kind === "Stopping" ? "SessionStopped" : "SessionArchived", sessionId }, now);
-      this.deleteCancelledStart(sessionId);
+      this.deleteCancelledStart(sessionId, now);
     });
     return { kind, session: queued.session };
   }
 
-  private deleteCancelledStart(sessionId: string): void {
+  private deleteCancelledStart(sessionId: string, now: number): void {
+    this.startEnded(sessionId, "SessionArchived", now);
     const { cancelledStartDeliveries, queuedStarts, triggers } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const queued = this.queuedStartRow("session_id", sessionId);
@@ -4456,7 +4473,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const draining = await deployDraining(this.env.RELEASES);
     const runs = await this.sendModel(tenantId, sessionId, send);
     const placed = this.sessionRow(sessionId);
-    const session = placed ?? this.queuedStartRow("session_id", sessionId)?.session ?? null;
+    const session = this.sessionOrStart(sessionId);
     if (session === null || runs === null || this.deleting.has(sessionId)) return { kind: "NotFound" };
     if (session.state === "Failed") return { kind: "Failed", ...this.sessionFailure(sessionId) };
     const checksModel = send.model !== undefined || runs.model_source === "Persona";
@@ -4895,7 +4912,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     for (const each of ended) this.appendTurnFailed(each.sessionId, each.turnId, "Cancelled", detail, now, false);
     const { queuedStarts, queuedStartSends } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
-    if (cancelsStart) this.deleteCancelledStart(turn.sessionId);
+    if (cancelsStart) this.deleteCancelledStart(turn.sessionId, now);
     else {
       db.delete(queuedStartSends).where(eq(queuedStartSends.turnId, turnId)).run();
       const latest = db

@@ -741,7 +741,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     const eventId = super.appendEvent(event, now);
     if (event.event !== "SubscriptionPaused" && event.event !== "SubscriptionEnded") return eventId;
     const db = durableDb(this.ctx.storage, tenantSchema);
-    const session = this.records.session(event.sessionId);
+    const session = this.sessionOrStart(event.sessionId);
     if (session === null) return eventId;
     const targets = db
       .select({ pushSubscriptionId: pushSubscriptions.pushSubscriptionId })
@@ -756,7 +756,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       )
       .where(
         and(
-          eq(pushSubscriptions.principalId, session.principalId),
+          eq(pushSubscriptions.principalId, session.principal_id),
           eq(pushSubscriptionEvents.event, event.event),
           isNull(retiredAt),
         ),
@@ -766,7 +766,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     db.insert(pushEvents)
       .values({
         eventId,
-        principalId: session.principalId,
+        principalId: session.principal_id,
         repository: session.repository,
         payload: JSON.stringify(event),
         eventCreatedAt: now,

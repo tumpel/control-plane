@@ -10,6 +10,7 @@ import type { D1Database, D1PreparedStatement, D1Result } from "@cloudflare/work
 import { TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { sha256Hex } from "../src/crypto.ts";
+import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
 import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { dropRoutes } from "../src/trigger-routes.ts";
@@ -743,6 +744,46 @@ test("a delivery starts one session while its trigger lives, none once it is del
   assert.equal(await fire(deleted, "three", releaseReadAgain), "NotFound");
   await call("deleteTrigger", { triggerId: status, now: Date.now() });
   assert.deepEqual(await store("SELECT * FROM trigger_firings"), [{ trigger_id: push, delivery_id: "one" }]);
+});
+
+test("a subscription of a queued session writes its row and an index entry, and adds no read to another operation", async () => {
+  points.length = 0;
+  const { written: secrets } = await call("createSecretSet", {
+    caller: { kind: "Person", principalId: "principal" },
+    secretSet: {
+      name: "queued",
+      secrets: [{ kind: "ApiKey", name: "ANTHROPIC_API_KEY", provider: "Anthropic", value: "sk-ant-local" }],
+    },
+    githubUser: null,
+    now: Date.now(),
+  });
+  const { secretSetId } = (secrets as { value: { secretSetId: string } }).value;
+  await store(`
+    INSERT INTO personas (persona_id, tenant_id, name, harness, tumpel_mcp, created_at, updated_at)
+    VALUES ('queued', 'tenant', 'queued', 'ClaudeCode', 1, 1, 1)`);
+  await store(`INSERT INTO persona_secret_sets (persona_id, secret_set_id) VALUES ('queued', '${secretSetId}')`);
+  const { started } = await call("startSession", {
+    input: {
+      principalId: "principal",
+      startedBy: { kind: "Person", principalId: "principal" },
+      hosts: [],
+      harness: "ClaudeCode",
+      harnessVersion: CLAUDE_CODE_VERSION,
+      endpoint: "http://api.localhost",
+      start: { personaId: "queued", repository: "https://github.com/a/b", prompt: "prompt" },
+    },
+    now: Date.now(),
+  });
+  const { session } = (started as { started: { session: { sessionId: string; state: string } } }).started;
+  assert.equal(session.state, "Queued");
+  await call("readUsage", {});
+  const before = await rowsOf("readUsage");
+  await subscribe(session.sessionId, "TurnCompleted", []);
+  const { written } = await rowsOf("createSubscription");
+  await call("readUsage", {});
+  const { read } = await rowsOf("readUsage");
+  assert.deepEqual({ written, read }, { written: 2, read: before.read });
+  await call("archiveSession", { sessionId: session.sessionId, now: Date.now() });
 });
 
 test("a set of wake triggers writes two rows per new one and one per dropped one, a repeat writes none and a refused one changes nothing", async () => {
