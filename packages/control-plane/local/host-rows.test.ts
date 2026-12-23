@@ -792,7 +792,9 @@ const runBuild = async (id: string): Promise<Channel> => {
     `INSERT INTO prebuild_records VALUES ('${id}', '${id}', '${id}', 'main', '${"c".repeat(40)}', '${"d".repeat(64)}',
        '${BASE}', 'Building', '{"kind":"Person","principalId":"principal"}', '${failedAt}', 1, 1, '{}')`,
   );
-  await store(`INSERT INTO prebuild_base_images VALUES ('${BASE}', '${"e".repeat(64)}', '${"f".repeat(64)}', 1)`);
+  await store(
+    `INSERT OR IGNORE INTO prebuild_base_images VALUES ('${BASE}', '${"e".repeat(64)}', '${"f".repeat(64)}', 1)`,
+  );
   await env.RELEASES.put(baseHoldKey(BASE, "tenant"), "{}");
   return dial(id);
 };
