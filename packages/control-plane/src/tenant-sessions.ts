@@ -4784,13 +4784,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const late = this.steerRefusal(tenantId, turnId);
     if (late !== null) return late;
     const steerId = newId();
-    durableDb(this.ctx.storage, tenantSchema)
-      .insert(tenantSchema.turnSteers)
-      .values({ steerId, turnId, prompt, createdAt: now, delivered: 0 })
-      .run();
+    const { turnSteers: steers } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const newest = db
+      .select({ createdAt: max(steers.createdAt) })
+      .from(steers)
+      .where(eq(steers.turnId, turnId))
+      .get();
+    const createdAt = Math.max(now, (newest?.createdAt ?? 0) + 1);
+    db.insert(steers).values({ steerId, turnId, prompt, createdAt, delivered: 0 }).run();
     const running = this.presentTurnRow(turnId);
-    if (running.takes_steers) await this.host(running.host_id).steer({ type: "TurnSteer", turnId, steerId, prompt });
-    return { kind: "Sent", steer: { steerId, turnId, prompt, state: "Pending", createdAt: now } };
+    if (running.takes_steers) await this.pushSteers(running.host_id, [turnId]);
+    return { kind: "Sent", steer: { steerId, turnId, prompt, state: "Pending", createdAt } };
   }
 
   private async pushSteers(hostId: string, turnIds: string[]): Promise<void> {
@@ -4802,8 +4807,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .where(and(inJsonList(steers.turnId, turnIds), eq(steers.delivered, 0)))
       .orderBy(asc(steers.createdAt), asc(steers.steerId))
       .all();
-    const host = this.host(hostId);
-    for (const steer of pending) await host.steer({ type: "TurnSteer", ...steer });
+    if (pending.length === 0) return;
+    await this.host(hostId).steer(pending.map((steer) => ({ type: "TurnSteer", ...steer })));
   }
 
   private steerDelivered(turnId: string, steerId: string): void {

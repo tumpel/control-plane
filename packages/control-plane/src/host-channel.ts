@@ -190,12 +190,12 @@ export class HostChannel extends DurableObject<Env> {
     }
   }
 
-  steer(steer: TurnSteer): void {
+  steer(steers: TurnSteer[]): void {
     const socket = this.openSocket();
     if (socket === undefined) return;
     const { connection } = this.attachment(socket);
-    if (connection.phase === "Open" && connection.protocolVersion >= STEER_CHANNEL_PROTOCOL)
-      this.port(socket).send(steer);
+    if (connection.phase !== "Open" || connection.protocolVersion < STEER_CHANNEL_PROTOCOL) return;
+    for (const steer of steers) this.port(socket).send(steer);
   }
 
   send(message: StoredControlMessage, prepared?: ControlMessage): Promise<OfferSent> {

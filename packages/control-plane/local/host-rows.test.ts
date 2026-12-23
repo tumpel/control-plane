@@ -29,6 +29,9 @@ type HostStub = {
   askStarted(): Promise<void>;
   finishAsk(): Promise<void>;
   refuseCancel(): Promise<void>;
+  holdSteers(): Promise<void>;
+  steersStarted(): Promise<void>;
+  finishSteers(): Promise<void>;
   cancelRefused(): Promise<void>;
 };
 type LocalEnv = {
@@ -1266,12 +1269,12 @@ const offerTurn = async (id: string): Promise<Channel> => {
   return dial(id);
 };
 
-const steer = (turnId: string, prompt: string) =>
+const steer = (turnId: string, prompt: string, now = Date.now()) =>
   tenantApi(env.TENANT, "tenant").call("steerTurn", {
     tenantId: "tenant",
     turnId,
     steer: { prompt },
-    now: Date.now(),
+    now,
   });
 
 const steerIdOf = async (turnId: string, prompt: string): Promise<string> => {
@@ -1316,9 +1319,13 @@ test("a steer is pushed to the host of a turn that takes steers and reads Delive
   });
   assert.deepEqual(await takeSteers(id), { kind: "Taken", prompts: [] });
   assert.equal(await rowsWritten("tenant", () => channel.send(claim), "TENANT"), 0);
+  const next = channel.next("TurnSteer");
+  const answered = channel.beat({ sessionIds: [id], turnIds: [id] }).then(() => "no steer");
+  assert.equal(await Promise.race([next, answered]), "no steer");
   assert.deepEqual(await steerStates(id), { "use pnpm": "Pending" });
 
   const second = await steerIdOf(id, "skip the docs");
+  assert.equal((await next).steerId, first);
   assert.equal((await channel.next("TurnSteer")).steerId, second);
   await channel.send({ type: "TurnSteerDelivered", turnId: id, steerId: first });
   await channel.send({ type: "TurnSteerDelivered", turnId: id, steerId: first });
@@ -1432,4 +1439,36 @@ test("a host that went back below channel 63 gets no steer until it returns", as
   const back = await dial(id, older.received());
   t.after(back.close);
   assert.equal((await back.next("TurnSteer")).steerId, steerId);
+});
+
+test("a steer sent while a Welcome or a claim sends the waiting ones again reaches the host after them", async (t) => {
+  for (const id of ["ordered-welcome", "ordered-claim"]) {
+    const claim = { type: "TurnClaim", turnId: id, boxId: "box", takesSteers: true } as const;
+    const host = env.HOST.getByName(id);
+    let channel = await offerTurn(id);
+    await channel.send(claim);
+    channel.close();
+    await host.closeHandled();
+    const now = Date.now();
+    await steer(id, "first", now);
+    await steer(id, "second", now - 1);
+
+    if (id === "ordered-claim") {
+      await store(`UPDATE turn_records SET state = 'Offered' WHERE turn_id = '${id}'`);
+      channel = await dial(id, channel.received());
+    }
+    await host.holdSteers();
+    let claimed: Promise<void> | undefined;
+    if (id === "ordered-claim") claimed = channel.send(claim);
+    else channel = await dial(id, channel.received());
+    t.after(channel.close);
+    await host.steersStarted();
+    await steer(id, "third", now);
+    await host.finishSteers();
+    await claimed;
+
+    const arrived: string[] = [];
+    while (arrived.length < 5) arrived.push((await channel.next("TurnSteer")).prompt);
+    assert.deepEqual(arrived, ["first", "second", "third", "first", "second"], id);
+  }
 });
