@@ -114,6 +114,7 @@ import {
   type GitHubAnswer,
   type GitHubRepository,
   githubRepository,
+  type Installation,
   type Minted,
   mintInstallationToken,
   mintOwnerTokens,
@@ -127,6 +128,7 @@ import {
   withOwnerTokens,
 } from "./github.ts";
 import { appKey, installationOn, installationsOf, storeBotUserId, storedApp } from "./github-store.ts";
+import { gitHubAccounts } from "./github-tokens.ts";
 import { defaultEntry, GOAL_FOLDS, GOAL_TURN_CAP, type HarnessCatalogEntry, MODEL_SETTINGS } from "./harness-catalog";
 import {
   type CredentialRefusal,
@@ -1728,6 +1730,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async ownerTokens(
     tenantId: string,
+    installations: Installation[],
     target: GitHubRepository,
     now: number,
   ): Promise<GitHubAnswer<OwnerToken[]>> {
@@ -1741,7 +1744,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       (url, init) => fetch(url, init),
       this.env.GITHUB_API_ORIGIN,
       app,
-      await installationsOf(this.env.DB, tenantId),
+      installations,
       target,
       now,
     );
@@ -6166,10 +6169,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       };
     }
     const { source } = credential;
-    const owners =
-      build === null && target !== null && minted.kind === "Minted"
-        ? await this.ownerTokens(tenantId, target, now)
+    const installations =
+      build === null && minted.kind === "Minted"
+        ? (await installationsOf(this.env.DB, tenantId)).filter(({ status }) => status === "Active")
         : null;
+    const owners =
+      installations === null || target === null ? null : await this.ownerTokens(tenantId, installations, target, now);
     if (owners !== null && !owners.ok) {
       return {
         kind: "Failed",
@@ -6278,6 +6283,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
         variables,
         arguments: dispatch.arguments,
         connectors,
+        ...(installations === null || target === null
+          ? {}
+          : {
+              gitHubAccounts: await gitHubAccounts(
+                turnKey,
+                session.endpoint,
+                tenantId,
+                turnId,
+                turn.box_id,
+                installations,
+                target.owner,
+              ),
+            }),
         ...(dispatch.credentialFile === undefined ? {} : { credentialFile: dispatch.credentialFile }),
       },
       lastLineSeq: session.last_line_seq,

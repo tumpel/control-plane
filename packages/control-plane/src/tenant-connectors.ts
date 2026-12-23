@@ -707,6 +707,12 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
     return this.connectorToken(connectorId, now);
   }
 
+  protected turnInBox(turnId: string, boxId: string): TenantResult<"turnInBox">["admission"] {
+    const turn = this.records.turn(turnId);
+    if (turn?.boxId !== boxId) return "Refused";
+    return turn.state === "Running" ? "Running" : "NotRunning";
+  }
+
   protected async connectorToken(connectorId: string, now: number): Promise<ConnectorTokenServed> {
     const row = this.connectorRow(connectorId);
     if (row === null) return { kind: "Refused" };

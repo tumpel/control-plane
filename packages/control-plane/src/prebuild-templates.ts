@@ -152,7 +152,7 @@ export const installationToken = async (
   );
   if (!token.ok)
     return { ok: false, response: gitHubRefused(`${token.detail}, for the installation on ${target.owner}`) };
-  return { ok: true, target, token: token.value };
+  return { ok: true, target, token: token.value.token };
 };
 
 const handleOpen = async (request: Request, url: URL, env: Env, caller: Caller): Promise<Response> => {

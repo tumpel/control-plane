@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { base64Url, type Fetch, fromBase64Url, parseJson } from "./github.ts";
-import { readStreamWithin } from "./http.ts";
+import { problem, readStreamWithin } from "./http.ts";
 
 export const CALLBACK_PATH = "/connectors/oauth/callback";
 export const STATE_PURPOSE = "tumpel-connector-state-v1";
@@ -389,6 +389,35 @@ export const turnTokenMatches = async (
   const signature = mac === undefined ? null : fromBase64Url(mac);
   if (!tenantId || signature === null || extra !== undefined) return false;
   return crypto.subtle.verify("HMAC", key, signature, encoder.encode(`${tenantId}/${turnId}/${connectorId}`));
+};
+
+export const turnTokenRefused = (detail: string): Response =>
+  problem(
+    401,
+    {
+      code: "ConnectorTurnTokenRefused",
+      title: "Turn credential refused",
+      detail,
+      fix: "Only the box of a running turn fetches this token, with the tokenCredential its offer carried",
+    },
+    { "www-authenticate": "Bearer" },
+  );
+
+export type TurnBearer = { tenantId: string; token: string };
+
+export const turnBearer = async (
+  token: string,
+  key: CryptoKey,
+  turnId: string,
+  holderId: string,
+  holder: string,
+): Promise<TurnBearer | Response> => {
+  const tenantId = tenantOfTurnToken(token);
+  if (tenantId === null) return turnTokenRefused(`the request carries no turn credential for ${holder}`);
+  if (!(await turnTokenMatches(key, token, turnId, holderId))) {
+    return turnTokenRefused(`the token is not the one turn ${turnId} holds for ${holder}`);
+  }
+  return { tenantId, token };
 };
 
 export const singleFlight = <T>(inFlight: Map<string, Promise<T>>, key: string, run: () => Promise<T>): Promise<T> => {
