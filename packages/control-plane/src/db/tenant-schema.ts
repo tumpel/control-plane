@@ -1202,6 +1202,21 @@ export const triggers = sqliteTable(
   (table) => [unique().on(table.name)],
 );
 
+export const turnMemory = sqliteTable(
+  "turn_memory",
+  {
+    createdAt: integer("created_at").notNull(),
+    turnId: text("turn_id").notNull(),
+    sessionId: text("session_id")
+      .notNull()
+      .references((): AnySQLiteColumn => sessionRecords.sessionId, { onDelete: "cascade" }),
+    personaId: text("persona_id").notNull(),
+    repository: text("repository").notNull(),
+    usedMib: integer("used_mib").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.createdAt, table.turnId] })],
+);
+
 export const turnRecords = sqliteTable("turn_records", {
   turnId: text("turn_id").notNull().primaryKey(),
   sessionId: text("session_id")
@@ -1223,6 +1238,7 @@ export const turnRecords = sqliteTable("turn_records", {
   costMicroUsd: integer("cost_micro_usd").notNull().default(sql`0`),
   boot: text("boot").notNull().default(sql`'{}'`),
   takesSteers: integer("takes_steers").notNull().default(sql`0`),
+  boxMemory: text("box_memory").notNull().default(sql`'{}'`),
 });
 
 export const turnSteers = sqliteTable(

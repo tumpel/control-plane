@@ -188,6 +188,7 @@ const BootSchema = z.strictObject({
 });
 
 const NextBoxSchema = z.strictObject({ memoryMib: z.number().optional() });
+const BoxMemorySchema = z.strictObject({ reservedMib: z.number().optional() });
 
 export const SubscriptionDetailsSchema = z.strictObject({
   events: z.array(z.string()),
@@ -378,6 +379,11 @@ export const toNextBox = (nextBox: z.infer<typeof NextBoxSchema>): string => JSO
 
 export const nextBoxMemoryMib = ({ nextBox, boxMemoryMib }: SessionRecord): number =>
   NextBoxSchema.parse(JSON.parse(nextBox)).memoryMib ?? boxMemoryMib;
+
+export const toBoxMemory = (boxMemory: z.infer<typeof BoxMemorySchema>): string => JSON.stringify(boxMemory);
+
+export const reservedMibOf = ({ boxMemory }: TurnRecord): number | undefined =>
+  BoxMemorySchema.parse(JSON.parse(boxMemory)).reservedMib;
 
 const bootedBy = (turn: TurnRecord): SessionPatch => {
   const { disk, checkoutDigest } = bootOf(turn);
@@ -1103,6 +1109,7 @@ export class TenantRecords {
         costMicroUsd: 0,
         boot: toBoot({}),
         takesSteers: 0,
+        boxMemory: toBoxMemory({}),
         updatedAt: turn.createdAt,
       };
       this.held().turns.set(turn.turnId, { stored: null, current });

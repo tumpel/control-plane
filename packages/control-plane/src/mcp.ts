@@ -1303,21 +1303,21 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/metrics",
     MetricWindowSchema,
-    "List every metric with series seen between from and to (ISO 8601 with an offset), each with its unit, kind and its dimensions with their values and series counts. filter takes dimension:value entries; one dimension repeated is OR, different dimensions AND. Returns {metrics: [{metric, unit, kind, description, facets}], usage: {tier, counters: [{measure, window, used, limit, resetsAt}]}}, where usage is the tenant's use of each of its limits in the current windows.",
+    "List every metric with series seen between from and to (ISO 8601 with an offset), each with its unit, kind and its dimensions with their values and series counts. filter takes dimension:value entries; one dimension repeated is OR, different dimensions AND. turn.memory.used is the most memory a turn's box had in use; read its max and p90 by personaName and repository to choose a boxMemoryMib. Returns {metrics: [{metric, unit, kind, description, facets}], usage: {tier, counters: [{measure, window, used, limit, resetsAt}]}}, where usage is the tenant's use of each of its limits in the current windows.",
   ),
   rest(
     "tumpel_metrics_query",
     "GET",
     "/v1/metrics/{metric}/series",
     MetricPathSchema.extend(MetricSeriesQuerySchema.shape),
-    "Read a metric's buckets between from and to: bucket is Minute, Hour or Day (Day starts at midnight in the offset of from). groupBy takes up to two dimensions; past 20 groups the rest fold into one group whose values read Other. filter takes dimension:value entries as in tumpel_metrics_catalog. Each point has bucketStart, count, sum, min, max, p50, p90 and p99. Refused MetricRangeTooLarge past 500 buckets or for Minute buckets older than 8 days, naming a range that fits.",
+    "Read a metric's buckets between from and to: bucket is Minute, Hour or Day (Day starts at midnight in the offset of from). groupBy takes up to two dimensions; past 20 groups the rest fold into one group whose values read Other. filter takes dimension:value entries as in tumpel_metrics_catalog. Each point has bucketStart, count, sum, min, max, p50, p90 and p99. The store keeps a sample of the points, so a count is an estimate and a max can miss the highest point. turn.memory.used counts every turn that reported it, in the bucket the turn was created in, and shows every group; it filters and groups by personaId, personaName and repository alone. A turn whose box was killed or lost reports no memory. Refused MetricRangeTooLarge past 500 buckets, for a window that starts more than 90 days ago or for too many groups; the fix says how to ask for less.",
   ),
   rest(
     "tumpel_metrics_turns",
     "GET",
     "/v1/metrics/{metric}/turns",
     MetricPathSchema.extend(MetricTurnQuerySchema.shape),
-    "List the turn points behind a Turn metric between from and to, oldest first, each with its turnId, sessionId, value and dimensions; sessionId keeps one session's points. Pass the cursor of the previous page to read on; finished is true when no point follows.",
+    "List the turn points behind a Turn metric between from and to, each with its turnId, sessionId, value and dimensions; sessionId keeps one session's points. order is CreatedAscending (oldest first, the default), CreatedDescending or ValueDescending, which puts the highest value first. turn.memory.used filters by personaId, personaName and repository alone. Pass the cursor of the previous page with the same order to read on; finished is true when no point follows.",
   ),
 ];
 

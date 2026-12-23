@@ -12,6 +12,7 @@ import type { Caller } from "./identity";
 import type { Env } from "./index";
 import { nameCall } from "./rate-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
+import { TURN_MEMORY_METRIC, turnMemoryCatalog, turnMemorySeries, turnMemoryTurns } from "./turn-memory-metrics.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 
@@ -78,22 +79,33 @@ export const handleMetrics = async (
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
   const store = env.TENANT_METRICS.getByName(caller.tenantId);
+  const tenant = tenantApi(env.TENANT, caller.tenantId);
   if (metricPath === null) {
     const query = parsed(url, MetricWindowSchema, "metrics.catalog");
     if (!query.ok) return answer(query);
     const catalog = await store.catalog(query.value);
     if (!catalog.ok) return answer(catalog);
-    const { usage } = await tenantApi(env.TENANT, caller.tenantId).call("readUsage", { tenantId: caller.tenantId });
-    return json(TenantMetricCatalogSchema.parse({ ...catalog.value, usage }));
+    const memory = await turnMemoryCatalog(tenant, caller.tenantId, query.value);
+    if (!memory.ok) return answer(memory);
+    const metrics = [
+      ...catalog.value.metrics.filter(({ metric }) => metric !== TURN_MEMORY_METRIC),
+      ...memory.value.metrics,
+    ];
+    metrics.sort((left, right) => (left.metric < right.metric ? -1 : 1));
+    const { usage } = await tenant.call("readUsage", { tenantId: caller.tenantId });
+    return json(TenantMetricCatalogSchema.parse({ metrics, usage }));
   }
   const metric = metricOf(metricPath[1] ?? "");
   if (!metric.ok) return answer(metric);
+  const usedMemory = metric.value === TURN_MEMORY_METRIC;
   if (metricPath[2] === "series") {
     const query = parsed(url, MetricSeriesQuerySchema, "metrics.query");
     if (!query.ok) return answer(query);
+    if (usedMemory) return answer(await turnMemorySeries(tenant, caller.tenantId, query.value));
     return answer(await store.query(metric.value, query.value));
   }
   const query = parsed(url, MetricTurnQuerySchema, "metrics.turns");
   if (!query.ok) return answer(query);
+  if (usedMemory) return answer(await turnMemoryTurns(tenant, caller.tenantId, query.value));
   return answer(await store.turns(metric.value, query.value));
 };

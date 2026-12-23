@@ -41,7 +41,7 @@ const QUOTABLE = /^[A-Za-z0-9._:@/+=-]{1,257}$/;
 
 const refuse = (status: ProblemStatus, problem: Refused["problem"]): Refused => ({ ok: false, status, problem });
 
-const invalid = (detail: string, fix: string): Refused =>
+export const invalid = (detail: string, fix: string): Refused =>
   refuse(400, { code: "InvalidRequest", title: "Invalid metrics query", detail, fix });
 
 const unsafe = (what: string, text: string): Refused =>
@@ -64,7 +64,7 @@ interface Offset {
   ms: number;
 }
 
-const offsetOf = (at: string): Offset => {
+export const offsetOf = (at: string): Offset => {
   const zoned = /([+-])(\d{2}):?(\d{2})$/.exec(at);
   if (zoned === null) return { text: "Z", ms: 0 };
   const [, sign, hours, minutes] = zoned;
@@ -81,7 +81,7 @@ interface Window {
   offset: Offset;
 }
 
-const windowOf = (query: MetricWindow): Outcome<Window> => {
+export const windowOf = (query: MetricWindow): Outcome<Window> => {
   const from = Date.parse(query.from);
   const to = Date.parse(query.to);
   if (to <= from) {
@@ -92,8 +92,8 @@ const windowOf = (query: MetricWindow): Outcome<Window> => {
 
 export type DimensionFilter = Map<string, string[]>;
 
-export const parseFilter = (filter: readonly string[] | undefined): Outcome<DimensionFilter> => {
-  const parsed: DimensionFilter = new Map();
+export const splitFilter = (filter: readonly string[] | undefined): Outcome<DimensionFilter> => {
+  const split: DimensionFilter = new Map();
   for (const entry of filter ?? []) {
     const colon = entry.indexOf(":");
     if (colon < 1) {
@@ -103,12 +103,20 @@ export const parseFilter = (filter: readonly string[] | undefined): Outcome<Dime
       );
     }
     const dimension = entry.slice(0, colon);
-    const value = entry.slice(colon + 1);
-    if (!SAFE_TEXT.test(dimension)) return unsafe("filter dimension", dimension);
-    if (!SAFE_TEXT.test(value)) return unsafe("filter value", value);
-    parsed.set(dimension, [...(parsed.get(dimension) ?? []), value]);
+    split.set(dimension, [...(split.get(dimension) ?? []), entry.slice(colon + 1)]);
   }
-  return { ok: true, value: parsed };
+  return { ok: true, value: split };
+};
+
+const parseFilter = (filter: readonly string[] | undefined): Outcome<DimensionFilter> => {
+  const parsed = splitFilter(filter);
+  if (!parsed.ok) return parsed;
+  for (const [dimension, values] of parsed.value) {
+    if (!SAFE_TEXT.test(dimension)) return unsafe("filter dimension", dimension);
+    const value = values.find((each) => !SAFE_TEXT.test(each));
+    if (value !== undefined) return unsafe("filter value", value);
+  }
+  return parsed;
 };
 
 const isDimensions = (value: unknown): value is Record<string, string> =>
@@ -141,7 +149,7 @@ export interface Instrument {
 export const instrumentOrRefusal = (metric: string, instrument: Instrument | undefined): Outcome<Instrument> =>
   instrument === undefined || !SAFE_TEXT.test(metric) ? metricNotFound(metric) : { ok: true, value: instrument };
 
-const tooManyRows = (query: MetricWindow, rows: number, what: string): Refused =>
+export const tooManyRows = (query: MetricWindow, rows: number, what: string): Refused =>
   refuse(422, {
     code: "MetricRangeTooLarge",
     title: "Metric range too large",
@@ -507,7 +515,7 @@ interface TurnCursor {
   dimensions: string;
 }
 
-const encodeCursor = ({ at, turnId, value, dimensions }: TurnCursor): string => {
+export const encodeCursor = ({ at, turnId, value, dimensions }: TurnCursor): string => {
   let binary = "";
   for (const byte of new TextEncoder().encode(JSON.stringify([at, turnId, value, dimensions]))) {
     binary += String.fromCharCode(byte);
@@ -540,6 +548,44 @@ export const decodeCursor = (cursor: string): TurnCursor | undefined => {
   return { at, turnId, value, dimensions };
 };
 
+export const badCursor = (cursor: string): Refused =>
+  invalid(
+    `the cursor ${JSON.stringify(cursor)} is not one a metrics turns page answered`,
+    "Pass the cursor of the previous page, or leave it out to read from the start of the window",
+  );
+
+type TurnOrder = NonNullable<MetricTurnQuery["order"]>;
+type SortKey = keyof TurnCursor;
+
+const TURN_ORDERS: Record<TurnOrder, { keys: readonly SortKey[]; descending: readonly SortKey[] }> = {
+  CreatedAscending: { keys: ["at", "turnId", "value", "dimensions"], descending: [] },
+  CreatedDescending: {
+    keys: ["at", "turnId", "value", "dimensions"],
+    descending: ["at", "turnId", "value", "dimensions"],
+  },
+  ValueDescending: { keys: ["value", "turnId", "at", "dimensions"], descending: ["value"] },
+};
+
+const orderedTurns = (order: TurnOrder): string => {
+  const { keys, descending } = TURN_ORDERS[order];
+  return keys.map((key) => (descending.includes(key) ? `${key} DESC` : key)).join(", ");
+};
+
+const turnsAfter = (order: TurnOrder, after: TurnCursor): string => {
+  const { keys, descending } = TURN_ORDERS[order];
+  const sides: Record<SortKey, [column: string, value: string | number]> = {
+    at: ["double2", after.at],
+    turnId: ["blob3", quoted(after.turnId)],
+    value: ["double1", after.value],
+    dimensions: [stamped("blob2"), quotedCursorText(after.dimensions)],
+  };
+  return keys.reduceRight((later, key) => {
+    const [column, value] = sides[key];
+    const follows = `${column} ${descending.includes(key) ? "<" : ">"} ${value}`;
+    return later === "" ? follows : `(${follows} OR (${column} = ${value} AND ${later}))`;
+  }, "");
+};
+
 export interface TurnQueryPlan {
   offset: Offset;
   sql: string;
@@ -558,23 +604,15 @@ export const planTurnQuery = (
   if (!filter.ok) return filter;
   if (query.sessionId !== undefined && !SAFE_TEXT.test(query.sessionId)) return unsafe("session id", query.sessionId);
   const after = query.cursor === undefined || query.cursor === "" ? undefined : decodeCursor(query.cursor);
-  if (query.cursor !== undefined && query.cursor !== "" && after === undefined) {
-    return invalid(
-      `the cursor ${JSON.stringify(query.cursor)} is not one a metrics turns page answered`,
-      "Pass the cursor of the previous page, or leave it out to read from the start of the window",
-    );
-  }
+  if (query.cursor !== undefined && query.cursor !== "" && after === undefined) return badCursor(query.cursor);
+  const order = query.order ?? "CreatedAscending";
   const { from, to, offset } = window.value;
   const conditions = [
     "blob3 != ''",
     ...(query.sessionId === undefined ? [] : [`blob4 = ${quoted(query.sessionId)}`]),
-    ...(after === undefined
-      ? []
-      : [
-          `(double2 > ${after.at} OR (double2 = ${after.at} AND (blob3 > ${quoted(after.turnId)} OR (blob3 = ${quoted(after.turnId)} AND (double1 > ${after.value} OR (double1 = ${after.value} AND ${stamped("blob2")} > ${quotedCursorText(after.dimensions)}))))))`,
-        ]),
+    ...(after === undefined ? [] : [turnsAfter(order, after)]),
   ];
-  const sql = `SELECT double2 AS at, blob3 AS turnId, blob4 AS sessionId, double1 AS value, ${stamped("blob2")} AS dimensions FROM ${dedupedFrom(table, metric, from, to, filter.value, true)} WHERE ${conditions.join(" AND ")} ORDER BY at, turnId, value, dimensions LIMIT ${pageSize + 1}`;
+  const sql = `SELECT double2 AS at, blob3 AS turnId, blob4 AS sessionId, double1 AS value, ${stamped("blob2")} AS dimensions FROM ${dedupedFrom(table, metric, from, to, filter.value, true)} WHERE ${conditions.join(" AND ")} ORDER BY ${orderedTurns(order)} LIMIT ${pageSize + 1}`;
   return { ok: true, value: { offset, sql, pageSize } };
 };
 

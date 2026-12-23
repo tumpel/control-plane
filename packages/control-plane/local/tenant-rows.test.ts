@@ -1230,3 +1230,120 @@ test("a turn names the newest earlier turn that carries credentials or still can
     [{ previous: cancelled[1], handover: "turn-handing-1" }],
   );
 });
+
+test("the memory of a heartbeat writes one row for each turn that ran on its host, and the same report again writes none", async () => {
+  await storeSessions("measured", 2, "Idle", "Completed");
+  await storeSessions("unmeasured", 1, "Running", "Running");
+  await storeSessions("unclaimed", 1, "Running", "Offered");
+  const failure = { reason: "Cancelled", detail: "stopped", failedAt: "2026-01-01T00:00:00Z", createdAt: 1 };
+  await store(`
+    UPDATE turn_records SET state = 'Failed', details = json_set(details, '$.failure', json('${JSON.stringify({ ...failure, offered: true })}'))
+    WHERE turn_id = 'turn-measured-2'`);
+  await store(`UPDATE turn_records SET box_memory = '{"reservedMib":4096}'
+    WHERE turn_id IN ('turn-running-1', 'turn-measured-1', 'turn-measured-2', 'turn-elsewhere-1', 'turn-unmeasured-1')`);
+  const turnIds = ["running-1", "measured-1", "measured-2", "elsewhere-1", "unclaimed-1", "gone"];
+  const turns = turnIds.map((id, at) => ({ turnId: `turn-${id}`, usedMib: 1000 + at }));
+  const written: number[] = [];
+  for (const _ of ["first", "again"]) {
+    await call("recordTurnMemory", { hostId: "host", turns });
+    written.push((await rowsOf("recordTurnMemory")).written);
+  }
+  assert.deepEqual(written, [3, 0]);
+
+  const shown = [];
+  for (const id of [...turnIds, "unmeasured-1"]) {
+    const { turn } = (await call("getTurn", { turnId: `turn-${id}` })) as {
+      turn: { state: string; boxMemory?: { reservedMib: number; usedMib?: number } } | null;
+    };
+    shown.push([id, turn?.state, turn?.boxMemory?.reservedMib, turn?.boxMemory?.usedMib]);
+  }
+  assert.deepEqual(shown, [
+    ["running-1", "Running", 4096, 1000],
+    ["measured-1", "Completed", 4096, 1001],
+    ["measured-2", "Failed", 4096, 1002],
+    ["elsewhere-1", "Running", 4096, undefined],
+    ["unclaimed-1", "Offered", undefined, undefined],
+    ["gone", undefined, undefined, undefined],
+    ["unmeasured-1", "Running", 4096, undefined],
+  ]);
+  const { sessions } = await call("getBulkSessions", { sessionIds: ["measured-1"] });
+  const [{ lastTurn }] = sessions as [{ lastTurn: { boxMemory: object } }];
+  const listed = (await call("listTurns", { sessionId: "measured-1" })) as { turns: { boxMemory: object }[] };
+  for (const { boxMemory } of [lastTurn, ...listed.turns])
+    assert.deepEqual(boxMemory, { reservedMib: 4096, usedMib: 1001 });
+});
+
+test("the memory of 35,000 turns in a week groups to the max, p90 and count of the turns themselves, and reads each turn once", async () => {
+  const DAY = 86_400_000;
+  const TURNS = 35_000;
+  const REPOSITORIES = 25;
+  const from = Date.UTC(2026, 11, 14);
+  const turns = Array.from({ length: TURNS }, (_, at) => ({
+    at: from + Math.floor((at * 7 * DAY) / TURNS),
+    persona: `persona-${at % 4}`,
+    repository: `https://github.com/a/r${(at * 13) % REPOSITORIES}`,
+    used: 1 + ((at * 7919) % 4093),
+  }));
+  const weekly = (await worker.getDurableObjectStorage("TENANT", { name: "weekly" })) as {
+    exec(statement: string): Promise<unknown>;
+  };
+  await env.TENANT.getByName("weekly").handle({
+    tenantApiVersion: TenantApiProtocol.Version,
+    operation: "listPersonas",
+    input: { tenantId: "weekly" },
+  });
+  await weekly.exec(`
+    INSERT INTO session_records (session_id, is_open, state, entered_at, principal_id, persona_id, repository, harness, harness_version,
+      model, host_id, box_id, box_memory_mib, box_disk_mib, last_turn_id, last_turn_state, last_turn_at, created_at, updated_at, details)
+    VALUES ('session', 0, 'Archived', 1, 'principal', 'persona', 'https://github.com/a/b', 'ClaudeCode', '1',
+      'model', 'host', 'box', 4096, 20480, 'turn', 'Completed', 1, 1, 1, '${DETAILS}')`);
+  await weekly.exec(`
+    INSERT INTO personas (persona_id, tenant_id, name, harness, created_at, updated_at)
+    SELECT 'persona-' || value, 'weekly', 'Builder ' || value, 'ClaudeCode', 1, 1 FROM json_each('[0, 1, 2, 3]')`);
+  for (let start = 0; start < TURNS; start += 1000) {
+    const rows = turns
+      .slice(start, start + 1000)
+      .map(
+        ({ at, persona, repository, used }, index) =>
+          `(${at}, 'turn-${start + index}', 'session', '${persona}', '${repository}', ${used})`,
+      );
+    await weekly.exec(`INSERT INTO turn_memory VALUES ${rows.join(", ")}`);
+  }
+
+  const answer = await env.TENANT.getByName("weekly").handle({
+    tenantApiVersion: TenantApiProtocol.Version,
+    operation: "groupTurnMemory",
+    input: {
+      tenantId: "weekly",
+      from,
+      to: from + 7 * DAY,
+      filter: [],
+      bucketMs: DAY,
+      groupBy: ["personaName", "repository"],
+    },
+  });
+  const { groups } = (answer.result as { grouped: { groups: Record<string, string | number>[] } }).grouped;
+  const expected = new Map<string, number[]>();
+  for (const { at, persona, repository, used } of turns) {
+    const key = `${Math.floor((at - from) / DAY)} ${persona.replace("persona-", "Builder ")} ${repository}`;
+    expected.set(key, [...(expected.get(key) ?? []), used]);
+  }
+  assert.equal(expected.size, 7 * 4 * REPOSITORIES);
+  assert.deepEqual(
+    new Map(
+      groups.map(({ bucketStart, personaName, repository, maxMib, p90Mib, count }) => [
+        `${(Number(bucketStart) - from) / DAY} ${personaName} ${repository}`,
+        { maxMib, p90Mib, count },
+      ]),
+    ),
+    new Map(
+      [...expected].map(([key, used]) => {
+        const count = used.length;
+        const p90Mib = used.toSorted((left, right) => left - right)[Math.ceil((count * 90) / 100) - 1];
+        return [key, { maxMib: Math.max(...used), p90Mib, count }];
+      }),
+    ),
+  );
+  const { read } = await rowsOf("groupTurnMemory");
+  assert.ok(read >= TURNS && read < TURNS * 1.01, `grouping ${TURNS} turns read ${read} rows`);
+});
