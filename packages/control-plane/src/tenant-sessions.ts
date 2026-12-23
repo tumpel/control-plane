@@ -4773,14 +4773,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
         kind: "Unsupported",
         detail: `turn ${turnId} runs ${session.harness}, and only Claude Code takes a steer`,
       };
-    if (!turn.takes_steers)
+    if ((await this.ordersOutOf(turn)).length > 0) return { kind: "NotRunning", state: "Running" };
+    const late = this.steerRefusal(tenantId, turnId);
+    if (late !== null) return late;
+    const running = this.presentTurnRow(turnId);
+    if (!running.takes_steers)
       return {
         kind: "Unsupported",
         detail: `turn ${turnId} runs in a box that takes no steer`,
       };
-    if ((await this.ordersOutOf(turn)).length > 0) return { kind: "NotRunning", state: "Running" };
-    const late = this.steerRefusal(tenantId, turnId);
-    if (late !== null) return late;
     const steerId = newId();
     const { turnSteers: steers } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
@@ -4791,8 +4792,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .get();
     const createdAt = Math.max(now, (newest?.createdAt ?? 0) + 1);
     db.insert(steers).values({ steerId, turnId, prompt, createdAt, delivered: 0 }).run();
-    const running = this.presentTurnRow(turnId);
-    if (running.takes_steers) await this.pushSteers(running.host_id, [turnId]);
+    await this.pushSteers(running.host_id, [turnId]);
     return { kind: "Sent", steer: { steerId, turnId, prompt, state: "Pending", createdAt } };
   }
 

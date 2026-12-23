@@ -15,7 +15,6 @@ import {
   STATE_PURPOSE,
   StateClaimsSchema,
   TURN_TOKEN_PURPOSE,
-  type TurnBearer,
   turnBearer,
   turnTokenRefused,
 } from "./connector-oauth.ts";
@@ -244,14 +243,7 @@ const setToken = async (
   return answered(written, connectorId, "");
 };
 
-type ConnectorBearer = TurnBearer & { turnId: string; connectorId: string };
-
-const connectorBearer = async (
-  request: Request,
-  env: Env,
-  rawTurn: string,
-  rawConnector: string,
-): Promise<ConnectorBearer | Response> => {
+const fetchToken = async (request: Request, env: Env, rawTurn: string, rawConnector: string): Promise<Response> => {
   const path = ConnectorTokenPathSchema.safeParse({
     turnId: decodeURIComponent(rawTurn),
     connectorId: decodeURIComponent(rawConnector),
@@ -262,14 +254,7 @@ const connectorBearer = async (
   const bearer = await turnBearer(bearerOf(request).trim(), key, turnId, connectorId, `connector ${connectorId}`);
   if (bearer instanceof Response) return bearer;
   await admitTurn(env, bearer.tenantId, turnId);
-  return { ...bearer, turnId, connectorId };
-};
-
-const fetchToken = async (request: Request, env: Env, rawTurn: string, rawConnector: string): Promise<Response> => {
-  const bearer = await connectorBearer(request, env, rawTurn, rawConnector);
-  if (bearer instanceof Response) return bearer;
-  const { tenantId, turnId, connectorId } = bearer;
-  const { served } = await tenantApi(env.TENANT, tenantId).call("serveConnectorToken", {
+  const { served } = await tenantApi(env.TENANT, bearer.tenantId).call("serveConnectorToken", {
     turnId,
     connectorId,
     now: Date.now(),

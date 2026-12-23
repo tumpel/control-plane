@@ -1463,6 +1463,26 @@ test("the claim that sets a turn Running again decides anew whether the turn tak
   assert.deepEqual(await steerStates(id), { "use pnpm": "Pending" });
 });
 
+test("a steer is refused when its turn is claimed again without takesSteers while the steer comes in", async (t) => {
+  const id = "claimed-meanwhile";
+  const channel = await offerTurn(id);
+  t.after(channel.close);
+  const claim = { type: "TurnClaim", turnId: id, boxId: "box" } as const;
+  await channel.send({ ...claim, takesSteers: true });
+  const host = env.HOST.getByName(id);
+  await host.holdAsk();
+  const steering = steer(id, "use pnpm");
+  await host.askStarted();
+  await store(`UPDATE turn_records SET state = 'Offered' WHERE turn_id = '${id}'`);
+  await channel.send(claim);
+  await host.finishAsk();
+  assert.deepEqual((await steering).sent, {
+    kind: "Unsupported",
+    detail: `turn ${id} runs in a box that takes no steer`,
+  });
+  assert.deepEqual(await steerStates(id), {});
+});
+
 test("the event that ends a turn counts the steers it missed, and a later confirmation changes nothing", async (t) => {
   const running = async (id: string): Promise<{ channel: Channel; unread: string }> => {
     const channel = await offerTurn(id);
