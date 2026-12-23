@@ -72,7 +72,7 @@ export const FAILURE_ROUTES: Record<TurnFailureReason, FailureRoute> = {
     "The box could not clone or pull the repository. Read the detail and fix what it names before you send the turn again. A Failed session takes no more turns, so start a new one.",
   ),
   RepositoryUnreachable: platform(
-    "The box could not reach the repository host. The session takes the next turn, so send the turn again. If it keeps failing, tell a person to check the network of the host.",
+    "The box could not reach the repository host, or the clone ran out of time. The session takes the next turn, so send the turn again. If it keeps failing, read the detail and tell a person to check the host's network or the size of the repository.",
   ),
   PersonaFileUnreadable: route(
     "Configuration",

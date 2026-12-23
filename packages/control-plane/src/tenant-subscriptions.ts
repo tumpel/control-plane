@@ -391,11 +391,11 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   protected override appendEvent(event: NewTenantEvent, now: number): number {
     const eventId = super.appendEvent(event, now);
-    if (!("sessionId" in event)) return eventId;
+    if (!("sessionId" in event) || event.sessionId === undefined) return eventId;
     if (event.event === "SessionFailed") {
       for (const row of this.records.openSubscriptions(event.sessionId)) this.end(row, event.event, now);
     }
-    this.matchCrew(event, now);
+    this.matchCrew(event, event.sessionId, now);
     if (event.event === "SessionIdle") this.matchOwnIdle(eventId, event, now);
     return eventId;
   }
@@ -805,13 +805,13 @@ export abstract class TenantSubscriptions extends TenantSessions {
     this.deliverIfDue(subscriptionId, now);
   }
 
-  private matchCrew(event: NewTenantEvent & { sessionId: string }, now: number): void {
+  private matchCrew(event: NewTenantEvent, sessionId: string, now: number): void {
     const active = this.activeSubscriptions();
     const subscribed = new Set(active.map(({ sessionId }) => sessionId));
-    const tags = this.records.session(event.sessionId)?.details.tags ?? [];
+    const tags = this.records.session(sessionId)?.details.tags ?? [];
     const failed = (event.event === "TurnFailed" && !capacityFailure(event.reason)) || event.event === "SessionFailed";
     for (const subscription of active) {
-      if (!inCrew(subscription, { name: event.event, sessionId: event.sessionId, tags }, subscribed)) continue;
+      if (!inCrew(subscription, { name: event.event, sessionId, tags }, subscribed)) continue;
       const { subscriptionId, details } = subscription;
       if (event.event === "TurnCompleted" || failed)
         this.records.updateSubscription(subscriptionId, {
