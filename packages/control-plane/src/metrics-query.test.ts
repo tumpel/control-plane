@@ -318,6 +318,32 @@ test("turns page in order and the next page's query starts after the cursor", ()
   assert.equal(garbled.problem.code, "InvalidRequest");
 });
 
+test("turns page newest first, or highest value first with equal values by turn id", () => {
+  const window = { from: iso(T0), to: iso(T0 + HOUR) };
+  const row = { at: T0, turnId: "turn-1", sessionId: "session-1", value: 5, dimensions: "{}" };
+  const nextPage = (order: "CreatedDescending" | "ValueDescending"): string => {
+    const plan = value(planTurnQuery(TABLE, "turn.cost", { ...window, order }, 1));
+    const { cursor } = turnPage([row, row], window, plan);
+    return value(planTurnQuery(TABLE, "turn.cost", { ...window, order, cursor }, 1)).sql;
+  };
+
+  const newest = nextPage("CreatedDescending");
+  assert.ok(
+    newest.includes(
+      `(double2 < ${T0} OR (double2 = ${T0} AND (blob3 < 'turn-1' OR (blob3 = 'turn-1' AND (double1 < 5 OR (double1 = 5 AND stamped_blob2 < '{}'))))))`,
+    ),
+  );
+  assert.ok(newest.endsWith("ORDER BY at DESC, turnId DESC, value DESC, dimensions DESC LIMIT 2"));
+
+  const highest = nextPage("ValueDescending");
+  assert.ok(
+    highest.includes(
+      `(double1 < 5 OR (double1 = 5 AND (blob3 > 'turn-1' OR (blob3 = 'turn-1' AND (double2 > ${T0} OR (double2 = ${T0} AND stamped_blob2 > '{}'))))))`,
+    ),
+  );
+  assert.ok(highest.endsWith("ORDER BY value DESC, turnId, at, dimensions LIMIT 2"));
+});
+
 test("a turns cursor round-trips dimension values outside Latin-1", () => {
   const window = { from: iso(T0), to: iso(T0 + HOUR) };
   const plan = value(planTurnQuery(TABLE, "turn.cost", window, 1));

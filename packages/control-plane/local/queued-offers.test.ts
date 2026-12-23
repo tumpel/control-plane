@@ -33,7 +33,13 @@ type LocalEnv = {
   STORE: { put(key: string, value: string): Promise<unknown> };
 };
 
-type Turn = { state: string; reason?: string; detail?: string; lineCount: number };
+type Turn = {
+  state: string;
+  reason?: string;
+  detail?: string;
+  lineCount: number;
+  boxMemory?: { reservedMib: number; usedMib?: number };
+};
 
 type Session = { sessionId: string; state: string; boxMemoryMib: number };
 
@@ -747,6 +753,28 @@ test("a changed memory leaves the box that is up alone and counts for each next 
   assert.equal((await away.next("TurnOffer")).boxMemoryMib, 5120);
   assert.equal(await reservedOn("away"), 64 + 5120);
   assert.equal((await sessionOf(sessionId)).boxMemoryMib, 5120);
+});
+
+test("a turn that moves to another host shows the box of its last claim, and drops what the host before it reports", async (t) => {
+  const { call, start, patch, connect, turnOf } = await openTenant("moving", ["before", "next"]);
+  const before = await connect("before", []);
+  t.after(before.close);
+  const { sessionId } = await start({ boxMemoryMib: 2048 });
+  const { turnId, boxId } = await before.next("TurnOffer");
+  await before.send({ type: "TurnClaim", turnId, boxId });
+  assert.equal((await turnOf(turnId)).boxMemory?.reservedMib, 2048);
+
+  await patch(sessionId, 3072);
+  const next = await connect("next", []);
+  t.after(next.close);
+  const failedAt = new Date().toISOString();
+  await before.send({ type: "TurnFailed", turnId, reason: "HostUpdating", detail: "updating", failedAt });
+  const offer = await next.next("TurnOffer");
+  assert.equal((await turnOf(turnId)).boxMemory, undefined);
+  await next.send({ type: "TurnClaim", turnId, boxId: offer.boxId });
+  await call("recordTurnMemory", { hostId: "before", turns: [{ turnId, usedMib: 2000 }] });
+  const { boxMemory } = await turnOf(turnId);
+  assert.deepEqual([boxMemory?.reservedMib, boxMemory?.usedMib], [3072, undefined]);
 });
 
 test("a smaller memory places a Queued session at once", async (t) => {

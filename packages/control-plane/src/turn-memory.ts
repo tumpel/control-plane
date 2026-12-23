@@ -89,7 +89,13 @@ const matches = (filter: Filter, names: ReadonlyMap<string, string>): SQL | unde
 function* reportsIn(db: TenantDb, from: number, to: number, matching: SQL | undefined) {
   for (let after = startOf(from); ; ) {
     const page = db
-      .select()
+      .select({
+        createdAt: turnMemory.createdAt,
+        turnId: turnMemory.turnId,
+        personaId: turnMemory.personaId,
+        repository: turnMemory.repository,
+        usedMib: turnMemory.usedMib,
+      })
       .from(turnMemory)
       .where(and(between(after, startOf(to)), matching))
       .orderBy(asc(turnMemory.createdAt), asc(turnMemory.turnId))
@@ -119,12 +125,15 @@ export const groupTurnMemory = (
   for (const { createdAt, personaId, repository, usedMib } of reportsIn(db, from, to, matches(filter, names))) {
     const bucketStart = createdAt - ((createdAt - from) % bucketMs);
     const every = { personaId, personaName: names.get(personaId), repository };
-    const dimensions = Object.fromEntries(groupBy.map((dimension) => [dimension, every[dimension]]));
-    const key = JSON.stringify([bucketStart, dimensions]);
+    const key = groupBy.reduce((held, dimension) => `${held}\n${every[dimension] ?? ""}`, `${bucketStart}`);
     const group = groups.get(key);
-    if (group !== undefined) group.used.push(usedMib);
-    else if (groups.size === MAX_GROUPS) return { kind: "GroupsOverLimit" };
-    else groups.set(key, { bucketStart, dimensions, used: [usedMib] });
+    if (group !== undefined) {
+      group.used.push(usedMib);
+      continue;
+    }
+    if (groups.size === MAX_GROUPS) return { kind: "GroupsOverLimit" };
+    const dimensions = Object.fromEntries(groupBy.map((dimension) => [dimension, every[dimension]]));
+    groups.set(key, { bucketStart, dimensions, used: [usedMib] });
   }
   return {
     kind: "Grouped",
