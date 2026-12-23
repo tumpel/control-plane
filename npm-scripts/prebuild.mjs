@@ -27,8 +27,8 @@ const USAGE = `usage:
     the way the control plane does at a commit; with no devcontainer.json, fails
     DevcontainerMissing. Writes that checkout digest to .git/tumpel-prebuild-digest. When it differs
     from the digest the layer recorded, also writes a notice for the agent to
-    .git/tumpel-prebuild-notice. Then runs postStartCommand. tumpel-guest reads and deletes both
-    files after the script exits, with any exit code.
+    .git/tumpel-prebuild-notice. Then runs postStartCommand. tumpel-guest reads both files after
+    the script exits, with any exit code, and deletes them itself.
   The guest bounds each step and stops it with the commands it started.`;
 
 const WORKSPACE = "root/workspace";
