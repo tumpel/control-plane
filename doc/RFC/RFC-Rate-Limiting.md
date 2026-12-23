@@ -24,6 +24,8 @@ One deployment, measured for two days, gave each tenant a limit of 120 writes a 
 
 Normal work of the whole tenant peaked at 45 writes a minute in those days. The command line loops reached 430. At a limit of 120 they show. At 600 they pass unseen.
 
+The same deployment refused normal work a wake-up trigger three times in one day. A session sets such a trigger to be woken by a review, a CI run or a merge.
+
 A limit that changes only with a deploy is slow to correct. One new write limit took up to 22 minutes after its release to reach a running tenant.
 
 ## Business requirements
@@ -35,6 +37,7 @@ A limit that changes only with a deploy is slow to correct. One new write limit 
 - **BR-5 Bounded cost.** As the tenant's Owner, I want its total use capped per hour or per day, so all my clients together stay inside my budget.
 - **BR-6 Hear it first.** As an Owner, I want to hear which client sends far more than normal, and with which calls, so I fix the cause before anybody is refused.
 - **BR-7 Room to burst.** As an agent or a person who was quiet, I want to send a burst of work at once, so normal work never waits for a limit.
+- **BR-8 No missed wake.** As an agent that waits for a review, I want to know when my wake-up trigger is refused, so my work never stops unnoticed.
 
 ## Proposal
 
@@ -43,6 +46,8 @@ Every limit has a soft and a hard value. Passing the soft one refuses nothing. I
 A rate belongs to the client that sends the requests. A client is one session, CLI device, MCP sign-in, dashboard sign-in, webhook source or host. It has a rate a minute, and a burst it can send at once after a quiet time. The signal of a rate names the client and its calls.
 
 Usage budgets belong to the whole tenant. They cap what it costs, and their signal names the budget.
+
+A limit can also bound what exists. Wake-up triggers have one per session and one for the whole tenant. Their signal names the sessions that hold the largest share.
 
 Every limit, default and ceiling is a stored value. An Owner sets the tenant's limits, within the bounds of its tier. An operator sets the defaults and those bounds. Both do so in four places, without a deploy: the dashboard, the CLI, MCP and the REST API.
 
@@ -58,12 +63,12 @@ The cost: the counts live in memory, so a restart gives every client a full burs
 - FR-2. A quiet client sends its whole burst at once, then keeps to its rate.
 - FR-3. One request counts once, whatever its number of records.
 - FR-4. Limits set in one of the four places read back in all four.
-- FR-5. Nothing of a refused request is written. Its 429 names the limit, the client and when the next request fits.
+- FR-5. Nothing of a refused request is written. A 429 names the limit, the client and when the next request fits.
 - FR-6. An agent turn gets one wake for its refused writes, when the next one fits.
 - FR-7. A host over its hard limit loses no output.
 - FR-8. A usage budget signals at its soft value and refuses at its hard one.
 - FR-9. Every endpoint has a limit, also before anyone signs in.
-- FR-10. A client over a soft limit keeps working. The signal says who passed which limit, with the calls, their number and the time span.
+- FR-10. A client over a soft rate keeps working. The signal says who passed which limit, with the calls, their number and the time span.
 - FR-11. The next signal comes only after the client was quiet.
 - FR-12. Signals show on the dashboard and in the event log. A subscribed foreman gets those of its sessions.
 - FR-13. An Owner's change counts from the next request. An operator's change, or one for a connected host, takes about a minute.
@@ -73,7 +78,7 @@ The cost: the counts live in memory, so a restart gives every client a full burs
 
 ## Non-functional requirements
 
-- NFR-1. The edge guard's number is the only limit in the deployment config. Every rate, burst, budget, default and ceiling is stored (tenet 12).
+- NFR-1. The edge guard's number is the only limit in the deployment config. Every rate, burst, trigger limit, budget, default and ceiling is stored (tenet 12).
 - NFR-2. Counting a request against a rate writes no row (tenets 9 and 10). A restart forgets that count.
 - NFR-3. A client's request is admitted once, before any of its work starts. An admitted request runs to its end. The recovery route is exempt.
 - NFR-4. No timer or sweep produces a signal or cleans up a count. A count goes once its client was quiet long enough (tenet 11).
@@ -89,7 +94,7 @@ The cost: the counts live in memory, so a restart gives every client a full burs
 
 ## Out of scope
 
-A limit close to normal use for requests without a client. Settings that limit no requests or usage, such as the size of a request body. The bulk editing endpoint.
+A limit close to normal use for requests without a client. Settings that limit no requests, usage or wake-up triggers, such as the size of a request body. The bulk editing endpoint.
 
 ## Design
 
@@ -126,6 +131,12 @@ Once the caller is known, the Worker asks the Tenant Durable Object whether the 
 ### Usage budgets
 
 The whole tenant shares its budgets. The object counts rows after the work and checks them before the next request, so one large request can go past a budget. A GET still runs when only the writes are spent. Reading the usage and changing the limits always work. Host frames and Tumpel's own work never stop at a budget. Their rows still count, so the signal of a budget names no client. (FR-8)
+
+### Wake-up triggers
+
+These limits count the triggers that wait for a GitHub or connector event to wake a session. A Schedule trigger never counts. The limit per session keeps one session from taking the room of the whole tenant. Only a call that adds triggers signals or gets refused. A lowered limit leaves existing triggers in place. The next signal waits until the count falls to half the soft value.
+
+A refused call sets nothing. Its 409 gives the count and the limit. The session hears it in its own turn, and once more when that turn ends without the trigger. (BR-8)
 
 ### Stored limits
 
@@ -216,7 +227,7 @@ Rates and bursts round up to the next ten. The example is a client that sends 11
 | Highest soft value | Two thirds above the hard default.                                                   | 70            | 150   |
 | Highest hard value | Two thirds above the highest soft value.                                             | 120           | 250   |
 
-A row budget starts from the busiest hour of the tenant and takes the same steps. A Free tenant gets the same rates. Its budgets are what Cloudflare's free plan includes, with the soft value at 80 percent.
+A row budget starts from the busiest hour of the tenant and takes the same steps. So does a limit on wake-up triggers, from the highest number that normal work needs at once. A Free tenant gets the same rates and trigger limits. Its budgets are what Cloudflare's free plan includes, with the soft value at 80 percent.
 
 ## Appendix: What a spent budget stops
 
@@ -283,6 +294,16 @@ model UsageBudget {
   @minValue(1) hard: int64;
 }
 
+@minValue(1)
+@maxValue(1000)
+scalar WakeTriggerCount extends int32;
+
+@doc("The number of wake-up triggers that can exist at once. `soft` never passes `hard`.")
+model WakeTriggerLimit {
+  soft: WakeTriggerCount;
+  hard: WakeTriggerCount;
+}
+
 @doc("Every limit one tenant runs under. Each client has its own buckets. A usage budget counts the whole tenant.")
 model LimitsProfile {
   writes: RateLimit;
@@ -290,6 +311,8 @@ model LimitsProfile {
   webhookDeliveries: RateLimit;
   hostFrames: RateLimit;
   @maxItems(32) usage: UsageBudget[];
+  wakeTriggersPerSession?: WakeTriggerLimit;
+  wakeTriggersPerTenant?: WakeTriggerLimit;
 }
 
 @doc("The limits a deployment gives its tenants. An operator changes them while it runs.")
@@ -315,11 +338,12 @@ model DeploymentLimits {
 | Client                | One session, CLI device, MCP sign-in, dashboard sign-in, webhook source or host.               |
 | Soft limit            | The value that leaves a signal and refuses nothing.                                            |
 | Hard limit            | The value that refuses what goes past it.                                                      |
-| Signal                | One event that says which client, or which usage budget, passed a soft limit.                  |
+| Signal                | One event that says which client, usage budget or sessions passed a soft limit.                |
 | Rate                  | The number of requests a minute a client can keep sending.                                     |
 | Burst                 | The number of requests a client can send at once after a quiet time.                           |
 | Bucket                | The token bucket behind a rate. It holds the burst and fills again at the rate.                |
 | Usage budget          | A cap on what the whole tenant uses per hour or per day.                                       |
+| Wake-up trigger       | Wakes a session when a GitHub or connector event arrives, such as a review.                    |
 | Default               | The value a tenant runs under until its Owner sets one.                                        |
 | Tier                  | Free or Configured. It decides the defaults of a tenant and its bounds.                        |
 | Free preset           | The defaults of a Free tenant, and the highest values its Owner can set.                       |
