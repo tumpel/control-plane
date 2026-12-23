@@ -4,7 +4,7 @@ import type { z } from "zod";
 import type { DurableDb } from "./db/client.ts";
 import * as metricsSchema from "./db/metrics-schema.ts";
 import { inJsonList } from "./db/values.ts";
-import type { MetricPoint } from "./metrics-sink.ts";
+import { type MetricPoint, turnIndex } from "./metrics-sink.ts";
 
 export type MetricBatch = z.infer<typeof MetricBatchSchema>;
 
@@ -39,10 +39,10 @@ export interface Point {
   dimensions: Record<string, string>;
 }
 
-export const metricPointsOf = (index: string, batch: MetricBatch): MetricPoint[] => [
+export const metricPointsOf = (tenantId: string, batch: MetricBatch): MetricPoint[] => [
   ...batch.samples.map(
     (point): MetricPoint => ({
-      index,
+      index: tenantId,
       metric: point.metric,
       at: Date.parse(point.at),
       value: point.value,
@@ -51,7 +51,7 @@ export const metricPointsOf = (index: string, batch: MetricBatch): MetricPoint[]
   ),
   ...batch.turns.map(
     (point): MetricPoint => ({
-      index,
+      index: turnIndex(tenantId),
       metric: point.metric,
       at: Date.parse(point.at),
       value: point.value,

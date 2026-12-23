@@ -12,7 +12,7 @@ import { z } from "zod";
 import { metric as instrumentTable } from "./db/metrics-schema.ts";
 import type { Problem, ProblemStatus } from "./http.ts";
 import { type HistogramBin, histogramOfBins, histogramQuantile } from "./metrics-histogram.ts";
-import { DIMENSION_SLOTS, FIRST_SLOT_BLOB } from "./metrics-sink.ts";
+import { DIMENSION_SLOTS, FIRST_SLOT_BLOB, turnIndex } from "./metrics-sink.ts";
 import { CHANGE_MERGED_METRIC, CHANGE_MERGED_ORIGIN, type MetricsDb, type MetricsLimits } from "./metrics-store.ts";
 
 export type MetricWindow = z.infer<typeof MetricWindowSchema>;
@@ -168,7 +168,7 @@ const whereOf = (
   turns: boolean = false,
 ): string =>
   [
-    `index1 = ${quoted(table.tenantId)}`,
+    `index1 IN (${quoted(table.tenantId)}, ${quoted(turnIndex(table.tenantId))})`,
     ...(metric === undefined
       ? [`(blob1 <> ${quoted(CHANGE_MERGED_METRIC)} OR blob3 <> ${quoted(CHANGE_MERGED_ORIGIN)})`]
       : [
