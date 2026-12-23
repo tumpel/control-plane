@@ -54,6 +54,7 @@ import { isSupervisorUpdate } from "./supervisor-updates";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
 import type { SnapshotRequest } from "./tenant-records.ts";
 import type { HostReply } from "./tenant-sessions";
+import { splitTurnMemory } from "./turn-memory-metrics.ts";
 import { costTurnIds, stampTurnPoints } from "./turn-metrics.ts";
 
 const CLOSE_REASON_LIMIT = 120;
@@ -544,9 +545,12 @@ export class HostChannel extends DurableObject<Env> {
       });
     }
     const tenantId = await this.tenantOf(hostId);
-    const recorded = this.recording.then(() => this.telemetry(tenantId, hostId, beat.telemetry));
+    const { stored, memory } = splitTurnMemory(beat.telemetry);
+    const recorded = this.recording.then(() => this.telemetry(tenantId, hostId, stored));
     this.recording = recorded.catch(() => undefined);
     this.ctx.waitUntil(recorded);
+    if (memory.length > 0)
+      this.ctx.waitUntil(tenantApi(this.env.TENANT, tenantId).call("recordTurnMemory", { hostId, turns: memory }));
     const heldTurnIds = [...beat.heldTurnIds];
     const ledger = control.unackedLedger(attachment.connection, context);
     for (const { message } of ledger.unacked) {

@@ -140,6 +140,7 @@ import {
   type TurnSend,
 } from "./tenant-sessions";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
+import { groupTurnMemory, listTurnMemory, recordTurnMemory } from "./turn-memory.ts";
 import { type DueResend, dueResends, pendingResend, retryResend, takeResend } from "./turn-resend.ts";
 import { uniquely } from "./unique-write.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
@@ -1152,6 +1153,12 @@ export class Tenant extends TenantArbiters {
     listSnapshots: (input) => this.listSnapshots(input),
     listCredentialHandovers: (input) => this.listCredentialHandovers(input),
     listHandedVariables: ({ hostId, turnIds }) => ({ handed: this.records.handedVariables(hostId, turnIds) }),
+    recordTurnMemory: ({ hostId, turns }) => {
+      recordTurnMemory(this.tenantDb, hostId, turns);
+      return {};
+    },
+    groupTurnMemory: (input) => ({ grouped: groupTurnMemory(this.tenantDb, input) }),
+    listTurnMemory: (input) => ({ turns: listTurnMemory(this.tenantDb, input) }),
     getSnapshot: ({ tenantId, snapshotId }) => ({ snapshot: this.getSnapshot(tenantId, snapshotId) }),
     transcriptCursor: async ({ tenantId, sessionId, after, turnId }) => ({
       cursor: await this.transcriptCursor(tenantId, sessionId, after, turnId),

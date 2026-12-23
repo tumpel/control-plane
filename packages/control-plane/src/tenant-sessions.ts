@@ -269,6 +269,7 @@ import {
   liveName,
   nextBoxMemoryMib,
   reachedHost,
+  reservedMibOf,
   type SessionDetails,
   type SessionRecord,
   type SnapshotRequest,
@@ -279,6 +280,7 @@ import {
   type TurnDetails,
   type TurnRecord,
   toBoot,
+  toBoxMemory,
   toNextBox,
   UNKNOWN_SESSION_STATES,
   withBoot,
@@ -298,6 +300,7 @@ import {
   transcriptPrefix,
 } from "./transcript";
 import { cloneFailureOf, advancesStreak as reasonAdvancesStreak } from "./turn-failures.ts";
+import { usedMibOf } from "./turn-memory.ts";
 import { costBasisOf } from "./turn-metrics.ts";
 import { mintTurnToken, TUMPEL_CONNECTOR_ID, TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
 
@@ -550,6 +553,7 @@ export type TurnRow = {
   cost_basis: string;
   cost_micro_usd: number;
   takes_steers: boolean;
+  reserved_mib: number | undefined;
   details: TurnDetails;
 };
 
@@ -674,6 +678,7 @@ const toTurnRow = (turn: TurnRecord, offering = false): TurnRow => ({
   cost_basis: turn.costBasis,
   cost_micro_usd: turn.costMicroUsd,
   takes_steers: turn.takesSteers === 1,
+  reserved_mib: reservedMibOf(turn),
   details: turn.details,
 });
 
@@ -774,15 +779,15 @@ const startedByOf = ({
 };
 
 type Listed = Pick<Session, "sessionId" | "name" | "createdAt" | "updatedAt"> & { read: () => Session };
-type SessionView = { session: SessionRecord; lastTurn: TurnRow; updatedAt: number };
+type SessionView = { session: SessionRecord; lastTurn: TurnRow; usedMib: number | undefined; updatedAt: number };
 
 const toSession = (
   tenantId: string,
-  { session, lastTurn: last, updatedAt }: SessionView,
+  { session, lastTurn: last, usedMib, updatedAt }: SessionView,
   stale: StaleHosts,
 ): Session => {
   const { details, state } = session;
-  const lastTurn = toTurn(tenantId, last, session, stale);
+  const lastTurn = toTurn(tenantId, last, session, stale, usedMib);
   const heardAt = UNKNOWN_SESSION_STATES.includes(state) ? stale.get(session.hostId) : undefined;
   return SessionSchema.parse({
     sessionId: session.sessionId,
@@ -866,7 +871,13 @@ const senderOf = (
   return startedByOf(session);
 };
 
-const toTurn = (tenantId: string, row: TurnRow, session: SessionRecord, stale: StaleHosts): Turn =>
+const toTurn = (
+  tenantId: string,
+  row: TurnRow,
+  session: SessionRecord,
+  stale: StaleHosts,
+  usedMib: number | undefined,
+): Turn =>
   TurnSchema.parse({
     turnId: row.turn_id,
     tenantId,
@@ -880,6 +891,7 @@ const toTurn = (tenantId: string, row: TurnRow, session: SessionRecord, stale: S
     image: row.details.image,
     cost:
       row.cost_basis === "NotReported" ? undefined : { costBasis: row.cost_basis, costMicroUsd: row.cost_micro_usd },
+    boxMemory: row.reserved_mib === undefined ? undefined : { reservedMib: row.reserved_mib, usedMib },
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
@@ -4456,7 +4468,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return this.newTurn(current, session.host_id, session.box_id, send, now, sender);
     });
     if ("kind" in turn) return turn;
-    return { kind: "Sent", turn: toTurn(tenantId, turn, this.records.presentSession(turn.session_id), NONE_STALE) };
+    const waiting = this.records.presentSession(turn.session_id);
+    return { kind: "Sent", turn: this.shownTurn(tenantId, turn, waiting, NONE_STALE) };
   }
 
   private sendQueued(
@@ -5486,9 +5499,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private sessionView(session: SessionRecord, running = this.records.runningTurn(session)): SessionView {
+    const lastTurn = this.presentTurnRow(session.lastTurnId);
     return {
       session: withBoot(session, running),
-      lastTurn: this.presentTurnRow(session.lastTurnId),
+      lastTurn,
+      usedMib: this.usedMib(lastTurn),
       updatedAt: seenAt(session, running),
     };
   }
@@ -5844,7 +5859,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
     const items = await Promise.all(
       rows.map(async (row) =>
-        turnSummary(toTurn(tenantId, { ...row, line_count: await this.lineCount(tenantId, row) }, session, stale)),
+        turnSummary(
+          this.shownTurn(tenantId, { ...row, line_count: await this.lineCount(tenantId, row) }, session, stale),
+        ),
       ),
     );
     return { turns: items, nextCursor };
@@ -5855,7 +5872,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (row === null) return this.queuedTurn(tenantId, turnId);
     const session = this.records.presentSession(row.session_id);
     const read = { ...row, line_count: await this.lineCount(tenantId, row) };
-    return toTurn(tenantId, read, session, this.staleHosts());
+    return this.shownTurn(tenantId, read, session, this.staleHosts());
+  }
+
+  private usedMib({ reserved_mib, created_at, turn_id }: TurnRow): number | undefined {
+    if (reserved_mib === undefined) return undefined;
+    return usedMibOf(durableDb(this.ctx.storage, tenantSchema), { createdAt: created_at, turnId: turn_id });
+  }
+
+  private shownTurn(tenantId: string, row: TurnRow, session: SessionRecord, stale: StaleHosts): Turn {
+    return toTurn(tenantId, row, session, stale, this.usedMib(row));
   }
 
   private presentTurn(tenantId: string, turnId: string): Turn {
@@ -5866,7 +5892,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private getTurn(tenantId: string, turnId: string, stale: StaleHosts = NONE_STALE): Turn | null {
     const row = this.turnRow(turnId);
-    return row === null ? null : toTurn(tenantId, row, this.records.presentSession(row.session_id), stale);
+    return row === null ? null : this.shownTurn(tenantId, row, this.records.presentSession(row.session_id), stale);
   }
 
   private staleHosts(): StaleHosts {
@@ -6687,6 +6713,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         state: "Offered",
         phase: "Offered",
         unheldHeartbeats: 0,
+        boxMemory: toBoxMemory({}),
         updatedAt: now,
       });
       const offeredAgain = this.presentTurnRow(turn.turn_id);
@@ -6736,6 +6763,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.records.updateTurn(turn.turn_id, {
         state: "Running",
         takesSteers: Number(takesSteers),
+        boxMemory: toBoxMemory({ reservedMib: this.records.presentSession(turn.session_id).boxMemoryMib }),
         updatedAt: now,
         details: message.retainedDisk === true ? { offeredBoot: undefined } : {},
       });
