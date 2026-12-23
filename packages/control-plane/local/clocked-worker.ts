@@ -145,7 +145,46 @@ export class TenantMetrics extends LiveTenantMetrics {
   }
 }
 
+const WRITE_CONFIRMED_MS = 20;
+const starts = new Map<string, number>();
+const olderTenants = new Set<string>();
+
 export class Tenant extends LiveTenant {
+  private readonly tenantId = String(this.ctx.id.name);
+  private endsNext: "Reset" | "Fault" | null = null;
+
+  constructor(...[ctx, env]: ConstructorParameters<typeof LiveTenant>) {
+    super(ctx, env);
+    starts.set(this.tenantId, this.started() + 1);
+  }
+
+  started(): number {
+    return starts.get(this.tenantId) ?? 0;
+  }
+
+  runOlderCode(): void {
+    olderTenants.add(this.tenantId);
+  }
+
+  runDeployedCode(): void {
+    olderTenants.delete(this.tenantId);
+  }
+
+  endNext(by: "Reset" | "Fault"): void {
+    this.endsNext = by;
+  }
+
+  override async handle(request: Parameters<LiveTenant["handle"]>[0]): ReturnType<LiveTenant["handle"]> {
+    const ends = this.endsNext;
+    this.endsNext = null;
+    if (ends === "Reset") this.ctx.abort("the platform reset the tenant");
+    if (ends === "Fault") throw new Error("the tenant failed");
+    if (!olderTenants.has(this.tenantId)) return super.handle(request);
+    const answer = await super.handle({ ...request, tenantApiVersion: request.tenantApiVersion + 1 });
+    await new Promise((resolve) => setTimeout(resolve, WRITE_CONFIRMED_MS));
+    return answer;
+  }
+
   restart(): void {
     this.ctx.abort("the tenant restarted");
   }

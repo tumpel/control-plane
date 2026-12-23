@@ -932,9 +932,8 @@ export class TenantLimited extends Error {
   }
 }
 
-export const tenantSkewed = (error: unknown): Response => {
-  if (!(error instanceof TenantSkew)) throw error;
-  return problem(
+export const tenantSkewed = (error: TenantSkew): Response =>
+  problem(
     503,
     {
       code: "DeployInProgress",
@@ -944,4 +943,3 @@ export const tenantSkewed = (error: unknown): Response => {
     },
     { "retry-after": "30" },
   );
-};
