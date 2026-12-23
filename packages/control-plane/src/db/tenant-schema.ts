@@ -727,6 +727,27 @@ export const queuedStartSends = sqliteTable(
   (table) => [index("queued_start_sends_session").on(table.sessionId, table.createdAt)],
 );
 
+export const queuedStartSubscriptions = sqliteTable(
+  "queued_start_subscriptions",
+  {
+    subscriptionId: text("subscription_id").notNull().primaryKey(),
+    sessionId: text("session_id").notNull(),
+    crewId: text("crew_id").references((): AnySQLiteColumn => crews.crewId, { onDelete: "set null" }),
+    state: text("state").notNull(),
+    cursorEventId: integer("cursor_event_id").notNull(),
+    expiresAt: text("expires_at").notNull(),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+    prompt: text("prompt").notNull(),
+    goal: text("goal").notNull(),
+    details: text("details").notNull(),
+  },
+  (table) => [
+    index("queued_start_subscriptions_open").on(table.sessionId).where(sql`state != 'Ended'`),
+    index("queued_start_subscriptions_session").on(table.sessionId),
+  ],
+);
+
 export const queuedStarts = sqliteTable(
   "queued_starts",
   {

@@ -306,7 +306,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
 
   protected override appendEvent(event: NewTenantEvent, now: number): number {
     if (event.event === "SubscriptionEnded" && this.records.openSubscriptions(event.sessionId).length === 0) {
-      if (this.records.presentSession(event.sessionId).details.stoppedByPerson) {
+      if (this.records.session(event.sessionId)?.details.stoppedByPerson) {
         this.records.updateSession(event.sessionId, { details: { stoppedByPerson: false } });
         this.retireTargets(event.sessionId);
       }

@@ -21,6 +21,7 @@ import { epochMillis } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";
 import {
+  everySubscription,
   inFlight,
   type StoredEvent,
   type SubscriptionDetails,
@@ -58,7 +59,7 @@ type SavedBatch = { kind: "Saved"; prompt: string; lastEventId: number };
 const DELIVERY_FAILURE_LIMIT = 3;
 const START_REFUSAL_LIMIT = 10;
 
-const { crews, subscriptionRecords } = tenantSchema;
+const { crews } = tenantSchema;
 
 const RefusedForSchema = z.object({
   caller: z.object({ sessionId: z.string().optional() }),
@@ -170,17 +171,19 @@ export abstract class TenantSubscriptions extends TenantSessions {
     after,
   }: TenantInput<"listSubscriptions">): TenantResult<"listSubscriptions"> {
     const field = orderedBy(order, TIMESTAMP_ORDER);
-    const page = keyset(order, subscriptionRecords[field], subscriptionRecords.subscriptionId, after);
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const every = everySubscription(db);
+    const page = keyset(order, every[field], every.subscriptionId, after);
     const { sessionId, state, crewId }: Partial<SubscriptionFilter> = filter;
-    const rows = durableDb(this.ctx.storage, tenantSchema)
+    const rows = db
       .select()
-      .from(subscriptionRecords)
+      .from(every)
       .where(
         and(
-          sessionId == null ? undefined : eq(subscriptionRecords.sessionId, sessionId),
-          state == null ? undefined : eq(subscriptionRecords.state, state),
-          crewId === undefined ? undefined : eq(subscriptionRecords.crewId, crewId),
-          searched(search, subscriptionRecords.prompt),
+          sessionId == null ? undefined : eq(every.sessionId, sessionId),
+          state == null ? undefined : eq(every.state, state),
+          crewId === undefined ? undefined : eq(every.crewId, crewId),
+          searched(search, every.prompt),
           page.where,
         ),
       )
@@ -201,7 +204,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }
 
   protected createSubscription(tenantId: string, create: SubscriptionCreate, now: number): Created {
-    const session = this.records.session(create.sessionId);
+    const session = this.sessionOrStart(create.sessionId);
     if (session === null) return { kind: "NotFound" };
     if (session.state === "Archived") return { kind: "Archived" };
     if (session.state === "Failed") return { kind: "Failed" };
@@ -315,16 +318,18 @@ export abstract class TenantSubscriptions extends TenantSessions {
       .openSubscriptions()
       .filter(
         ({ sessionId, details }) =>
-          details.crewTags.length > 0 && this.records.presentSession(sessionId).personaId === personaId,
+          details.crewTags.length > 0 && this.sessionPersona(sessionId)?.personaId === personaId,
       )
       .map(({ subscriptionId }) => subscriptionId);
   }
 
   protected expireSubscriptions(now: number): void {
-    const due = durableDb(this.ctx.storage, tenantSchema)
-      .select({ subscriptionId: subscriptionRecords.subscriptionId })
-      .from(subscriptionRecords)
-      .where(and(sql`${subscriptionRecords.state} != 'Ended'`, lte(epochMillis(subscriptionRecords.expiresAt), now)))
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const every = everySubscription(db);
+    const due = db
+      .select({ subscriptionId: every.subscriptionId })
+      .from(every)
+      .where(and(sql`${every.state} != 'Ended'`, lte(epochMillis(every.expiresAt), now)))
       .all();
     for (const { subscriptionId } of due)
       this.records.transaction(() => this.end(this.subscriptionRow(subscriptionId), "Expired", now));
@@ -533,8 +538,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }
 
   private deliveriesOf({ sessionId, subscriptionId }: SubscriptionRecord): TurnRecord[] {
+    const session = this.records.session(sessionId);
+    if (session === null) return [];
     return this.records
-      .openTurns(this.records.presentSession(sessionId))
+      .openTurns(session)
       .filter(inFlight)
       .flatMap((turn) => this.withFolded(turn))
       .filter(({ details }) => details.subscription?.subscriptionId === subscriptionId);
@@ -635,19 +642,28 @@ export abstract class TenantSubscriptions extends TenantSessions {
     for (const row of this.records.openSubscriptions(sessionId)) this.end(row, "SessionArchived", now);
   }
 
+  protected override startPlaced(sessionId: string, now: number): void {
+    this.records.placeSubscriptions(sessionId);
+    for (const { subscriptionId } of this.activeSubscriptions(sessionId)) this.deliverIfDue(subscriptionId, now);
+  }
+
+  protected override startEnded(sessionId: string, reason: "SessionArchived" | "SessionFailed", now: number): void {
+    for (const row of this.records.openSubscriptions(sessionId)) this.end(row, reason, now);
+  }
+
   private lastActiveGone(row: SubscriptionRecord, now: number): void {
     if (row.state === "Active") this.restartStoppedTimer(row.sessionId, now);
   }
 
   private deliverIfDue(subscriptionId: string, now: number): string | null {
     const row = this.subscriptionRow(subscriptionId);
-    if (row.state !== "Active" || this.deliveriesOf(row).length > 0) return null;
+    const session = this.records.session(row.sessionId);
+    if (row.state !== "Active" || session === null || this.deliveriesOf(row).length > 0) return null;
     if (row.details.failedDeliveryTurnId === undefined) {
       const subscribed = this.subscribedSessions();
       if (!this.records.hasEventAfter(row.cursorEventId, listened(row), (event) => reaches(row, event, subscribed)))
         return null;
     }
-    const session = this.records.presentSession(row.sessionId);
     const turn = this.newTurn(session, session.hostId, session.boxId, { prompt: row.prompt }, now, {
       kind: "Subscription",
       subscriptionId,

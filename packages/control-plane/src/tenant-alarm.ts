@@ -9,11 +9,11 @@ import {
   pushDeliveries,
   pushEventDeliveries,
   snapshotDeletions,
-  subscriptionRecords,
   triggerScheduleDues,
   wakeSchedules,
 } from "./db/tenant-schema.ts";
 import { RUNNING_BUILD_STATES } from "./prebuild-rules.ts";
+import { everySubscription } from "./tenant-records.ts";
 
 export const MAX_DELETION_SEND_ATTEMPTS = 10;
 export const PLATFORM_ALARM_RETRY_LIMIT = 6;
@@ -67,11 +67,12 @@ const earliestDueAt = (storage: AlarmStorage, { sessionDueTimes, pushRecoveryAt,
     .get();
   const pushDue =
     pushRecoveryAt ?? Math.min(push?.dueAt ?? Number.POSITIVE_INFINITY, legacyPush?.dueAt ?? Number.POSITIVE_INFINITY);
-  const expiryAt = epochMillis(subscriptionRecords.expiresAt);
+  const every = everySubscription(db);
+  const expiryAt = epochMillis(every.expiresAt);
   const expiry = db
     .select({ expiryAt })
-    .from(subscriptionRecords)
-    .where(and(sql`${subscriptionRecords.state} != 'Ended'`, isLater(expiryAt)))
+    .from(every)
+    .where(and(sql`${every.state} != 'Ended'`, isLater(expiryAt)))
     .orderBy(expiryAt)
     .limit(1)
     .get();

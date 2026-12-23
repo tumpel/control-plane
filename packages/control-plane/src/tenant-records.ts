@@ -12,6 +12,7 @@ import {
   TurnImageSchema,
 } from "@tumpel/schemas";
 import { and, asc, desc, eq, getTableColumns, gt, gte, lt, type SQL, sql } from "drizzle-orm";
+import { unionAll } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 import { HarnessResultSchema } from "./compact.ts";
 import { type DurableDb, type DurableStorage, durableDb } from "./db/client.ts";
@@ -21,6 +22,7 @@ import { DiskImageSchema } from "./releases.ts";
 
 const {
   eventPages,
+  queuedStartSubscriptions,
   sessionRecordNames,
   sessionRecords,
   sessionRecordTags,
@@ -31,6 +33,11 @@ const {
   turnRecords,
   wakeSchedules,
 } = tenantSchema;
+
+const SUBSCRIPTION_TABLES = [subscriptionRecords, queuedStartSubscriptions] as const;
+
+export const everySubscription = (db: DurableDb<typeof tenantSchema>) =>
+  unionAll(db.select().from(subscriptionRecords), db.select().from(queuedStartSubscriptions)).as("subscriptions");
 
 const ModelSourceSchema = z.enum(["Call", "Persona", "Harness"]);
 const LifecycleStepSchema = z.enum(["Suspend", "Stop", "Archive"]);
@@ -551,15 +558,17 @@ export class TenantRecords {
     const db = this.db();
     const { subscriptionId } = current;
     if (stored === null) {
-      db.insert(subscriptionRecords)
+      const placed = this.session(current.sessionId) !== null;
+      db.insert(placed ? subscriptionRecords : queuedStartSubscriptions)
         .values({ ...current, details: JSON.stringify(current.details) })
         .run();
-      for (const tag of current.details.crewTags)
+      for (const tag of placed ? current.details.crewTags : [])
         db.insert(subscriptionRecordTags).values({ tag, subscriptionId }).run();
     } else {
       const changed = changedColumns(stored, current);
       if (Object.keys(changed).length > 0)
-        db.update(subscriptionRecords).set(changed).where(eq(subscriptionRecords.subscriptionId, subscriptionId)).run();
+        for (const table of SUBSCRIPTION_TABLES)
+          db.update(table).set(changed).where(eq(table.subscriptionId, subscriptionId)).run();
     }
     held.stored = current;
   }
@@ -928,11 +937,8 @@ export class TenantRecords {
   subscription(subscriptionId: string): SubscriptionRecord | null {
     const held = this.unit?.subscriptions.get(subscriptionId);
     if (held !== undefined) return held.current;
-    const row = this.db()
-      .select()
-      .from(subscriptionRecords)
-      .where(eq(subscriptionRecords.subscriptionId, subscriptionId))
-      .get();
+    const every = everySubscription(this.db());
+    const row = this.db().select().from(every).where(eq(every.subscriptionId, subscriptionId)).get();
     return this.holdSubscription(subscriptionId, row === undefined ? null : toSubscriptionRecord(row)).current;
   }
 
@@ -943,15 +949,11 @@ export class TenantRecords {
   }
 
   openSubscriptions(sessionId?: string): SubscriptionRecord[] {
+    const every = everySubscription(this.db());
     const stored = this.db()
       .select()
-      .from(subscriptionRecords)
-      .where(
-        and(
-          sql`${subscriptionRecords.state} != 'Ended'`,
-          sessionId === undefined ? undefined : eq(subscriptionRecords.sessionId, sessionId),
-        ),
-      )
+      .from(every)
+      .where(and(sql`${every.state} != 'Ended'`, sessionId === undefined ? undefined : eq(every.sessionId, sessionId)))
       .all()
       .map((row) => this.holdSubscription(row.subscriptionId, toSubscriptionRecord(row)));
     const held = new Set([...stored, ...(this.unit?.subscriptions.values() ?? [])]);
@@ -977,9 +979,19 @@ export class TenantRecords {
     });
   }
 
+  placeSubscriptions(sessionId: string): void {
+    const queued = this.db()
+      .delete(queuedStartSubscriptions)
+      .where(eq(queuedStartSubscriptions.sessionId, sessionId))
+      .returning()
+      .all();
+    for (const row of queued) this.holdSubscription(row.subscriptionId, toSubscriptionRecord(row)).stored = null;
+  }
+
   deleteSubscription(subscriptionId: string): void {
     this.transaction(() => {
-      this.db().delete(subscriptionRecords).where(eq(subscriptionRecords.subscriptionId, subscriptionId)).run();
+      for (const table of SUBSCRIPTION_TABLES)
+        this.db().delete(table).where(eq(table.subscriptionId, subscriptionId)).run();
       this.held().subscriptions.set(subscriptionId, { stored: null, current: null });
     });
   }
@@ -1017,9 +1029,10 @@ export class TenantRecords {
 
   deleteSession(sessionId: string): void {
     this.transaction(() => {
+      const db = this.db();
+      db.delete(queuedStartSubscriptions).where(eq(queuedStartSubscriptions.sessionId, sessionId)).run();
       if (this.session(sessionId) === null) return;
       this.write();
-      const db = this.db();
       db.delete(sessionRecords).where(eq(sessionRecords.sessionId, sessionId)).run();
       const { sessions, turns, subscriptions } = this.held();
       sessions.set(sessionId, { stored: null, current: null });

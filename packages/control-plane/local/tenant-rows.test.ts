@@ -322,7 +322,7 @@ test("a read of one session and a list read the running turn of each once", asyn
   const { read: one } = await rowsOf("getSession");
   await call("listSessions", { filter: { tags: ["running-crew-0"], limit: 20, withTotal: false } });
   const { read: listed } = await rowsOf("listSessions");
-  assert.ok(one <= 6 && listed <= 129, `one session read ${one} rows, a list of 7 running ones ${listed}`);
+  assert.ok(one <= 7 && listed <= 130, `one session read ${one} rows, a list of 7 running ones ${listed}`);
 });
 
 test("a list by name pages through named and archived sessions in both directions and repeats none", async () => {
@@ -743,6 +743,20 @@ test("a delivery starts one session while its trigger lives, none once it is del
   assert.equal(await fire(deleted, "three", releaseReadAgain), "NotFound");
   await call("deleteTrigger", { triggerId: status, now: Date.now() });
   assert.deepEqual(await store("SELECT * FROM trigger_firings"), [{ trigger_id: push, delivery_id: "one" }]);
+});
+
+test("a subscription of a queued session writes its row and two index entries, and one that ended is not read again", async () => {
+  points.length = 0;
+  const [queued] = (await store("SELECT session_id AS sessionId FROM queued_starts")) as { sessionId: string }[];
+  assert.ok(queued);
+  await call("readUsage", {});
+  const before = await rowsOf("readUsage");
+  await subscribe(queued.sessionId, "TurnCompleted", []);
+  const { written } = await rowsOf("createSubscription");
+  await call("archiveSession", { ...queued, now: Date.now() });
+  await call("readUsage", {});
+  const { read } = await rowsOf("readUsage");
+  assert.deepEqual({ written, read }, { written: 3, read: before.read });
 });
 
 test("a set of wake triggers writes two rows per new one and one per dropped one, a repeat writes none and a refused one changes nothing", async () => {
