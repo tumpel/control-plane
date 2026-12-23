@@ -276,6 +276,10 @@ const MCP_ONLY = {
     reason:
       "the pinned CLI has no tumpel session-lifecycle set yet; it leaves this list when the CLI ships the command",
   },
+  Sessions_patch: {
+    tool: "tumpel_session_patch",
+    reason: "the pinned CLI has no tumpel session patch yet; it leaves this list when the CLI ships the command",
+  },
   Sessions_bulkEdit: {
     tool: "tumpel_session_bulk_edit",
     reason: "the pinned CLI has no tumpel session bulk-edit yet; it leaves this list when the CLI ships the command",

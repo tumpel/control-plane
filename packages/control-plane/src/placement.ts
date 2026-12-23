@@ -95,7 +95,7 @@ export const admissionBudgetMib = ({ memoryBudgetMib, channelProtocol }: Reporte
   oversubscribes(channelProtocol) ? Math.floor((memoryBudgetMib * (100 + percent)) / 100) : memoryBudgetMib;
 
 export const memoryAction = (usages: readonly ReportedHostUsage[], box: "Session" | "Setup", retry: string): string =>
-  `wait for a box to end, ${usages.some(({ channelProtocol }) => oversubscribes(channelProtocol)) ? "raise the host's memoryOversubscriptionPercent, " : ""}${box === "Session" ? "lower the persona's boxMemoryMib, " : ""}or enrol another host, then ${retry}`;
+  `wait for a box to end, ${usages.some(({ channelProtocol }) => oversubscribes(channelProtocol)) ? "raise the host's memoryOversubscriptionPercent, " : ""}${box === "Session" ? "lower the session's boxMemoryMib, " : ""}or enrol another host, then ${retry}`;
 
 export const fullUsages = (hosts: readonly Unplaceable[]): ReportedHostUsage[] =>
   hosts.flatMap((each) => (each.reason === "MemoryFull" ? [each.usage] : []));

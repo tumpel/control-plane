@@ -187,6 +187,8 @@ const BootSchema = z.strictObject({
   checkoutDigest: z.string().optional(),
 });
 
+const NextBoxSchema = z.strictObject({ memoryMib: z.number().optional() });
+
 export const SubscriptionDetailsSchema = z.strictObject({
   events: z.array(z.string()),
   crewTags: z.array(z.string()),
@@ -371,6 +373,11 @@ export const liveName = (session: SessionRecord | null): string | undefined =>
 export const bootOf = ({ boot }: { boot: string }): Boot => BootSchema.parse(JSON.parse(boot));
 
 export const toBoot = (boot: Boot): string => JSON.stringify(boot);
+
+export const toNextBox = (nextBox: z.infer<typeof NextBoxSchema>): string => JSON.stringify(nextBox);
+
+export const nextBoxMemoryMib = ({ nextBox, boxMemoryMib }: SessionRecord): number =>
+  NextBoxSchema.parse(JSON.parse(nextBox)).memoryMib ?? boxMemoryMib;
 
 const bootedBy = (turn: TurnRecord): SessionPatch => {
   const { disk, checkoutDigest } = bootOf(turn);

@@ -1040,7 +1040,6 @@ export class Tenant extends TenantArbiters {
       sent: await this.steerTurn(tenantId, turnId, steer.prompt, now),
     }),
     listSteers: (input) => this.listSteers(input),
-    takeSteers: ({ turnId }) => ({ taken: this.takeSteers(turnId) }),
     cancelTurn: ({ tenantId, turnId, cancelledBy, now }) => ({
       cancelled: this.cancelTurn(tenantId, turnId, cancelledBy, now),
     }),
@@ -1105,6 +1104,7 @@ export class Tenant extends TenantArbiters {
       completed: this.completeSubscription(tenantId, subscriptionId, now),
     }),
     setBulkSessionTags: (input) => this.setBulkSessionTags(input),
+    patchSession: async (input) => ({ patched: await this.patchSession(input) }),
     patchSessionTags: ({ tenantId, sessionId, patch, now }) => ({
       tagged: this.patchSessionTags(tenantId, sessionId, patch, now),
     }),

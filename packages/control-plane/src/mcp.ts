@@ -95,6 +95,7 @@ import {
   SecretVariableMemberSchema,
   SecretVariableUpdateSchema,
   SessionLifecycleTimeoutsSchema,
+  SessionPatchSchema,
   SessionPathSchema,
   SessionStartFromIssueSchema,
   SessionStartSchema,
@@ -474,7 +475,7 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/personas",
     PersonaCreateSchema,
-    "Create a persona: the harness its sessions run, secretSetId from the sets its sessions use, and secretSetIds when attaching several sets, connectorIds, the connectors its sessions get ([] for none), the harness's own config files at paths the harness catalog accepts, each Inline (base64 content, up to 65536 bytes) or Stored (digest and sizeBytes of an uploaded file), optionally boxMemoryMib, the memory of each box its sessions boot, from 512 up to 65536, 2048 by default, optionally boxDiskMib, the disk of each box, from 1024 up to 262144, 131072 by default, and optionally sessionLifecycle, the seconds its sessions wait in each state before the next step: idleSeconds from Idle to Suspended, suspendedSeconds from Suspended to Stopped and stoppedSeconds from Stopped to Archived; a field left out takes the tenant's value, then the default. boxRetention and maxIdleSeconds are kept as stored settings and have no effect. Returns the persona with resolvedSessionLifecycle, the timeouts its sessions get. A turn attaches only secret sets its own session created.",
+    "Create a persona: the harness its sessions run, secretSetId from the sets its sessions use, and secretSetIds when attaching several sets, connectorIds, the connectors its sessions get ([] for none), the harness's own config files at paths the harness catalog accepts, each Inline (base64 content, up to 65536 bytes) or Stored (digest and sizeBytes of an uploaded file), optionally boxMemoryMib, the memory of each box its sessions boot when their start sets none, from 512 up to 65536, 2048 by default, optionally boxDiskMib, the disk of each box, from 1024 up to 262144, 131072 by default, and optionally sessionLifecycle, the seconds its sessions wait in each state before the next step: idleSeconds from Idle to Suspended, suspendedSeconds from Suspended to Stopped and stoppedSeconds from Stopped to Archived; a field left out takes the tenant's value, then the default. boxRetention and maxIdleSeconds are kept as stored settings and have no effect. Returns the persona with resolvedSessionLifecycle, the timeouts its sessions get. A turn attaches only secret sets its own session created.",
   ),
   rest(
     "tumpel_persona_upload_file",
@@ -1009,14 +1010,14 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/sessions",
     SessionStartSchema.extend({ repository: SessionStartSchema.shape.repository.describe(REPOSITORY_FORMAT) }),
-    "Start a session with its first prompt. noPrebuild boots the plain base image on every box the session boots; without it a start is refused PrebuildFailing or PrebuildFailed while the repository's prebuild configuration is Failing or Failed. If no host can take the box now, the start returns a Queued session that runs once one can. If no host can ever take the box, the start is refused NoHostAvailable. The session runs its persona's harness at the version the current release carries, with the persona's files and secret set. Leave model out to run the model the persona's harness settings file sets, or the harness's own default when it sets none; name one only to override that for this session. The harness list suggests models. The harness resolves the model and authenticates with the environment it receives. boxRetention, Off, Warm or Auto, decides what happens to the session's box after each turn and defaults to the persona's. tags, up to 16, group the session for tumpel_session_list. Returns {session, turn}. The turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. For a long job that needs many sessions, give a session a goal and a subscription with tumpel_subscription_create.",
+    "Start a session with its first prompt. noPrebuild boots the plain base image on every box the session boots; without it a start is refused PrebuildFailing or PrebuildFailed while the repository's prebuild configuration is Failing or Failed. If no host can take the box now, the start returns a Queued session that runs once one can. If no host can ever take the box, the start is refused NoHostAvailable. The session runs its persona's harness at the version the current release carries, with the persona's files and secret set. Leave model out to run the model the persona's harness settings file sets, or the harness's own default when it sets none; name one only to override that for this session. The harness list suggests models. The harness resolves the model and authenticates with the environment it receives. boxRetention, Off, Warm or Auto, decides what happens to the session's box after each turn and defaults to the persona's. boxMemoryMib, from 512 up to 65536, is the memory of the session's boxes; leave it out to take the persona's. tumpel_session_patch changes it later. tags, up to 16, group the session for tumpel_session_list. Returns {session, turn}. The turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. For a long job that needs many sessions, give a session a goal and a subscription with tumpel_subscription_create.",
   ),
   rest(
     "tumpel_session_start_from_issue",
     "POST",
     "/v1/sessions/from-issue",
     SessionStartFromIssueSchema,
-    "Start a session from an open issue of a GitHub repository, as tumpel_session_start does, with a first prompt the control plane writes from the issue: work the issue on the branch ticket/<issueNumber>-<slug>, push it and open a draft pull request that closes the issue. Pass the owner and name tumpel_github_list_repositories prints. Returns the session and its first turn; issue names the issue and the branch. The turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. Refused IssueNotFound for a missing issue and IssueNotOpen for a closed one or a pull request. For a long job that needs many sessions, give a session a goal and a subscription with tumpel_subscription_create.",
+    "Start a session from an open issue of a GitHub repository, as tumpel_session_start does, with a first prompt the control plane writes from the issue: work the issue on the branch ticket/<issueNumber>-<slug>, push it and open a draft pull request that closes the issue. Pass the owner and name tumpel_github_list_repositories prints. boxMemoryMib works as on tumpel_session_start. Returns the session and its first turn; issue names the issue and the branch. The turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. Refused IssueNotFound for a missing issue and IssueNotOpen for a closed one or a pull request. For a long job that needs many sessions, give a session a goal and a subscription with tumpel_subscription_create.",
   ),
   rest(
     "tumpel_session_list",
@@ -1176,6 +1177,13 @@ export const TOOLS: ToolDefinition[] = [
     "/v1/triggers/test",
     TRIGGER_TEST,
     "Match a trigger against a sample webhook payload, such as one from the recent deliveries in the GitHub App's settings, without starting anything. kind Stored tests the trigger triggerId; kind Draft tests trigger, the fields tumpel_trigger_create takes, before it exists. Returns matched, each condition with the values the payload holds at its field and whether it holds, the prompt the session would get, and missingFields, the placeholders the payload lacks, which would refuse a start.",
+  ),
+  rest(
+    "tumpel_session_patch",
+    "PATCH",
+    "/v1/sessions/{sessionId}",
+    SessionPathSchema.extend(SessionPatchSchema.shape),
+    "Change boxMemoryMib, the memory of the boxes a session boots from now on, from 512 up to 65536, for example after a turn ran out of memory. A box that is already up keeps its memory, so the change starts with the session's next box. To use it at once, stop the session with tumpel_session_stop and then send the next turn. On a Queued session it sets the memory of the first box and tries to place the session at once; the session keeps its place in the queue, its prompts, its tags and its subscription. Returns the session, whose boxMemoryMib is the memory of its next box. Refused NoHostAvailable for a Queued session when no host can ever hold a box of that memory; the session then waits on with the memory it had. Refused SessionFailed for a Failed session.",
   ),
   rest(
     "tumpel_session_set_tags",
