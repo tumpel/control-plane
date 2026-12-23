@@ -29,6 +29,9 @@ type HostStub = {
   askStarted(): Promise<void>;
   finishAsk(): Promise<void>;
   refuseCancel(): Promise<void>;
+  holdSteers(): Promise<void>;
+  steersStarted(): Promise<void>;
+  finishSteers(): Promise<void>;
   cancelRefused(): Promise<void>;
 };
 type LocalEnv = {
@@ -250,8 +253,8 @@ const enrol = async (hostId: string): Promise<void> => {
   );
 };
 
-const dial = async (hostId: string, received = 0): Promise<Channel> => {
-  const channel = dialHost({ origin, hostId, key: keys.privateKey, received });
+const dial = async (hostId: string, received = 0, protocolVersion?: number): Promise<Channel> => {
+  const channel = dialHost({ origin, hostId, key: keys.privateKey, received, protocolVersion });
   await channel.welcome;
   return channel;
 };
@@ -1257,4 +1260,217 @@ test("a turn that fails with a clone reason but keeps its box stores no discard"
   });
   const query = `SELECT (SELECT state FROM session_records WHERE session_id = '${id}') AS state, (SELECT count(*) FROM box_discards WHERE session_id = '${id}') AS discards`;
   assert.deepEqual(await rowsIn("TENANT", "tenant", query), { state: "Idle", discards: 0 });
+});
+
+const offerTurn = async (id: string): Promise<Channel> => {
+  await enrol(id);
+  await runTurn(id, id, { result: "Success" });
+  await store(`UPDATE turn_records SET state = 'Offered', phase = 'Offered' WHERE turn_id = '${id}'`);
+  return dial(id);
+};
+
+const steer = (turnId: string, prompt: string, now = Date.now()) =>
+  tenantApi(env.TENANT, "tenant").call("steerTurn", {
+    tenantId: "tenant",
+    turnId,
+    steer: { prompt },
+    now,
+  });
+
+const steerIdOf = async (turnId: string, prompt: string): Promise<string> => {
+  const { sent } = await steer(turnId, prompt);
+  assert.equal(sent.kind, "Sent");
+  return sent.kind === "Sent" ? sent.steer.steerId : "";
+};
+
+const steerStates = async (turnId: string): Promise<Record<string, string>> => {
+  const { steers } = await tenantApi(env.TENANT, "tenant").call("listSteers", { tenantId: "tenant", turnId });
+  return Object.fromEntries((steers ?? []).map(({ prompt, state }) => [prompt, state]));
+};
+
+const takeSteers = async (turnId: string) =>
+  (await tenantApi(env.TENANT, "tenant").call("takeSteers", { turnId, now: Date.now() })).taken;
+
+const endEvent = async (turnId: string): Promise<Record<string, unknown>> => {
+  const { event, missed } = await rowsIn(
+    "TENANT",
+    "tenant",
+    `SELECT json_extract(value, '$.payload.event') AS event, json_extract(value, '$.payload.missedSteers') AS missed
+     FROM event_pages, json_each(event_pages.events)
+     WHERE json_extract(value, '$.payload.turnId') = '${turnId}'
+       AND json_extract(value, '$.payload.event') IN ('TurnCompleted', 'TurnFailed')`,
+  );
+  return { event, missed };
+};
+
+test("a steer is pushed to the host of a turn that takes steers and reads Delivered once the host confirms it", async (t) => {
+  const id = "pushed";
+  const channel = await offerTurn(id);
+  t.after(channel.close);
+  const claim = { type: "TurnClaim", turnId: id, boxId: "box" } as const;
+  await channel.send({ ...claim, takesSteers: true });
+
+  const first = await steerIdOf(id, "use pnpm");
+  assert.deepEqual(await channel.next("TurnSteer"), {
+    type: "TurnSteer",
+    turnId: id,
+    steerId: first,
+    prompt: "use pnpm",
+  });
+  assert.deepEqual(await takeSteers(id), { kind: "Taken", prompts: [] });
+  assert.equal(await rowsWritten("tenant", () => channel.send(claim), "TENANT"), 0);
+  const next = channel.next("TurnSteer");
+  const answered = channel.beat({ sessionIds: [id], turnIds: [id] }).then(() => "no steer");
+  assert.equal(await Promise.race([next, answered]), "no steer");
+  assert.deepEqual(await steerStates(id), { "use pnpm": "Pending" });
+
+  const second = await steerIdOf(id, "skip the docs");
+  assert.equal((await next).steerId, first);
+  assert.equal((await channel.next("TurnSteer")).steerId, second);
+  await channel.send({ type: "TurnSteerDelivered", turnId: id, steerId: first });
+  await channel.send({ type: "TurnSteerDelivered", turnId: id, steerId: first });
+  assert.deepEqual(await steerStates(id), { "use pnpm": "Delivered", "skip the docs": "Pending" });
+});
+
+test("a host that was away gets the steers it did not confirm after its Welcome, oldest first", async (t) => {
+  const id = "away";
+  const first = await offerTurn(id);
+  await first.send({ type: "TurnClaim", turnId: id, boxId: "box", takesSteers: true });
+  await first.send({ type: "TurnSteerDelivered", turnId: id, steerId: await steerIdOf(id, "confirmed") });
+  const unconfirmed = await steerIdOf(id, "unconfirmed");
+  first.close();
+  await env.HOST.getByName(id).closeHandled();
+  await pass(id, 1);
+  const missed = await steerIdOf(id, "sent while away");
+  assert.deepEqual(await steerStates(id), {
+    confirmed: "Delivered",
+    unconfirmed: "Pending",
+    "sent while away": "Pending",
+  });
+
+  const second = await dial(id, first.received());
+  t.after(second.close);
+  assert.equal((await second.next("TurnSteer")).steerId, unconfirmed);
+  assert.equal((await second.next("TurnSteer")).steerId, missed);
+});
+
+test("the claim that sets a turn Running again decides anew how its waiting steers reach it", async (t) => {
+  const id = "claimed-again";
+  const channel = await offerTurn(id);
+  t.after(channel.close);
+  const claim = { type: "TurnClaim", turnId: id, boxId: "box" } as const;
+  await channel.send({ ...claim, takesSteers: true });
+  const steerId = await steerIdOf(id, "use pnpm");
+  await channel.next("TurnSteer");
+
+  const offerAgain = `UPDATE turn_records SET state = 'Offered' WHERE turn_id = '${id}'`;
+  await store(offerAgain);
+  await channel.send({ ...claim, takesSteers: true });
+  assert.equal((await channel.next("TurnSteer")).steerId, steerId);
+
+  await store(offerAgain);
+  await channel.send(claim);
+  await steerIdOf(id, "skip the docs");
+  const answered = channel.beat({ sessionIds: [id], turnIds: [id] }).then(() => "no steer");
+  assert.equal(await Promise.race([channel.next("TurnSteer"), answered]), "no steer");
+  assert.deepEqual(await takeSteers(id), { kind: "Taken", prompts: ["use pnpm", "skip the docs"] });
+  assert.deepEqual(await steerStates(id), { "use pnpm": "Delivered", "skip the docs": "Delivered" });
+});
+
+test("the event that ends a turn counts the steers it missed, and a later confirmation changes nothing", async (t) => {
+  const running = async (id: string): Promise<{ channel: Channel; unread: string }> => {
+    const channel = await offerTurn(id);
+    t.after(channel.close);
+    await channel.send({ type: "TurnClaim", turnId: id, boxId: "box", takesSteers: true });
+    await channel.send({ type: "TurnSteerDelivered", turnId: id, steerId: await steerIdOf(id, "read") });
+    return { channel, unread: await steerIdOf(id, "unread") };
+  };
+  const completed = await running("missed-completed");
+  await completed.channel.send(complete("missed-completed"));
+  const request = await completed.channel.next("SnapshotRequest");
+  assert.deepEqual((await steer("missed-completed", "too late")).sent, { kind: "NotRunning", state: "Running" });
+  await answerSnapshot(request, completed.channel);
+
+  const failed = await running("missed-failed");
+  await failed.channel.send({
+    type: "TurnFailed",
+    turnId: "missed-failed",
+    reason: "HarnessExited",
+    detail: "crashed",
+    failedAt,
+  });
+
+  const stopped = await running("missed-stopped");
+  await stopSession("missed-stopped");
+
+  for (const [turnId, { channel, unread }, event] of [
+    ["missed-completed", completed, "TurnCompleted"],
+    ["missed-failed", failed, "TurnFailed"],
+    ["missed-stopped", stopped, "TurnFailed"],
+  ] as const) {
+    await channel.send({ type: "TurnSteerDelivered", turnId, steerId: unread });
+    assert.deepEqual(await endEvent(turnId), { event, missed: 1 });
+    assert.deepEqual(await steerStates(turnId), { read: "Delivered", unread: "TurnEnded" });
+  }
+});
+
+test("a turn whose host went silent keeps its steers Pending and takes no new one", async () => {
+  const id = "silent-steer";
+  const channel = await offerTurn(id);
+  await channel.send({ type: "TurnClaim", turnId: id, boxId: "box", takesSteers: true });
+  await steerIdOf(id, "use pnpm");
+  channel.close();
+  await env.HOST.getByName(id).closeHandled();
+  await pass(id, GRACE_MS);
+  assert.deepEqual((await steer(id, "hurry")).sent, { kind: "NotRunning", state: "Unknown" });
+  assert.deepEqual(await steerStates(id), { "use pnpm": "Pending" });
+});
+
+test("a host that went back below channel 63 gets no steer until it returns", async (t) => {
+  const id = "rolled-back";
+  const first = await offerTurn(id);
+  await first.send({ type: "TurnClaim", turnId: id, boxId: "box", takesSteers: true });
+  first.close();
+  const older = await dial(id, first.received(), 62);
+  const steerId = await steerIdOf(id, "use pnpm");
+  const answered = older.beat({ sessionIds: [id], turnIds: [id] }).then(() => "no steer");
+  assert.equal(await Promise.race([older.next("TurnSteer"), answered]), "no steer");
+  older.close();
+  const back = await dial(id, older.received());
+  t.after(back.close);
+  assert.equal((await back.next("TurnSteer")).steerId, steerId);
+});
+
+test("a steer sent while a Welcome or a claim sends the waiting ones again reaches the host after them", {
+  timeout: 10_000,
+}, async (t) => {
+  for (const id of ["ordered-welcome", "ordered-claim"]) {
+    const claim = { type: "TurnClaim", turnId: id, boxId: "box", takesSteers: true } as const;
+    const host = env.HOST.getByName(id);
+    let channel = await offerTurn(id);
+    await channel.send(claim);
+    channel.close();
+    await host.closeHandled();
+    const now = Date.now();
+    await steer(id, "first", now);
+    await steer(id, "second", now - 1);
+
+    if (id === "ordered-claim") {
+      await store(`UPDATE turn_records SET state = 'Offered' WHERE turn_id = '${id}'`);
+      channel = await dial(id, channel.received());
+    }
+    await host.holdSteers();
+    let claimed: Promise<void> | undefined;
+    if (id === "ordered-claim") claimed = channel.send(claim);
+    else channel = await dial(id, channel.received());
+    t.after(channel.close);
+    await host.steersStarted();
+    await steer(id, "third", now);
+    await host.finishSteers();
+    await claimed;
+
+    const arrived: string[] = [];
+    while (arrived.length < 5) arrived.push((await channel.next("TurnSteer")).prompt);
+    assert.deepEqual(arrived, ["first", "second", "third", "first", "second"], id);
+  }
 });

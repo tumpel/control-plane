@@ -7,6 +7,7 @@ export type ControlMessage = Schemas["Channel.ControlMessage"];
 export type HostMessage = Schemas["Channel.HostMessage"];
 type ControlEnvelope = Schemas["Channel.ControlEnvelope"];
 type HostEnvelope = Schemas["Channel.HostEnvelope"];
+type Pushed = ControlMessage | Extract<ControlEnvelope, { type: "TurnSteer" }>;
 
 const HELLO_CONTEXT = "tumpel-channel-hello-v1";
 const USAGE = {
@@ -26,7 +27,7 @@ export type Health = Pick<Extract<HostEnvelope, { type: "Heartbeat" }>, "health"
 export type Channel = {
   welcome: Promise<Extract<ControlEnvelope, { type: "Welcome" }>>;
   closed: Promise<{ code: number; reason: string }>;
-  next<T extends ControlMessage["type"]>(type: T): Promise<Extract<ControlMessage, { type: T }>>;
+  next<T extends Pushed["type"]>(type: T): Promise<Extract<Pushed, { type: T }>>;
   send(message: HostMessage): Promise<void>;
   beat(held: Held, memoryAvailableMib?: number, telemetry?: Schemas["MetricBatch"], health?: Health): Promise<void>;
   received(): number;
@@ -43,24 +44,38 @@ type Dialled = {
   guestProtocol?: GuestRange;
   received?: number;
   boxCapacity?: number;
+  protocolVersion?: number;
 };
 
 const helloBytes = (nonce: string, hostId: string): Buffer =>
   Buffer.concat([Buffer.from(HELLO_CONTEXT), Buffer.of(0), Buffer.from(nonce), Buffer.of(0), Buffer.from(hostId)]);
 
-export const dial = ({ origin, hostId, key, guestProtocol, received = 0, boxCapacity = 2 }: Dialled): Channel => {
+export const dial = ({
+  origin,
+  hostId,
+  key,
+  guestProtocol,
+  received = 0,
+  boxCapacity = 2,
+  protocolVersion = ChannelProtocol.Version,
+}: Dialled): Channel => {
   const url = new URL(`/v1/hosts/${hostId}/channel`, origin);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   const socket = new WebSocket(url);
   const welcome = Promise.withResolvers<Extract<ControlEnvelope, { type: "Welcome" }>>();
   const closed = Promise.withResolvers<{ code: number; reason: string }>();
-  const inbox: ControlMessage[] = [];
-  const waiting: { type: string; resolve: (message: ControlMessage) => void }[] = [];
+  const inbox: Pushed[] = [];
+  const waiting: { type: string; resolve: (message: Pushed) => void }[] = [];
   const beats: PromiseWithResolvers<void>[] = [];
   let cursor = received;
   let sent = 0;
   const unacked = new Map<number, { message: HostMessage; frame: PromiseWithResolvers<void> }>();
   const write = (envelope: HostEnvelope): void => socket.send(JSON.stringify(envelope));
+  const arrive = (message: Pushed): void => {
+    const waiter = waiting.findIndex(({ type }) => type === message.type);
+    if (waiter === -1) inbox.push(message);
+    else waiting.splice(waiter, 1)[0]?.resolve(message);
+  };
 
   socket.addEventListener("message", (event) => {
     const envelope: ControlEnvelope = JSON.parse(String(event.data));
@@ -68,7 +83,7 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0, boxCapa
       write({
         type: "Hello",
         hostId,
-        protocolVersion: ChannelProtocol.Version,
+        protocolVersion,
         supervisorVersion: "ct-test-host",
         signature: sign(null, helloBytes(envelope.nonce, hostId), key).toString("base64"),
         boxCapacity,
@@ -95,21 +110,19 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0, boxCapa
         .get(envelope.seq)
         ?.frame.reject(new Error(`the control plane refused frame ${envelope.seq}: ${envelope.reason}`));
     }
+    if (envelope.type === "TurnSteer") arrive(envelope);
     if (envelope.type !== "Frame") return;
     cursor = envelope.seq;
-    const waiter = waiting.findIndex(({ type }) => type === envelope.message.type);
-    if (waiter === -1) inbox.push(envelope.message);
-    else waiting.splice(waiter, 1)[0]?.resolve(envelope.message);
+    arrive(envelope.message);
   });
   socket.addEventListener("close", ({ code, reason }) => closed.resolve({ code, reason }));
 
   return {
     welcome: welcome.promise,
     closed: closed.promise,
-    next: <T extends ControlMessage["type"]>(type: T) =>
-      new Promise<Extract<ControlMessage, { type: T }>>((resolve) => {
-        const matches = (message: ControlMessage): message is Extract<ControlMessage, { type: T }> =>
-          message.type === type;
+    next: <T extends Pushed["type"]>(type: T) =>
+      new Promise<Extract<Pushed, { type: T }>>((resolve) => {
+        const matches = (message: Pushed): message is Extract<Pushed, { type: T }> => message.type === type;
         const held = inbox.findIndex(matches);
         const message = held === -1 ? undefined : inbox.splice(held, 1)[0];
         if (message !== undefined && matches(message)) return resolve(message);

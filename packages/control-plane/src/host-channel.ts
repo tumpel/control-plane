@@ -17,8 +17,9 @@ import type {
   HostMessage,
   MetricBatch,
   StoredControlMessage,
+  TurnSteer,
 } from "./channel/protocol.ts";
-import { ANTIGRAVITY_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
+import { ANTIGRAVITY_CHANNEL_PROTOCOL, STEER_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
 import { sha256Hex } from "./crypto.ts";
 import { hostChannelProtocols, hostGuestProtocols, hosts } from "./db/central-schema.ts";
 import { centralDb, type DurableDb, durableDb } from "./db/client.ts";
@@ -187,6 +188,14 @@ export class HostChannel extends DurableObject<Env> {
       this.port(socket).send({ type: "ReleasePublished", releaseVersion });
       socket.serializeAttachment(attachment);
     }
+  }
+
+  steer(steers: TurnSteer[]): void {
+    const socket = this.openSocket();
+    if (socket === undefined) return;
+    const { connection } = this.attachment(socket);
+    if (connection.phase !== "Open" || connection.protocolVersion < STEER_CHANNEL_PROTOCOL) return;
+    for (const steer of steers) this.port(socket).send(steer);
   }
 
   send(message: StoredControlMessage, prepared?: ControlMessage): Promise<OfferSent> {

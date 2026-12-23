@@ -1168,14 +1168,17 @@ export const steerTurn = async (
     return refuse(409, {
       code: "TurnNotRunning",
       title: "Turn not running",
-      detail: `turn ${turnId} is ${sent.state}, and only a Running turn takes a steer`,
+      detail:
+        sent.state === "Running"
+          ? `the harness of turn ${turnId} is done and the turn only waits for its snapshot, so nothing reads a steer`
+          : `turn ${turnId} is ${sent.state}, and only a Running turn takes a steer`,
       fix: "Send the prompt as the session's next turn instead",
     });
   }
   return refuse(409, {
     code: "SteerUnsupported",
     title: "Turn takes no steer",
-    detail: `turn ${turnId} runs in a box that reads no steer: only a Claude Code turn on a host that runs connectors, with a persona .claude/settings.json that is a JSON object, takes one`,
+    detail: sent.detail,
     fix: "Send the prompt as the session's next turn instead",
   });
 };

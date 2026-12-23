@@ -466,7 +466,7 @@ export type SteerSent =
   | { kind: "Sent"; steer: Steer }
   | { kind: "NotFound" }
   | { kind: "NotRunning"; state: Turn["state"] }
-  | { kind: "Unsupported" };
+  | { kind: "Unsupported"; detail: string };
 export type SteersTaken = { kind: "Taken"; prompts: string[] } | { kind: "Closed" };
 
 export type CancelTurn =
@@ -547,6 +547,7 @@ export type TurnRow = {
   failed_at: string | null;
   cost_basis: string;
   cost_micro_usd: number;
+  takes_steers: boolean;
   details: TurnDetails;
 };
 
@@ -669,6 +670,7 @@ const toTurnRow = (turn: TurnRecord, offering = false): TurnRow => ({
   failed_at: turn.details.failure?.failedAt ?? null,
   cost_basis: turn.costBasis,
   cost_micro_usd: turn.costMicroUsd,
+  takes_steers: turn.takesSteers === 1,
   details: turn.details,
 });
 
@@ -715,7 +717,7 @@ type TurnFailed = Extract<SessionHostMessage, { type: "TurnFailed" }>;
 type TurnClaim = Extract<SessionHostMessage, { type: "TurnClaim" }>;
 type TurnEvent = Extract<
   SessionHostMessage,
-  { type: "TurnImageFetching" | "TurnRepositoryReady" | "TurnLines" | "TurnComplete" }
+  { type: "TurnImageFetching" | "TurnRepositoryReady" | "TurnLines" | "TurnSteerDelivered" | "TurnComplete" }
 >;
 type RestoreDownloads = Extract<StoredControlMessage, { type: "RestoreDownloads" }>;
 type StoredTurnOffer = Extract<StoredControlMessage, { type: "TurnOffer" }>;
@@ -2228,7 +2230,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     advancesStreak: boolean,
   ): void {
     const detail = turnFailureDetail(fullDetail);
-    this.appendEvent({ event: "TurnFailed", turnId, sessionId, reason, detail }, now);
+    this.appendEvent({ event: "TurnFailed", turnId, sessionId, reason, detail, ...this.missedSteers(turnId) }, now);
     this.turnSettled({ kind: "Failed", sessionId, turnId, reason, detail, advancesStreak }, now);
   }
 
@@ -2979,7 +2981,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
         holds: welcoming ? this.holdsOn(hostId) : null,
       };
     });
-    if (holds !== null) await this.host(hostId).welcome(holds, await this.welcomeOrders(hostId, holds));
+    if (holds !== null) {
+      await this.host(hostId).welcome(holds, await this.welcomeOrders(hostId, holds));
+      const steered = this.inFlightOn(hostId).filter((turn) => turn.state === "Running" && turn.takes_steers);
+      await this.pushSteers(
+        hostId,
+        steered.map((turn) => turn.turn_id),
+      );
+    }
 
     const sent = this.inFlightOn(hostId).filter(
       (turn) =>
@@ -4746,28 +4755,79 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  protected async steerTurn(tenantId: string, turnId: string, prompt: string, now: number): Promise<SteerSent> {
-    const turn = this.getTurn(tenantId, turnId);
+  private steerRefusal(
+    tenantId: string,
+    turnId: string,
+  ): Extract<SteerSent, { kind: "NotFound" | "NotRunning" }> | null {
+    const turn = this.getTurn(tenantId, turnId, this.staleHosts());
     if (turn === null) return { kind: "NotFound" };
-    if (turn.state !== "Running") return { kind: "NotRunning", state: turn.state };
-    const session = this.sessionRow(turn.sessionId);
-    if (session === null) throw new Error(`turn ${turnId} has no session ${turn.sessionId}`);
-    if (session.harness !== "ClaudeCode") return { kind: "Unsupported" };
-    const { personaFiles, turnSteers: steers } = tenantSchema;
-    const db = durableDb(this.ctx.storage, tenantSchema);
-    const held = db
-      .select({ digest: personaFiles.digest })
-      .from(personaFiles)
-      .where(and(eq(personaFiles.personaId, session.persona_id), eq(personaFiles.path, STEER_SETTINGS_PATH)))
-      .get();
-    if ((await this.mergedSteerSettings(tenantId, held?.digest ?? null)) === null) {
-      return { kind: "Unsupported" };
-    }
-    if (this.turnRow(turnId)?.state !== "Running") return { kind: "NotRunning", state: turn.state };
-    const steerId = newId();
+    if (turn.state !== "Running" || this.snapshotAsked(turnId)) return { kind: "NotRunning", state: turn.state };
+    return null;
+  }
 
-    db.insert(steers).values({ steerId, turnId, prompt, createdAt: now, delivered: 0 }).run();
-    return { kind: "Sent", steer: { steerId, turnId, prompt, state: "Pending", createdAt: now } };
+  protected async steerTurn(tenantId: string, turnId: string, prompt: string, now: number): Promise<SteerSent> {
+    const refusal = this.steerRefusal(tenantId, turnId);
+    if (refusal !== null) return refusal;
+    const turn = this.presentTurnRow(turnId);
+    const session = this.records.presentSession(turn.session_id);
+    if (session.harness !== "ClaudeCode")
+      return {
+        kind: "Unsupported",
+        detail: `turn ${turnId} runs ${session.harness}, and only Claude Code takes a steer`,
+      };
+    if (!turn.takes_steers && !(await this.readsInbox(tenantId, session.personaId)))
+      return {
+        kind: "Unsupported",
+        detail: `turn ${turnId} runs in a box that takes a steer only when the persona's ${STEER_SETTINGS_PATH} is a JSON object`,
+      };
+    if ((await this.ordersOutOf(turn)).length > 0) return { kind: "NotRunning", state: "Running" };
+    const late = this.steerRefusal(tenantId, turnId);
+    if (late !== null) return late;
+    const steerId = newId();
+    const { turnSteers: steers } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const newest = db
+      .select({ createdAt: max(steers.createdAt) })
+      .from(steers)
+      .where(eq(steers.turnId, turnId))
+      .get();
+    const createdAt = Math.max(now, (newest?.createdAt ?? 0) + 1);
+    db.insert(steers).values({ steerId, turnId, prompt, createdAt, delivered: 0 }).run();
+    const running = this.presentTurnRow(turnId);
+    if (running.takes_steers) await this.pushSteers(running.host_id, [turnId]);
+    return { kind: "Sent", steer: { steerId, turnId, prompt, state: "Pending", createdAt } };
+  }
+
+  private async pushSteers(hostId: string, turnIds: string[]): Promise<void> {
+    if (turnIds.length === 0) return;
+    const { turnSteers: steers } = tenantSchema;
+    const pending = durableDb(this.ctx.storage, tenantSchema)
+      .select({ turnId: steers.turnId, steerId: steers.steerId, prompt: steers.prompt })
+      .from(steers)
+      .where(and(inJsonList(steers.turnId, turnIds), eq(steers.delivered, 0)))
+      .orderBy(asc(steers.createdAt), asc(steers.steerId))
+      .all();
+    if (pending.length === 0) return;
+    await this.host(hostId).steer(pending.map((steer) => ({ type: "TurnSteer", ...steer })));
+  }
+
+  private steerDelivered(turnId: string, steerId: string): void {
+    const { turnSteers: steers } = tenantSchema;
+    durableDb(this.ctx.storage, tenantSchema)
+      .update(steers)
+      .set({ delivered: 1 })
+      .where(and(eq(steers.turnId, turnId), eq(steers.steerId, steerId), eq(steers.delivered, 0)))
+      .run();
+  }
+
+  private missedSteers(turnId: string): { missedSteers?: number } {
+    const { turnSteers: steers } = tenantSchema;
+    const missed = durableDb(this.ctx.storage, tenantSchema)
+      .select({ missedSteers: count() })
+      .from(steers)
+      .where(and(eq(steers.turnId, turnId), eq(steers.delivered, 0)))
+      .get();
+    return missed === undefined || missed.missedSteers === 0 ? {} : missed;
   }
 
   protected listSteers({
@@ -4807,7 +4867,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected takeSteers(turnId: string): SteersTaken {
     return this.records.transaction(() => {
-      if (this.turnRow(turnId)?.state !== "Running") return { kind: "Closed" };
+      const turn = this.turnRow(turnId);
+      if (turn?.state !== "Running") return { kind: "Closed" };
+      if (turn.takes_steers) return { kind: "Taken", prompts: [] };
       const { turnSteers: steers } = tenantSchema;
       const db = durableDb(this.ctx.storage, tenantSchema);
       const pending = db
@@ -4833,6 +4895,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .run();
       return { kind: "Taken", prompts: pending.map((steer) => steer.prompt) };
     });
+  }
+
+  private async readsInbox(tenantId: string, personaId: string): Promise<boolean> {
+    const { personaFiles } = tenantSchema;
+    const held = durableDb(this.ctx.storage, tenantSchema)
+      .select({ digest: personaFiles.digest })
+      .from(personaFiles)
+      .where(and(eq(personaFiles.personaId, personaId), eq(personaFiles.path, STEER_SETTINGS_PATH)))
+      .get();
+    return (await this.mergedSteerSettings(tenantId, held?.digest ?? null)) !== null;
   }
 
   private async mergedSteerSettings(tenantId: string, digest: string | null): Promise<string | null> {
@@ -6684,9 +6756,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { type: "TurnWithdrawn", turnId: turn.turn_id };
     }
     const now = Date.now();
+    const takesSteers = message.takesSteers === true;
     this.records.transaction(() => {
       this.records.updateTurn(turn.turn_id, {
         state: "Running",
+        takesSteers: Number(takesSteers),
         updatedAt: now,
         details: message.retainedDisk === true ? { offeredBoot: undefined } : {},
       });
@@ -6695,6 +6769,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.appendEvent({ event: "TurnStarted", turnId: turn.turn_id, sessionId: turn.session_id }, now);
       this.prebuildBuilding(turn.session_id, now);
     });
+    if (takesSteers) await this.pushSteers(hostId, [turn.turn_id]);
     return { type: "TurnClaimed", turnId: turn.turn_id };
   }
 
@@ -6703,6 +6778,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (message.type === "TurnRepositoryReady") return this.recordCheckout(turn, session, message);
     if (message.type === "TurnImageFetching") return;
     if (turn.state !== "Running") return;
+    if (message.type === "TurnSteerDelivered") return this.steerDelivered(turn.turn_id, message.steerId);
     if (message.type === "TurnLines")
       return this.appendLines(tenantId, session, turn, message.firstLineSeq, message.lines, now);
     const held = await this.lastLineSeq(tenantId, session, turn);
@@ -7257,7 +7333,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.records.updateTurn(turnId, { state: "Completed", lineCount: ended.lineCount, updatedAt: now });
       this.recordCost(turnId, ended.cost);
       this.records.updateSession(sessionId, { state, lastLineSeq: ended.lastLineSeq, updatedAt: now });
-      this.appendEvent({ event: "TurnCompleted", turnId: request.turnId, sessionId: request.sessionId }, now);
+      this.appendEvent({ event: "TurnCompleted", turnId, sessionId, ...this.missedSteers(turnId) }, now);
       this.turnSettled({ kind: "Completed", sessionId: request.sessionId, turnId: request.turnId }, now);
       this.sessionEntered(request.sessionId, state, now, request.turnId);
       this.releaseConnectors();
