@@ -1183,7 +1183,7 @@ export const TOOLS: ToolDefinition[] = [
     "PATCH",
     "/v1/sessions/{sessionId}",
     SessionPathSchema.extend(SessionPatchSchema.shape),
-    "Change boxMemoryMib, the memory of the boxes a session boots from now on, from 512 up to 65536, for example after a turn ran out of memory. A box that is already up keeps its memory, so the change starts with the session's next box. To use it at once, stop the session with tumpel_session_stop and then send the next turn. On a Queued session it sets the memory of the first box and tries to place the session at once; the session keeps its place in the queue, its prompts, its tags and its subscription. Returns the session, whose boxMemoryMib is the memory of its next box. Refused NoHostAvailable for a Queued session when no host can ever hold a box of that memory; the session then waits on with the memory it had. Refused SessionFailed for a Failed session.",
+    "Change boxMemoryMib, the memory of the boxes a session boots from now on, from 512 up to 65536, for example after a turn ran out of memory. A box that is already up keeps its memory, so the change starts with the session's next box. To use it at once, stop the session with tumpel_session_stop and then send the next turn. On a Queued session it sets the memory of the first box and tries to place the session at once; the session keeps its place in the queue, its prompts, its tags and its subscription. A turn that waits in a session that already had a box keeps waiting too; when no host can ever hold a box of that memory, it waits until you set a smaller one. Returns the session, whose boxMemoryMib is the memory of its next box. Refused NoHostAvailable for a Queued session when no host can ever hold a box of that memory, and ImageNotReleased for a Queued session when the published release is unreadable or carries no guest image of its harness version; the session then waits on with the memory it had. Refused SessionFailed for a Failed session.",
   ),
   rest(
     "tumpel_session_set_tags",
@@ -1303,7 +1303,7 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/metrics",
     MetricWindowSchema,
-    "List every metric with series seen between from and to (ISO 8601 with an offset), each with its unit, kind and its dimensions with their values and series counts. filter takes dimension:value entries; one dimension repeated is OR, different dimensions AND. turn.memory.used is the most memory a turn's box had in use; read its max and p90 by personaName and repository to choose a boxMemoryMib. Returns {metrics: [{metric, unit, kind, description, facets}], usage: {tier, counters: [{measure, window, used, limit, resetsAt}]}}, where usage is the tenant's use of each of its limits in the current windows.",
+    "List every metric with series seen between from and to (ISO 8601 with an offset), each with its unit, kind and its dimensions with their values and series counts. filter takes dimension:value entries; one dimension repeated is OR, different dimensions AND. turn.memory.used is the most memory a turn's box had in use; read its max and p90 by personaName and repository to choose a boxMemoryMib. It counts the turns of the last 90 days alone, also in a longer window. Returns {metrics: [{metric, unit, kind, description, facets}], usage: {tier, counters: [{measure, window, used, limit, resetsAt}]}}, where usage is the tenant's use of each of its limits in the current windows.",
   ),
   rest(
     "tumpel_metrics_query",
@@ -1317,7 +1317,7 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/metrics/{metric}/turns",
     MetricPathSchema.extend(MetricTurnQuerySchema.shape),
-    "List the turn points behind a Turn metric between from and to, each with its turnId, sessionId, value and dimensions; sessionId keeps one session's points. order is CreatedAscending (oldest first, the default), CreatedDescending or ValueDescending, which puts the highest value first. turn.memory.used filters by personaId, personaName and repository alone. Pass the cursor of the previous page with the same order to read on; finished is true when no point follows.",
+    "List the turn points behind a Turn metric between from and to, each with its turnId, sessionId, value and dimensions; sessionId keeps one session's points. order is CreatedAscending (oldest first, the default), CreatedDescending or ValueDescending, which puts the highest value first. turn.memory.used lists the turns of the last 90 days alone, also in a longer window, and filters by personaId, personaName and repository alone. Pass the cursor of the previous page with the same order to read on; finished is true when no point follows.",
   ),
 ];
 

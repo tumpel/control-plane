@@ -46,10 +46,15 @@ const read = async <Body>(token: string, path: string, query: Record<string, str
 
 const storeTurns = async (
   tenantId: string,
-  { personaId, name, repository }: { personaId: string; name: string; repository: string },
+  {
+    personaId,
+    name,
+    repository,
+    createdAt = JANUARY,
+  }: { personaId: string; name: string; repository: string; createdAt?: number },
   used: readonly number[],
 ): Promise<void> => {
-  const turns = `SELECT '${personaId}-' || key AS turn_id, ${JANUARY} + key AS created_at, value AS used_mib
+  const turns = `SELECT '${personaId}-' || key AS turn_id, ${createdAt} + key AS created_at, value AS used_mib
     FROM json_each('${JSON.stringify(used)}')`;
   for (const statement of [
     `INSERT INTO personas (persona_id, tenant_id, name, harness, created_at, updated_at)
@@ -181,4 +186,28 @@ test("the turns behind the used memory page through every order, with the heavie
     model: "model",
     outcome: "Completed",
   });
+});
+
+test("the catalog and the turns of the used memory reach back 90 days, and still answer a window that starts or ends before that", async () => {
+  const { device } = await signIn("aged");
+  const daysAgo = (days: number) => JANUARY - days * 86_400_000;
+  const old = { personaId: "old", name: "Old", repository: REPOSITORY, createdAt: daysAgo(91) };
+  const kept = { personaId: "kept", name: "Kept", repository: REPOSITORY, createdAt: daysAgo(89) };
+  await storeTurns("aged", old, [4000]);
+  await storeTurns("aged", kept, [600]);
+
+  for (const { ends, personas, turnIds } of [
+    { ends: 0, personas: [{ value: "kept", seriesCount: 1 }], turnIds: ["kept-0"] },
+    { ends: 90.5, personas: undefined, turnIds: [] },
+  ]) {
+    const window = { from: new Date(daysAgo(200)).toISOString(), to: new Date(daysAgo(ends)).toISOString() };
+    const catalog = await read<{ metrics: Metric[] }>(device, "/v1/metrics", window);
+    const memory = catalog.body.metrics.find(({ metric }) => metric === "turn.memory.used");
+    assert.deepEqual(memory?.facets.find(({ dimension }) => dimension === "personaId")?.values, personas);
+    const { body } = await read<Turns>(device, "/v1/metrics/turn.memory.used/turns", {
+      ...window,
+      order: "ValueDescending",
+    });
+    assert.deepEqual([body.points.map(({ turnId }) => turnId), body.finished], [turnIds, true]);
+  }
 });

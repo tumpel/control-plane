@@ -663,6 +663,12 @@ test("a session placed after its subscription expired but before the alarm gets 
   assert.deepEqual({ state, reason }, { state: "Ended", reason: "Expired" });
 });
 
+const sendAs = async (request: Awaited<ReturnType<typeof turnRequests>>, sessionId: string): Promise<string> => {
+  const response = await request(`/v1/sessions/${sessionId}/turns`, { method: "POST", body: '{"prompt":"next"}' });
+  assert.equal(response.status, 200);
+  return ((await response.json()) as { turnId: string }).turnId;
+};
+
 const endTurn = async (channel: Channel, { turnId, boxId }: { turnId: string; boxId: string }): Promise<void> => {
   await channel.send({ type: "TurnClaim", turnId, boxId });
   await channel.next("TurnClaimed");
@@ -713,10 +719,7 @@ test("a changed memory leaves the box that is up alone and counts for each next 
   t.after(away.close);
   const { sessionId } = await start({ boxMemoryMib: 2048 });
   const request = await turnRequests("changed", "caller", await tenant().pass(0));
-  const send = async () => {
-    const response = await request(`/v1/sessions/${sessionId}/turns`, { method: "POST", body: '{"prompt":"next"}' });
-    assert.equal(response.status, 200, await response.text());
-  };
+  const send = () => sendAs(request, sessionId);
   const stopBox = () => store(`UPDATE session_records SET state = 'Stopped' WHERE session_id = '${sessionId}'`);
   await endTurn(home, await home.next("TurnOffer"));
 
@@ -821,70 +824,149 @@ for (const step of ["Fleet", "Wake"] as const) {
   });
 }
 
-const waitingStart = async (tenantId: string) => {
-  const opened = await openTenant(tenantId, [tenantId]);
-  const { runTurn, stopSession, start, sessionOf, connect } = opened;
-  await runTurn("full", tenantId, 16_000);
-  const channel = await connect(tenantId, ["full"]);
-  const { sessionId } = await start({ boxMemoryMib: 3000 });
-  return {
-    ...opened,
-    channel,
-    sessionId,
-    waitsWith: async (boxMemoryMib: number) => {
-      const session = await sessionOf(sessionId);
-      assert.deepEqual([session.state, session.boxMemoryMib], ["Queued", boxMemoryMib]);
-    },
-    placedWith: async (boxMemoryMib: number) => {
-      await stopSession("full");
-      await channel.send(boxGone("full"));
-      assert.equal((await channel.next("TurnOffer")).boxMemoryMib, boxMemoryMib);
-    },
-  };
-};
-
-test("a memory changed while the release is unreadable is not stored, and the start waits on", async (t) => {
-  const { tenant, channel, sessionId, patch, waitsWith, placedWith } = await waitingStart("unreadable");
+test("a memory changed while the release is unreadable is refused with what to do and not stored, and the start waits on", async (t) => {
+  const opened = await openTenant("unreadable", ["unreadable"]);
+  const { tenant, runTurn, stopSession, start, sessionOf, connect } = opened;
+  await runTurn("full", "unreadable", 16_000);
+  const channel = await connect("unreadable", ["full"]);
   t.after(channel.close);
   t.after(() => publish(localRelease()));
+  const { sessionId } = await start({ boxMemoryMib: 3000 });
   await publish("unreadable");
-  await tenant().pass(RELEASE_CACHE_MS);
-  await assert.rejects(patch(sessionId, 2048));
-  await waitsWith(3000);
+  const request = await turnRequests("unreadable", "full", await tenant().pass(RELEASE_CACHE_MS));
+
+  const response = await request(`/v1/sessions/${sessionId}`, { method: "PATCH", body: '{"boxMemoryMib":2048}' });
+  const { code, title, fix } = (await response.json()) as { code: string; title: string; fix: string };
+  assert.deepEqual([response.status, code, title], [422, "ImageNotReleased", "The published release is unreadable"]);
+  assert.equal(
+    fix,
+    "Ask the operator to publish a release with the release workflow, then change the memory again; until then the session waits with the memory it had",
+  );
+  const { state, boxMemoryMib } = await sessionOf(sessionId);
+  assert.deepEqual([state, boxMemoryMib], ["Queued", 3000]);
+
   await publish(localRelease());
-  await placedWith(3000);
+  await stopSession("full");
+  await channel.send(boxGone("full"));
+  assert.equal((await channel.next("TurnOffer")).boxMemoryMib, 3000);
 });
 
-for (const [id, release] of [
-  ["unreadable", "unreadable"],
-  ["imageless", { ...localRelease(), images: [], harnessLayers: [] }],
-] as const) {
-  test(`a change of memory never ends a waiting start, also when the release turns ${id} after its check`, async (t) => {
-    const { tenant, channel, sessionId, patch, waitsWith, placedWith } = await waitingStart(`turns-${id}`);
+const UNPLACEABLE = [
+  { id: "unreadable", cause: "the release is unreadable", release: "unreadable", settings: "settings" },
+  {
+    id: "imageless",
+    cause: "the release carries no image",
+    release: { ...localRelease(), images: [], harnessLayers: [] },
+    settings: "settings",
+  },
+  {
+    id: "settingless",
+    cause: "the persona's settings file cannot be read",
+    release: localRelease(),
+    settings: "missing",
+  },
+];
+
+for (const { id, cause, release, settings } of UNPLACEABLE) {
+  test(`a change of memory never ends a waiting start, also when ${cause} after its check`, async (t) => {
+    const tenantId = `start-${id}`;
+    const opened = await openTenant(tenantId, [tenantId]);
+    const { tenant, store, runTurn, stopSession, start, patch, sessionOf, connect } = opened;
+    await runTurn("full", tenantId, 16_000);
+    const channel = await connect(tenantId, ["full"]);
     t.after(channel.close);
     t.after(() => publish(localRelease()));
+    const { sessionId } = await start({ boxMemoryMib: 3000 });
+
     await tenant().hold("Fleet");
     const changed = patch(sessionId, 2048);
     await tenant().reached();
     await publish(release);
+    await store(`UPDATE persona_files SET digest = '${settings}'`);
     await tenant().pass(RELEASE_CACHE_MS);
     await tenant().release();
     assert.equal((await changed).kind, "Patched");
-    await waitsWith(2048);
+    const { state, boxMemoryMib } = await sessionOf(sessionId);
+    assert.deepEqual([state, boxMemoryMib], ["Queued", 2048]);
+
     await publish(localRelease());
+    await store("UPDATE persona_files SET digest = 'settings'");
     await tenant().pass(RELEASE_CACHE_MS);
-    await placedWith(2048);
+    await stopSession("full");
+    await channel.send(boxGone("full"));
+    assert.equal((await channel.next("TurnOffer")).boxMemoryMib, 2048);
+  });
+
+  test(`a change of memory never ends a turn that waits in a session that had a box, also when ${cause}`, async (t) => {
+    const tenantId = `turn-${id}`;
+    const opened = await openTenant(tenantId, [tenantId]);
+    const { tenant, store, runTurn, stopSession, start, patch, sessionOf, turnOf, connect } = opened;
+    const channel = await connect(tenantId, []);
+    t.after(channel.close);
+    t.after(() => publish(localRelease()));
+    const { sessionId } = await start({ boxMemoryMib: 3000 });
+    await endTurn(channel, await channel.next("TurnOffer"));
+    await store(`UPDATE session_records SET state = 'Stopped' WHERE session_id = '${sessionId}'`);
+    await runTurn("full", tenantId, 16_000);
+    const turnId = await sendAs(await turnRequests(tenantId, "full", await tenant().pass(0)), sessionId);
+
+    await publish(release);
+    await store(`UPDATE persona_files SET digest = '${settings}'`);
+    await tenant().pass(RELEASE_CACHE_MS);
+    assert.equal((await patch(sessionId, 2048)).kind, "Patched");
+    assert.equal((await turnOf(turnId)).state, "Offered");
+    assert.equal((await sessionOf(sessionId)).boxMemoryMib, 2048);
+
+    await publish(localRelease());
+    await store("UPDATE persona_files SET digest = 'settings'");
+    await tenant().pass(RELEASE_CACHE_MS);
+    await stopSession("full");
+    await channel.send(boxGone("full"));
+    const offer = await channel.next("TurnOffer");
+    assert.deepEqual([offer.turnId, offer.boxMemoryMib], [turnId, 2048]);
   });
 }
 
-test("a change of memory never ends a waiting start whose persona's settings file cannot be read", async (t) => {
-  const { store, channel, sessionId, patch, waitsWith, placedWith } = await waitingStart("settingless");
+test("a turn that waits in a session that had a box outlasts a memory no host can hold, also when a host frees room", async (t) => {
+  const opened = await openTenant("outgrown", ["outgrown"]);
+  const { tenant, store, runTurn, stopSession, start, patch, turnOf, connect } = opened;
+  const channel = await connect("outgrown", []);
   t.after(channel.close);
-  await store("UPDATE persona_files SET digest = 'missing'");
+  const { sessionId } = await start({ boxMemoryMib: 3000 });
+  await endTurn(channel, await channel.next("TurnOffer"));
+  await store(`UPDATE session_records SET state = 'Stopped' WHERE session_id = '${sessionId}'`);
+  await runTurn("full", "outgrown", 16_000);
+  const turnId = await sendAs(await turnRequests("outgrown", "full", await tenant().pass(0)), sessionId);
+
+  const { kind, session } = await patch(sessionId, 60_000);
+  assert.deepEqual([kind, session.boxMemoryMib], ["Patched", 60_000]);
+  assert.equal((await turnOf(turnId)).state, "Offered");
+  await stopSession("full");
+  await channel.send(boxGone("full"));
+  assert.equal((await turnOf(turnId)).state, "Offered");
+
   await patch(sessionId, 2048);
-  await waitsWith(2048);
-  await store("UPDATE persona_files SET digest = 'settings'");
-  await placedWith(2048);
+  const offer = await channel.next("TurnOffer");
+  assert.deepEqual([offer.turnId, offer.boxMemoryMib], [turnId, 2048]);
+});
+
+test("a turn that its updating host hands over outlasts a memory no other host can hold", async (t) => {
+  const { start, patch, turnOf, connect } = await openTenant("outgrows", ["updating", "small"]);
+  const updating = await connect("updating", []);
+  t.after(updating.close);
+  const { sessionId } = await start({ boxMemoryMib: 3000 });
+  const { turnId } = await updating.next("TurnOffer");
+  const small = await connect("small", []);
+  t.after(small.close);
+
+  await patch(sessionId, 60_000);
+  const failedAt = new Date().toISOString();
+  await updating.send({ type: "TurnFailed", turnId, reason: "HostUpdating", detail: "updating", failedAt });
+  assert.equal((await turnOf(turnId)).state, "Offered");
+
+  await patch(sessionId, 2048);
+  const offer = await updating.next("TurnOffer");
+  assert.deepEqual([offer.turnId, offer.boxMemoryMib], [turnId, 2048]);
 });
 
 test("a turn is told what to do when no host can hold the memory it asks for a Queued session, and when the session Failed", async (t) => {
