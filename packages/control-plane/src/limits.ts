@@ -3,7 +3,7 @@ import {
   type DeploymentLimitsPatchSchema,
   DeploymentLimitsSchema,
   type LimitsPatchSchema,
-  type LimitsProfileSchema,
+  LimitsProfileSchema,
   OwnLimitsSchema,
   type RateLimitKindSchema,
   type RateLimitSchema,
@@ -12,19 +12,27 @@ import {
   TenantTierSchema,
   type TenantUsageWindowSchema,
   type UsageBudgetSchema,
+  type WakeTriggerLimitSchema,
 } from "@tumpel/schemas";
 import { eq, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { deploymentLimits, hosts, tenantLimitOverrides, tenants } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
 
+const PresetSchema = LimitsProfileSchema.required();
+const StoredDeploymentLimitsSchema = DeploymentLimitsSchema.extend({
+  free: PresetSchema,
+  configured: PresetSchema,
+  ceiling: PresetSchema,
+});
+
 export type RateLimit = z.infer<typeof RateLimitSchema>;
 export type RateLimitKind = z.infer<typeof RateLimitKindSchema>;
 export type UsageBudget = z.infer<typeof UsageBudgetSchema>;
-export type LimitsProfile = z.infer<typeof LimitsProfileSchema>;
+export type LimitsProfile = z.infer<typeof PresetSchema>;
 export type OwnLimits = z.infer<typeof OwnLimitsSchema>;
 export type LimitsPatch = z.infer<typeof LimitsPatchSchema>;
-export type DeploymentLimits = z.infer<typeof DeploymentLimitsSchema>;
+export type DeploymentLimits = z.infer<typeof StoredDeploymentLimitsSchema>;
 export type DeploymentLimitsPatch = z.infer<typeof DeploymentLimitsPatchSchema>;
 export type OldProfile = z.infer<typeof TenantLimitsProfileSchema>;
 export type TenantLimitsView = z.infer<typeof TenantLimitsSchema>;
@@ -47,6 +55,9 @@ export const LIMIT_OF = {
 } as const satisfies Record<RateLimitKind, keyof LimitsProfile>;
 
 const RATES = Object.values(LIMIT_OF);
+const WAKE_TRIGGERS = ["wakeTriggersPerSession", "wakeTriggersPerTenant"] as const;
+
+type Count = z.infer<typeof WakeTriggerLimitSchema>;
 
 export const LIMITS_MAX_AGE_MS = 60_000;
 
@@ -72,11 +83,15 @@ const lowerRate = ({ soft, hard }: RateLimit, maximum: RateLimit): RateLimit => 
   };
 };
 
+const lowerCount = ({ soft, hard }: Count, maximum: Count): Count => {
+  const most = Math.min(hard, maximum.hard);
+  return { soft: Math.min(soft, maximum.soft, most), hard: most };
+};
+
 const lowerUsage = (usage: UsageBudget[], maximum: UsageBudget[]): UsageBudget[] => [
   ...usage.map((budget) => {
     const most = maximum.find((held) => sameBudget(held, budget)) ?? budget;
-    const hard = Math.min(budget.hard, most.hard);
-    return { ...budget, soft: Math.min(budget.soft, most.soft, hard), hard };
+    return { ...budget, ...lowerCount(budget, most) };
   }),
   ...maximum.filter((held) => !usage.some((budget) => sameBudget(held, budget))),
 ];
@@ -94,6 +109,8 @@ export const limitsInForce = ({ deployment, tier, own }: StoredLimits): LimitsIn
       webhookDeliveries: lowerRate(chosen.webhookDeliveries, maximum.webhookDeliveries),
       hostFrames: lowerRate(chosen.hostFrames, maximum.hostFrames),
       usage: lowerUsage(chosen.usage, maximum.usage),
+      wakeTriggersPerSession: lowerCount(chosen.wakeTriggersPerSession, maximum.wakeTriggersPerSession),
+      wakeTriggersPerTenant: lowerCount(chosen.wakeTriggersPerTenant, maximum.wakeTriggersPerTenant),
     },
     own: isOwn ? own : null,
   };
@@ -129,6 +146,11 @@ export const selfFaults = (patch: LimitsPatch): string[] => [
     const limit = patch[name];
     return limit === undefined ? [] : softPastHard(name, limit);
   }),
+  ...WAKE_TRIGGERS.flatMap((name) => {
+    const limit = patch[name];
+    if (limit === undefined || limit.soft <= limit.hard) return [];
+    return [`${name}.soft ${limit.soft} is over its hard value ${limit.hard}`];
+  }),
   ...(patch.usage ?? []).flatMap((budget, index, usage) => [
     ...(budget.soft > budget.hard
       ? [`usage ${budgetName(budget)} has a soft value ${budget.soft} over its hard value ${budget.hard}`]
@@ -155,6 +177,13 @@ export const pastMaximum = (patch: LimitsPatch, maximum: LimitsProfile): string[
         .map((part) => `${name}.${level}.${part} ${limit[level][part]} is over ${maximum[name][level][part]}`),
     );
   }),
+  ...WAKE_TRIGGERS.flatMap((name) => {
+    const limit = patch[name];
+    if (limit === undefined) return [];
+    return (["soft", "hard"] as const)
+      .filter((level) => limit[level] > maximum[name][level])
+      .map((level) => `${name}.${level} ${limit[level]} is over ${maximum[name][level]}`);
+  }),
   ...(patch.usage === undefined ? [] : maximum.usage)
     .filter((most) => !patch.usage?.some((budget) => holds(budget, most)))
     .map((most) => `usage needs ${budgetName(most)} at most ${most.soft} soft and ${most.hard} hard`),
@@ -175,7 +204,7 @@ export const deploymentFaults = (
 const deploymentOf = (stored: string | null | undefined): DeploymentLimits => {
   if (typeof stored !== "string")
     throw new Error("the deployment_limits table has no row; run the database migrations");
-  return DeploymentLimitsSchema.parse(JSON.parse(stored));
+  return StoredDeploymentLimitsSchema.parse(JSON.parse(stored));
 };
 
 export const readDeploymentLimits = async (db: D1Database): Promise<DeploymentLimits> => {
