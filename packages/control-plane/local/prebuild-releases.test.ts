@@ -47,7 +47,7 @@ const keys = generateKeyPairSync("ed25519");
 const publicKey = Buffer.from(keys.publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
 const buckets = Promise.withResolvers<Record<string, Bucket>>();
 const blockStore = await listenBlockStore(buckets.promise);
-const { origin: gitHub } = await listenGitHubStub();
+const { origin: gitHub, push, holdNextCommit } = await listenGitHubStub();
 const config = unstable_readConfig({ config: `${root}/wrangler.jsonc` });
 const harness = createTestHarness({
   root,
@@ -132,8 +132,8 @@ const release = async (releaseVersion: string, imageDigest: string): Promise<Rel
   return baseImage;
 };
 
-const finishBuild = async (): Promise<void> => {
-  await runTurn(host);
+const finishBuild = async (claimed?: TurnOffer): Promise<void> => {
+  await finishTurn(claimed ?? (await claimTurn(host)), host);
   await storeSnapshot(host);
   const { sessionId, boxId } = await host.next("BoxTeardown");
   await host.send({ type: "BoxGone", sessionId, boxId });
@@ -141,8 +141,13 @@ const finishBuild = async (): Promise<void> => {
 
 const caller = { kind: "Person", principalId: "principal" };
 
-const start = async (noPrebuild: boolean, harness: "ClaudeCode" | "Antigravity" = "ClaudeCode"): Promise<string> => {
+const start = async (
+  noPrebuild: boolean,
+  harness: "ClaudeCode" | "Antigravity" = "ClaudeCode",
+  now = NOW,
+): Promise<string> => {
   const { started } = (await call("startSession", {
+    now,
     input: {
       principalId: "principal",
       startedBy: caller,
@@ -268,6 +273,142 @@ test("a release keeps the rebuild an Owner asked for while it waits", async () =
   await release("0.0.5", "b".repeat(64));
   const running = await store("SELECT started_by FROM prebuild_records WHERE state <> 'Done'");
   assert.deepEqual(running, [{ started_by: '{"kind":"Person","principalId":"principal"}' }]);
+});
+
+const SANDBOX = { repository: "local-user/sandbox", branch: "main" };
+
+const configurationOf = async (repository: string): Promise<object> => {
+  const [configuration] = await store(
+    `SELECT prebuild_configuration_id AS prebuildConfigurationId FROM prebuild_configurations WHERE repository = '${repository}'`,
+  );
+  return configuration as object;
+};
+
+const merge = async (lockfile: string, repository = SANDBOX.repository): Promise<string> => {
+  const headSha = push(lockfile);
+  await call("prebuildPushed", { ...SANDBOX, repository, deliveryId: lockfile });
+  await env.TENANT.getByName("tenant").ring();
+  return headSha;
+};
+
+const unfinished = (): Promise<unknown[]> =>
+  store(`SELECT b.state, b.head_sha AS headSha, s.state AS session
+    FROM prebuild_records b JOIN session_records s USING (session_id) WHERE b.state NOT IN ('Done', 'Failed')`);
+
+const assertWaits = async (headSha: string): Promise<void> =>
+  assert.deepEqual(await unfinished(), [{ state: "Dispatched", headSha, session: "Stopped" }]);
+
+const prebuildEvents = async (): Promise<unknown[]> =>
+  (
+    await store(`SELECT json_extract(entry.value, '$.payload.event') AS event
+      FROM event_pages JOIN json_each(event_pages.events) AS entry`)
+  )
+    .map((row) => (row as { event: string }).event)
+    .filter((event) => event === "PrebuildStartRefused" || event === "PrebuildFailed");
+
+const fillHost = async (): Promise<[TurnOffer, TurnOffer]> => {
+  await start(true);
+  await start(true);
+  return [await claimTurn(host), await claimTurn(host)];
+};
+
+const giveUpBox = async (offer: TurnOffer, other: TurnOffer): Promise<void> => {
+  await finishTurn(offer, host);
+  await host.beat({ sessionIds: [offer.sessionId, other.sessionId], turnIds: [other.turnId] });
+  const { sessionId, boxId } = await host.next("BoxSuspend");
+  await host.send({ type: "BoxSuspended", sessionId, boxId, diskBytes: 1 });
+};
+
+test("a build waits its turn for a host that builds prebuilds, and a newer merge moves it to the newest commit", async () => {
+  await finishBuild();
+  await call("updatePrebuildConfiguration", {
+    ...(await configurationOf(SANDBOX.repository)),
+    patch: { automaticBuilds: true },
+  });
+  const [first, second] = await fillHost();
+  await assertWaits(await merge("one"));
+
+  const later = (await env.HOST.getByName("host").pass(1000, "host")) + 1;
+  const elsewhere = await start(true, "ClaudeCode", later);
+  await enrol("plain-host", "Amd64");
+  const plain = dial({ origin, hostId: "plain-host", key: keys.privateKey, boxCapacity: 1 });
+  const taken = await claimTurn(plain);
+  assert.equal(taken.sessionId, elsewhere);
+
+  const behind = await start(true, "ClaudeCode", later + 1);
+  const newest = await merge("two");
+  await assertWaits(newest);
+
+  await giveUpBox(first, second);
+  const build = await claimTurn(host);
+  assert.equal(build.prebuildCommitSha, newest);
+  await finishBuild(build);
+  const last = await claimTurn(host);
+  assert.equal(last.sessionId, behind);
+  assert.deepEqual([await unfinished(), await prebuildEvents()], [[], []]);
+
+  for (const offer of [second, last]) {
+    await finishTurn(offer, host);
+    await archive(offer);
+  }
+  await archive(first);
+  plain.close();
+  await env.DB.prepare("UPDATE hosts SET placement = 'Paused' WHERE host_id = 'plain-host'").run();
+});
+
+test("a waiting build goes when its branch returns to the built key, and on a pause and a delete", async () => {
+  const running = await fillHost();
+  await assertWaits(await merge("three"));
+  await merge("two");
+  assert.deepEqual(await unfinished(), []);
+
+  await assertWaits(await merge("three"));
+  const sandbox = await configurationOf(SANDBOX.repository);
+  await call("setPrebuildConfigurationStatus", { ...sandbox, status: "Inactive", principalId: "principal" });
+  assert.deepEqual(await unfinished(), []);
+
+  const workshop = await configurationOf("local-user/workshop");
+  await call("updatePrebuildConfiguration", { ...workshop, patch: { automaticBuilds: true } });
+  await assertWaits(await merge("three", "local-user/workshop"));
+  await call("deletePrebuildConfiguration", workshop);
+  assert.deepEqual(await unfinished(), []);
+
+  assert.deepEqual(
+    await store(`SELECT json_extract(t.details, '$.failure.reason') AS reason, json_extract(s.details, '$.due.step') AS next
+      FROM turn_records t JOIN session_records s USING (session_id) WHERE s.model = 'prebuild' AND s.state = 'Stopped' AND t.state = 'Failed'`),
+    Array(3).fill({ reason: "Cancelled", next: "Archive" }),
+  );
+  assert.deepEqual(await prebuildEvents(), []);
+  for (const offer of running) {
+    await finishTurn(offer, host);
+    await archive(offer);
+  }
+});
+
+test("a merge that is read while the waiting build starts is built after it", async () => {
+  const sandbox = await configurationOf(SANDBOX.repository);
+  const [first, second] = await fillHost();
+  const pushed = push("three");
+  await call("setPrebuildConfigurationStatus", { ...sandbox, status: "Active", principalId: "principal" });
+  await env.TENANT.getByName("tenant").ring();
+  await assertWaits(pushed);
+
+  const { asked, answer } = holdNextCommit();
+  const merged = merge("four");
+  await asked;
+  await giveUpBox(first, second);
+  const build = await claimTurn(host);
+  answer();
+  const newest = await merged;
+  assert.deepEqual(await unfinished(), [{ state: "Building", headSha: build.prebuildCommitSha, session: "Running" }]);
+
+  await finishBuild(build);
+  await finishTurn(second, host);
+  await archive(second);
+  await archive(first);
+  await env.TENANT.getByName("tenant").ring();
+  const [next] = await unfinished();
+  assert.equal((next as { headSha: string }).headSha, newest);
 });
 
 const wake = async (offer: TurnOffer): Promise<TurnOffer> => {
