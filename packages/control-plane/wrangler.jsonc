@@ -164,6 +164,7 @@
           ],
           "readsPerMinute": 600,
           "writesPerMinute": 200,
+          "softWritesPerMinute": 120,
           "hostFramesPerMinute": 600,
           "ceiling": {
             "writesPerMinute": 200,
