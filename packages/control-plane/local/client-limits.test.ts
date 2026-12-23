@@ -42,8 +42,21 @@ const providerServer = createServer(async (_, outgoing) => {
 await new Promise<void>((resolve) => providerServer.listen(0, "127.0.0.1", resolve));
 const providerOrigin = `http://127.0.0.1:${(providerServer.address() as AddressInfo).port}`;
 
-const { harness, worker, origin, points, webhookSecret, pass, inTenant, signIn, request, connectGitHub, readLimits } =
-  await openWorker(1_000_000, { SYSTEM_ONE_BASE: { TypeSafe: providerOrigin, OpenRouter: providerOrigin } });
+const {
+  harness,
+  worker,
+  db,
+  origin,
+  points,
+  webhookSecret,
+  pass,
+  ring,
+  inTenant,
+  signIn,
+  request,
+  connectGitHub,
+  readLimits,
+} = await openWorker(1_000_000, { SYSTEM_ONE_BASE: { TypeSafe: providerOrigin, OpenRouter: providerOrigin } });
 
 const SECOND = 1_000;
 const DELETE_CREW = "DELETE /v1/crews/{crewId}";
@@ -353,6 +366,46 @@ test("ten refused writes of a turn store one wake, and counting a request writes
   const refusedAt = new Date(now).toISOString();
   const wakeAt = new Date(now + MINUTE).toISOString();
   assert.deepEqual(JSON.parse(String(row?.wakes)), [{ wakeAt, action: DELETE_CREW, refusedAt, attempts: 0 }]);
+});
+
+test("a turn whose writes are refused while they fit again within a second is woken once a minute", async () => {
+  const tenantId = "looping";
+  const { device, session } = await signIn(tenantId);
+  await setLimits(device, { writes: { soft: rate(1), hard: rate(200, 1) } });
+  const refuse = async () => assert.deepEqual(await statusesOf(2, () => deleteCrew(session)), { 404: 1, 429: 1 });
+  const wakes = async (): Promise<unknown> => {
+    await ring(tenantId);
+    return (await inTenant(tenantId, "SELECT count(*) AS turns FROM turn_records WHERE turn_id <> 'a'"))[0]?.turns;
+  };
+  await refuse();
+  await pass(SECOND);
+  assert.equal(await wakes(), 0);
+  await refuse();
+  await pass(MINUTE - SECOND);
+  assert.equal(await wakes(), 1);
+  await refuse();
+  await pass(MINUTE - SECOND);
+  assert.equal(await wakes(), 1);
+  await pass(SECOND);
+  assert.equal(await wakes(), 2);
+});
+
+test("a tenant that cannot read its limits keeps them and reads them again a minute later", async () => {
+  const { device } = await signIn("unread");
+  await setLimits(device, { reads: limit(5, 50) });
+  const hardReads = async () => (await readLimits(device)).limits?.reads.hard.perMinute;
+  await db.prepare("ALTER TABLE deployment_limits RENAME TO unreadable").run();
+  await pass(MINUTE);
+  assert.equal(await hardReads(), 50);
+  await db.prepare("ALTER TABLE unreadable RENAME TO deployment_limits").run();
+  await db
+    .prepare(
+      "UPDATE tenant_limit_overrides SET overrides = json_set(overrides, '$.reads.hard.perMinute', 40) WHERE tenant_id = 'unread'",
+    )
+    .run();
+  assert.equal(await hardReads(), 50);
+  await pass(MINUTE);
+  assert.equal(await hardReads(), 40);
 });
 
 test("a busy webhook source is refused while a session still writes, and a wrong signature takes nothing from it", async () => {

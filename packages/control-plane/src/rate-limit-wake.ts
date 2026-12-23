@@ -4,17 +4,21 @@ export type RateLimitWaker = { sessionId: string; turnId: string; action: string
 
 export type DueWake = SessionDetails["rateLimitWakes"][number] & { sessionId: string; principalId: string };
 
+const SHORTEST_WAIT_MS = 60_000;
+
 export const storeWake = (
   records: TenantRecords,
   { sessionId, turnId, action }: RateLimitWaker,
-  refusedAt: string,
-  wakeAt: string,
+  now: number,
+  retryAt: string,
 ): void => {
   const session = records.session(sessionId);
   if (session === null || session.state === "Stopping" || session.state === "Archived") return;
   if (records.turn(turnId)?.details.failure?.reason === "Cancelled") return;
   const { rateLimitWakes } = session.details;
   if (rateLimitWakes.length > 0) return;
+  const refusedAt = new Date(now).toISOString();
+  const wakeAt = new Date(Math.max(Date.parse(retryAt), now + SHORTEST_WAIT_MS)).toISOString();
   records.updateSession(sessionId, {
     details: { rateLimitWakes: [{ wakeAt, action, refusedAt, attempts: 0 }] },
   });
@@ -49,5 +53,5 @@ export const retryWake = (records: TenantRecords, wake: DueWake, dueAt: string):
 
 export const takeWake = (records: TenantRecords, wake: DueWake): boolean => replaceWake(records, wake, () => []);
 
-export const wakePrompt = ({ action, refusedAt, wakeAt }: DueWake): string =>
-  `Tumpel refused your ${action} at ${refusedAt} because your session passed its hard limit for writes, and nothing of it was written. Your next write fits since ${wakeAt}, so send it again now if you did not do so yet.`;
+export const wakePrompt = ({ action, refusedAt }: DueWake): string =>
+  `Tumpel refused your ${action} at ${refusedAt} because your session passed its hard limit for writes, and nothing of it was written. It fits again by now, so send it again if you did not do so yet.`;

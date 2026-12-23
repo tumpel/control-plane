@@ -14,10 +14,10 @@ CREATE TABLE tenant_limit_overrides (
 INSERT INTO deployment_limits (singleton, limits, updated_at) VALUES (1, '{
   "defaultTier": "Configured",
   "free": {
-    "writes": { "soft": { "perMinute": 120, "burst": 120 }, "hard": { "perMinute": 200, "burst": 400 } },
-    "reads": { "soft": { "perMinute": 360, "burst": 360 }, "hard": { "perMinute": 600, "burst": 1200 } },
-    "webhookDeliveries": { "soft": { "perMinute": 360, "burst": 360 }, "hard": { "perMinute": 600, "burst": 1200 } },
-    "hostFrames": { "soft": { "perMinute": 360, "burst": 360 }, "hard": { "perMinute": 600, "burst": 1200 } },
+    "writes": { "soft": { "perMinute": 20, "burst": 50 }, "hard": { "perMinute": 200, "burst": 200 } },
+    "reads": { "soft": { "perMinute": 50, "burst": 100 }, "hard": { "perMinute": 600, "burst": 1200 } },
+    "webhookDeliveries": { "soft": { "perMinute": 160, "burst": 340 }, "hard": { "perMinute": 600, "burst": 1200 } },
+    "hostFrames": { "soft": { "perMinute": 220, "burst": 300 }, "hard": { "perMinute": 600, "burst": 1200 } },
     "usage": [
       { "measure": "Requests", "window": "Day", "soft": 32000, "hard": 40000 },
       { "measure": "RowsWritten", "window": "Day", "soft": 64000, "hard": 80000 },
@@ -25,13 +25,13 @@ INSERT INTO deployment_limits (singleton, limits, updated_at) VALUES (1, '{
     ]
   },
   "configured": {
-    "writes": { "soft": { "perMinute": 120, "burst": 120 }, "hard": { "perMinute": 200, "burst": 400 } },
-    "reads": { "soft": { "perMinute": 360, "burst": 360 }, "hard": { "perMinute": 600, "burst": 1200 } },
-    "webhookDeliveries": { "soft": { "perMinute": 360, "burst": 360 }, "hard": { "perMinute": 600, "burst": 1200 } },
-    "hostFrames": { "soft": { "perMinute": 360, "burst": 360 }, "hard": { "perMinute": 600, "burst": 1200 } },
+    "writes": { "soft": { "perMinute": 20, "burst": 50 }, "hard": { "perMinute": 200, "burst": 200 } },
+    "reads": { "soft": { "perMinute": 50, "burst": 100 }, "hard": { "perMinute": 600, "burst": 1200 } },
+    "webhookDeliveries": { "soft": { "perMinute": 160, "burst": 340 }, "hard": { "perMinute": 600, "burst": 1200 } },
+    "hostFrames": { "soft": { "perMinute": 220, "burst": 300 }, "hard": { "perMinute": 600, "burst": 1200 } },
     "usage": [
-      { "measure": "RowsWritten", "window": "Hour", "soft": 2640000, "hard": 3300000 },
-      { "measure": "RowsRead", "window": "Hour", "soft": 80000000, "hard": 100000000 }
+      { "measure": "RowsWritten", "window": "Hour", "soft": 50000, "hard": 3300000 },
+      { "measure": "RowsRead", "window": "Hour", "soft": 60000000, "hard": 100000000 }
     ]
   },
   "ceiling": {

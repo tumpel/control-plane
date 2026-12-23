@@ -433,13 +433,16 @@ export class Tenant extends TenantArbiters {
 
   private async settleLimits(): Promise<void> {
     if (this.inForce !== null && Date.now() - this.inForce.readAt < LIMITS_MAX_AGE_MS) return;
-    this.staleRead ??= this.readLimits().finally(() => {
-      this.staleRead = null;
-    });
-    await this.staleRead.catch((error: unknown) => {
-      if (this.inForce === null) throw error;
-      console.error(`tenant ${this.tenantName()} keeps the limits it has, because it could not read them again`, error);
-    });
+    this.staleRead ??= this.readLimits()
+      .catch((error: unknown) => {
+        if (this.inForce === null) throw error;
+        console.error(`tenant ${this.tenantName()} keeps its limits for a minute, because reading them failed`, error);
+        this.inForce = { ...this.inForce, readAt: Date.now() };
+      })
+      .finally(() => {
+        this.staleRead = null;
+      });
+    await this.staleRead;
   }
 
   private readLimits(): Promise<void> {
@@ -483,8 +486,7 @@ export class Tenant extends TenantArbiters {
     const refused = await this.admitClient({ kind: "Session", sessionId }, rated);
     if (refused === null) return { kind: "Admitted" };
     if ("retryAt" in refused && rated.kind === "Writes") {
-      const refusedAt = new Date(rated.now).toISOString();
-      storeWake(this.records, { sessionId, turnId, action: rated.call }, refusedAt, refused.retryAt);
+      storeWake(this.records, { sessionId, turnId, action: rated.call }, rated.now, refused.retryAt);
       await this.armAlarm();
     }
     return refused;

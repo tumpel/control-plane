@@ -527,10 +527,11 @@ export class HostChannel extends DurableObject<Env> {
   ): Promise<void> {
     if (attachment.connection.phase !== "Open") return;
     await this.heard(socket, now);
-    const { frames } = this.attachment(socket);
-    if (hasFrameRate(frames) && now - frames.readAt >= LIMITS_MAX_AGE_MS) {
+    const held = this.attachment(socket);
+    if (hasFrameRate(held.frames) && now - held.frames.readAt >= LIMITS_MAX_AGE_MS) {
+      socket.serializeAttachment({ ...held, frames: { ...held.frames, readAt: now } });
       await this.readFrameLimitAgain(socket, hostId).catch((error: unknown) => {
-        console.error(`host ${hostId} keeps its frame limit, because the channel could not read it again`, error);
+        console.error(`host ${hostId} keeps its frame limit for a minute, because reading it failed`, error);
       });
     }
     const tenantId = await this.tenantOf(hostId);

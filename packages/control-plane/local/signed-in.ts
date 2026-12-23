@@ -17,6 +17,7 @@ import { listenGitHubStub } from "./github-stub.ts";
 type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown> } };
   HOST: { getByName(name: string): { pass(ms: number, hostId: string): Promise<number> } };
+  TENANT: { getByName(name: string): { ring(): Promise<void> } };
 };
 export type SignedIn = { device: string; session: string; access: string };
 export type Point = { metric: string; dimensions: Record<string, string>; index: string };
@@ -152,10 +153,12 @@ export const openWorker = async (edgeLimit: number, vars: Record<string, unknown
   return {
     harness,
     worker,
+    db: env.DB,
     origin,
     points,
     webhookSecret: gitHub.webhookSecret,
     pass: (ms: number): Promise<number> => env.HOST.getByName("clock").pass(ms, "clock"),
+    ring: (tenantId: string): Promise<void> => env.TENANT.getByName(tenantId).ring(),
     inTenant,
     runTurn,
     signIn,

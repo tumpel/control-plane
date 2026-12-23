@@ -1267,6 +1267,30 @@ test("a turn that fails with a clone reason but keeps its box stores no discard"
   assert.deepEqual(await rowsIn("TENANT", "tenant", query), { state: "Idle", discards: 0 });
 });
 
+test("a host whose frame limit cannot be read keeps it, and its channel reads it again a minute later", async (t) => {
+  const id = "unread-limit";
+  await enrol(id);
+  await store(session(id, id, "Archived"));
+  const channel = await dial(id);
+  t.after(channel.close);
+  t.after(() => env.DB.prepare("DELETE FROM tenant_limit_overrides WHERE tenant_id = 'tenant'").run());
+  const twoFrames = async () =>
+    (await Promise.allSettled([1, 2].map(() => channel.send({ type: "BoxGone", sessionId: id, boxId: "box" })))).map(
+      ({ status }) => status,
+    );
+  await channel.beat(IDLE);
+  await env.DB.prepare("ALTER TABLE deployment_limits RENAME TO unreadable").run();
+  await pass(id, 60_000);
+  await channel.beat(IDLE);
+  await env.DB.prepare("ALTER TABLE unreadable RENAME TO deployment_limits").run();
+  await ownLimits("tenant", { hostFrames: rate(60, 1) });
+  await channel.beat(IDLE);
+  assert.deepEqual(await twoFrames(), ["fulfilled", "fulfilled"]);
+  await pass(id, 60_000);
+  await channel.beat(IDLE);
+  assert.deepEqual(await twoFrames(), ["fulfilled", "rejected"]);
+});
+
 for (const burst of [2, 1]) {
   test(`a quiet host takes a lowered frame limit after a minute and sends a refused backlog again in order, with a burst of ${burst}`, async (t) => {
     const id = `burst-${burst}`;
