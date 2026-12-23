@@ -2511,6 +2511,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         return false;
       this.offeringTurns.delete(turnId);
       this.records.updateTurn(turnId, { phase: "Waiting", unheldHeartbeats: 0, updatedAt: now });
+      this.lifecycleAlarmDirty ||= this.setupBuild(attempt.session_id) !== null;
       const session = this.records.presentSession(attempt.session_id);
       if (session.hostId === attempt.host_id && session.boxId === attempt.box_id)
         this.records.updateSession(session.sessionId, {

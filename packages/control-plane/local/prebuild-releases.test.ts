@@ -8,6 +8,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
+import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { D1Database } from "@cloudflare/workers-types/index.ts";
@@ -37,7 +38,13 @@ type LocalEnv = {
   R2_BUCKET_NAME: string;
   RELEASES: Bucket & { delete(key: string): Promise<void> };
   HOST: { getByName(name: string): { pass(ms: number, hostId: string): Promise<number> } };
-  TENANT: { getByName(name: string): { handle(request: object): Promise<object>; ring(): Promise<void> } };
+  TENANT: {
+    getByName(name: string): {
+      handle(request: object): Promise<object>;
+      ring(): Promise<void>;
+      armedAt(): Promise<number | null>;
+    };
+  };
 };
 
 const SECRETS_KEK = randomBytes(32).toString("base64");
@@ -409,6 +416,22 @@ test("a merge that is read while the waiting build starts is built after it", as
   await env.TENANT.getByName("tenant").ring();
   const [next] = await unfinished();
   assert.equal((next as { headSha: string }).headSha, newest);
+});
+
+test("a merge that lands while a host refuses the build moves it to the newest commit", async () => {
+  const { turnId } = await host.next("TurnOffer");
+  const newest = await merge("five");
+  const reason = "PoolExhausted";
+  await host.send({ type: "TurnFailed", turnId, reason, detail: reason, failedAt: new Date(NOW).toISOString() });
+  const tenant = env.TENANT.getByName("tenant");
+  while ((await tenant.armedAt()) !== NOW) await setTimeout(20);
+  await tenant.ring();
+  await assertWaits(newest);
+
+  const sandbox = await configurationOf(SANDBOX.repository);
+  for (const status of ["Inactive", "Active"])
+    await call("setPrebuildConfigurationStatus", { ...sandbox, status, principalId: "principal" });
+  await tenant.ring();
 });
 
 const wake = async (offer: TurnOffer): Promise<TurnOffer> => {
