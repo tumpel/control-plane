@@ -8,6 +8,7 @@ import { type Channel, dial, type HostMessage } from "../../control-plane-test/t
 import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
 import { personaFileKey } from "../src/persona-files.ts";
 import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
+import type { ClientCall } from "../src/soft-limit.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { localRelease } from "./release.ts";
 
@@ -16,6 +17,7 @@ type LocalEnv = {
   TENANT: {
     getByName(name: string): {
       handle(request: object): Promise<object>;
+      handleForTenant(request: object, writes: number, waker: null, by: ClientCall): Promise<object>;
       failNext(failure: "Depth" | "Read" | "Lookup", failures?: number): Promise<void>;
       resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
       holdLookup(): Promise<void>;
@@ -38,17 +40,22 @@ type Created = { kind: string; subscription?: { subscriptionId: string } };
 const RESULT = JSON.stringify({ type: "result", subtype: "success", is_error: false });
 const QUEUED = 16;
 const LINES = 20;
+const SOFT_WRITES = 120;
 const root = fileURLToPath(new URL("..", import.meta.url));
+const config = unstable_readConfig({ config: `${root}/wrangler.jsonc` });
 const harness = createTestHarness({
   root,
   workers: [
     {
       config: {
-        ...unstable_readConfig({ config: `${root}/wrangler.jsonc` }),
+        ...config,
         main: "local/call-depth-worker.ts",
         triggers: { crons: [] },
       },
-      vars: { DASHBOARD_ORIGIN: "http://dashboard.localhost" },
+      vars: {
+        DASHBOARD_ORIGIN: "http://dashboard.localhost",
+        TUMPEL_LIMITS: { ...(config.vars.TUMPEL_LIMITS as object), softWritesPerMinute: SOFT_WRITES },
+      },
       secrets: {
         R2_ACCOUNT_ID: "account",
         R2_ACCESS_KEY_ID: "key",
@@ -401,10 +408,10 @@ const HOUR = 3_600_000;
 const planFor = async (
   call: (operation: string, input: object) => Promise<object>,
   sessionId: string,
-  { now = Date.now(), lifetimeMs = HOUR } = {},
+  { now = Date.now(), lifetimeMs = HOUR, events = ["TurnFailed"], crewTags = [] as string[] } = {},
 ) => {
   const expiresAt = new Date(now + lifetimeMs).toISOString();
-  const subscription = { sessionId, prompt: "The plan", goal: "goal", events: ["TurnFailed"], crewTags: [], expiresAt };
+  const subscription = { sessionId, prompt: "The plan", goal: "goal", events, crewTags, expiresAt };
   return ((await call("createSubscription", { subscription, now })) as { created: Created }).created;
 };
 
@@ -441,6 +448,48 @@ test("a queued session takes a subscription, and its first delivery holds the cr
   const delivery = await channel.next("TurnOffer");
   assert.equal(delivery.sessionId, queued.sessionId);
   assert.match(delivery.prompt, /The plan[\s\S]*crew broke/);
+});
+
+test("a crew session that passes the soft limit shows in its foreman's next turn and in the events of that session", async (t) => {
+  const { tenant, call, store, runTurn, stopSession, queueSessions, connect } = await openTenant("noisy", ["noisy"]);
+  await runTurn("full", "noisy", 16_000);
+  await runTurn("crew", "noisy", 64);
+  await store(
+    "UPDATE session_records SET details = json_set(details, '$.tags', json_array('crew:x')) WHERE session_id = 'crew'",
+  );
+  await store("UPDATE personas SET tumpel_mcp = 1");
+  const channel = await connect("noisy", ["full", "crew"]);
+  t.after(channel.close);
+  await queueSessions(1);
+  const [queued] = (await store("SELECT session_id AS sessionId FROM queued_starts")) as { sessionId: string }[];
+  assert.ok(queued);
+  const created = await planFor(call, queued.sessionId, { events: ["SoftLimitPassed"], crewTags: ["crew:x"] });
+  assert.equal(created.kind, "Created");
+
+  const input = { tenantId: "noisy", turnId: "crew" };
+  const read = { tenantApiVersion: TenantApiProtocol.Version, operation: "getTurn", input };
+  const by: ClientCall = { client: { kind: "Session", sessionId: "crew" }, call: "POST /v1/sessions" };
+  await tenant().handleForTenant(read, SOFT_WRITES + 1, null, by);
+
+  const filter = { events: [], sessionId: "crew", triggerId: null, afterEventId: 0 };
+  const { listed } = (await call("listEvents", filter)) as { listed: { page: { events: object[] } } };
+  const signal = listed.page.events.find((event) => "event" in event && event.event === "SoftLimitPassed");
+  assert.ok(signal);
+  assert.deepEqual("most" in signal && signal.most, {
+    client: by.client,
+    used: SOFT_WRITES + 1,
+    calls: [{ call: by.call, used: SOFT_WRITES + 1 }],
+  });
+
+  await stopSession("full");
+  void channel.send(boxGone("full"));
+  const { turnId, boxId } = await channel.next("TurnOffer");
+  await channel.send({ type: "TurnClaim", turnId, boxId });
+  const failedAt = new Date().toISOString();
+  await channel.send({ type: "TurnFailed", turnId, reason: "HarnessExited", detail: "first turn ended", failedAt });
+  const delivery = await channel.next("TurnOffer");
+  assert.equal(delivery.sessionId, queued.sessionId);
+  assert.ok(delivery.prompt.includes(JSON.stringify(signal)));
 });
 
 for (const ending of ["stopSession", "archiveSession", "cancelTurn", "deleteSession"]) {

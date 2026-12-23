@@ -34,6 +34,7 @@ const PATHS = [
   "/v1/prebuild-templates/{prebuildTemplateId}/versions/{prebuildTemplateVersion}",
   "/v1/prebuilds/{prebuildId}",
   "/v1/push-subscriptions/{pushSubscriptionId}",
+  "/v1/recall/webhook/{tenantId}/{connectorId}",
   "/v1/releases/cli/{architecture}",
   "/v1/releases/supervisor/{architecture}",
   "/v1/rulings/{rulingId}",

@@ -2436,15 +2436,17 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
 
 const logged = (request: Request, url: URL, env: Env, answered: Response): Response => {
   const { tenantId, client, turnId } = senderOf(env) ?? {};
-  console.log({
-    message: "RequestAnswered",
-    call: callOf(request.method, url.pathname),
-    status: answered.status,
-    tenantId,
-    clientKind: client?.kind,
-    clientId: client === undefined ? undefined : idOf(client),
-    turnId,
-  });
+  console.log(
+    JSON.stringify({
+      message: "RequestAnswered",
+      call: callOf(request.method, url.pathname),
+      status: answered.status,
+      tenantId,
+      clientKind: client?.kind,
+      clientId: client === undefined ? undefined : idOf(client),
+      turnId,
+    }),
+  );
   return answered;
 };
 

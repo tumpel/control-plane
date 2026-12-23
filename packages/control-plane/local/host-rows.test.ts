@@ -1193,9 +1193,19 @@ test("a running turn's box gets its tokens and reads its steers once the writes 
     assert.equal(response.status, 200, JSON.stringify(body));
     return body;
   };
+  harness.clearLogs();
   const gitHubToken = await post("github-tokens/local-user", "box.", "github/box/local-user");
   assert.match(GitHubAccessTokenSchema.parse(gitHubToken).accessToken, /^installation-2001-token-\d+$/);
   const connectorToken = ConnectorAccessTokenSchema.parse(await post("connectors/tumpel/token", "", "tumpel"));
   assert.ok(Date.parse(connectorToken.expiresAt ?? "") > now);
   await post("steer-inbox", "", "steer");
+  const answered = { message: "RequestAnswered", status: 200, tenantId: "spent", turnId: "polls" };
+  assert.deepEqual(
+    harness.getLogs().map(({ message }) => JSON.parse(message)),
+    [
+      { ...answered, call: "POST /v1/turns/{turnId}/github-tokens/{owner}" },
+      { ...answered, call: "POST /v1/turns/{turnId}/connectors/{connectorId}/token" },
+      { ...answered, call: "POST /v1/turns/{turnId}/steer-inbox" },
+    ],
+  );
 });
