@@ -1363,8 +1363,11 @@ test("the claim that sets a turn Running again decides anew how its waiting stee
 
   await store(offerAgain);
   await channel.send(claim);
-  assert.deepEqual(await takeSteers(id), { kind: "Taken", prompts: ["use pnpm"] });
-  assert.deepEqual(await steerStates(id), { "use pnpm": "Delivered" });
+  await steerIdOf(id, "skip the docs");
+  const answered = channel.beat({ sessionIds: [id], turnIds: [id] }).then(() => "no steer");
+  assert.equal(await Promise.race([channel.next("TurnSteer"), answered]), "no steer");
+  assert.deepEqual(await takeSteers(id), { kind: "Taken", prompts: ["use pnpm", "skip the docs"] });
+  assert.deepEqual(await steerStates(id), { "use pnpm": "Delivered", "skip the docs": "Delivered" });
 });
 
 test("the event that ends a turn counts the steers it missed, and a later confirmation changes nothing", async (t) => {
