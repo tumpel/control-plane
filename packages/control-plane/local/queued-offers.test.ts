@@ -56,7 +56,6 @@ const harness = createTestHarness({
       },
       vars: {
         DASHBOARD_ORIGIN: "http://dashboard.localhost",
-        TUMPEL_LIMITS: { ...(config.vars.TUMPEL_LIMITS as object), softWritesPerMinute: SOFT_WRITES },
       },
       secrets: {
         R2_ACCOUNT_ID: "account",
@@ -468,13 +467,17 @@ test("a crew session that passes the soft limit shows in its foreman's next turn
   const created = await planFor(call, queued.sessionId, { events: ["SoftLimitPassed"], crewTags: ["crew:x"] });
   assert.equal(created.kind, "Created");
 
+  const writes = {
+    soft: { perMinute: SOFT_WRITES, burst: SOFT_WRITES },
+    hard: { perMinute: 2 * SOFT_WRITES, burst: 2 * SOFT_WRITES },
+  };
   for (const statement of [
     "INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES ('principal', 'crew@localhost', 1, 1)",
     "INSERT INTO memberships (tenant_id, principal_id, role, created_at) VALUES ('noisy', 'principal', 'Member', 1)",
+    `INSERT INTO tenant_limit_overrides (tenant_id, overrides, updated_at) VALUES ('noisy', '${JSON.stringify({ writes })}', 1)`,
   ])
     await env.DB.prepare(statement).run();
-  const now = await tenant().pass(0);
-  const minute = await tenant().pass(MINUTE - (now % MINUTE));
+  const minute = await tenant().pass(MINUTE);
   const claims = { tenantId: "noisy", principalId: "principal", sessionId: "crew", turnId: "crew" };
   const key = await keyStoreOf({ SECRETS_KEK }).signingKey(TURN_TOKEN_SIGNING_PURPOSE);
   const token = await mintTurnToken(key, { ...claims, expiresAt: minute + HOUR });
