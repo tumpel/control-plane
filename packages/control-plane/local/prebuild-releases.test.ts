@@ -8,7 +8,6 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { D1Database } from "@cloudflare/workers-types/index.ts";
@@ -340,24 +339,27 @@ const giveUpBox = async (offer: TurnOffer, other: TurnOffer): Promise<void> => {
 test("a layer keeps its bytes when its setup session is stopped and archived, and goes when the next build replaces it", async () => {
   const build = await claimTurn(host);
   const layerKey = await finishBuild(build, "the layer");
-  await call("archiveSession", { sessionId: build.sessionId });
+
+  await store("CREATE TABLE queued_deletions (storage_key TEXT NOT NULL)");
+  await store(`CREATE TRIGGER queued_deletion AFTER INSERT ON snapshot_deletions
+    BEGIN INSERT INTO queued_deletions VALUES (NEW.storage_key); END`);
+  const { archived } = (await call("archiveSession", { sessionId: build.sessionId })) as { archived: { kind: string } };
+  assert.equal(archived.kind, "Archived");
+  assert.deepEqual(await store("SELECT storage_key FROM queued_deletions"), []);
 
   await start(false);
   const booted = await claimTurn(host);
-  await completeTurn(booted, host);
-  const workKey = await storeSnapshot(host);
-  await archive(booted);
-  while ((await env.STORE.get(workKey)) !== null) await setTimeout(50);
-
   const [layer] = booted.prebuildLayers;
   assert.ok(layer);
   assert.equal(await (await fetch(layer.downloadUrl)).text(), "the layer");
+  await finishTurn(booted, host);
+  await archive(booted);
 
   const configuration = await configurationOf(SANDBOX.repository);
   await call("setPrebuildConfigurationStatus", { ...configuration, status: "Active", principalId: "principal" });
   await tenant().ring();
   await finishBuild();
-  const queued = await store(`SELECT storage_key FROM snapshot_deletions WHERE storage_key = '${layerKey}'`);
+  const queued = await store("SELECT storage_key FROM queued_deletions WHERE storage_key LIKE '%/layer/%'");
   assert.deepEqual(queued, [{ storage_key: layerKey }]);
 });
 
