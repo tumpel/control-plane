@@ -3,6 +3,7 @@ import { createHmac } from "node:crypto";
 import { after, test } from "node:test";
 import { apiUrl, done, fromEnv, must } from "@tumpel/control-plane-seed/client";
 import { profile, seed } from "@tumpel/control-plane-seed/seed";
+import type { components } from "@tumpel/openapi/paths";
 import { GuestProtocol, SessionPrebuildLayerSchema } from "@tumpel/schemas";
 import { accessCookie, startOwnTenantRun } from "./own-tenant.ts";
 import { enrolTestHost } from "./test-host.ts";
@@ -180,6 +181,7 @@ test("an Owner installs the GitHub App, and an event that fires a trigger while 
   run.ledger.record("Session", filler.sessionId);
   const filling = await claimTurn(channel);
   assert.equal(filling.sessionId, filler.sessionId);
+  assert.equal(filling.credential.gitHubAccounts, undefined);
 
   const { triggerId } = must(
     await run.api.POST("/v1/triggers", {
@@ -239,11 +241,22 @@ test("an Owner installs the GitHub App, and an event that fires a trigger while 
   must(await run.api.POST("/v1/sessions/{sessionId}/stop", stopped), "POST /v1/sessions/{sessionId}/stop");
   const { boxId } = await channel.next("BoxTeardown");
   await channel.send({ type: "BoxGone", sessionId: filler.sessionId, boxId });
-  const offer = await runTurn(channel);
+  const offer = await claimTurn(channel);
   assert.deepEqual(
     { sessionId: offer.sessionId, prompt: offer.prompt },
     { sessionId: queued.sessionId, prompt: "Review 7" },
   );
+  const [account, ...otherAccounts] = offer.credential.gitHubAccounts ?? [];
+  if (account === undefined) assert.fail("the offer names no GitHub account");
+  assert.deepEqual([account.owner, otherAccounts], ["local-user", []]);
+  const fetchToken = () =>
+    fetch(account.tokenUrl, { method: "POST", headers: { authorization: `Bearer ${account.tokenCredential}` } });
+  const fresh = await fetchToken();
+  assert.equal(fresh.status, 200);
+  const { accessToken }: components["schemas"]["GitHubAccessToken"] = await fresh.json();
+  assert.equal(accessToken, offer.credential.variables.find(({ name }) => name === "GITHUB_TOKEN")?.value);
+  await finishTurn(offer, channel);
+  assert.equal((await fetchToken()).status, 409);
   await deliver("review");
   assert.deepEqual(await triggered(), [{ sessionId: queued.sessionId, state: "Idle" }]);
 
