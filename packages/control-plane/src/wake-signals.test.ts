@@ -9,7 +9,7 @@ const limitsOf = (perSession: number, perTenant: number, hard = 100) => ({
 });
 
 const signalledAt = (steps: { from: number; to: number; soft: number; hard?: number }[]): number[] => {
-  let signalled: ReadonlySet<string> = new Set();
+  let signalled: ReadonlyMap<string, number> = new Map();
   return steps.flatMap(({ from, to, soft, hard }) => {
     const step = wakeSignals(signalled, "a", wakes("a", from), wakes("a", to), limitsOf(soft, 100, hard));
     signalled = step.signalled;
@@ -53,6 +53,19 @@ test("a soft value lowered under the count signals on the next call that adds, a
   );
 });
 
+test("a changed soft value signals again without a quiet count, also when it goes back", () => {
+  assert.deepEqual(
+    signalledAt([
+      { from: 6, to: 7, soft: 6 },
+      { from: 7, to: 9, soft: 10 },
+      { from: 9, to: 11, soft: 10 },
+      { from: 11, to: 12, soft: 10 },
+      { from: 12, to: 13, soft: 6 },
+    ]),
+    [7, 11, 13],
+  );
+});
+
 test("equal soft and hard values never signal, also with more than the hard value held", () => {
   assert.deepEqual(
     signalledAt([
@@ -66,7 +79,7 @@ test("equal soft and hard values never signal, also with more than the hard valu
 
 test("a call past both limits signals each, and the tenant's signal lists the ten sessions that hold most", () => {
   const others = Array.from({ length: 11 }, (_, index) => wakes(`other-${index}`, index + 1)).flat();
-  const { signals } = wakeSignals(new Set(), "a", others, [...others, ...wakes("a", 5)], limitsOf(4, 70));
+  const { signals } = wakeSignals(new Map(), "a", others, [...others, ...wakes("a", 5)], limitsOf(4, 70));
   assert.deepEqual(
     signals.map(({ scope, used, soft }) => ({ scope, used, soft })),
     [

@@ -290,7 +290,7 @@ const {
 } = tenantSchema;
 
 export abstract class TenantTriggers extends TenantWebhooks {
-  private signalledWakes: ReadonlySet<string> = new Set();
+  private signalledWakes: ReadonlyMap<string, number> = new Map();
 
   protected abstract limitsProfile(): LimitsProfile;
 
