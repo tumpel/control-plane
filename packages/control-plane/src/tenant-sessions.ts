@@ -732,7 +732,7 @@ type StaleHosts = ReadonlyMap<string, number>;
 const NONE_STALE: StaleHosts = new Map();
 type ColdSessionState = "Stopped" | "Suspended" | "Archived";
 
-type Placed = Pick<SessionRow, "host_id" | "box_id"> & Partial<Pick<SessionRow, "box_memory_mib">>;
+type Placed = Pick<SessionRow, "host_id" | "box_id">;
 const lastResult = (readResult: ReadHarnessResult, lines: readonly unknown[]): HarnessResult | null => {
   for (const line of lines.toReversed()) {
     const result = readResult(line);
@@ -2546,7 +2546,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private requeue(
     turnId: string,
-    attempt: Placed & Pick<SessionRow, "session_id">,
+    attempt: Pick<SessionRow, "session_id" | "host_id" | "box_id">,
     previous: "Idle" | ColdSessionState,
     from: Placed = attempt,
   ): boolean {
@@ -2570,7 +2570,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
           state: previous,
           hostId: restored.host_id,
           boxId: restored.box_id,
-          boxMemoryMib: restored.box_memory_mib ?? session.boxMemoryMib,
           updatedAt: now,
         });
       return true;

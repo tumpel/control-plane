@@ -6,6 +6,7 @@ export { default } from "../src/index.ts";
 const CALL_DEPTH_LIMIT = 16;
 const HOST_LOOKUP_MS = 20;
 const HOST_LOOKUP = '"hosts"."host_id" = ?';
+const FLEET_LOOKUP = 'where "hosts"."tenant_id" = ?';
 const DEPTH_REACHED = "Subrequest depth limit exceeded.";
 const READ_DEPTH_REACHED = "get: The request exceeded the maximum Workers subrequest depth. (10034)";
 
@@ -14,6 +15,7 @@ let passed = 0;
 Date.now = () => wallClock() + passed;
 
 type Failure = "Depth" | "Read" | "Lookup";
+type Step = "Lookup" | "Fleet" | "Wake";
 type Reset = { messageType: string; when: "Before" | "After" };
 
 type Request = { callDepth: number };
@@ -39,13 +41,18 @@ class OpenRequests {
     }
   }
 
-  callsTo<Namespace extends object>(namespace: Namespace): Namespace {
+  callsTo<Namespace extends object>(
+    namespace: Namespace,
+    before: (method: string) => Promise<void> = async () => undefined,
+  ): Namespace {
     const counted = (stub: Stub): Stub =>
       new Proxy(stub, {
         get:
           (_, method) =>
-          async (...input: unknown[]) =>
-            stub[String(method)]?.(...input, this.next()),
+          async (...input: unknown[]) => {
+            await before(String(method));
+            return stub[String(method)]?.(...input, this.next());
+          },
       });
     return new Proxy(namespace, {
       get: (target, name) => {
@@ -99,7 +106,7 @@ export class Tenant extends LiveTenant {
   private failure: Failure | null = null;
   private failures = 0;
   private resets: Reset | null = null;
-  private holds = false;
+  private holds: Step | null = null;
   private readonly lookupStarts = Promise.withResolvers<void>();
   private readonly lookupEnds = Promise.withResolvers<void>();
 
@@ -117,11 +124,15 @@ export class Tenant extends LiveTenant {
         return Reflect.get(store, name).bind(store);
       },
     });
-    this.env = { ...env, DB, STORE, HOST: this.requests.callsTo(env.HOST) };
+    const HOST = this.requests.callsTo(env.HOST, async (method) => {
+      if (method === "raiseWake") await this.reach("Wake");
+    });
+    this.env = { ...env, DB, STORE, HOST };
   }
 
   private slowed(query: string, statement: D1PreparedStatement): D1PreparedStatement {
-    if (!query.includes(HOST_LOOKUP)) return statement;
+    const step = query.includes(HOST_LOOKUP) ? "Lookup" : query.includes(FLEET_LOOKUP) ? "Fleet" : null;
+    if (step === null) return statement;
     return new Proxy(statement, {
       get: (target, name) => {
         if (name === "bind") return (...values: unknown[]) => this.slowed(query, target.bind(...values));
@@ -129,7 +140,7 @@ export class Tenant extends LiveTenant {
         return typeof read !== "function"
           ? read
           : async (...input: unknown[]) => {
-              await this.lookUp();
+              await (step === "Fleet" ? this.reach(step) : this.lookUp());
               return Reflect.apply(read, target, input);
             };
       },
@@ -138,8 +149,13 @@ export class Tenant extends LiveTenant {
 
   private async lookUp(): Promise<void> {
     if (this.fails("Lookup")) throw new Error(DEPTH_REACHED);
-    if (!this.holds) return scheduler.wait(HOST_LOOKUP_MS);
-    this.holds = false;
+    if (this.holds !== "Lookup") return scheduler.wait(HOST_LOOKUP_MS);
+    await this.reach("Lookup");
+  }
+
+  private async reach(step: Step): Promise<void> {
+    if (this.holds !== step) return;
+    this.holds = null;
     this.lookupStarts.resolve();
     await this.lookupEnds.promise;
   }
@@ -159,8 +175,8 @@ export class Tenant extends LiveTenant {
     this.resets = reset;
   }
 
-  holdLookup(): void {
-    this.holds = true;
+  holdLookup(step: Step = "Lookup"): void {
+    this.holds = step;
   }
 
   lookupStarted(): Promise<void> {

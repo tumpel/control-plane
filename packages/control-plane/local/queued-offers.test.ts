@@ -20,7 +20,7 @@ type LocalEnv = {
       handle(request: object): Promise<object>;
       failNext(failure: "Depth" | "Read" | "Lookup", failures?: number): Promise<void>;
       resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
-      holdLookup(): Promise<void>;
+      holdLookup(step?: "Lookup" | "Fleet" | "Wake"): Promise<void>;
       lookupStarted(): Promise<void>;
       finishLookup(): Promise<void>;
       reset(): Promise<void>;
@@ -34,6 +34,8 @@ type LocalEnv = {
 };
 
 type Turn = { state: string; reason?: string; detail?: string; lineCount: number };
+
+type Session = { sessionId: string; state: string; boxMemoryMib: number };
 
 type Created = { kind: string; subscription?: { subscriptionId: string } };
 
@@ -117,20 +119,24 @@ const openTenant = async (tenantId: string, hostIds: string[]) => {
     await store(`UPDATE turn_records SET is_open = 0, state = 'Completed' WHERE turn_id = '${id}'`);
   };
 
+  const start = async (own: { boxMemoryMib?: number } = {}, now = 10): Promise<Session> => {
+    const { started } = (await call("startSession", {
+      input: {
+        principalId: "principal",
+        startedBy: { kind: "Person", principalId: "principal" },
+        hosts: [],
+        harness: "ClaudeCode",
+        harnessVersion: CLAUDE_CODE_VERSION,
+        endpoint: "http://api.localhost",
+        start: { personaId: "persona", repository: "https://github.com/a/b", prompt: "prompt", ...own },
+      },
+      now,
+    })) as { started: { started: { session: Session } } };
+    return started.started.session;
+  };
+
   const queueSessions = async (count: number): Promise<void> => {
-    for (let at = 0; at < count; at += 1)
-      await call("startSession", {
-        input: {
-          principalId: "principal",
-          startedBy: { kind: "Person", principalId: "principal" },
-          hosts: [],
-          harness: "ClaudeCode",
-          harnessVersion: CLAUDE_CODE_VERSION,
-          endpoint: "http://api.localhost",
-          start: { personaId: "persona", repository: "https://github.com/a/b", prompt: "prompt" },
-        },
-        now: 10 + at,
-      });
+    for (let at = 0; at < count; at += 1) await start({}, 10 + at);
     assert.deepEqual(await store("SELECT count(*) AS queued FROM queued_starts"), [{ queued: count }]);
   };
 
@@ -140,6 +146,21 @@ const openTenant = async (tenantId: string, hostIds: string[]) => {
     await channel.beat({ sessionIds: turnIds, turnIds });
     return channel;
   };
+
+  const patch = async (sessionId: string, boxMemoryMib: number): Promise<{ kind: string; session: Session }> =>
+    (
+      (await call("patchSession", { sessionId, patch: { boxMemoryMib } })) as {
+        patched: { kind: string; session: Session };
+      }
+    ).patched;
+
+  const sessionOf = async (sessionId: string): Promise<Session> =>
+    ((await call("getSession", { sessionId })) as { session: Session }).session;
+
+  const reservedOn = async (hostId: string): Promise<number | undefined> =>
+    ((await call("listHostUsage", {})) as { usage: { hostId: string; memoryHeldMib: number }[] }).usage.find(
+      (usage) => usage.hostId === hostId,
+    )?.memoryHeldMib;
 
   const turnOf = async (turnId: string): Promise<Turn> => ((await call("getTurn", { turnId })) as { turn: Turn }).turn;
 
@@ -180,7 +201,21 @@ const openTenant = async (tenantId: string, hostIds: string[]) => {
     const host = await worker.getDurableObjectStorage("HOST", { name: hostId });
     await host.exec(`INSERT INTO host (host_id, public_key, revoked) VALUES ('${hostId}', '${publicKey}', 0)`);
   }
-  return { tenant, call, store, runTurn, stopSession, queueSessions, connect, turnOf, linesOf };
+  return {
+    tenant,
+    call,
+    store,
+    runTurn,
+    stopSession,
+    start,
+    queueSessions,
+    patch,
+    sessionOf,
+    reservedOn,
+    connect,
+    turnOf,
+    linesOf,
+  };
 };
 
 before(async () => {
@@ -451,6 +486,19 @@ test("a queued session takes a subscription, and its first delivery holds the cr
   assert.match(delivery.prompt, /The plan[\s\S]*crew broke/);
 });
 
+const turnRequests = async (tenantId: string, id: string, now: number) => {
+  const principalId = `person-${tenantId}`;
+  for (const statement of [
+    `INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES ('${principalId}', '${tenantId}@localhost', 1, 1)`,
+    `INSERT INTO memberships (tenant_id, principal_id, role, created_at) VALUES ('${tenantId}', '${principalId}', 'Member', 1)`,
+  ])
+    await env.DB.prepare(statement).run();
+  const key = await keyStoreOf({ SECRETS_KEK }).signingKey(TURN_TOKEN_SIGNING_PURPOSE);
+  const token = await mintTurnToken(key, { tenantId, principalId, sessionId: id, turnId: id, expiresAt: now + HOUR });
+  return (path: string, init: RequestInit): Promise<Response> =>
+    fetch(new URL(path, origin), { ...init, headers: { authorization: `Bearer ${token}` } });
+};
+
 test("a crew session that passes the soft limit shows in its foreman's next turn and in the events of that session", async (t) => {
   const { tenant, call, store, runTurn, stopSession, queueSessions, connect } = await openTenant("noisy", ["noisy"]);
   await runTurn("full", "noisy", 16_000);
@@ -471,21 +519,12 @@ test("a crew session that passes the soft limit shows in its foreman's next turn
     soft: { perMinute: SOFT_WRITES, burst: SOFT_WRITES },
     hard: { perMinute: 2 * SOFT_WRITES, burst: 2 * SOFT_WRITES },
   };
-  for (const statement of [
-    "INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES ('principal', 'crew@localhost', 1, 1)",
-    "INSERT INTO memberships (tenant_id, principal_id, role, created_at) VALUES ('noisy', 'principal', 'Member', 1)",
+  await env.DB.prepare(
     `INSERT INTO tenant_limit_overrides (tenant_id, overrides, updated_at) VALUES ('noisy', '${JSON.stringify({ writes })}', 1)`,
-  ])
-    await env.DB.prepare(statement).run();
-  const minute = await tenant().pass(MINUTE);
-  const claims = { tenantId: "noisy", principalId: "principal", sessionId: "crew", turnId: "crew" };
-  const key = await keyStoreOf({ SECRETS_KEK }).signingKey(TURN_TOKEN_SIGNING_PURPOSE);
-  const token = await mintTurnToken(key, { ...claims, expiresAt: minute + HOUR });
+  ).run();
+  const request = await turnRequests("noisy", "crew", await tenant().pass(MINUTE));
   for (let sent = 0; sent <= SOFT_WRITES; sent += 1) {
-    const response = await fetch(new URL("/v1/crews/none", origin), {
-      method: "DELETE",
-      headers: { authorization: `Bearer ${token}` },
-    });
+    const response = await request("/v1/crews/none", { method: "DELETE" });
     assert.equal(response.status, 404);
   }
 
@@ -613,4 +652,178 @@ test("a session placed after its subscription expired but before the alarm gets 
   assert.equal(await turns(), 1);
   const { state, reason } = await read();
   assert.deepEqual({ state, reason }, { state: "Ended", reason: "Expired" });
+});
+
+const endTurn = async (channel: Channel, { turnId, boxId }: { turnId: string; boxId: string }): Promise<void> => {
+  await channel.send({ type: "TurnClaim", turnId, boxId });
+  await channel.next("TurnClaimed");
+  const failedAt = new Date().toISOString();
+  await channel.send({ type: "TurnFailed", turnId, reason: "HarnessExited", detail: "ended", failedAt });
+};
+
+test("a start reserves and offers its own memory or else its persona's, and keeps that number while it is Queued", async (t) => {
+  const { store, runTurn, stopSession, start, sessionOf, reservedOn, connect } = await openTenant("sized", ["sized"]);
+  await store("UPDATE personas SET box_memory_mib = 4096");
+  await runTurn("full", "sized", 13_000);
+  const channel = await connect("sized", ["full"]);
+  t.after(channel.close);
+
+  const placed = await start({ boxMemoryMib: 2048 });
+  const offer = await channel.next("TurnOffer");
+  assert.deepEqual([offer.sessionId, offer.boxMemoryMib], [placed.sessionId, 2048]);
+  assert.equal(await reservedOn("sized"), 13_000 + 2048);
+
+  const own = await start({ boxMemoryMib: 3000 }, 20);
+  const persona = await start({}, 30);
+  await store("UPDATE personas SET box_memory_mib = 1024");
+  for (const [{ sessionId }, boxMemoryMib] of [
+    [own, 3000],
+    [persona, 4096],
+  ] as const) {
+    const read = await sessionOf(sessionId);
+    assert.deepEqual([read.state, read.boxMemoryMib], ["Queued", boxMemoryMib]);
+  }
+  await stopSession("full");
+  await channel.send(boxGone("full"));
+  const offers = [await channel.next("TurnOffer"), await channel.next("TurnOffer")];
+  assert.deepEqual(
+    offers.map(({ boxMemoryMib }) => boxMemoryMib),
+    [3000, 4096],
+  );
+  assert.equal(await reservedOn("sized"), 2048 + 3000 + 4096);
+});
+
+test("a changed memory leaves the box that is up alone and counts for each next box: a send, a wait for room and a move", async (t) => {
+  const opened = await openTenant("changed", ["home", "away"]);
+  const { tenant, store, runTurn, stopSession, start, patch, sessionOf, reservedOn, connect } = opened;
+  await runTurn("full", "away", 16_000);
+  await runTurn("caller", "away", 64);
+  const home = await connect("home", []);
+  const away = await connect("away", ["full", "caller"]);
+  t.after(home.close);
+  t.after(away.close);
+  const { sessionId } = await start({ boxMemoryMib: 2048 });
+  const request = await turnRequests("changed", "caller", await tenant().pass(0));
+  const send = async () => {
+    const response = await request(`/v1/sessions/${sessionId}/turns`, { method: "POST", body: '{"prompt":"next"}' });
+    assert.equal(response.status, 200, await response.text());
+  };
+  const stopBox = () => store(`UPDATE session_records SET state = 'Stopped' WHERE session_id = '${sessionId}'`);
+  await endTurn(home, await home.next("TurnOffer"));
+
+  const { session } = await patch(sessionId, 3072);
+  assert.deepEqual([session.state, session.boxMemoryMib], ["Idle", 3072]);
+  await send();
+  const warm = await home.next("TurnOffer");
+  assert.equal(warm.boxMemoryMib, 2048);
+  assert.equal(await reservedOn("home"), 2048);
+  await endTurn(home, warm);
+
+  await stopBox();
+  await send();
+  const sent = await home.next("TurnOffer");
+  assert.equal(sent.boxMemoryMib, 3072);
+  assert.equal(await reservedOn("home"), 3072);
+  await endTurn(home, sent);
+
+  await stopBox();
+  await runTurn("busy", "home", 14_000);
+  await patch(sessionId, 4096);
+  await send();
+  assert.equal(await reservedOn("home"), 14_000);
+  await stopSession("busy");
+  await home.send(boxGone("busy"));
+  const waited = await home.next("TurnOffer");
+  assert.equal(waited.boxMemoryMib, 4096);
+  assert.equal(await reservedOn("home"), 4096);
+
+  await stopSession("full");
+  await away.send(boxGone("full"));
+  await patch(sessionId, 5120);
+  assert.equal(await reservedOn("home"), 4096);
+  const failedAt = new Date().toISOString();
+  const { turnId } = waited;
+  await home.send({ type: "TurnFailed", turnId, reason: "HostUpdating", detail: "updating", failedAt });
+  assert.equal((await away.next("TurnOffer")).boxMemoryMib, 5120);
+  assert.equal(await reservedOn("away"), 64 + 5120);
+  assert.equal((await sessionOf(sessionId)).boxMemoryMib, 5120);
+});
+
+test("a smaller memory places a Queued session at once", async (t) => {
+  const { runTurn, start, patch, connect } = await openTenant("smaller", ["smaller"]);
+  await runTurn("full", "smaller", 13_000);
+  const channel = await connect("smaller", ["full"]);
+  t.after(channel.close);
+  const { sessionId, state } = await start({ boxMemoryMib: 8192 });
+  assert.equal(state, "Queued");
+  const { session } = await patch(sessionId, 2048);
+  assert.deepEqual([session.state, session.boxMemoryMib], ["Running", 2048]);
+  assert.equal((await channel.next("TurnOffer")).boxMemoryMib, 2048);
+});
+
+for (const step of ["Fleet", "Wake"] as const) {
+  test(`a memory changed while a try places the Queued session with the old one wins, up to the ${step} read of that try`, async (t) => {
+    const id = `races-${step}`;
+    const { tenant, runTurn, stopSession, start, patch, sessionOf, reservedOn, connect } = await openTenant(id, [id]);
+    await runTurn("full", id, 8000);
+    await runTurn("other", id, 8000);
+    const channel = await connect(id, ["full", "other"]);
+    t.after(channel.close);
+    const { sessionId } = await start({ boxMemoryMib: 3000 });
+    await stopSession("full");
+    await tenant().holdLookup(step);
+    const freed = channel.send(boxGone("full"));
+    await tenant().lookupStarted();
+    await patch(sessionId, 12_000);
+    await tenant().finishLookup();
+    await freed;
+    const { state, boxMemoryMib } = await sessionOf(sessionId);
+    assert.deepEqual([state, boxMemoryMib, await reservedOn(id)], ["Queued", 12_000, 8000]);
+
+    await stopSession("other");
+    await channel.send(boxGone("other"));
+    assert.equal((await channel.next("TurnOffer")).boxMemoryMib, 12_000);
+  });
+}
+
+test("a turn is told what to do when no host can hold the memory it asks for a Queued session, and when the session Failed", async (t) => {
+  const { tenant, store, runTurn, stopSession, start, sessionOf, connect } = await openTenant("refused", ["refused"]);
+  await runTurn("full", "refused", 16_000);
+  await runTurn("caller", "refused", 64);
+  const broken = "00000000-0000-4000-8000-000000000000";
+  await runTurn(broken, "refused", 64);
+  await store(`UPDATE turn_records SET is_open = 0, state = 'Completed' WHERE turn_id = '${broken}'`);
+  await store(`UPDATE session_records SET state = 'Failed' WHERE session_id = '${broken}'`);
+  const channel = await connect("refused", ["full", "caller"]);
+  t.after(channel.close);
+  const { sessionId } = await start({ boxMemoryMib: 3000 });
+  const patchAsTurn = await turnRequests("refused", "caller", await tenant().pass(0));
+  const refusal = async (id: string, boxMemoryMib: number) => {
+    const response = await patchAsTurn(`/v1/sessions/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ boxMemoryMib }),
+    });
+    const { code, detail, fix } = (await response.json()) as { code: string; detail: string; fix: string };
+    return { status: response.status, code, detail, fix };
+  };
+
+  assert.deepEqual(await refusal(sessionId, 60_000), {
+    status: 409,
+    code: "NoHostAvailable",
+    detail:
+      "the session's box would need 60000 MiB of memory and 1024 MiB of disk, and the largest admission budget of any host is 16384 MiB of memory and 400000 MiB of disk",
+    fix: "Send a smaller boxMemoryMib, raise a host's oversubscription percent, or enrol a larger host. The session still waits with 3000 MiB",
+  });
+  const { state, boxMemoryMib } = await sessionOf(sessionId);
+  assert.deepEqual([state, boxMemoryMib], ["Queued", 3000]);
+  assert.deepEqual(await refusal(broken, 2048), {
+    status: 409,
+    code: "SessionFailed",
+    detail: `session ${broken} failed, so it boots no box again and its memory cannot change`,
+    fix: "Start a new session with this boxMemoryMib",
+  });
+
+  await stopSession("full");
+  await channel.send(boxGone("full"));
+  assert.equal((await channel.next("TurnOffer")).boxMemoryMib, 3000);
 });
