@@ -1,0 +1,241 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { TenantApiProtocol } from "@tumpel/schemas";
+import { createTestHarness, unstable_readConfig } from "wrangler";
+import { type Channel, dial, type HostMessage } from "../../control-plane-test/test/channel.ts";
+import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
+import { keyStoreOf } from "../src/key-store.ts";
+import { personaFileKey } from "../src/persona-files.ts";
+import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
+import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
+import { mintTurnToken, TURN_TOKEN_SIGNING_PURPOSE } from "../src/turn-token.ts";
+import { localRelease } from "./release.ts";
+
+type LocalEnv = {
+  DB: { prepare(query: string): { run(): Promise<unknown> } };
+  TENANT: {
+    getByName(name: string): {
+      handle(request: object): Promise<object>;
+      failNext(failure: "Depth" | "Read" | "Lookup", failures?: number): Promise<void>;
+      resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
+      hold(step: "Lookup" | "Fleet" | "Wake"): Promise<void>;
+      reached(): Promise<void>;
+      release(): Promise<void>;
+      reset(): Promise<void>;
+      pass(ms: number): Promise<number>;
+      ring(): Promise<void>;
+    };
+  };
+  HOST: { getByName(name: string): { untilClosed(): Promise<void> } };
+  RELEASES: { put(key: string, value: Uint8Array): Promise<unknown> };
+  STORE: { put(key: string, value: string): Promise<unknown> };
+};
+
+type Turn = {
+  state: string;
+  reason?: string;
+  detail?: string;
+  lineCount: number;
+  boxMemory?: { reservedMib: number; usedMib?: number };
+};
+
+type Session = { sessionId: string; state: string; boxMemoryMib: number };
+
+export const HOUR = 3_600_000;
+export const QUEUED = 16;
+const SECRETS_KEK = randomBytes(32).toString("base64");
+const root = fileURLToPath(new URL("..", import.meta.url));
+const config = unstable_readConfig({ config: `${root}/wrangler.jsonc` });
+export const harness = createTestHarness({
+  root,
+  workers: [
+    {
+      config: {
+        ...config,
+        main: "local/call-depth-worker.ts",
+        triggers: { crons: [] },
+      },
+      vars: {
+        DASHBOARD_ORIGIN: "http://dashboard.localhost",
+      },
+      secrets: {
+        R2_ACCOUNT_ID: "account",
+        R2_ACCESS_KEY_ID: "key",
+        R2_SECRET_ACCESS_KEY: "secret",
+        RELEASES_ACCESS_KEY_ID: "key",
+        RELEASES_SECRET_ACCESS_KEY: "secret",
+        SECRETS_KEK,
+      },
+    },
+  ],
+});
+const worker = harness.getWorker();
+const keys = generateKeyPairSync("ed25519");
+const publicKey = Buffer.from(keys.publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
+
+const origin = (await harness.listen()).url.href;
+await worker.applyD1Migrations("DB");
+export const env = (await worker.getEnv()) as LocalEnv;
+
+const SESSION_DETAILS = {
+  ...emptySessionDetails,
+  endpoint: "http://api.localhost",
+  modelSource: "Call",
+  boxRetention: "Off",
+};
+const TURN_DETAILS = { ...emptyTurnDetails, model: "model", modelSource: "Call" };
+
+export const openTenant = async (tenantId: string, hostIds: string[]) => {
+  const tenant = () => env.TENANT.getByName(tenantId);
+
+  const call = async (operation: string, input: object): Promise<object> => {
+    const answer = await tenant().handle({
+      tenantApiVersion: TenantApiProtocol.Version,
+      operation,
+      input: { tenantId, ...input },
+    });
+    assert.ok("result" in answer, JSON.stringify(answer));
+    return answer.result as object;
+  };
+
+  const store = async (statement: string): Promise<unknown[]> =>
+    (await (await worker.getDurableObjectStorage("TENANT", { name: tenantId })).exec(statement)) as unknown[];
+
+  const runTurn = async (id: string, hostId: string, memoryMib: number): Promise<void> => {
+    const details = { ...SESSION_DETAILS, newestTurnId: id, openTurnIds: [id] };
+    await store(
+      `INSERT INTO session_records (session_id, is_open, state, entered_at, principal_id, persona_id, repository, harness, harness_version,
+         model, host_id, box_id, box_memory_mib, box_disk_mib, last_turn_id, last_turn_state, last_turn_at, created_at, updated_at, details)
+       VALUES ('${id}', 1, 'Running', 1, 'principal', 'persona', 'https://github.com/a/b', 'ClaudeCode', '1',
+         'model', '${hostId}', '${id}', ${memoryMib}, 1024, '${id}', 'Open', 1, 1, 1, '${JSON.stringify(details)}')`,
+    );
+    await store(
+      `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
+       VALUES ('${id}', '${id}', 1, 'Running', 'Working', 1, '${hostId}', '${id}', 1, 1, 'prompt', '${JSON.stringify(TURN_DETAILS)}')`,
+    );
+  };
+
+  const stopSession = async (id: string): Promise<void> => {
+    await store(`UPDATE session_records SET state = 'Stopping' WHERE session_id = '${id}'`);
+    await store(`UPDATE turn_records SET is_open = 0, state = 'Completed' WHERE turn_id = '${id}'`);
+  };
+
+  const start = async (own: { boxMemoryMib?: number } = {}, now = 10): Promise<Session> => {
+    const { started } = (await call("startSession", {
+      input: {
+        principalId: "principal",
+        startedBy: { kind: "Person", principalId: "principal" },
+        hosts: [],
+        harness: "ClaudeCode",
+        harnessVersion: CLAUDE_CODE_VERSION,
+        endpoint: "http://api.localhost",
+        start: { personaId: "persona", repository: "https://github.com/a/b", prompt: "prompt", ...own },
+      },
+      now,
+    })) as { started: { started: { session: Session } } };
+    return started.started.session;
+  };
+
+  const queueSessions = async (count: number): Promise<void> => {
+    for (let at = 0; at < count; at += 1) await start({}, 10 + at);
+    assert.deepEqual(await store("SELECT count(*) AS queued FROM queued_starts"), [{ queued: count }]);
+  };
+
+  const connect = async (hostId: string, turnIds: string[], received = 0): Promise<Channel> => {
+    const channel = dial({ origin, hostId, key: keys.privateKey, boxCapacity: QUEUED, received });
+    await channel.welcome;
+    await channel.beat({ sessionIds: turnIds, turnIds });
+    return channel;
+  };
+
+  const patch = async (sessionId: string, boxMemoryMib: number): Promise<{ kind: string; session: Session }> =>
+    (
+      (await call("patchSession", { sessionId, patch: { boxMemoryMib } })) as {
+        patched: { kind: string; session: Session };
+      }
+    ).patched;
+
+  const sessionOf = async (sessionId: string): Promise<Session> =>
+    ((await call("getSession", { sessionId })) as { session: Session }).session;
+
+  const reservedOn = async (hostId: string): Promise<number | undefined> =>
+    ((await call("listHostUsage", {})) as { usage: { hostId: string; memoryHeldMib: number }[] }).usage.find(
+      (usage) => usage.hostId === hostId,
+    )?.memoryHeldMib;
+
+  const turnOf = async (turnId: string): Promise<Turn> => ((await call("getTurn", { turnId })) as { turn: Turn }).turn;
+
+  const linesOf = async (turnId: string): Promise<number> => (await turnOf(turnId)).lineCount;
+
+  await env.DB.prepare(
+    `INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('${tenantId}', 't', 1, 1)`,
+  ).run();
+  await call("createSecretSet", {
+    caller: { kind: "Person", principalId: "principal" },
+    secretSet: {
+      name: "secrets",
+      secrets: [
+        { kind: "Variable", name: "CLAUDE_CODE_OAUTH_TOKEN", value: "token" },
+        { kind: "Variable", name: "GITHUB_TOKEN", value: "token" },
+      ],
+    },
+    githubUser: { githubUserId: 1, login: "user" },
+    now: 1,
+  });
+  await store(
+    `INSERT INTO personas (persona_id, tenant_id, name, harness, tumpel_mcp, box_memory_mib, box_disk_mib, created_at, updated_at)
+     VALUES ('persona', '${tenantId}', 'persona', 'ClaudeCode', 0, 1500, 1024, 1, 1)`,
+  );
+  await store(
+    "INSERT INTO persona_secret_sets (persona_id, secret_set_id) SELECT 'persona', secret_set_id FROM secret_sets",
+  );
+  await env.STORE.put(personaFileKey(tenantId, "settings"), JSON.stringify({ model: "haiku" }));
+  await store(
+    `INSERT INTO persona_files (persona_id, path, digest, size_bytes, created_at, updated_at)
+     VALUES ('persona', '.claude/settings.json', 'settings', 1, 1, 1)`,
+  );
+  for (const hostId of hostIds) {
+    await env.DB.prepare(
+      `INSERT INTO hosts (host_id, tenant_id, name, state, architecture, cpu_count, memory_bytes, public_key, supervisor_version, memory_oversubscription_percent, created_at, updated_at)
+       VALUES ('${hostId}', '${tenantId}', '${hostId}', 'Enrolled', 'Amd64', 8, 68719476736, '${publicKey}', '1', 0, 1, 1)`,
+    ).run();
+    const host = await worker.getDurableObjectStorage("HOST", { name: hostId });
+    await host.exec(`INSERT INTO host (host_id, public_key, revoked) VALUES ('${hostId}', '${publicKey}', 0)`);
+  }
+  return {
+    tenant,
+    call,
+    store,
+    runTurn,
+    stopSession,
+    start,
+    queueSessions,
+    patch,
+    sessionOf,
+    reservedOn,
+    connect,
+    turnOf,
+    linesOf,
+  };
+};
+
+export const publish = (release: object | string): Promise<unknown> =>
+  env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify(release)));
+
+await publish(localRelease());
+
+export const turnRequests = async (tenantId: string, id: string, now: number) => {
+  const principalId = `person-${tenantId}`;
+  for (const statement of [
+    `INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES ('${principalId}', '${tenantId}@localhost', 1, 1)`,
+    `INSERT INTO memberships (tenant_id, principal_id, role, created_at) VALUES ('${tenantId}', '${principalId}', 'Member', 1)`,
+  ])
+    await env.DB.prepare(statement).run();
+  const key = await keyStoreOf({ SECRETS_KEK }).signingKey(TURN_TOKEN_SIGNING_PURPOSE);
+  const token = await mintTurnToken(key, { tenantId, principalId, sessionId: id, turnId: id, expiresAt: now + HOUR });
+  return (path: string, init: RequestInit): Promise<Response> =>
+    fetch(new URL(path, origin), { ...init, headers: { authorization: `Bearer ${token}` } });
+};
+
+export const boxGone = (id: string): HostMessage => ({ type: "BoxGone", sessionId: id, boxId: id });
