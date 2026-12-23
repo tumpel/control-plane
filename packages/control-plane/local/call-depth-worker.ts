@@ -106,9 +106,9 @@ export class Tenant extends LiveTenant {
   private failure: Failure | null = null;
   private failures = 0;
   private resets: Reset | null = null;
-  private holds: Step | null = null;
-  private readonly lookupStarts = Promise.withResolvers<void>();
-  private readonly lookupEnds = Promise.withResolvers<void>();
+  private held: Step | null = null;
+  private readonly arrival = Promise.withResolvers<void>();
+  private readonly departure = Promise.withResolvers<void>();
 
   constructor(...[ctx, env]: ConstructorParameters<typeof LiveTenant>) {
     super(ctx, env);
@@ -149,15 +149,15 @@ export class Tenant extends LiveTenant {
 
   private async lookUp(): Promise<void> {
     if (this.fails("Lookup")) throw new Error(DEPTH_REACHED);
-    if (this.holds !== "Lookup") return scheduler.wait(HOST_LOOKUP_MS);
+    if (this.held !== "Lookup") return scheduler.wait(HOST_LOOKUP_MS);
     await this.reach("Lookup");
   }
 
   private async reach(step: Step): Promise<void> {
-    if (this.holds !== step) return;
-    this.holds = null;
-    this.lookupStarts.resolve();
-    await this.lookupEnds.promise;
+    if (this.held !== step) return;
+    this.held = null;
+    this.arrival.resolve();
+    await this.departure.promise;
   }
 
   private fails(failure: Failure): boolean {
@@ -175,16 +175,16 @@ export class Tenant extends LiveTenant {
     this.resets = reset;
   }
 
-  holdLookup(step: Step = "Lookup"): void {
-    this.holds = step;
+  hold(step: Step): void {
+    this.held = step;
   }
 
-  lookupStarted(): Promise<void> {
-    return this.lookupStarts.promise;
+  reached(): Promise<void> {
+    return this.arrival.promise;
   }
 
-  async finishLookup(): Promise<void> {
-    this.lookupEnds.resolve();
+  async release(): Promise<void> {
+    this.departure.resolve();
     await Promise.allSettled(this.handling);
   }
 

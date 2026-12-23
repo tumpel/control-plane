@@ -57,7 +57,9 @@ test("a filter ORs the values of one dimension across every slot and ANDs differ
   const slots = Array.from({ length: 8 }, (_, slot) => `blob${5 + slot}`);
   assert.ok(sql.includes(`(${slots.map((blob) => `${blob} IN ('harness=Pi', 'harness=Codex')`).join(" OR ")})`));
   assert.ok(sql.includes(` AND (${slots.map((blob) => `${blob} IN ('model=a')`).join(" OR ")})`));
-  assert.ok(sql.includes(`FROM tumpel_metrics WHERE index1 = 'tenant-1' AND blob1 = 'turn.cost' AND `));
+  assert.ok(
+    sql.includes(`FROM tumpel_metrics WHERE index1 IN ('tenant-1', 'turn:tenant-1') AND blob1 = 'turn.cost' AND `),
+  );
   assert.match(sql, / LIMIT 10001$/);
 });
 
