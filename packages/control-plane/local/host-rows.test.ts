@@ -22,6 +22,8 @@ type HostStub = {
   holdAsk(): Promise<void>;
   askStarted(): Promise<void>;
   finishAsk(): Promise<void>;
+  refuseCancel(): Promise<void>;
+  cancelRefused(): Promise<void>;
 };
 type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown> } };
@@ -742,6 +744,34 @@ test("an eviction and a stop that could not ask the host object change nothing, 
   await answerSnapshot(request, channel);
   assert.equal((await channel.next("BoxTeardown")).sessionId, "refused");
 });
+
+for (const [ending, end] of Object.entries<(id: string, channel: Channel) => unknown>({
+  stop: (id) => assert.rejects(stopSession(id)),
+  eviction: (id, channel) => void channel.beat({ sessionIds: [id], turnIds: [id] }, 1),
+})) {
+  test(`a stop sends the cancel that an earlier ${ending} could not send, and the session reaches Stopped`, {
+    timeout: 10_000,
+  }, async (t) => {
+    const id = `uncancelled-${ending}`;
+    await enrol(id);
+    await runTurn(id, id);
+    const channel = await dial(id);
+    t.after(channel.close);
+    const host = env.HOST.getByName(id);
+    await host.refuseCancel();
+    await end(id, channel);
+    await host.cancelRefused();
+
+    await stopSession(id);
+    assert.equal((await channel.next("TurnCancel")).turnId, id);
+    await channel.send({ type: "TurnFailed", turnId: id, reason: "Cancelled", detail: "cancelled", failedAt });
+    await answerSnapshot(await channel.next("SnapshotRequest"), channel);
+    assert.equal((await channel.next("BoxTeardown")).sessionId, id);
+    await channel.send({ type: "BoxGone", sessionId: id, boxId: "box" });
+    const { state } = await rowsIn("TENANT", "tenant", `SELECT state FROM session_records WHERE session_id = '${id}'`);
+    assert.equal(state, "Stopped");
+  });
+}
 
 test("a snapshot that arrives while a stop takes over its order is stored", async (t) => {
   await enrol("crossed-stop");
