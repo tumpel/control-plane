@@ -73,6 +73,7 @@ const {
   prebuildRecords: builds,
   prebuildSettings: settingsTable,
   secretSets,
+  sessionRecords,
   snapshotDeletions,
 } = tenantSchema;
 
@@ -463,18 +464,35 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     for (const turnId of this.waitingTurns(build.sessionId)) this.cancelTurn(tenantId, turnId, droppedBy, now);
   }
 
+  private async stopLeftBuilds(tenantId: string, prebuildConfigurationId: string, now: number): Promise<boolean> {
+    const db = this.prebuildDb();
+    const left = db
+      .select({ sessionId: sessionRecords.sessionId })
+      .from(sessionRecords)
+      .where(
+        and(
+          sql`${sessionRecords.isOpen} = 1`,
+          eq(sessionRecords.personaId, prebuildConfigurationId),
+          eq(sessionRecords.model, SETUP_MODEL),
+          inArray(sessionRecords.state, ["Starting", "Running", "Idle", "Stopping"]),
+          notInArray(sessionRecords.sessionId, db.select({ sessionId: builds.sessionId }).from(builds)),
+        ),
+      )
+      .all();
+    for (const { sessionId } of left) await this.stopSession(tenantId, sessionId, "an Owner", now);
+    return left.length > 0;
+  }
+
   private async pauseConfiguration(tenantId: string, prebuildConfigurationId: string, now: number): Promise<void> {
-    const running = this.records.transaction(() => {
-      const unfinished = this.unfinishedBuild(prebuildConfigurationId);
-      if (unfinished.waiting !== null) this.dropWaitingBuild(tenantId, unfinished.waiting, "an Owner", now);
+    this.records.transaction(() => {
+      const { running, waiting } = this.unfinishedBuild(prebuildConfigurationId);
+      if (waiting !== null) this.dropWaitingBuild(tenantId, waiting, "an Owner", now);
+      if (running !== null) this.dropBuild(running);
       this.prebuildDb().delete(keyReads).where(eq(keyReads.prebuildConfigurationId, prebuildConfigurationId)).run();
       this.clearFailure(prebuildConfigurationId);
       this.setConfigState(prebuildConfigurationId, "Inactive", 0, now);
-      return unfinished.running;
     });
-    if (running === null) return;
-    await this.stopSession(tenantId, running.sessionId, "an Owner", now);
-    this.dropBuild(running);
+    await this.stopLeftBuilds(tenantId, prebuildConfigurationId, now);
   }
 
   protected async setPrebuildConfigurationStatus({
@@ -525,8 +543,14 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     prebuildConfigurationId,
     now,
   }: TenantInput<"deletePrebuildConfiguration">): Promise<boolean> {
-    if (this.configRow(prebuildConfigurationId) === null) return false;
+    if (this.configRow(prebuildConfigurationId) === null)
+      return this.stopLeftBuilds(tenantId, prebuildConfigurationId, now);
     await this.pauseConfiguration(tenantId, prebuildConfigurationId, now);
+    const paused = this.configRow(prebuildConfigurationId);
+    if (paused !== null && paused.state !== "Inactive")
+      throw new Error(
+        `prebuild configuration ${prebuildConfigurationId} was set Active while it was deleted; delete it again`,
+      );
     const db = this.prebuildDb();
     const other = db
       .select({ id: configs.prebuildConfigurationId })
@@ -544,10 +568,6 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         : [];
     await this.dropHolds(tenantId, dropped);
     this.records.transaction(() => {
-      if (this.newestBuild(prebuildConfigurationId, RUNNING_BUILD_STATES) !== null)
-        throw new Error(
-          `prebuild configuration ${prebuildConfigurationId} started a build while it was deleted; delete it again`,
-        );
       const prebuildIds = db
         .select({ prebuildId: builds.prebuildId })
         .from(builds)
@@ -907,13 +927,11 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         prebuildId: builds.prebuildId,
         headSha: builds.headSha,
         prebuildConfigurationId: builds.prebuildConfigurationId,
-        paused: sql<number>`${configs.state} = 'Inactive'`,
         imageDigest: builds.guestImageDigest,
         kernelDigest: baseImages.kernelDigest,
         manifestDigest: baseImages.manifestDigest,
       })
       .from(builds)
-      .innerJoin(configs, eq(configs.prebuildConfigurationId, builds.prebuildConfigurationId))
       .leftJoin(baseImages, eq(baseImages.imageDigest, builds.guestImageDigest))
       .where(eq(builds.sessionId, sessionId))
       .get();
@@ -925,12 +943,12 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       .where(eq(configSets.prebuildConfigurationId, row.prebuildConfigurationId))
       .orderBy(asc(configSets.position))
       .all();
-    const { imageDigest, kernelDigest, manifestDigest, paused, ...build } = row;
+    const { imageDigest, kernelDigest, manifestDigest, ...build } = row;
     const base: SetupBuild["base"] =
       kernelDigest === null || manifestDigest === null
         ? null
         : { architecture: PREBUILD_ARCHITECTURE, imageDigest, kernelDigest, manifestDigest };
-    return { ...build, paused: paused === 1, secretSets: secretSetIds, base };
+    return { ...build, secretSets: secretSetIds, base };
   }
 
   protected setupOwner(personaId: string): boolean {
@@ -950,7 +968,6 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     stored: { storageKey: string; digest: string; sizeBytes: number },
     now: number,
   ): boolean {
-    if (this.setupBuild(sessionId)?.paused) return false;
     const db = this.prebuildDb();
     const layer = {
       storageKey: stored.storageKey,
@@ -988,7 +1005,6 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   }
 
   protected recordBuildFailure(sessionId: string, phase: FailurePhase, detail: string, now: number): boolean {
-    if (this.setupBuild(sessionId)?.paused) return false;
     const failure = {
       phase,
       detail: boundedTo(DETAIL_MAX, detail),

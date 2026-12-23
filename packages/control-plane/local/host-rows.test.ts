@@ -778,11 +778,10 @@ for (const [ending, end] of Object.entries<(id: string, channel: Channel) => unk
   });
 }
 
-const BASE = "b".repeat(64);
-
 const runBuild = async (id: string): Promise<Channel> => {
   await enrol(id);
   await runTurn(id, id, { result: "Success" });
+  await store(`UPDATE session_records SET persona_id = '${id}', model = 'prebuild' WHERE session_id = '${id}'`);
   await store(
     `INSERT INTO prebuild_configurations (prebuild_configuration_id, repository, branch, automatic_builds,
        rebuild_on_base_image_change, state, failed_builds, principal_id, onboarded_at, created_at, updated_at)
@@ -790,12 +789,8 @@ const runBuild = async (id: string): Promise<Channel> => {
   );
   await store(
     `INSERT INTO prebuild_records VALUES ('${id}', '${id}', '${id}', 'main', '${"c".repeat(40)}', '${"d".repeat(64)}',
-       '${BASE}', 'Building', '{"kind":"Person","principalId":"principal"}', '${failedAt}', 1, 1, '{}')`,
+       '${"b".repeat(64)}', 'Building', '{"kind":"Person","principalId":"principal"}', '${failedAt}', 1, 1, '{}')`,
   );
-  await store(
-    `INSERT OR IGNORE INTO prebuild_base_images VALUES ('${BASE}', '${"e".repeat(64)}', '${"f".repeat(64)}', 1)`,
-  );
-  await env.RELEASES.put(baseHoldKey(BASE, "tenant"), "{}");
   return dial(id);
 };
 
@@ -826,13 +821,25 @@ const prebuildState = (id: string): Promise<Record<string, unknown>> =>
           WHERE json_extract(entry.value, '$.payload.event') LIKE 'Prebuild%') AS events`,
   );
 
-const tearDown = async (id: string, channel: Channel): Promise<void> => {
+const refuseTeardown = async (id: string, channel: Channel): Promise<void> => {
+  const { boxId } = await channel.next("BoxTeardown");
+  await channel.send({
+    type: "BoxTeardownFailed",
+    sessionId: id,
+    boxId,
+    reason: "BoxNotStopped",
+    detail: "stuck",
+    failedAt,
+  });
+};
+
+const stopHarness = async (id: string, channel: Channel): Promise<void> => {
   assert.equal((await channel.next("TurnCancel")).turnId, id);
   await channel.send({ type: "TurnFailed", turnId: id, reason: "Cancelled", detail: "cancelled", failedAt });
   const request = await channel.next("SnapshotRequest");
   assert.equal(request.capture, "Work");
   await answerSnapshot(request, channel);
-  assert.equal((await channel.next("BoxTeardown")).sessionId, id);
+  await refuseTeardown(id, channel);
 };
 
 for (const [failing, refuse] of Object.entries<(id: string) => Promise<void>>({
@@ -845,7 +852,7 @@ for (const [failing, refuse] of Object.entries<(id: string) => Promise<void>>({
     ["activate", (id: string) => setStatus(id, "Active"), "Active", 1],
     ["delete", deleteConfiguration, null, 0],
   ] as const) {
-    test(`a build whose stop failed at the ${failing} is known until the next ${action} stops it, and never counts as failed`, {
+    test(`the next ${action} stops a build whose stop failed at the ${failing}, and the build never counts as failed`, {
       timeout: 10_000,
     }, async (t) => {
       const id = `${failing}-${action}`;
@@ -853,14 +860,12 @@ for (const [failing, refuse] of Object.entries<(id: string) => Promise<void>>({
       t.after(channel.close);
       await refuse(id);
       await assert.rejects(action === "delete" ? deleteConfiguration(id) : setStatus(id, "Inactive"));
-      assert.deepEqual(await prebuildState(id), { configuration: "Inactive", builds: 1, reads: 0, events: 0 });
+      assert.deepEqual(await prebuildState(id), { configuration: "Inactive", builds: 0, reads: 0, events: 0 });
 
       await act(id);
       assert.deepEqual(await prebuildState(id), { configuration, builds: 0, reads, events: 0 });
-      await tearDown(id, channel);
+      await stopHarness(id, channel);
       await deleteConfiguration(id);
-      assert.deepEqual(await prebuildState(id), { configuration: null, builds: 0, reads: 0, events: 0 });
-      assert.equal(await env.RELEASES.head(baseHoldKey(BASE, "tenant")), null);
     });
   }
 }
@@ -873,7 +878,7 @@ test("a build that finishes after a failed pause publishes nothing, and the next
   await assert.rejects(setStatus(id, "Inactive"));
   await channel.send(complete(id));
   await answerSnapshot(await channel.next("SnapshotRequest"), channel);
-  assert.deepEqual(await prebuildState(id), { configuration: "Inactive", builds: 1, reads: 0, events: 0 });
+  assert.deepEqual(await prebuildState(id), { configuration: "Inactive", builds: 0, reads: 0, events: 0 });
 
   await setStatus(id, "Inactive");
   assert.equal((await channel.next("BoxTeardown")).sessionId, id);
@@ -881,16 +886,35 @@ test("a build that finishes after a failed pause publishes nothing, and the next
   await deleteConfiguration(id);
 });
 
+test("a pause and a delete that are repeated after the host failed the teardown tear the box down again", async (t) => {
+  const id = "stuck-box";
+  const channel = await runBuild(id);
+  t.after(channel.close);
+  await setStatus(id, "Inactive");
+  await stopHarness(id, channel);
+  await setStatus(id, "Inactive");
+  await refuseTeardown(id, channel);
+  assert.deepEqual(await deleteConfiguration(id), { deleted: true });
+  await refuseTeardown(id, channel);
+  assert.deepEqual(await deleteConfiguration(id), { deleted: true });
+  const { boxId } = await channel.next("BoxTeardown");
+  await channel.send({ type: "BoxGone", sessionId: id, boxId });
+  assert.deepEqual(await deleteConfiguration(id), { deleted: false });
+});
+
 test("a delete that could not drop its base image hold keeps the configuration, and the next delete drops both", async (t) => {
   const id = "held-base";
   const channel = await runBuild(id);
   t.after(channel.close);
+  const base = "b".repeat(64);
+  await store(`INSERT INTO prebuild_base_images VALUES ('${base}', '${"e".repeat(64)}', '${"f".repeat(64)}', 1)`);
+  await env.RELEASES.put(baseHoldKey(base, "tenant"), "{}");
   await env.TENANT.getByName("tenant").refuseBucket("RELEASES", "delete");
   await assert.rejects(deleteConfiguration(id));
   assert.equal((await prebuildState(id)).configuration, "Inactive");
 
   assert.deepEqual(await deleteConfiguration(id), { deleted: true });
-  assert.equal(await env.RELEASES.head(baseHoldKey(BASE, "tenant")), null);
+  assert.equal(await env.RELEASES.head(baseHoldKey(base, "tenant")), null);
   assert.equal((await rowsIn("TENANT", "tenant", "SELECT count(*) AS bases FROM prebuild_base_images")).bases, 0);
 });
 
