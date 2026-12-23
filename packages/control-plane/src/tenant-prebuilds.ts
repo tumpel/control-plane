@@ -73,6 +73,7 @@ const {
   prebuildRecords: builds,
   prebuildSettings: settingsTable,
   secretSets,
+  sessionRecords,
   snapshotDeletions,
 } = tenantSchema;
 
@@ -463,11 +464,35 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     for (const turnId of this.waitingTurns(build.sessionId)) this.cancelTurn(tenantId, turnId, droppedBy, now);
   }
 
-  private takeRunningBuild(tenantId: string, prebuildConfigurationId: string, now: number): BuildRow | null {
-    const { running, waiting } = this.unfinishedBuild(prebuildConfigurationId);
-    if (waiting !== null) this.dropWaitingBuild(tenantId, waiting, "an Owner", now);
-    if (running !== null) this.dropBuild(running);
-    return running;
+  private async stopLeftBuilds(tenantId: string, prebuildConfigurationId: string, now: number): Promise<boolean> {
+    const db = this.prebuildDb();
+    const left = db
+      .select({ sessionId: sessionRecords.sessionId })
+      .from(sessionRecords)
+      .where(
+        and(
+          sql`${sessionRecords.isOpen} = 1`,
+          eq(sessionRecords.personaId, prebuildConfigurationId),
+          eq(sessionRecords.model, SETUP_MODEL),
+          inArray(sessionRecords.state, ["Starting", "Running", "Idle", "Stopping"]),
+          notInArray(sessionRecords.sessionId, db.select({ sessionId: builds.sessionId }).from(builds)),
+        ),
+      )
+      .all();
+    for (const { sessionId } of left) await this.stopSession(tenantId, sessionId, "an Owner", now);
+    return left.length > 0;
+  }
+
+  private async pauseConfiguration(tenantId: string, prebuildConfigurationId: string, now: number): Promise<void> {
+    this.records.transaction(() => {
+      const { running, waiting } = this.unfinishedBuild(prebuildConfigurationId);
+      if (waiting !== null) this.dropWaitingBuild(tenantId, waiting, "an Owner", now);
+      if (running !== null) this.dropBuild(running);
+      this.prebuildDb().delete(keyReads).where(eq(keyReads.prebuildConfigurationId, prebuildConfigurationId)).run();
+      this.clearFailure(prebuildConfigurationId);
+      this.setConfigState(prebuildConfigurationId, "Inactive", 0, now);
+    });
+    await this.stopLeftBuilds(tenantId, prebuildConfigurationId, now);
   }
 
   protected async setPrebuildConfigurationStatus({
@@ -479,23 +504,19 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   }: TenantInput<"setPrebuildConfigurationStatus">): Promise<
     TenantResult<"setPrebuildConfigurationStatus">["updated"]
   > {
-    const outcome = this.records.transaction(() => {
-      if (this.configRow(prebuildConfigurationId) === null) return { kind: "NotFound" as const, running: null };
+    if (this.configRow(prebuildConfigurationId) === null) return { kind: "NotFound" };
+    if (status === "Inactive") await this.pauseConfiguration(tenantId, prebuildConfigurationId, now);
+    else await this.stopLeftBuilds(tenantId, prebuildConfigurationId, now);
+    const updated = this.records.transaction(() => {
+      if (this.configRow(prebuildConfigurationId) === null) return { kind: "NotFound" as const };
       if (status === "Active") {
         this.clearFailure(prebuildConfigurationId);
         this.setConfigState(prebuildConfigurationId, "Active", 0, now);
         this.writeKeyRead(prebuildConfigurationId, { kind: "Person", principalId }, now);
-        return { ...this.writtenConfiguration(prebuildConfigurationId), running: null };
       }
-      const running = this.takeRunningBuild(tenantId, prebuildConfigurationId, now);
-      this.prebuildDb().delete(keyReads).where(eq(keyReads.prebuildConfigurationId, prebuildConfigurationId)).run();
-      this.clearFailure(prebuildConfigurationId);
-      this.setConfigState(prebuildConfigurationId, "Inactive", 0, now);
-      return { ...this.writtenConfiguration(prebuildConfigurationId), running };
+      return this.writtenConfiguration(prebuildConfigurationId);
     });
-    if (outcome.running !== null) await this.stopSession(tenantId, outcome.running.sessionId, "an Owner", now);
     await this.armAlarm();
-    const { running: _running, ...updated } = outcome;
     return updated;
   }
 
@@ -521,10 +542,31 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     prebuildConfigurationId,
     now,
   }: TenantInput<"deletePrebuildConfiguration">): Promise<boolean> {
+    if (this.configRow(prebuildConfigurationId) === null)
+      return this.stopLeftBuilds(tenantId, prebuildConfigurationId, now);
+    await this.pauseConfiguration(tenantId, prebuildConfigurationId, now);
+    const paused = this.configRow(prebuildConfigurationId);
+    if (paused !== null && paused.state !== "Inactive")
+      throw new Error(
+        `prebuild configuration ${prebuildConfigurationId} was set Active while it was deleted; delete it again`,
+      );
     const db = this.prebuildDb();
-    const outcome = this.records.transaction(() => {
-      if (this.configRow(prebuildConfigurationId) === null) return null;
-      const running = this.takeRunningBuild(tenantId, prebuildConfigurationId, now);
+    const other = db
+      .select({ id: configs.prebuildConfigurationId })
+      .from(configs)
+      .where(ne(configs.prebuildConfigurationId, prebuildConfigurationId))
+      .limit(1)
+      .get();
+    const dropped =
+      other === undefined
+        ? db
+            .select({ imageDigest: baseImages.imageDigest })
+            .from(baseImages)
+            .all()
+            .map(({ imageDigest }) => imageDigest)
+        : [];
+    await this.dropHolds(tenantId, dropped);
+    this.records.transaction(() => {
       const prebuildIds = db
         .select({ prebuildId: builds.prebuildId })
         .from(builds)
@@ -533,20 +575,8 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         .map(({ prebuildId }) => prebuildId);
       this.queueLayerDeletions(prebuildIds, now);
       db.delete(configs).where(eq(configs.prebuildConfigurationId, prebuildConfigurationId)).run();
-      const remaining = db.select({ id: configs.prebuildConfigurationId }).from(configs).limit(1).get();
-      const dropped =
-        remaining === undefined
-          ? db
-              .delete(baseImages)
-              .returning({ imageDigest: baseImages.imageDigest })
-              .all()
-              .map(({ imageDigest }) => imageDigest)
-          : [];
-      return { running, dropped };
+      if (dropped.length > 0) db.delete(baseImages).where(inArray(baseImages.imageDigest, dropped)).run();
     });
-    if (outcome === null) return false;
-    if (outcome.running !== null) await this.stopSession(tenantId, outcome.running.sessionId, "an Owner", now);
-    await this.dropHolds(tenantId, outcome.dropped);
     await this.armAlarm();
     await this.flushSnapshotDeletions(tenantId, now);
     return true;
