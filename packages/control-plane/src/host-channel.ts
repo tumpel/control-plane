@@ -42,7 +42,7 @@ import {
 import { DISK_ALLOWANCE_MIB, HOST_PRESSURE_FLOOR_MIB } from "./placement.ts";
 import { presenceGraceMs, settingsOf } from "./settings.ts";
 import { isSupervisorUpdate } from "./supervisor-updates";
-import { tenantApi } from "./tenant-api.ts";
+import { type TenantResult, tenantApi } from "./tenant-api.ts";
 import type { SnapshotRequest } from "./tenant-records.ts";
 import type { HostReply } from "./tenant-sessions";
 import { costTurnIds, stampTurnPoints } from "./turn-metrics.ts";
@@ -72,7 +72,7 @@ type AttachmentBeforePresence = Omit<Attachment, "forwarded" | "wakes" | "heardA
 
 type Heartbeat = Extract<control.ControlEvent, { kind: "Heartbeat" }>;
 
-type Handled = { kind: "Stored"; reply: HostReply | null } | { kind: "Unstored"; error: unknown };
+type Handled = { kind: "Stored"; reply: HostReply | null } | { kind: "Unstored"; detail: string };
 
 type FrameOutcome = "Stored" | "Refused" | "Unstored" | "Reset";
 
@@ -442,17 +442,20 @@ export class HostChannel extends DurableObject<Env> {
   ): Promise<void> {
     const started = Date.now();
     const { handled, outcome } = await this.forward(hostId, frame.message).then(
-      (reply): { handled: Handled; outcome: FrameOutcome } => ({
-        handled: { kind: "Stored", reply },
-        outcome: reply?.type === "Refused" ? "Refused" : "Stored",
-      }),
+      (answer): { handled: Handled; outcome: FrameOutcome } =>
+        "unprocessed" in answer
+          ? { handled: { kind: "Unstored", detail: answer.unprocessed }, outcome: "Unstored" }
+          : {
+              handled: { kind: "Stored", reply: answer.reply },
+              outcome: answer.reply?.type === "Refused" ? "Refused" : "Stored",
+            },
       (failure: unknown): { handled: Handled; outcome: FrameOutcome } => {
         const error = failure instanceof DrizzleQueryError ? (failure.cause ?? failure) : failure;
         const unstored = resendable(error, frame.message.type);
         const outcome: FrameOutcome = durableObjectReset(error) ? "Reset" : unstored ? "Unstored" : "Refused";
         return {
           handled: unstored
-            ? { kind: "Unstored", error }
+            ? { kind: "Unstored", detail: errorOf(error).message }
             : { kind: "Stored", reply: refusal(frame.message.type, error) },
           outcome,
         };
@@ -468,7 +471,7 @@ export class HostChannel extends DurableObject<Env> {
       dimensions: { frameType: frame.message.type, outcome },
     });
     if (handled.kind === "Unstored") {
-      const reason = `the control plane failed to store frame ${frame.seq} (${frame.message.type}): ${errorOf(handled.error).message}`;
+      const reason = `the control plane failed to store frame ${frame.seq} (${frame.message.type}): ${handled.detail}`;
       console.error(`FrameUnstored: host ${hostId}: ${reason}`);
       control.close(context.port, CloseCode.StoreFailed, reason);
       return;
@@ -634,15 +637,15 @@ export class HostChannel extends DurableObject<Env> {
     return row.tenantId;
   }
 
-  private async forward(hostId: string, message: HostMessage): Promise<HostReply | null> {
+  private async forward(hostId: string, message: HostMessage): Promise<TenantResult<"hostMessage">> {
     const tenantId = await this.tenantOf(hostId);
     const tenant = tenantApi(this.env.TENANT, tenantId);
     if (isSupervisorUpdate(message)) {
-      if (message.type === "SupervisorUpdateStep" && message.phase === "WaitingForIdle") return null;
+      if (message.type === "SupervisorUpdateStep" && message.phase === "WaitingForIdle") return { reply: null };
       await tenant.call("supervisorUpdate", { hostId, message });
-      return null;
+      return { reply: null };
     }
-    return (await tenant.call("hostMessage", { tenantId, hostId, message })).reply;
+    return tenant.call("hostMessage", { tenantId, hostId, message });
   }
 
   private async telemetry(

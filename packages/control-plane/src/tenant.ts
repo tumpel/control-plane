@@ -1158,7 +1158,8 @@ export class Tenant extends TenantArbiters {
     }),
     hostMessage: async ({ tenantId, hostId, message }) => {
       labelRows({ message: message.type });
-      return { reply: await this.hostMessage(tenantId, hostId, message) };
+      const answer = await this.hostMessage(tenantId, hostId, message);
+      return answer !== null && "unprocessed" in answer ? answer : { reply: answer };
     },
   };
 
