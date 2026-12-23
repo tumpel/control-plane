@@ -463,9 +463,9 @@ test("a merge that lands while a host refuses the build moves it to the newest c
     return [offer, newest];
   };
   await merge("seven");
-  const [, eighth] = await refuse("HostUpdating", "eight");
+  const [offered, eighth] = await refuse("HostUpdating", "eight");
   const [offeredAgain, ninth] = await refuse("PoolExhausted", "nine");
-  assert.equal(offeredAgain.prebuildCommitSha, eighth);
+  assert.deepEqual([offeredAgain.turnId, offeredAgain.prebuildCommitSha], [offered.turnId, eighth]);
   await assertWaits(ninth);
 
   const sandbox = await configurationOf(SANDBOX.repository);
