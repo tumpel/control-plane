@@ -2,7 +2,6 @@ import { TurnMemoryDimensionSchema, TurnMemoryPositionSchema } from "@tumpel/sch
 import type { z } from "zod";
 import {
   badCursor,
-  type DimensionFilter,
   decodeCursor,
   encodeCursor,
   formatAt,
@@ -65,10 +64,15 @@ const dimensionsIn = (names: readonly string[]): Outcome<Dimension[]> => {
   );
 };
 
-const filterIn = (split: DimensionFilter): Outcome<TenantInput<"groupTurnMemory">["filter"]> => {
-  const dimensions = dimensionsIn([...split.keys()]);
+const filterIn = (query: MetricWindow): Outcome<TenantInput<"groupTurnMemory">["filter"]> => {
+  const split = splitFilter(query.filter);
+  if (!split.ok) return split;
+  const dimensions = dimensionsIn([...split.value.keys()]);
   if (!dimensions.ok) return dimensions;
-  return { ok: true, value: dimensions.value.map((dimension) => ({ dimension, values: split.get(dimension) ?? [] })) };
+  return {
+    ok: true,
+    value: dimensions.value.map((dimension) => ({ dimension, values: split.value.get(dimension) ?? [] })),
+  };
 };
 
 const dimensionsOf = (
@@ -99,9 +103,7 @@ export const turnMemoryCatalog = async (
 ): Promise<Outcome<MetricCatalog>> => {
   const window = windowOf(query);
   if (!window.ok) return window;
-  const split = splitFilter(query.filter);
-  if (!split.ok) return split;
-  const filter = filterIn(split.value);
+  const filter = filterIn(query);
   if (!filter.ok) return { ok: true, value: { metrics: [] } };
   const { from, to } = window.value;
   const groups = await groupsIn(tenant, query, {
@@ -127,9 +129,7 @@ export const turnMemorySeries = async (
 ): Promise<Outcome<MetricSeriesSet>> => {
   const plan = planBuckets(query.bucket, query, Date.now(), METRICS_LIMITS);
   if (!plan.ok) return plan;
-  const split = splitFilter(query.filter);
-  if (!split.ok) return split;
-  const filter = filterIn(split.value);
+  const filter = filterIn(query);
   if (!filter.ok) return filter;
   const groupBy = dimensionsIn(query.groupBy ?? []);
   if (!groupBy.ok) return groupBy;
@@ -182,9 +182,7 @@ export const turnMemoryTurns = async (
 ): Promise<Outcome<MetricTurnPage>> => {
   const window = windowOf(query);
   if (!window.ok) return window;
-  const split = splitFilter(query.filter);
-  if (!split.ok) return split;
-  const filter = filterIn(split.value);
+  const filter = filterIn(query);
   if (!filter.ok) return filter;
   const { cursor = "", sessionId, order = "CreatedAscending" } = query;
   const held = cursor === "" ? undefined : decodeCursor(cursor);

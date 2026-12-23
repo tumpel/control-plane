@@ -143,8 +143,11 @@ test("the used memory filters and groups by persona and repository, and by nothi
     const [only, ...others] = (await series({ filter })).body.series;
     assert.deepEqual([only?.points[0]?.max, others], [900, []]);
   }
-  for (const refused of [{ filter: "harness:Pi" }, { groupBy: "outcome" }]) {
-    const { status, body } = await series(refused);
+  for (const [parameter, dimension] of [
+    ["filter", "harness:Pi"],
+    ["groupBy", "outcome"],
+  ] as const) {
+    const { status, body } = await series({ [parameter]: dimension });
     assert.deepEqual([status, body.code], [400, "InvalidRequest"]);
   }
 });
