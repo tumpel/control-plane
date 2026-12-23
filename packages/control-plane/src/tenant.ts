@@ -121,7 +121,6 @@ import {
 import { armLaterTenantAlarm, PLATFORM_ALARM_RETRY_LIMIT, ringTenantAlarm } from "./tenant-alarm.ts";
 import {
   serveTenantRequest,
-  TENANT_RESET,
   type TenantHandlers,
   type TenantInput,
   type TenantLimitRefusal,
@@ -792,7 +791,7 @@ export class Tenant extends TenantArbiters {
 
   private resetOntoDeployedCode(): void {
     if (Date.now() - this.startedAt < RESET_INTERVAL_MS) return;
-    this.ctx.abort(TENANT_RESET);
+    this.ctx.abort("Tenant API reset onto the deployed code");
   }
 
   private async runOperation(request: TenantRequest): Promise<TenantResponse> {

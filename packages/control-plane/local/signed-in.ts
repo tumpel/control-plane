@@ -18,6 +18,7 @@ import { listenGitHubStub } from "./github-stub.ts";
 type LocalTenant = {
   ring(): Promise<void>;
   started(): Promise<number>;
+  endNext(by: "Reset" | "Fault"): Promise<void>;
   runOlderCode(): Promise<void>;
   runDeployedCode(): Promise<void>;
   handle(request: TenantRequest): Promise<TenantResponse>;

@@ -932,29 +932,14 @@ export class TenantLimited extends Error {
   }
 }
 
-export const TENANT_RESET = "Tenant API reset onto the deployed code";
-
-export const tenantReset = (error: unknown): boolean => error instanceof Error && error.message === TENANT_RESET;
-
-const rollingOut = (detail: string, fix: string): Response =>
+export const tenantSkewed = (error: TenantSkew): Response =>
   problem(
     503,
     {
       code: "DeployInProgress",
       title: "Deploy in progress",
-      detail: `a deploy of the control plane is rolling out: ${detail}`,
-      fix,
+      detail: `a deploy of the control plane is rolling out: ${error.message}`,
+      fix: "Retry in a minute, once the deploy has rolled out",
     },
     { "retry-after": "30" },
   );
-
-export const tenantRestarted = (): Response =>
-  rollingOut(
-    "the tenant restarted while it served this request",
-    "Retry in a minute, once the deploy has rolled out; read the resource before you send a create again",
-  );
-
-export const tenantSkewed = (error: unknown): Response => {
-  if (!(error instanceof TenantSkew)) throw error;
-  return rollingOut(error.message, "Retry in a minute, once the deploy has rolled out");
-};

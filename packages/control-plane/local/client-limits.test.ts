@@ -590,25 +590,37 @@ test("the limits show a usage warning that the event log already holds, until th
   assert.deepEqual((await readLimits(device)).signals, []);
 });
 
+const outcome = async (response: Response) => {
+  const { title } = (await response.json()) as { title?: string };
+  return { status: response.status, title, retryAfter: response.headers.get("retry-after") };
+};
+const restarted = { status: 503, title: "Restarted during the request", retryAfter: "30" };
+
+test("a request that a reset of the tenant ends gets 503 whatever the reset says, and a fault stays a 500", async () => {
+  const { device } = await signIn("reset");
+  const read = async () => outcome(await request("GET", "/v1/limits", device));
+  await tenant("reset").endNext("Reset");
+  assert.deepEqual(await read(), restarted);
+  await tenant("reset").endNext("Fault");
+  assert.deepEqual(await read(), { status: 500, title: "Unexpected fault", retryAfter: null });
+  assert.equal((await read()).status, 200);
+});
+
 test("a tenant still on older code answers 503 until the deploy reaches it, and restarts once every five seconds", async () => {
   const { device } = await signIn("rollout");
-  const read = async () => {
-    const response = await request("GET", "/v1/limits", device);
-    const { code } = (await response.json()) as { code?: string };
-    return { status: response.status, code, retryAfter: response.headers.get("retry-after") };
-  };
-  const deploying = { status: 503, code: "DeployInProgress", retryAfter: "30" };
+  const read = async () => outcome(await request("GET", "/v1/limits", device));
+  const deploying = { status: 503, title: "Deploy in progress", retryAfter: "30" };
   const started = () => tenant("rollout").started();
   assert.equal((await read()).status, 200);
   await tenant("rollout").runOlderCode();
   await pass(5 * SECOND);
 
-  assert.deepEqual([await read(), await started()], [deploying, 2]);
+  assert.deepEqual([await read(), await started()], [restarted, 2]);
   assert.deepEqual([await read(), await read(), await started()], [deploying, deploying, 2]);
   const olderWorker = { tenantApiVersion: TenantApiProtocol.Version - 1, operation: "readLimits" };
   assert.ok("result" in (await tenant("rollout").handle({ ...olderWorker, input: { tenantId: "rollout" } })));
   await pass(5 * SECOND);
-  assert.deepEqual([await read(), await started()], [deploying, 3]);
+  assert.deepEqual([await read(), await started()], [restarted, 3]);
 
   await tenant("rollout").runDeployedCode();
   assert.equal((await read()).status, 200);
