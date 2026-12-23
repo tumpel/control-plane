@@ -861,7 +861,7 @@ test("an Owner installs the GitHub App, and an event that fires a trigger while 
     fetch(account.tokenUrl, { method: "POST", headers: { authorization: `Bearer ${account.tokenCredential}` } });
   const fresh = await fetchToken();
   assert.equal(fresh.status, 200);
-  const { accessToken }: components["schemas"]["ConnectorAccessToken"] = await fresh.json();
+  const { accessToken }: components["schemas"]["GitHubAccessToken"] = await fresh.json();
   assert.equal(accessToken, offer.credential.variables.find(({ name }) => name === "GITHUB_TOKEN")?.value);
   await finishTurn(offer, channel);
   assert.equal((await fetchToken()).status, 409);

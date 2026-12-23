@@ -86,7 +86,7 @@ export const fetchGitHubToken = async (
     });
   }
   const { token, expiresAt } = minted.value;
-  return json({ accessToken: token, expiresAt } satisfies z.infer<typeof ConnectorAccessTokenSchema>);
+  return json({ accessToken: token, expiresAt } satisfies z.infer<typeof GitHubAccessTokenSchema>);
 };
 
 export const handleGitHubTokens = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
