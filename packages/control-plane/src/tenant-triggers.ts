@@ -26,6 +26,7 @@ import { newId } from "./id.ts";
 import type { LimitsProfile } from "./limits.ts";
 import { keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { SettingsUnreadError, UNNAMED_MODEL } from "./persona-model.ts";
+import { forgetRefusedWakes, wakeAccepted, wakeRefused } from "./refused-wakes.ts";
 import { placed, sendFailure, sessionNotFound } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
@@ -37,10 +38,8 @@ import { TenantWebhooks } from "./tenant-webhooks.ts";
 import { type ConditionRow, conditionRows, conditionsOf } from "./trigger-match.ts";
 import { REPEATED_NON_TRANSIENT_FAILURE_LIMIT, triggerFailureRefusal } from "./turn-failures.ts";
 import {
-  dropRefusedWakes,
   insertWakeSchedule,
   insertWakeTrigger,
-  storeRefusedWake,
   triggerOfSchedule,
   triggerOfWake,
   updateWakeSchedule,
@@ -315,7 +314,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
 
   private retireTargets(sessionId: string): void {
     this.removeWakes(eq(wakeTriggers.sessionId, sessionId), and(eq(wakeSchedules.sessionId, sessionId), wakesSession));
-    dropRefusedWakes(this.db(), sessionId);
+    forgetRefusedWakes(this.records, sessionId);
   }
 
   protected removeWakes(triggered: SQL, scheduled?: SQL): number {
@@ -525,8 +524,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     }
     if (sessionId !== undefined) {
       const refused = this.targetRefused(sessionId, create);
-      if (refused?.kind === "LimitReached" && caller.kind === "Turn")
-        storeRefusedWake(this.db(), sessionId, create.name, now);
+      if (refused?.kind === "LimitReached" && caller.kind === "Turn") wakeRefused(this.records, caller, create.name);
       if (refused !== null) return refused;
     }
     const wokenId = sessionId ?? handover?.sessionId;
@@ -537,7 +535,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     } else {
       const armedBySessionId = sessionId !== undefined && caller.kind === "Turn" ? caller.sessionId : undefined;
       this.insertWake(triggerId, wokenId, create, { principalId, armedBySessionId }, now);
-      if (sessionId !== undefined) dropRefusedWakes(this.db(), sessionId, create.name);
+      if (sessionId !== undefined) wakeAccepted(this.records, sessionId, create.name);
     }
     return { kind: "Created", trigger: this.presentTrigger(tenantId, triggerId) };
   }
@@ -594,7 +592,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       others,
       held.length - others.length,
     );
-    if (untargeted?.kind === "LimitReached" && caller.kind === "Turn") storeRefusedWake(db, sessionId, wakeName, now);
+    if (untargeted?.kind === "LimitReached" && caller.kind === "Turn") wakeRefused(this.records, caller, wakeName);
     if (untargeted !== null) return untargeted;
 
     const armedBySessionId = caller.kind === "Turn" ? caller.sessionId : undefined;
@@ -632,7 +630,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
         db.delete(wakeTriggers).where(inJsonList(wakeTriggers.triggerId, removedTriggerIds)).run();
       }
       for (const wake of set) if (!replaced.includes(wake.triggerId)) insertWakeTrigger(db, wake);
-      dropRefusedWakes(db, sessionId, wakeName);
+      wakeAccepted(this.records, sessionId, wakeName);
       if (removedTriggerIds.length > 0) this.restartStoppedTimer(sessionId, now);
     });
     return { kind: "Set", triggers: set.map((wake) => summaryOf(triggerOfWake(tenantId, wake))), removedTriggerIds };

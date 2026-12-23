@@ -7,7 +7,7 @@ import { conditionsOf } from "./trigger-match.ts";
 
 type TenantDb = DurableDb<typeof tenantSchema>;
 
-const { refusedWakeNames, wakeSchedules, wakeTriggers } = tenantSchema;
+const { wakeSchedules, wakeTriggers } = tenantSchema;
 
 const wakeShape = {
   prompt: z.string(),
@@ -92,29 +92,6 @@ export const wakingSessions = (db: TenantDb): Set<string> => {
     .all();
   return new Set([...triggered, ...scheduled].map(({ sessionId }) => sessionId));
 };
-
-export const storeRefusedWake = (db: TenantDb, sessionId: string, wakeName: string, refusedAt: number): void => {
-  db.insert(refusedWakeNames).values({ sessionId, wakeName, refusedAt }).onConflictDoNothing().run();
-};
-
-export const dropRefusedWakes = (db: TenantDb, sessionId: string, wakeName?: string): void => {
-  const named = wakeName === undefined ? undefined : eq(refusedWakeNames.wakeName, wakeName);
-  db.delete(refusedWakeNames)
-    .where(and(eq(refusedWakeNames.sessionId, sessionId), named))
-    .run();
-};
-
-export const takeUntoldWakes = (db: TenantDb, sessionId: string): string[] =>
-  db
-    .update(refusedWakeNames)
-    .set({ told: 1 })
-    .where(and(eq(refusedWakeNames.sessionId, sessionId), eq(refusedWakeNames.told, 0)))
-    .returning({ wakeName: refusedWakeNames.wakeName })
-    .all()
-    .map(({ wakeName }) => wakeName);
-
-export const refusedWakesPrompt = (wakeNames: string[]): string =>
-  `Tumpel refused the wake-up triggers you asked for under ${wakeNames.join(", ")}, because they went past a limit on wake-up triggers, and your turn ended without them. Those calls changed nothing, so nothing wakes this session for what they asked. Look now at what you were waiting for. If you still have to wait, set the triggers again with a list that fits, or set a Schedule trigger, which no limit counts, and look again then. Tumpel tells you this once for each name.`;
 
 const sharedFields = ({ triggerId, name, createdAt, updatedAt, details }: WakeTrigger | WakeSchedule) => {
   const { personaId, model, prompt, principalId } = details;

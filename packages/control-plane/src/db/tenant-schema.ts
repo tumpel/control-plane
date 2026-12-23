@@ -789,19 +789,6 @@ export const recallWebhooks = sqliteTable("recall_webhooks", {
   cursor: integer("cursor").notNull(),
 });
 
-export const refusedWakeNames = sqliteTable(
-  "refused_wake_names",
-  {
-    sessionId: text("session_id")
-      .notNull()
-      .references((): AnySQLiteColumn => sessionRecords.sessionId, { onDelete: "cascade" }),
-    wakeName: text("wake_name").notNull(),
-    refusedAt: integer("refused_at").notNull(),
-    told: integer("told").notNull().default(sql`0`),
-  },
-  (table) => [primaryKey({ columns: [table.sessionId, table.wakeName] })],
-);
-
 export const rulingArbiterModels = sqliteTable("ruling_arbiter_models", {
   rulingId: text("ruling_id")
     .primaryKey()
@@ -1019,6 +1006,7 @@ export const sessionRecords = sqliteTable(
     details: text("details").notNull(),
     boot: text("boot").notNull().default(sql`'{}'`),
     nextBox: text("next_box").notNull().default(sql`'{}'`),
+    refusedWakes: text("refused_wakes").notNull().default(sql`'{}'`),
   },
   (table) => [
     index("session_records_closed_created").on(table.createdAt, table.sessionId).where(sql`is_open = 0`),

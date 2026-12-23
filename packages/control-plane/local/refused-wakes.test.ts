@@ -1,17 +1,20 @@
 import assert from "node:assert/strict";
 import { after, type TestContext, test } from "node:test";
-import { env, HOUR, harness, openTenant } from "./hosted-tenant.ts";
+import { env, harness, openTenant, turnRequests } from "./hosted-tenant.ts";
 
 const RESULT = JSON.stringify({ type: "result", subtype: "success", is_error: false });
+const MINUTE = 60_000;
 const PERSON = { kind: "Person", principalId: "principal" };
 const source = { kind: "GitHub", event: "status", conditions: [] };
 
 after(() => harness.close());
 
 const openFull = async (t: TestContext, tenantId: string) => {
-  const { call, store, start, connect } = await openTenant(tenantId, [tenantId]);
-  const channel = await connect(tenantId, []);
+  const { tenant, call, store, runTurn, start, connect } = await openTenant(tenantId, [tenantId]);
+  await runTurn("crew", tenantId, 64);
+  const channel = await connect(tenantId, ["crew"]);
   t.after(channel.close);
+  const crew = await turnRequests(tenantId, "crew", await tenant().pass(0));
   const { sessionId } = await start();
   const claimOffer = async (): Promise<{ turnId: string; prompt: string }> => {
     const { turnId, boxId, prompt } = await channel.next("TurnOffer");
@@ -19,8 +22,12 @@ const openFull = async (t: TestContext, tenantId: string) => {
     return { turnId, prompt };
   };
   const { turnId: first } = await claimOffer();
-  const turn = { kind: "Turn", principalId: "principal", sessionId, turnId: first };
-  const set = async (wakeName: string, count: number, caller: object = turn): Promise<string> => {
+  const by = (turnId: string) => ({ kind: "Turn", principalId: "principal", sessionId, turnId });
+  const send = async (): Promise<void> => {
+    const sent = await crew(`/v1/sessions/${sessionId}/turns`, { method: "POST", body: '{"prompt":"from the crew"}' });
+    assert.equal(sent.status, 200);
+  };
+  const set = async (wakeName: string, count: number, caller: object = by(first)): Promise<string> => {
     const triggers = Array.from({ length: count }, (_, at) => ({
       source,
       prompt: `${at}`,
@@ -31,7 +38,7 @@ const openFull = async (t: TestContext, tenantId: string) => {
   };
   const create = async (name: string): Promise<string> => {
     const trigger = { name, source, personaId: "persona", sessionId, prompt: "Look" };
-    const input = { trigger, principalId: "principal", caller: turn, now: Date.now() };
+    const input = { trigger, principalId: "principal", caller: by(first), now: Date.now() };
     return ((await call("createTrigger", input)) as { created: { kind: string } }).created.kind;
   };
   const complete = async (turnId: string): Promise<void> => {
@@ -41,64 +48,135 @@ const openFull = async (t: TestContext, tenantId: string) => {
     await env.STORE.put(storageKey, "snapshot");
     await channel.send({ type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
   };
-  const fail = (turnId: string, reason: "HarnessExited" | "PlanLimitReached" = "HarnessExited", resetsAt?: string) =>
-    channel.send({
-      type: "TurnFailed",
-      turnId,
-      reason,
-      detail: "ended",
-      failedAt: new Date().toISOString(),
-      ...(resetsAt === undefined ? {} : { resetsAt }),
-    });
-  const turns = async (): Promise<number> => (await store("SELECT turn_id FROM turn_records")).length;
+  const failedAt = new Date().toISOString();
+  const fail = (turnId: string) =>
+    channel.send({ type: "TurnFailed", turnId, reason: "HarnessExited", detail: "ended", failedAt });
+  const failUntilReset = async (turnId: string): Promise<void> => {
+    const resetsAt = new Date((await tenant().pass(0)) + MINUTE).toISOString();
+    await channel.send({ type: "TurnFailed", turnId, reason: "PlanLimitReached", detail: "ended", failedAt, resetsAt });
+  };
+  const reset = async (): Promise<void> => {
+    await tenant().pass(MINUTE);
+    await channel.beat({ sessionIds: ["crew", sessionId], turnIds: ["crew"] });
+    await tenant().ring();
+  };
+  const turns = async (): Promise<number> =>
+    (await store(`SELECT turn_id FROM turn_records WHERE session_id = '${sessionId}'`)).length;
+  const kept = async (): Promise<string[]> => {
+    const [row] = await store(
+      `SELECT coalesce(refused_wakes -> '$.wakeNames', '[]') AS names FROM session_records WHERE session_id = '${sessionId}'`,
+    );
+    return JSON.parse((row as { names: string }).names);
+  };
 
   assert.deepEqual([await set("held-1", 10), await set("held-2", 10)], ["Set", "Set"]);
-  return { call, store, sessionId, first, claimOffer, set, create, complete, fail, turns };
+  return {
+    call,
+    channel,
+    sessionId,
+    first,
+    by,
+    send,
+    claimOffer,
+    set,
+    create,
+    complete,
+    fail,
+    failUntilReset,
+    reset,
+    turns,
+    kept,
+  };
 };
 
 for (const end of ["complete", "fail"] as const) {
-  test(`a turn that drops a refusal is followed by one turn that says so, once while the limit stays full (${end})`, async (t) => {
-    const { first, claimOffer, set, create, turns, ...ends } = await openFull(t, `dropped-${end}`);
+  test(`a turn that drops a refusal is followed by one turn that says so, and a refusal in that one by none (${end})`, async (t) => {
+    const { first, by, send, claimOffer, set, create, turns, kept, ...ends } = await openFull(t, `dropped-${end}`);
     assert.deepEqual([await set("pr-1", 1), await create("review")], ["LimitReached", "LimitReached"]);
     await ends[end](first);
 
-    const { turnId, prompt } = await claimOffer();
-    assert.match(prompt, /refused the wake-up triggers you asked for under pr-1, review,/);
-    assert.equal(await set("pr-1", 1), "LimitReached");
-    await ends.fail(turnId);
+    const notice = await claimOffer();
+    assert.match(notice.prompt, /refused the wake-up triggers you asked for under pr-1, review,/);
+    assert.deepEqual(await kept(), []);
+    for (const wakeName of ["pr-1", "pr-2"]) assert.equal(await set(wakeName, 1, by(notice.turnId)), "LimitReached");
+    await ends.fail(notice.turnId);
     assert.equal(await turns(), 2);
+
+    await send();
+    const later = await claimOffer();
+    assert.equal(await set("pr-1", 1, by(later.turnId)), "LimitReached");
+    await ends.fail(later.turnId);
+    assert.match((await claimOffer()).prompt, /under pr-1,/);
   });
 }
 
 test("a turn that sets the refused list again, empties it, or sees a person refused is followed by no turn", async (t) => {
-  const { first, set, create, fail, turns, store } = await openFull(t, "dealt");
+  const { first, set, create, fail, turns, kept } = await openFull(t, "dealt");
   assert.equal(await set("pr-1", 1), "LimitReached");
   assert.equal(await set("pr-2", 1), "LimitReached");
   assert.equal(await create("review"), "LimitReached");
   assert.equal(await set("pr-3", 1, PERSON), "LimitReached");
+  assert.deepEqual(await kept(), ["pr-1", "pr-2", "review"]);
   assert.equal(await set("pr-2", 0), "Set");
   assert.equal(await set("held-1", 0), "Set");
   assert.deepEqual([await set("pr-1", 1), await create("review")], ["Set", "Created"]);
-  assert.deepEqual(await store("SELECT wake_name FROM refused_wake_names"), []);
   await fail(first);
   assert.equal(await turns(), 1);
 });
 
 test("a cancelled turn is followed by no turn, and the refused names go with the triggers of the session", async (t) => {
-  const { call, sessionId, set, turns, store } = await openFull(t, "cancelled");
+  const { call, sessionId, set, turns, kept } = await openFull(t, "cancelled");
   assert.equal(await set("pr-1", 1), "LimitReached");
   await call("stopSession", { sessionId, cancelledBy: "person", now: Date.now() });
   assert.equal(await turns(), 1);
-  assert.deepEqual(await store("SELECT wake_name FROM refused_wake_names"), []);
+  assert.deepEqual(await kept(), []);
+});
+
+test("a session keeps ten refused names, and hears of them after its next turn when the turn that lists them never starts", async (t) => {
+  const { channel, first, send, claimOffer, set, fail, turns, kept } = await openFull(t, "unstarted");
+  const names = Array.from({ length: 12 }, (_, at) => `pr-${at}`);
+  for (const wakeName of names) assert.equal(await set(wakeName, 1), "LimitReached");
+  assert.deepEqual(await kept(), names.slice(0, 10));
+  await fail(first);
+  await fail((await channel.next("TurnOffer")).turnId);
+  assert.equal(await turns(), 2);
+  assert.deepEqual(await kept(), names.slice(0, 10));
+
+  await send();
+  await fail((await claimOffer()).turnId);
+  assert.ok((await claimOffer()).prompt.includes(`under ${names.slice(0, 10).join(", ")},`));
+});
+
+test("a turn that runs a crew's prompt beside the refused names tells them, and a refusal in it is told again", async (t) => {
+  const { first, by, send, claimOffer, set, fail, kept } = await openFull(t, "folded");
+  assert.equal(await set("pr-1", 1), "LimitReached");
+  await send();
+  await fail(first);
+  const { turnId, prompt } = await claimOffer();
+  assert.ok(prompt.includes("from the crew") && prompt.includes("under pr-1,"), prompt);
+  assert.deepEqual(await kept(), []);
+  assert.equal(await set("pr-2", 1, by(turnId)), "LimitReached");
+  await fail(turnId);
+  assert.match((await claimOffer()).prompt, /under pr-2,/);
 });
 
 test("a turn that is sent again once its plan resets keeps that, and the session hears of the refusal after it", async (t) => {
-  const { first, set, fail, turns, store } = await openFull(t, "resent");
+  const { first, by, claimOffer, set, fail, failUntilReset, reset, turns } = await openFull(t, "resent");
   assert.equal(await set("pr-1", 1), "LimitReached");
-  await fail(first, "PlanLimitReached", new Date(Date.now() + HOUR).toISOString());
+  await failUntilReset(first);
   assert.equal(await turns(), 1);
-  assert.deepEqual(await store("SELECT details ->> '$.resend.turnId' AS resent FROM session_records"), [
-    { resent: first },
-  ]);
-  assert.deepEqual(await store("SELECT wake_name, told FROM refused_wake_names"), [{ wake_name: "pr-1", told: 0 }]);
+  await reset();
+  const resent = await claimOffer();
+  assert.equal(resent.prompt, "prompt");
+  await fail(resent.turnId);
+
+  const notice = await claimOffer();
+  assert.match(notice.prompt, /under pr-1,/);
+  await failUntilReset(notice.turnId);
+  await reset();
+  const again = await claimOffer();
+  assert.equal(again.prompt, notice.prompt);
+  assert.equal(await set("pr-2", 1, by(again.turnId)), "LimitReached");
+  await fail(again.turnId);
+  assert.equal(await turns(), 4);
 });

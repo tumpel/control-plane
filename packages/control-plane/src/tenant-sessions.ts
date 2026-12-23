@@ -202,6 +202,7 @@ import {
 } from "./placement";
 import { bootChoice, checkoutLayer, type LayerAbsence, PREBUILD_ARCHITECTURE, SETUP_MODEL } from "./prebuild-rules.ts";
 import { signerOf } from "./presign";
+import { noticeOf, noticeQueued, noticeStarted, refusedWakesPrompt, untoldWakes } from "./refused-wakes.ts";
 import {
   bootArchitectures,
   bootFor,
@@ -303,7 +304,6 @@ import { cloneFailureOf, advancesStreak as reasonAdvancesStreak } from "./turn-f
 import { usedMibOf } from "./turn-memory.ts";
 import { costBasisOf } from "./turn-metrics.ts";
 import { mintTurnToken, TUMPEL_CONNECTOR_ID, TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
-import { refusedWakesPrompt, takeUntoldWakes } from "./wake-records.ts";
 
 export type Session = z.infer<typeof SessionSchema>;
 export type Turn = z.infer<typeof TurnSchema>;
@@ -350,7 +350,11 @@ export type NewSession = Omit<TenantInput<"startSession">["input"], "hosts">;
 export type SessionFilter = TenantInput<"listSessions">["filter"];
 type SessionStartedBy = Session["startedBy"];
 type TurnSender = z.infer<typeof TurnSenderSchema>;
-export type SentBy = SessionStartedBy | TurnSender | { kind: "ControlPlane" };
+export type SentBy =
+  | SessionStartedBy
+  | TurnSender
+  | { kind: "ControlPlane" }
+  | { kind: "WakeNotice"; wakeNames: string[] };
 type SessionTagsPatch = z.infer<typeof SessionTagsPatchSchema>;
 type PatchTags = z.infer<typeof PatchSessionTagsResultSchema>["tagged"];
 type PatchSession = TenantResult<"patchSession">["patched"];
@@ -2718,7 +2722,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected resentBy(turn: TurnRecord): { sender: SentBy; caller: TenantInput<"sendTurn">["caller"] } {
     const session = this.records.presentSession(turn.sessionId);
-    const sender = senderOf(turn.details, session) ?? { kind: "ControlPlane" };
+    const notice = noticeOf(this.records, turn);
+    const sender: SentBy =
+      notice === undefined
+        ? (senderOf(turn.details, session) ?? { kind: "ControlPlane" })
+        : { kind: "WakeNotice", wakeNames: notice.wakeNames };
     const caller =
       sender.kind === "Person" || sender.kind === "Turn"
         ? sender
@@ -2833,15 +2841,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
         ...sentDetails(sender),
       },
     });
+    if (sender.kind === "WakeNotice") noticeQueued(this.records, sessionId, { turnId, wakeNames: sender.wakeNames });
     return this.turnOf(turn);
   }
 
   private tellRefusedWakes(sessionId: string, now: number): void {
-    const wakeNames = takeUntoldWakes(durableDb(this.ctx.storage, tenantSchema), sessionId);
+    const wakeNames = untoldWakes(this.records, sessionId);
     if (wakeNames.length === 0) return;
     const session = this.records.presentSession(sessionId);
     const send = { prompt: refusedWakesPrompt(wakeNames) };
-    this.newTurn(session, session.hostId, session.boxId, send, now, { kind: "ControlPlane" });
+    this.newTurn(session, session.hostId, session.boxId, send, now, { kind: "WakeNotice", wakeNames });
   }
 
   protected abstract releaseRoom(hostId: string, code: ReleaseCode): void;
@@ -4411,6 +4420,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       boxId: session.box_id,
       boxMemoryMib: session.box_memory_mib,
       nextBox: toNextBox({}),
+      refusedWakes: "{}",
       boxDiskMib: session.box_disk_mib,
       lastLineSeq: session.last_line_seq,
       createdAt: session.created_at,
@@ -6792,6 +6802,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (this.records.presentSession(turn.session_id).state !== "Running")
         this.records.updateSession(turn.session_id, { state: "Running", updatedAt: now });
       this.appendEvent({ event: "TurnStarted", turnId: turn.turn_id, sessionId: turn.session_id }, now);
+      noticeStarted(this.records, this.records.presentTurn(turn.turn_id));
       this.prebuildBuilding(turn.session_id, now);
     });
     if (takesSteers) await this.pushSteers(hostId, [turn.turn_id]);
