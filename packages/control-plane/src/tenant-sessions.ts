@@ -5779,18 +5779,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
     sessionId,
     patch: { boxMemoryMib },
   }: TenantInput<"patchSession">): Promise<PatchSession> {
-    const waiting = this.queuedStartRow("session_id", sessionId);
+    const checked = this.sessionOrStart(sessionId);
     const refused =
-      waiting?.failed_at === null ? await this.firstBoxRefusal(tenantId, waiting.session, boxMemoryMib) : null;
+      checked !== null && this.waitsForBox(checked) ? await this.nextBoxRefusal(tenantId, checked, boxMemoryMib) : null;
     const refusal = this.records.transaction((): Exclude<PatchSession, { kind: "Patched" }> | null => {
       const session = this.sessionOrStart(sessionId);
       if (session === null || this.deleting.has(sessionId)) return { kind: "NotFound" };
       if (session.state === "Failed") return { kind: "NotPatchable", state: "Failed" };
+      if (refused !== null && this.waitsForBox(session)) return refused;
       if (this.records.session(sessionId) !== null) {
         this.records.updateSession(sessionId, { nextBox: toNextBox({ memoryMib: boxMemoryMib }) });
         return null;
       }
-      if (refused !== null) return refused;
       const { queuedStarts } = tenantSchema;
       durableDb(this.ctx.storage, tenantSchema)
         .update(queuedStarts)
@@ -5804,7 +5804,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Patched", session: this.presentSession(tenantId, sessionId) };
   }
 
-  private async firstBoxRefusal(
+  private waitsForBox({ session_id, state }: SessionRow): boolean {
+    return isCold(state) && this.waitingHeads([session_id]).length > 0;
+  }
+
+  private async nextBoxRefusal(
     tenantId: string,
     session: SessionRow,
     boxMemoryMib: number,
