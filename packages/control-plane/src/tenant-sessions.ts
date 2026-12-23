@@ -1063,6 +1063,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected abstract setupBuild(sessionId: string): SetupBuild | null;
 
+  protected abstract layerKey(sessionId: string): string | undefined;
+
   protected abstract awaitsKeyRead(sessionId: string): boolean;
 
   protected abstract setupOwner(personaId: string): boolean;
@@ -5047,9 +5049,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }
       const archived = this.records.presentSession(sessionId);
       const { snapshotFailures } = archived.details;
+      const layerKey = this.layerKey(sessionId);
       const keys = [...this.openRequests(archived), ...snapshotFailures, ...archived.details.snapshots]
         .map(({ storageKey }) => storageKey)
-        .filter((storageKey) => storageKey !== "");
+        .filter((storageKey) => storageKey !== "" && storageKey !== layerKey);
       const storageKeys = [...new Set(keys)];
       for (const { turnId, state } of this.records.openTurns(archived)) {
         if (state !== "Offered")
@@ -5150,11 +5153,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): Promise<void> {
     const session = this.records.session(stored.sessionId);
     const replaced = this.replacedSnapshots(stored.sessionId);
+    const layerKey = this.layerKey(stored.sessionId);
     const failed =
       session === null || this.openRequests(session).length > 0
         ? []
         : session.details.snapshotFailures.filter(
-            ({ snapshotSeq, storageKey }) => snapshotSeq < stored.snapshotSeq && storageKey !== "",
+            ({ snapshotSeq, storageKey }) =>
+              snapshotSeq < stored.snapshotSeq && storageKey !== "" && storageKey !== layerKey,
           );
     const failedKeys = failed.map(({ storageKey }) => storageKey);
     const undeleted = await this.deleteReplaced([...replaced, ...failedKeys]);

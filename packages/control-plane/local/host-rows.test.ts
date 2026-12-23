@@ -28,13 +28,14 @@ type HostStub = {
 };
 type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown> } };
-  STORE: { put(key: string, value: string): Promise<unknown> };
+  STORE: { put(key: string, value: string): Promise<unknown>; head(key: string): Promise<unknown> };
   RELEASES: { put(key: string, value: string): Promise<unknown>; head(key: string): Promise<unknown> };
   HOST: { getByName(name: string): HostStub };
   TENANT: {
     getByName(name: string): ReturnType<Parameters<typeof tenantApi>[0]["getByName"]> & {
       restart(): Promise<void>;
       refuseBucket(name: "STORE" | "RELEASES", operation: "list" | "delete"): Promise<void>;
+      deleteSnapshot(message: { tenantId: string; storageKey: string }): Promise<void>;
     };
   };
   TENANT_METRICS: { getByName(name: string): { recorded(count: number): Promise<unknown[]> } };
@@ -205,6 +206,24 @@ const stopSession = (sessionId: string): Promise<unknown> =>
     cancelledBy: "a person",
     now: Date.now(),
   });
+
+const archiveAndDelete = async (sessionId: string): Promise<void> => {
+  await store("CREATE TABLE queued_deletions (storage_key TEXT NOT NULL)");
+  await store(`CREATE TRIGGER queued_deletion AFTER INSERT ON snapshot_deletions
+    BEGIN INSERT INTO queued_deletions VALUES (NEW.storage_key); END`);
+  const input = { tenantId: "tenant", sessionId, now: Date.now() };
+  const { archived } = await tenantApi(env.TENANT, "tenant").call("archiveSession", input);
+  assert.equal(archived.kind, "Archived");
+  const { keys } = await rowsIn(
+    "TENANT",
+    "tenant",
+    "SELECT json_group_array(storage_key) AS keys FROM queued_deletions",
+  );
+  await store("DROP TRIGGER queued_deletion");
+  await store("DROP TABLE queued_deletions");
+  for (const storageKey of JSON.parse(String(keys)))
+    await env.TENANT.getByName("tenant").deleteSnapshot({ tenantId: "tenant", storageKey });
+};
 
 const report = (hostId: string): Promise<Record<string, unknown>> =>
   rowsIn("TENANT", "tenant", `SELECT present, heard_at FROM host_reports WHERE host_id = '${hostId}'`);
@@ -934,7 +953,41 @@ test("a setup session that an older release asked for its layer twice stops when
   await confirmTeardown(id, second);
   const { state } = await rowsIn("TENANT", "tenant", `SELECT state FROM session_records WHERE session_id = '${id}'`);
   assert.equal(state, "Stopped");
-  assert.deepEqual(await ended(id), { state: "Completed", reason: undefined, stored: 0, failed: 0 });
+  await archiveAndDelete(id);
+  assert.ok(await env.STORE.head(storageKey));
+  await deleteConfiguration(id);
+});
+
+test("a layer that an older stop recorded as a failed snapshot outlives the snapshot of a later turn and the archive", async (t) => {
+  const id = "given-up";
+  const channel = await runBuild(id);
+  t.after(channel.close);
+  await channel.send(complete(id));
+  const { snapshotId, boxId, snapshotSeq, storageKey } = await channel.next("SnapshotRequest");
+  await answerSnapshot({ snapshotId, storageKey }, channel);
+  await confirmTeardown(id, channel);
+  const failure = { snapshotId, turnId: id, boxId, snapshotSeq, storageKey, reason: "NotAnswered", detail: "gave up" };
+  await store(
+    `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
+     VALUES ('later', '${id}', 1, 'Running', 'Working', 1, '${id}', 'box', 2, 2, 'prompt',
+       json_set('${TURN_DETAILS}', '$.previousTurnId', '${id}', '$.result', 'Success'))`,
+  );
+  await store(
+    `UPDATE session_records SET state = 'Running', last_turn_id = 'later', last_turn_state = 'Open',
+       details = json_set(details, '$.newestTurnId', 'later', '$.openTurnIds', json_array('later'),
+         '$.snapshotFailures', json('${JSON.stringify([{ ...failure, failedAt, createdAt: 1 }])}'))
+     WHERE session_id = '${id}'`,
+  );
+  await restart("TENANT", "tenant");
+
+  await channel.send(complete("later"));
+  const next = await channel.next("SnapshotRequest");
+  assert.equal(next.snapshotSeq, 2);
+  await answerSnapshot(next, channel);
+  assert.ok(await env.STORE.head(storageKey));
+  await archiveAndDelete(id);
+  assert.ok(await env.STORE.head(storageKey));
+  assert.equal(await env.STORE.head(next.storageKey), null);
   await deleteConfiguration(id);
 });
 
