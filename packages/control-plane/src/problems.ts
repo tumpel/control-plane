@@ -44,6 +44,7 @@ export const requestFailed = (error: unknown): Response => {
   }
   if (error instanceof TenantSkew) return tenantSkewed(error);
   if (durableObjectReset(error)) {
+    console.error(`DurableObjectReset: ${String(error)}`, error);
     return problem(
       503,
       {

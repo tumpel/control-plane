@@ -600,7 +600,10 @@ test("a request that a reset of the tenant ends gets 503 whatever the reset says
   const { device } = await signIn("reset");
   const read = async () => outcome(await request("GET", "/v1/limits", device));
   await tenant("reset").endNext("Reset");
+  harness.clearLogs();
   assert.deepEqual(await read(), restarted);
+  const reason = "DurableObjectReset: Error: the platform reset the tenant";
+  assert.ok(harness.getLogs().some(({ message }) => message.startsWith(reason)));
   await tenant("reset").endNext("Fault");
   assert.deepEqual(await read(), { status: 500, title: "Unexpected fault", retryAfter: null });
   assert.equal((await read()).status, 200);
