@@ -1245,14 +1245,14 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/turns/{turnId}/steers",
     TurnPathSchema.extend(SteerCreateSchema.shape),
-    "Send a prompt to a Running turn: the harness reads it after its next tool call, or before it ends the turn, and keeps working inside the same turn. Returns the steer, Pending. Refused TurnNotRunning once the turn ended, and SteerUnsupported when the turn's box reads no steer: only a Claude Code turn on a host that runs connectors takes one. Send a follow-up turn instead then.",
+    "Send a prompt to a Running turn: the harness reads it once the tool calls that are running end, also when they fail, or after the answer it is writing, and keeps working inside the same turn. Returns the steer, Pending. A steer misses its turn when the turn ends first: tumpel_turn_list_steers says whether it was Delivered, and the TurnCompleted or TurnFailed event counts the missed ones in missedSteers. Refused TurnNotRunning when the turn is not Running or its harness is done, and SteerUnsupported when the turn's box takes no steer: only Claude Code takes one. Send a follow-up turn instead then.",
   ),
   rest(
     "tumpel_turn_list_steers",
     "GET",
     "/v1/turns/{turnId}/steers",
     TurnPathSchema.extend(SteerListQuerySchema.shape),
-    "List a turn's steers, newest first by default, each Pending, Delivered when the harness took it, or TurnEnded when the turn ended first.",
+    "List a turn's steers, newest first by default, each Pending, Delivered when it joined the harness's conversation, or TurnEnded when the turn ended before that was confirmed.",
   ),
   rest(
     "tumpel_turn_failure",

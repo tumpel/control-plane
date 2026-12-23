@@ -20,6 +20,9 @@ export class HostChannel extends LiveHostChannel {
   private onAsk = <Answer>(answer: () => Promise<Answer>): Promise<Answer> => answer();
   private readonly cancelRefusals = Promise.withResolvers<void>();
   private refusesCancel = false;
+  private readonly steerStarts = Promise.withResolvers<void>();
+  private readonly steerEnds = Promise.withResolvers<void>();
+  private holdsSteers = false;
 
   override async webSocketClose(socket: WebSocket): Promise<void> {
     await super.webSocketClose(socket);
@@ -45,6 +48,27 @@ export class HostChannel extends LiveHostChannel {
     this.refusesCancel = false;
     this.cancelRefusals.resolve();
     return Promise.reject(new Error("the host object did not take the cancel"));
+  }
+
+  override async steer(...input: Parameters<LiveHostChannel["steer"]>): Promise<void> {
+    if (this.holdsSteers) {
+      this.holdsSteers = false;
+      this.steerStarts.resolve();
+      await this.steerEnds.promise;
+    }
+    super.steer(...input);
+  }
+
+  holdSteers(): void {
+    this.holdsSteers = true;
+  }
+
+  steersStarted(): Promise<void> {
+    return this.steerStarts.promise;
+  }
+
+  finishSteers(): void {
+    this.steerEnds.resolve();
   }
 
   refuseCancel(): void {

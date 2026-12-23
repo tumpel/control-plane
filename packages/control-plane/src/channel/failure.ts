@@ -5,6 +5,7 @@ import type { HostMessage } from "./protocol.ts";
 const HANDLED_TWICE_SAFELY: ReadonlySet<HostMessage["type"]> = new Set([
   "TurnLines",
   "TurnClaim",
+  "TurnSteerDelivered",
   "BoxGone",
   "BoxSuspended",
 ]);
