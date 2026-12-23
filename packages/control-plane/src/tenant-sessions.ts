@@ -271,6 +271,7 @@ import {
   type SessionRecord,
   type SnapshotRequest,
   type StoredSnapshot,
+  type SubscriptionRecord,
   TenantRecords,
   type TriggerFiring,
   type TurnDetails,
@@ -2233,7 +2234,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return;
   }
 
-  protected startPlaced(_sessionId: string, _now: number): void {
+  protected startPlaced(_sessionId: string, _subscriptions: SubscriptionRecord[], _now: number): void {
     return;
   }
 
@@ -2465,6 +2466,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }
       if (queued !== null) {
         const sends = this.queuedSends(session.session_id);
+        const subscriptions = this.records.queuedSubscriptions(session.session_id);
         if (!queued.take()) return null;
         this.insertStart({ ...moved, ...runs, updated_at: now }, turnId, queued.start);
         const prompt = this.fold(session.harness, this.markOffered(turnId), true);
@@ -2479,7 +2481,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
             send.turn_id,
           );
         }
-        this.startPlaced(session.session_id, now);
+        this.startPlaced(session.session_id, subscriptions, now);
         return { prompt, turn: this.presentTurnRow(turnId) };
       }
       const turn = this.turnRow(turnId);

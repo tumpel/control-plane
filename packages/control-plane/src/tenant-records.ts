@@ -34,8 +34,6 @@ const {
   wakeSchedules,
 } = tenantSchema;
 
-const SUBSCRIPTION_TABLES = [subscriptionRecords, queuedStartSubscriptions] as const;
-
 export const everySubscription = (db: DurableDb<typeof tenantSchema>) =>
   unionAll(db.select().from(subscriptionRecords), db.select().from(queuedStartSubscriptions)).as("subscriptions");
 
@@ -462,11 +460,14 @@ export type TurnQuery = {
 };
 
 type Held<Row> = { stored: Row | null; current: Row | null };
+type HeldSubscription = Held<SubscriptionRecord> & {
+  table: typeof subscriptionRecords | typeof queuedStartSubscriptions;
+};
 
 class Unit {
   readonly sessions = new Map<string, Held<SessionRecord>>();
   readonly turns = new Map<string, Held<TurnRecord>>();
-  readonly subscriptions = new Map<string, Held<SubscriptionRecord>>();
+  readonly subscriptions = new Map<string, HeldSubscription>();
   readonly events: StoredEvent[] = [];
   lastEventId: number | null = null;
 }
@@ -552,23 +553,21 @@ export class TenantRecords {
     held.stored = current;
   }
 
-  private writeSubscription(held: Held<SubscriptionRecord>): void {
-    const { stored, current } = held;
+  private writeSubscription(held: HeldSubscription): void {
+    const { stored, current, table } = held;
     if (current === null || stored === current) return;
     const db = this.db();
     const { subscriptionId } = current;
     if (stored === null) {
-      const placed = this.session(current.sessionId) !== null;
-      db.insert(placed ? subscriptionRecords : queuedStartSubscriptions)
+      db.insert(table)
         .values({ ...current, details: JSON.stringify(current.details) })
         .run();
-      for (const tag of placed ? current.details.crewTags : [])
+      for (const tag of table === subscriptionRecords ? current.details.crewTags : [])
         db.insert(subscriptionRecordTags).values({ tag, subscriptionId }).run();
     } else {
       const changed = changedColumns(stored, current);
       if (Object.keys(changed).length > 0)
-        for (const table of SUBSCRIPTION_TABLES)
-          db.update(table).set(changed).where(eq(table.subscriptionId, subscriptionId)).run();
+        db.update(table).set(changed).where(eq(table.subscriptionId, subscriptionId)).run();
     }
     held.stored = current;
   }
@@ -935,64 +934,82 @@ export class TenantRecords {
   }
 
   subscription(subscriptionId: string): SubscriptionRecord | null {
-    const held = this.unit?.subscriptions.get(subscriptionId);
-    if (held !== undefined) return held.current;
-    const every = everySubscription(this.db());
-    const row = this.db().select().from(every).where(eq(every.subscriptionId, subscriptionId)).get();
-    return this.holdSubscription(subscriptionId, row === undefined ? null : toSubscriptionRecord(row)).current;
+    return this.heldSubscription(subscriptionId)?.current ?? null;
   }
 
-  private holdSubscription(subscriptionId: string, stored: SubscriptionRecord | null): Held<SubscriptionRecord> {
-    const held = this.unit?.subscriptions.get(subscriptionId) ?? { stored, current: stored };
-    this.unit?.subscriptions.set(subscriptionId, held);
+  private heldSubscription(subscriptionId: string): HeldSubscription | undefined {
+    const held = this.unit?.subscriptions.get(subscriptionId);
+    if (held !== undefined) return held;
+    for (const table of [subscriptionRecords, queuedStartSubscriptions]) {
+      const row = this.db().select().from(table).where(eq(table.subscriptionId, subscriptionId)).get();
+      if (row !== undefined) return this.holdSubscription(row, table);
+    }
+    return undefined;
+  }
+
+  private holdSubscription(
+    row: typeof subscriptionRecords.$inferSelect,
+    table: HeldSubscription["table"],
+  ): HeldSubscription {
+    const stored = toSubscriptionRecord(row);
+    const held = this.unit?.subscriptions.get(row.subscriptionId) ?? { stored, current: stored, table };
+    this.unit?.subscriptions.set(row.subscriptionId, held);
     return held;
   }
 
   openSubscriptions(sessionId?: string): SubscriptionRecord[] {
-    const every = everySubscription(this.db());
     const stored = this.db()
       .select()
-      .from(every)
-      .where(and(sql`${every.state} != 'Ended'`, sessionId === undefined ? undefined : eq(every.sessionId, sessionId)))
+      .from(subscriptionRecords)
+      .where(
+        and(
+          sql`${subscriptionRecords.state} != 'Ended'`,
+          sessionId === undefined ? undefined : eq(subscriptionRecords.sessionId, sessionId),
+        ),
+      )
       .all()
-      .map((row) => this.holdSubscription(row.subscriptionId, toSubscriptionRecord(row)));
+      .map((row) => this.holdSubscription(row, subscriptionRecords));
     const held = new Set([...stored, ...(this.unit?.subscriptions.values() ?? [])]);
     return [...held]
-      .flatMap(({ current }) => (current === null || current.state === "Ended" ? [] : [current]))
+      .flatMap(({ current, table }) =>
+        current === null || current.state === "Ended" || table !== subscriptionRecords ? [] : [current],
+      )
       .filter((subscription) => sessionId === undefined || subscription.sessionId === sessionId)
       .sort((a, b) => a.createdAt - b.createdAt || (a.subscriptionId < b.subscriptionId ? -1 : 1));
   }
 
+  queuedSubscriptions(sessionId?: string): SubscriptionRecord[] {
+    return this.db()
+      .select()
+      .from(queuedStartSubscriptions)
+      .where(sessionId === undefined ? undefined : eq(queuedStartSubscriptions.sessionId, sessionId))
+      .all()
+      .flatMap((row) => this.holdSubscription(row, queuedStartSubscriptions).current ?? []);
+  }
+
   insertSubscription(subscription: SubscriptionRecord): void {
     this.transaction(() => {
-      this.held().subscriptions.set(subscription.subscriptionId, { stored: null, current: subscription });
+      const table = this.session(subscription.sessionId) === null ? queuedStartSubscriptions : subscriptionRecords;
+      this.held().subscriptions.set(subscription.subscriptionId, { stored: null, current: subscription, table });
     });
   }
 
   updateSubscription(subscriptionId: string, patch: SubscriptionPatch): SubscriptionRecord {
     return this.transaction(() => {
-      const current = this.subscription(subscriptionId);
-      if (current === null) throw new Error(`subscription ${subscriptionId} has no row to update`);
-      const next = patched(current, patch);
-      this.holdSubscription(subscriptionId, current).current = next;
-      return next;
+      const held = this.heldSubscription(subscriptionId);
+      if (held === undefined || held.current === null)
+        throw new Error(`subscription ${subscriptionId} has no row to update`);
+      held.current = patched(held.current, patch);
+      return held.current;
     });
-  }
-
-  placeSubscriptions(sessionId: string): void {
-    const queued = this.db()
-      .delete(queuedStartSubscriptions)
-      .where(eq(queuedStartSubscriptions.sessionId, sessionId))
-      .returning()
-      .all();
-    for (const row of queued) this.holdSubscription(row.subscriptionId, toSubscriptionRecord(row)).stored = null;
   }
 
   deleteSubscription(subscriptionId: string): void {
     this.transaction(() => {
-      for (const table of SUBSCRIPTION_TABLES)
-        this.db().delete(table).where(eq(table.subscriptionId, subscriptionId)).run();
-      this.held().subscriptions.set(subscriptionId, { stored: null, current: null });
+      const held = this.heldSubscription(subscriptionId);
+      if (held === undefined) return;
+      this.db().delete(held.table).where(eq(held.table.subscriptionId, subscriptionId)).run();
+      Object.assign(held, { stored: null, current: null });
     });
   }
 
@@ -1029,17 +1046,16 @@ export class TenantRecords {
 
   deleteSession(sessionId: string): void {
     this.transaction(() => {
-      const db = this.db();
-      db.delete(queuedStartSubscriptions).where(eq(queuedStartSubscriptions.sessionId, sessionId)).run();
       if (this.session(sessionId) === null) return;
       this.write();
+      const db = this.db();
       db.delete(sessionRecords).where(eq(sessionRecords.sessionId, sessionId)).run();
       const { sessions, turns, subscriptions } = this.held();
       sessions.set(sessionId, { stored: null, current: null });
       for (const [turnId, { current }] of turns)
         if (current?.sessionId === sessionId) turns.set(turnId, { stored: null, current: null });
-      for (const [subscriptionId, { current }] of subscriptions)
-        if (current?.sessionId === sessionId) subscriptions.set(subscriptionId, { stored: null, current: null });
+      for (const held of subscriptions.values())
+        if (held.current?.sessionId === sessionId) Object.assign(held, { stored: null, current: null });
     });
   }
 

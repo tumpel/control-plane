@@ -10,6 +10,7 @@ import type { D1Database, D1PreparedStatement, D1Result } from "@cloudflare/work
 import { TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { sha256Hex } from "../src/crypto.ts";
+import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
 import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { dropRoutes } from "../src/trigger-routes.ts";
@@ -322,7 +323,7 @@ test("a read of one session and a list read the running turn of each once", asyn
   const { read: one } = await rowsOf("getSession");
   await call("listSessions", { filter: { tags: ["running-crew-0"], limit: 20, withTotal: false } });
   const { read: listed } = await rowsOf("listSessions");
-  assert.ok(one <= 7 && listed <= 130, `one session read ${one} rows, a list of 7 running ones ${listed}`);
+  assert.ok(one <= 6 && listed <= 129, `one session read ${one} rows, a list of 7 running ones ${listed}`);
 });
 
 test("a list by name pages through named and archived sessions in both directions and repeats none", async () => {
@@ -745,18 +746,44 @@ test("a delivery starts one session while its trigger lives, none once it is del
   assert.deepEqual(await store("SELECT * FROM trigger_firings"), [{ trigger_id: push, delivery_id: "one" }]);
 });
 
-test("a subscription of a queued session writes its row and two index entries, and one that ended is not read again", async () => {
+test("a subscription of a queued session writes its row and an index entry, and adds no read to another operation", async () => {
   points.length = 0;
-  const [queued] = (await store("SELECT session_id AS sessionId FROM queued_starts")) as { sessionId: string }[];
-  assert.ok(queued);
+  const { written: secrets } = await call("createSecretSet", {
+    caller: { kind: "Person", principalId: "principal" },
+    secretSet: {
+      name: "queued",
+      secrets: [{ kind: "ApiKey", name: "ANTHROPIC_API_KEY", provider: "Anthropic", value: "sk-ant-local" }],
+    },
+    githubUser: null,
+    now: Date.now(),
+  });
+  const { secretSetId } = (secrets as { value: { secretSetId: string } }).value;
+  await store(`
+    INSERT INTO personas (persona_id, tenant_id, name, harness, tumpel_mcp, created_at, updated_at)
+    VALUES ('queued', 'tenant', 'queued', 'ClaudeCode', 1, 1, 1)`);
+  await store(`INSERT INTO persona_secret_sets (persona_id, secret_set_id) VALUES ('queued', '${secretSetId}')`);
+  const { started } = await call("startSession", {
+    input: {
+      principalId: "principal",
+      startedBy: { kind: "Person", principalId: "principal" },
+      hosts: [],
+      harness: "ClaudeCode",
+      harnessVersion: CLAUDE_CODE_VERSION,
+      endpoint: "http://api.localhost",
+      start: { personaId: "queued", repository: "https://github.com/a/b", prompt: "prompt" },
+    },
+    now: Date.now(),
+  });
+  const { session } = (started as { started: { session: { sessionId: string; state: string } } }).started;
+  assert.equal(session.state, "Queued");
   await call("readUsage", {});
   const before = await rowsOf("readUsage");
-  await subscribe(queued.sessionId, "TurnCompleted", []);
+  await subscribe(session.sessionId, "TurnCompleted", []);
   const { written } = await rowsOf("createSubscription");
-  await call("archiveSession", { ...queued, now: Date.now() });
   await call("readUsage", {});
   const { read } = await rowsOf("readUsage");
-  assert.deepEqual({ written, read }, { written: 3, read: before.read });
+  assert.deepEqual({ written, read }, { written: 2, read: before.read });
+  await call("archiveSession", { sessionId: session.sessionId, now: Date.now() });
 });
 
 test("a set of wake triggers writes two rows per new one and one per dropped one, a repeat writes none and a refused one changes nothing", async () => {
