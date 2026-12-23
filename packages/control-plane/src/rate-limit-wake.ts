@@ -14,9 +14,10 @@ export const storeWake = (
   if (session === null || session.state === "Stopping" || session.state === "Archived") return;
   if (records.turn(turnId)?.details.failure?.reason === "Cancelled") return;
   const { rateLimitWakes } = session.details;
-  if (rateLimitWakes.some((wake) => wake.wakeAt === wakeAt)) return;
-  const wakes = [...rateLimitWakes, { wakeAt, action, refusedAt, attempts: 0 }];
-  records.updateSession(sessionId, { details: { rateLimitWakes: wakes } });
+  if (rateLimitWakes.length > 0) return;
+  records.updateSession(sessionId, {
+    details: { rateLimitWakes: [{ wakeAt, action, refusedAt, attempts: 0 }] },
+  });
 };
 
 const dueAtOf = ({ dueAt, wakeAt }: DueWake): string => dueAt ?? wakeAt;
@@ -49,4 +50,4 @@ export const retryWake = (records: TenantRecords, wake: DueWake, dueAt: string):
 export const takeWake = (records: TenantRecords, wake: DueWake): boolean => replaceWake(records, wake, () => []);
 
 export const wakePrompt = ({ action, refusedAt, wakeAt }: DueWake): string =>
-  `Tumpel refused your ${action} at ${refusedAt} because the tenant sent more writing requests in a minute than its limit allows, and nothing of it was written. The window reset at ${wakeAt}, so send it again now.`;
+  `Tumpel refused your ${action} at ${refusedAt} because your session passed its hard limit for writes, and nothing of it was written. Your next write fits since ${wakeAt}, so send it again now if you did not do so yet.`;

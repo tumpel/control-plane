@@ -48,25 +48,6 @@
     "MISTRAL_CONSOLE_ORIGIN": "https://console.mistral.ai",
     "SYSTEM_ONE_BASE": { "TypeSafe": "https://api.typesafe.ai", "OpenRouter": "https://openrouter.ai/api" },
     "ANALYTICS_API_ORIGIN": "https://api.cloudflare.com",
-    "TUMPEL_LIMITS": {
-      "defaultTier": "Configured",
-      "freeTenantsPerAccount": 1,
-      "configured": [
-        { "measure": "RowsWritten", "window": "Hour", "limit": 3300000 },
-        { "measure": "RowsRead", "window": "Hour", "limit": 100000000 }
-      ],
-      "readsPerMinute": 600,
-      "writesPerMinute": 200,
-      "hostFramesPerMinute": 600,
-      "ceiling": {
-        "writesPerMinute": 200,
-        "hostFramesPerMinute": 600,
-        "usage": [
-          { "measure": "RowsWritten", "window": "Hour", "limit": 3300000 },
-          { "measure": "RowsRead", "window": "Hour", "limit": 100000000 }
-        ]
-      }
-    },
     "TUMPEL_SETTINGS": {
       "dispatchGrantTtlSeconds": 300,
       "snapshotDeadlineSeconds": 900,
@@ -87,11 +68,7 @@
       "deviceSlowDownStepSeconds": 5
     }
   },
-  "ratelimits": [
-    { "name": "TENANT_READ_RATE", "namespace_id": "1001", "simple": { "limit": 600, "period": 60 } },
-    { "name": "TENANT_WRITE_RATE", "namespace_id": "1002", "simple": { "limit": 200, "period": 60 } },
-    { "name": "WEBHOOK_RATE", "namespace_id": "1004", "simple": { "limit": 600, "period": 60 } }
-  ],
+  "ratelimits": [{ "name": "EDGE_GUARD", "namespace_id": "1005", "simple": { "limit": 30000, "period": 60 } }],
   "durable_objects": {
     "bindings": [
       { "name": "TENANT", "class_name": "Tenant" },
@@ -149,31 +126,13 @@
         "RELEASES_BUCKET_NAME": "tumpel-releases-dev",
         "SESSION_ARCHIVE_QUEUE": "tumpel-session-archive-dev",
         "METRICS_DATASET": "tumpel_metrics_dev",
+        "OPERATOR_TENANT_ID": "13648761-0cbe-413a-9edf-989c480ef4dd",
         "GITHUB_API_ORIGIN": "https://api.github.com",
         "GITHUB_WEB_ORIGIN": "https://github.com",
         "OPENROUTER_ORIGIN": "https://openrouter.ai",
         "MISTRAL_CONSOLE_ORIGIN": "https://console.mistral.ai",
         "SYSTEM_ONE_BASE": { "TypeSafe": "https://api.typesafe.ai", "OpenRouter": "https://openrouter.ai/api" },
         "ANALYTICS_API_ORIGIN": "https://api.cloudflare.com",
-        "TUMPEL_LIMITS": {
-          "defaultTier": "Configured",
-          "freeTenantsPerAccount": 1,
-          "configured": [
-            { "measure": "RowsWritten", "window": "Hour", "limit": 3300000 },
-            { "measure": "RowsRead", "window": "Hour", "limit": 100000000 }
-          ],
-          "readsPerMinute": 600,
-          "writesPerMinute": 200,
-          "hostFramesPerMinute": 600,
-          "ceiling": {
-            "writesPerMinute": 200,
-            "hostFramesPerMinute": 600,
-            "usage": [
-              { "measure": "RowsWritten", "window": "Hour", "limit": 3300000 },
-              { "measure": "RowsRead", "window": "Hour", "limit": 100000000 }
-            ]
-          }
-        },
         "TUMPEL_SETTINGS": {
           "dispatchGrantTtlSeconds": 300,
           "snapshotDeadlineSeconds": 900,
@@ -194,11 +153,7 @@
           "deviceSlowDownStepSeconds": 5
         }
       },
-      "ratelimits": [
-        { "name": "TENANT_READ_RATE", "namespace_id": "2001", "simple": { "limit": 600, "period": 60 } },
-        { "name": "TENANT_WRITE_RATE", "namespace_id": "2002", "simple": { "limit": 200, "period": 60 } },
-        { "name": "WEBHOOK_RATE", "namespace_id": "2004", "simple": { "limit": 600, "period": 60 } }
-      ],
+      "ratelimits": [{ "name": "EDGE_GUARD", "namespace_id": "2005", "simple": { "limit": 30000, "period": 60 } }],
       "durable_objects": {
         "bindings": [
           { "name": "TENANT", "class_name": "Tenant" },

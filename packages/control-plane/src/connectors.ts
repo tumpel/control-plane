@@ -30,7 +30,7 @@ import { keyStoreOf } from "./key-store.ts";
 import { ownerRequired } from "./members";
 import { htmlPage } from "./pages";
 import { listQuery, pagedQuery } from "./paging.ts";
-import { nameCall, nameSender } from "./rate-limit.ts";
+import { admitTurn, nameCall, nameOpenCall } from "./rate-limit.ts";
 import { isSteerEvent, STEER_CONNECTOR_ID, STEER_EVENT_HEADER, steerHookOutput } from "./steer.ts";
 import { tenantApi } from "./tenant-api.ts";
 import type { ConnectorCallback, ConnectorWritten } from "./tenant-connectors.ts";
@@ -264,7 +264,7 @@ const connectorBearer = async (
   const key = await keyStoreOf(env).signingKey(TURN_TOKEN_PURPOSE);
   const bearer = await turnBearer(bearerOf(request).trim(), key, turnId, connectorId, `connector ${connectorId}`);
   if (bearer instanceof Response) return bearer;
-  nameSender(env, { tenantId: bearer.tenantId, turnId });
+  await admitTurn(env, bearer.tenantId, turnId);
   return { ...bearer, turnId, connectorId };
 };
 
@@ -421,7 +421,7 @@ export const handleConnectors = async (
   const { method } = request;
   const { pathname } = url;
   if (method === "GET" && pathname === CALLBACK_PATH) {
-    nameCall(env, request);
+    await nameOpenCall(env, request);
     return handleCallback(url, env);
   }
   const turnToken = method === "POST" ? TURN_TOKEN_PATH.exec(pathname) : null;

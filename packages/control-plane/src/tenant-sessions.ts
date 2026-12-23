@@ -462,11 +462,13 @@ type Steer = z.infer<typeof SteerSchema>;
 type CredentialHolder = NonNullable<TurnDetails["handovers"][number]["holder"]>;
 
 type SteerState = Steer["state"];
+const STEER_UNSUPPORTED =
+  "only a Claude Code turn on a host that runs connectors, with a persona .claude/settings.json that is a JSON object, takes a steer";
 export type SteerSent =
   | { kind: "Sent"; steer: Steer }
   | { kind: "NotFound" }
   | { kind: "NotRunning"; state: Turn["state"] }
-  | { kind: "Unsupported" };
+  | { kind: "Unsupported"; detail: string };
 export type SteersTaken = { kind: "Taken"; prompts: string[] } | { kind: "Closed" };
 
 export type CancelTurn =
@@ -4752,7 +4754,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (turn.state !== "Running") return { kind: "NotRunning", state: turn.state };
     const session = this.sessionRow(turn.sessionId);
     if (session === null) throw new Error(`turn ${turnId} has no session ${turn.sessionId}`);
-    if (session.harness !== "ClaudeCode") return { kind: "Unsupported" };
+    if (session.harness !== "ClaudeCode") return { kind: "Unsupported", detail: STEER_UNSUPPORTED };
     const { personaFiles, turnSteers: steers } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const held = db
@@ -4761,7 +4763,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .where(and(eq(personaFiles.personaId, session.persona_id), eq(personaFiles.path, STEER_SETTINGS_PATH)))
       .get();
     if ((await this.mergedSteerSettings(tenantId, held?.digest ?? null)) === null) {
-      return { kind: "Unsupported" };
+      return { kind: "Unsupported", detail: STEER_UNSUPPORTED };
     }
     if (this.turnRow(turnId)?.state !== "Running") return { kind: "NotRunning", state: turn.state };
     const steerId = newId();
@@ -6516,6 +6518,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     if (message.type === "BoxSuspended") return this.boxSuspended(tenantId, hostId, message);
     if (message.type === "SuspendedDiskEvicted") return this.suspendedDiskEvicted(tenantId, hostId, message);
+    if (message.type === "TurnSteerDelivered")
+      throw new Error(`host ${hostId} answered steer ${message.steerId}, and no host was sent one`);
     const offered = this.offeredTurn(hostId, message);
     if (offered.type === "Refused") return offered;
     if (message.type === "TurnComplete") await this.cancelConfirmed(tenantId, offered.turn);

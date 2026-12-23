@@ -1,3 +1,5 @@
+import type { LimitClient } from "./client-rate.ts";
+import type { RateLimitKind } from "./limits.ts";
 import { binOf } from "./metrics-histogram.ts";
 
 export const DIMENSION_SLOTS = 8;
@@ -99,3 +101,18 @@ export const writeOperationalMetric = (env: MetricSinkEnv, point: MetricPoint): 
     console.error(`MetricPointDropped: failed to write ${point.metric}`, error);
   }
 };
+
+export const writeRateRefused = (
+  env: MetricSinkEnv,
+  tenantId: string,
+  limit: RateLimitKind,
+  clientKind: LimitClient["kind"],
+  at: number,
+): void =>
+  writeOperationalMetric(env, {
+    index: operationalIndex(tenantId),
+    metric: "controlplane.rate.refused",
+    at,
+    value: 1,
+    dimensions: { limit, clientKind },
+  });

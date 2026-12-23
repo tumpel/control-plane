@@ -1,90 +1,54 @@
 import type { D1Database } from "@cloudflare/workers-types/index.ts";
 import {
-  ControlPlaneLimitsSchema,
-  type TenantLimitSchema,
-  TenantLimitsProfileSchema,
+  type DeploymentLimitsPatchSchema,
+  DeploymentLimitsSchema,
+  type LimitsPatchSchema,
+  type LimitsProfileSchema,
+  OwnLimitsSchema,
+  type RateLimitKindSchema,
+  type RateLimitSchema,
+  type TenantLimitsProfileSchema,
   type TenantLimitsSchema,
   TenantTierSchema,
   type TenantUsageWindowSchema,
+  type UsageBudgetSchema,
 } from "@tumpel/schemas";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { z } from "zod";
-import { hosts, tenantLimits, tenants } from "./db/central-schema.ts";
+import { deploymentLimits, hosts, tenantLimitOverrides, tenants } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
 
-export type Limits = z.infer<typeof ControlPlaneLimitsSchema>;
-export type TenantLimit = z.infer<typeof TenantLimitSchema>;
-export type TenantLimitsProfile = z.infer<typeof TenantLimitsProfileSchema>;
+export type RateLimit = z.infer<typeof RateLimitSchema>;
+export type RateLimitKind = z.infer<typeof RateLimitKindSchema>;
+export type UsageBudget = z.infer<typeof UsageBudgetSchema>;
+export type LimitsProfile = z.infer<typeof LimitsProfileSchema>;
+export type OwnLimits = z.infer<typeof OwnLimitsSchema>;
+export type LimitsPatch = z.infer<typeof LimitsPatchSchema>;
+export type DeploymentLimits = z.infer<typeof DeploymentLimitsSchema>;
+export type DeploymentLimitsPatch = z.infer<typeof DeploymentLimitsPatchSchema>;
+export type OldProfile = z.infer<typeof TenantLimitsProfileSchema>;
 export type TenantLimitsView = z.infer<typeof TenantLimitsSchema>;
 export type TenantTier = z.infer<typeof TenantTierSchema>;
 export type UsageWindow = z.infer<typeof TenantUsageWindowSchema>;
 
-const ceilingPastBindings = ({ ceiling, readsPerMinute, writesPerMinute }: Limits): string[] => [
-  ...(ceiling.writesPerMinute > writesPerMinute
-    ? [`ceiling.writesPerMinute ${ceiling.writesPerMinute} is over the TENANT_WRITE_RATE limit ${writesPerMinute}`]
-    : []),
-  ...ceiling.usage
-    .filter(({ measure, window, limit }) => measure === "Requests" && window === "Minute" && limit > readsPerMinute)
-    .map(
-      ({ limit }) => `the ceiling's Requests per minute ${limit} is over the TENANT_READ_RATE limit ${readsPerMinute}`,
-    ),
-];
-
-export const limitsOf = (env: { TUMPEL_LIMITS: unknown }): Limits => {
-  const parsed = ControlPlaneLimitsSchema.safeParse(env.TUMPEL_LIMITS);
-  if (!parsed.success) {
-    throw new Error(
-      `TUMPEL_LIMITS does not match ControlPlaneLimits in typespec: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "TUMPEL_LIMITS"}: ${issue.message}`).join("; ")}; fix the vars in wrangler.jsonc`,
-    );
-  }
-  const { softWritesPerMinute, writesPerMinute } = parsed.data;
-  if (softWritesPerMinute !== undefined && softWritesPerMinute >= writesPerMinute) {
-    throw new Error(
-      `TUMPEL_LIMITS has softWritesPerMinute ${softWritesPerMinute}, which is not below writesPerMinute ${writesPerMinute}, so writes are refused before anyone gets a signal; lower softWritesPerMinute in wrangler.jsonc`,
-    );
-  }
-  const past = ceilingPastBindings(parsed.data);
-  if (past.length === 0) return parsed.data;
-  throw new Error(
-    `TUMPEL_LIMITS has a ceiling the edge rate limiters never let a tenant reach: ${past.join("; ")}; lower the ceiling in wrangler.jsonc`,
-  );
+export type StoredLimits = { deployment: DeploymentLimits; tier: TenantTier; own: OwnLimits | null };
+export type LimitsInForce = {
+  tier: TenantTier;
+  source: TenantLimitsView["source"];
+  limits: LimitsProfile;
+  own: OwnLimits | null;
 };
 
-export const CLOUDFLARE_FREE_PLAN = {
-  checkedOn: "2026-11-21",
-  sources: [
-    "https://developers.cloudflare.com/workers/platform/pricing/ (updated 2026-11-18)",
-    "https://developers.cloudflare.com/durable-objects/platform/pricing/ (updated 2026-11-13)",
-  ],
-  workersRequestsPerDay: 100_000,
-  durableObjectRequestsPerDay: 100_000,
-  rowsReadPerDay: 5_000_000,
-  rowsWrittenPerDay: 100_000,
-} as const;
+export const LIMIT_OF = {
+  Writes: "writes",
+  Reads: "reads",
+  WebhookDeliveries: "webhookDeliveries",
+  HostFrames: "hostFrames",
+} as const satisfies Record<RateLimitKind, keyof LimitsProfile>;
 
-const FREE_PLAN_HEADROOM = 0.8;
-const TENANT_CALL_DURABLE_OBJECT_REQUESTS = 1;
-const USAGE_FLUSH_ALARM_DURABLE_OBJECT_REQUESTS = 1;
-const DURABLE_OBJECT_REQUESTS_PER_METERED_CALL =
-  TENANT_CALL_DURABLE_OBJECT_REQUESTS + USAGE_FLUSH_ALARM_DURABLE_OBJECT_REQUESTS;
-const FREE_BURST_MINUTES = 100;
+const RATES = Object.values(LIMIT_OF);
 
-export const freeLimits = (freeTenantsPerAccount: number): TenantLimit[] => {
-  const share = (perDay: number): number =>
-    Math.max(1, Math.floor((perDay * FREE_PLAN_HEADROOM) / freeTenantsPerAccount));
-  const requestsPerDay = share(
-    Math.min(
-      CLOUDFLARE_FREE_PLAN.workersRequestsPerDay,
-      CLOUDFLARE_FREE_PLAN.durableObjectRequestsPerDay / DURABLE_OBJECT_REQUESTS_PER_METERED_CALL,
-    ),
-  );
-  return [
-    { measure: "Requests", window: "Day", limit: requestsPerDay },
-    { measure: "Requests", window: "Minute", limit: Math.max(1, Math.ceil(requestsPerDay / FREE_BURST_MINUTES)) },
-    { measure: "RowsWritten", window: "Day", limit: share(CLOUDFLARE_FREE_PLAN.rowsWrittenPerDay) },
-    { measure: "RowsRead", window: "Day", limit: share(CLOUDFLARE_FREE_PLAN.rowsReadPerDay) },
-  ];
-};
+export const LIMITS_MAX_AGE_MS = 60_000;
 
 const WINDOW_MS: Record<UsageWindow, number> = { Minute: 60_000, Hour: 3_600_000, Day: 86_400_000 };
 
@@ -92,9 +56,209 @@ export const windowStart = (window: UsageWindow, now: number): number => now - (
 
 export const windowEnd = (window: UsageWindow, now: number): number => windowStart(window, now) + WINDOW_MS[window];
 
-export const NEAR_LIMIT_SHARE = 0.8;
+const sameBudget = (a: UsageBudget, b: UsageBudget): boolean => a.measure === b.measure && a.window === b.window;
 
-export const WEBHOOK_DELIVERIES_PER_MINUTE = 600;
+const budgetName = ({ measure, window }: UsageBudget): string => `${measure} per ${window.toLowerCase()}`;
+
+const lowerRate = ({ soft, hard }: RateLimit, maximum: RateLimit): RateLimit => {
+  const perMinute = Math.min(hard.perMinute, maximum.hard.perMinute);
+  const burst = Math.min(hard.burst, maximum.hard.burst);
+  return {
+    soft: {
+      perMinute: Math.min(soft.perMinute, maximum.soft.perMinute, perMinute),
+      burst: Math.min(soft.burst, maximum.soft.burst, burst),
+    },
+    hard: { perMinute, burst },
+  };
+};
+
+const lowerUsage = (usage: UsageBudget[], maximum: UsageBudget[]): UsageBudget[] => [
+  ...usage.map((budget) => {
+    const most = maximum.find((held) => sameBudget(held, budget)) ?? budget;
+    const hard = Math.min(budget.hard, most.hard);
+    return { ...budget, soft: Math.min(budget.soft, most.soft, hard), hard };
+  }),
+  ...maximum.filter((held) => !usage.some((budget) => sameBudget(held, budget))),
+];
+
+export const limitsInForce = ({ deployment, tier, own }: StoredLimits): LimitsInForce => {
+  const maximum = tier === "Free" ? deployment.free : deployment.ceiling;
+  const chosen = { ...(tier === "Free" ? deployment.free : deployment.configured), ...own };
+  const isOwn = own !== null && Object.keys(own).length > 0;
+  return {
+    tier,
+    source: isOwn ? "Custom" : tier,
+    limits: {
+      writes: lowerRate(chosen.writes, maximum.writes),
+      reads: lowerRate(chosen.reads, maximum.reads),
+      webhookDeliveries: lowerRate(chosen.webhookDeliveries, maximum.webhookDeliveries),
+      hostFrames: lowerRate(chosen.hostFrames, maximum.hostFrames),
+      usage: lowerUsage(chosen.usage, maximum.usage),
+    },
+    own: isOwn ? own : null,
+  };
+};
+
+export const oldProfileOf = ({ writes, hostFrames, usage }: LimitsProfile): OldProfile => ({
+  writesPerMinute: writes.hard.perMinute,
+  hostFramesPerMinute: hostFrames.hard.perMinute,
+  usage: usage.map(({ measure, window, hard }) => ({ measure, window, limit: hard })),
+});
+
+const hardAt = (perMinute: number, { soft }: RateLimit): RateLimit => ({
+  soft: { perMinute: Math.min(soft.perMinute, perMinute), burst: Math.min(soft.burst, perMinute) },
+  hard: { perMinute, burst: perMinute },
+});
+
+export const ownFromOldProfile = (profile: OldProfile, inForce: LimitsProfile): LimitsPatch => ({
+  writes: hardAt(profile.writesPerMinute, inForce.writes),
+  hostFrames: hardAt(profile.hostFramesPerMinute, inForce.hostFrames),
+  usage: profile.usage.map(({ measure, window, limit }) => {
+    const held = inForce.usage.find((budget) => budget.measure === measure && budget.window === window);
+    return { measure, window, soft: Math.min(held?.soft ?? limit, limit), hard: limit };
+  }),
+});
+
+const softPastHard = (name: string, { soft, hard }: RateLimit): string[] =>
+  (["perMinute", "burst"] as const)
+    .filter((part) => soft[part] > hard[part])
+    .map((part) => `${name}.soft.${part} ${soft[part]} is over its hard value ${hard[part]}`);
+
+export const selfFaults = (patch: LimitsPatch): string[] => [
+  ...RATES.flatMap((name) => {
+    const limit = patch[name];
+    return limit === undefined ? [] : softPastHard(name, limit);
+  }),
+  ...(patch.usage ?? []).flatMap((budget, index, usage) => [
+    ...(budget.soft > budget.hard
+      ? [`usage ${budgetName(budget)} has a soft value ${budget.soft} over its hard value ${budget.hard}`]
+      : []),
+    ...(usage.findIndex((held) => sameBudget(held, budget)) < index
+      ? [`usage names ${budgetName(budget)} more than once`]
+      : []),
+  ]),
+];
+
+const holds = (budget: UsageBudget, maximum: UsageBudget): boolean =>
+  budget.measure === maximum.measure &&
+  WINDOW_MS[budget.window] >= WINDOW_MS[maximum.window] &&
+  budget.soft <= maximum.soft &&
+  budget.hard <= maximum.hard;
+
+export const pastMaximum = (patch: LimitsPatch, maximum: LimitsProfile): string[] => [
+  ...RATES.flatMap((name) => {
+    const limit = patch[name];
+    if (limit === undefined) return [];
+    return (["soft", "hard"] as const).flatMap((level) =>
+      (["perMinute", "burst"] as const)
+        .filter((part) => limit[level][part] > maximum[name][level][part])
+        .map((part) => `${name}.${level}.${part} ${limit[level][part]} is over ${maximum[name][level][part]}`),
+    );
+  }),
+  ...(patch.usage === undefined ? [] : maximum.usage)
+    .filter((most) => !patch.usage?.some((budget) => holds(budget, most)))
+    .map((most) => `usage needs ${budgetName(most)} at most ${most.soft} soft and ${most.hard} hard`),
+];
+
+export const deploymentFaults = (
+  { free, configured, ceiling }: DeploymentLimitsPatch,
+  storedCeiling: LimitsProfile,
+): string[] => [
+  ...Object.entries({ free, configured, ceiling }).flatMap(([preset, patch]) =>
+    patch === undefined ? [] : selfFaults(patch).map((fault) => `${preset}: ${fault}`),
+  ),
+  ...(configured === undefined ? [] : pastMaximum(configured, { ...storedCeiling, ...ceiling })).map(
+    (fault) => `configured is past the ceiling: ${fault}`,
+  ),
+];
+
+const deploymentOf = (stored: string | null | undefined): DeploymentLimits => {
+  if (typeof stored !== "string")
+    throw new Error("the deployment_limits table has no row; run the database migrations");
+  return DeploymentLimitsSchema.parse(JSON.parse(stored));
+};
+
+export const readDeploymentLimits = async (db: D1Database): Promise<DeploymentLimits> => {
+  const row = await centralDb(db).select({ limits: deploymentLimits.limits }).from(deploymentLimits).get();
+  return deploymentOf(row?.limits);
+};
+
+export const mergeDeploymentLimits = async (
+  db: D1Database,
+  patch: DeploymentLimitsPatch,
+  now: number,
+): Promise<DeploymentLimits> => {
+  const [row] = await centralDb(db)
+    .update(deploymentLimits)
+    .set({ limits: sql`json_patch(${deploymentLimits.limits}, ${JSON.stringify(patch)})`, updatedAt: now })
+    .returning({ limits: deploymentLimits.limits });
+  return deploymentOf(row?.limits);
+};
+
+const storedOf = (
+  row: { limits: string | null; tier: string | null; overrides: string | null } | undefined,
+): StoredLimits => {
+  const deployment = deploymentOf(row?.limits);
+  const overrides = row?.overrides ?? null;
+  return {
+    deployment,
+    tier: TenantTierSchema.parse(row?.tier ?? deployment.defaultTier),
+    own: overrides === null ? null : OwnLimitsSchema.parse(JSON.parse(overrides)),
+  };
+};
+
+export const readStoredLimits = async (db: D1Database, tenantId: string): Promise<StoredLimits> =>
+  storedOf(
+    await centralDb(db)
+      .select({ limits: deploymentLimits.limits, tier: tenants.tier, overrides: tenantLimitOverrides.overrides })
+      .from(deploymentLimits)
+      .leftJoin(tenants, eq(tenants.tenantId, tenantId))
+      .leftJoin(tenantLimitOverrides, eq(tenantLimitOverrides.tenantId, tenantId))
+      .get(),
+  );
+
+export const mergeOwnLimits = async (
+  db: D1Database,
+  tenantId: string,
+  patch: LimitsPatch,
+  now: number,
+): Promise<void> => {
+  await centralDb(db)
+    .insert(tenantLimitOverrides)
+    .values({ tenantId, overrides: JSON.stringify(patch), updatedAt: now })
+    .onConflictDoUpdate({
+      target: tenantLimitOverrides.tenantId,
+      set: {
+        overrides: sql`json_patch(${tenantLimitOverrides.overrides}, excluded.overrides)`,
+        updatedAt: sql`excluded.updated_at`,
+      },
+    })
+    .run();
+};
+
+export const resetOwnLimits = async (db: D1Database, tenantId: string): Promise<void> => {
+  await centralDb(db).delete(tenantLimitOverrides).where(eq(tenantLimitOverrides.tenantId, tenantId)).run();
+};
+
+export const readHostLimits = async (
+  db: D1Database,
+  hostId: string,
+): Promise<{ tenantId: string; stored: StoredLimits } | null> => {
+  const row = await centralDb(db)
+    .select({
+      tenantId: hosts.tenantId,
+      limits: deploymentLimits.limits,
+      tier: tenants.tier,
+      overrides: tenantLimitOverrides.overrides,
+    })
+    .from(hosts)
+    .innerJoin(tenants, eq(tenants.tenantId, hosts.tenantId))
+    .leftJoin(deploymentLimits, eq(deploymentLimits.singleton, 1))
+    .leftJoin(tenantLimitOverrides, eq(tenantLimitOverrides.tenantId, hosts.tenantId))
+    .where(eq(hosts.hostId, hostId))
+    .get();
+  return row === undefined ? null : { tenantId: row.tenantId, stored: storedOf(row) };
+};
 
 export const MAX_BODY_BYTES = 4_000_000;
 export const MAX_CONFIG_BODY_BYTES = 16_000_000;
@@ -108,72 +272,3 @@ const BODY_BOUNDS: Record<string, number> = {
 
 export const bodyBoundOf = (method: string, pathname: string): number =>
   BODY_BOUNDS[`${method} ${pathname}`] ?? MAX_BODY_BYTES;
-
-export const configuredProfile = (limits: Limits): TenantLimitsProfile => ({
-  writesPerMinute: limits.writesPerMinute,
-  hostFramesPerMinute: limits.hostFramesPerMinute,
-  usage: limits.configured,
-});
-
-export const freeProfile = (limits: Limits): TenantLimitsProfile => ({
-  ...configuredProfile(limits),
-  usage: freeLimits(limits.freeTenantsPerAccount),
-});
-
-export const customProfileOf = (stored: string | null): TenantLimitsProfile | null =>
-  stored === null ? null : TenantLimitsProfileSchema.parse(JSON.parse(stored));
-
-export const effectiveLimits = (
-  limits: Limits,
-  tier: TenantTier,
-  custom: TenantLimitsProfile | null,
-): TenantLimitsView => {
-  if (custom !== null) return { source: "Custom", profile: custom };
-  if (tier === "Free") return { source: "Free", profile: freeProfile(limits) };
-  return { source: "Configured", profile: configuredProfile(limits) };
-};
-
-export type HostLimits = { tenantId: string; hostFramesPerMinute: number };
-
-export const hostLimitsOf = async (db: D1Database, limits: Limits, hostId: string): Promise<HostLimits | null> => {
-  const row = await centralDb(db)
-    .select({ tenantId: hosts.tenantId, tier: tenants.tier, profile: tenantLimits.profile })
-    .from(hosts)
-    .innerJoin(tenants, eq(tenants.tenantId, hosts.tenantId))
-    .leftJoin(tenantLimits, eq(tenantLimits.tenantId, hosts.tenantId))
-    .where(eq(hosts.hostId, hostId))
-    .get();
-  if (row === undefined) return null;
-  const { profile } = effectiveLimits(limits, TenantTierSchema.parse(row.tier), customProfileOf(row.profile));
-  return { tenantId: row.tenantId, hostFramesPerMinute: profile.hostFramesPerMinute };
-};
-
-const RATES = ["writesPerMinute", "hostFramesPerMinute"] as const;
-
-export const pastBound = (profile: TenantLimitsProfile, bound: TenantLimitsProfile): string[] => [
-  ...RATES.filter((rate) => profile[rate] > bound[rate]).map(
-    (rate) => `${rate} ${profile[rate]} is over ${bound[rate]}`,
-  ),
-  ...bound.usage
-    .filter(
-      (budget) =>
-        !profile.usage.some(
-          (held) =>
-            held.measure === budget.measure &&
-            WINDOW_MS[held.window] >= WINDOW_MS[budget.window] &&
-            held.limit <= budget.limit,
-        ),
-    )
-    .map((budget) => `usage needs ${budget.measure} per ${budget.window.toLowerCase()} at most ${budget.limit}`),
-];
-
-const READ_OPERATION =
-  /^(list|get|read)[A-Z]|^(transcriptCursor|connectedAccounts|runningTurnsByHost|followEvents|turnInBox|supervisorUpdates|openRouterSecretSets)$/;
-
-export const writes = (operation: string): boolean => !READ_OPERATION.test(operation);
-
-const BOX_POLL = /^(serveConnectorToken|takeSteers)$/;
-
-export const countsOnceVerified = (operation: string): boolean => operation === "connectorDelivered";
-
-export const spendsWriteRate = (operation: string): boolean => writes(operation) && !BOX_POLL.test(operation);
