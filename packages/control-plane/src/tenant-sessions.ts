@@ -415,7 +415,6 @@ type ReadToken = { kind: "Token"; token: string } | { kind: "Refused"; detail: s
 export type Started<T> =
   | { kind: "Started"; started: T }
   | { kind: "Draining" }
-  | { kind: "Unplaced"; hosts: Unplaceable[] }
   | { kind: "NeverPlaceable"; cause: NeverPlaceableCause }
   | { kind: "ConnectorDisconnected"; names: string[] }
   | ReleaseUnreadable
@@ -895,7 +894,7 @@ type Admitted = {
   start: AdmittedStart;
 };
 
-type StartNotAdmitted = Exclude<SessionStarted<never>, { kind: "Started" | "Unplaced" }>;
+type StartNotAdmitted = Exclude<SessionStarted<never>, { kind: "Started" }>;
 
 type QueuedStart = AdmittedStart & { boxId: string; issue: IssueOfSession | null; name?: string };
 
@@ -2188,6 +2187,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
   ): void {
     this.recordTurnFailure(sessionId, turnId, reason, detail, iso(now), 0, now, reasonAdvancesStreak(reason));
+    this.recordBuildFailure(sessionId, "Dispatch", `turn ${turnId} failed ${reason}: ${detail}`, now);
   }
 
   private recordTurnFailure(
@@ -2321,7 +2321,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (!leaves && !isCold(session.state)) return null;
     const image = await this.imageAvailability(session.harness, this.bootEntry(session.harness).harnessVersion, now);
     const { hosts: fleet, usages, held } = await this.drainReads(tenantId, drain);
-    const hosts = this.harnessHosts(session.harness, fleet, usages);
+    const hosts = await this.buildHosts(tenantId, session, this.harnessHosts(session.harness, fleet, usages));
     const currentState = this.sessionRow(session.session_id)?.state;
     const waits =
       queued === null
@@ -4001,36 +4001,28 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  protected async begin(
+  protected async queueSetup(
     tenantId: string,
     input: NewSession,
     now: number,
-    eligible: ReadonlySet<string> | null = null,
-    record?: (sessionId: string) => void,
-    current: () => boolean = () => true,
-  ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }> {
-    const admitted = await this.admitStart(tenantId, input, now, eligible);
+    hostIds: readonly [string, ...string[]],
+    current: () => boolean,
+    record: (sessionId: string) => void,
+  ): Promise<StartNotAdmitted | null> {
+    const admitted = await this.admitStart(tenantId, input, now, new Set(hostIds));
     if (admitted.kind !== "Admitted") return admitted;
     const { start, placement } = admitted;
-    if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
-    const session = startRow(newId(), start, placement.host.hostId, newId(), now);
+    const hostId = placement.kind === "Placed" ? placement.host.hostId : hostIds[0];
+    const session = { ...startRow(newId(), start, hostId, newId(), now), state: "Stopped" };
     const stored = this.records.transaction(() => {
-      const refused = this.prebuildStartRefusal(input.start.repository, input.start.noPrebuild === true);
-      if (refused !== null) return { kind: "Refused" as const, refused };
-      if (!current()) return { kind: "Superseded" as const };
-      return { kind: "Stored" as const, turn: this.insertStart(session, newId(), start, record) };
+      if (!current()) return false;
+      this.insertStart(session, newId(), start, record);
+      return true;
     });
-    if (stored.kind === "Refused") return stored.refused;
-    if (stored.kind === "Superseded") return { kind: "NotFound" };
-    const { turn } = stored;
-    await this.offerAfter(tenantId, session, turn, placement.evict);
-    return {
-      kind: "Started",
-      started: {
-        session: this.presentSession(tenantId, session.session_id),
-        turn: toTurn(tenantId, turn, this.records.presentSession(turn.session_id), NONE_STALE),
-      },
-    };
+    if (!stored) return null;
+    await this.offerHeld(tenantId, null);
+    await this.wakeDiskShort(tenantId, [session.box_disk_mib]);
+    return null;
   }
 
   private queueStart(
@@ -4590,14 +4582,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return null;
     }
     const from = `host ${await this.hostName(tenantId, session.host_id)}`;
-    const layered = this.setupBuild(session.session_id) === null ? null : await this.layerHostIds(tenantId);
+    const fleet = await this.buildHosts(tenantId, session, await this.hostRecords(tenantId, session.harness));
     const discarding = this.discardingHosts(session.session_id);
-    const hosts = (await this.hostRecords(tenantId, session.harness)).filter(
-      (host) =>
-        host.hostId !== session.host_id &&
-        movable &&
-        (layered === null || (layered.has(host.hostId) && host.architecture === PREBUILD_ARCHITECTURE)),
-    );
+    const hosts = fleet.filter((host) => host.hostId !== session.host_id && movable);
     const usages = this.listHostUsage(tenantId);
     const placement = placeSession(
       this.takingHosts(turn, hosts, usages).filter((host) => !discarding.has(host.hostId)),
@@ -6290,6 +6277,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (await takesPrebuildGuest(this.env.DB, report.hostId)) hostIds.add(report.hostId);
     }
     return hostIds;
+  }
+
+  protected async layerHosts(tenantId: string, hosts: FleetHost[]): Promise<FleetHost[]> {
+    const layered = await this.layerHostIds(tenantId);
+    return hosts.filter((host) => host.architecture === PREBUILD_ARCHITECTURE && layered.has(host.hostId));
+  }
+
+  private async buildHosts(tenantId: string, session: SessionRow, hosts: FleetHost[]): Promise<FleetHost[]> {
+    return this.setupBuild(session.session_id) === null ? hosts : this.layerHosts(tenantId, hosts);
   }
 
   private async chooseBoot(

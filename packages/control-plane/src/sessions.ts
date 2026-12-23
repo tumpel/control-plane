@@ -511,7 +511,7 @@ export const secretUnionConflict = (refusal: SecretSetUnionRefused): Refused & {
 
 export const placed = <T>(
   started:
-    | Exclude<SessionStarted<T>, { kind: "Unplaced" }>
+    | SessionStarted<T>
     | SecretSetUnionRefused
     | { kind: "Unplaced"; hosts: Parameters<typeof placementRefusals>[0] }
     | z.infer<typeof TurnCredentialRefusedSchema>,
