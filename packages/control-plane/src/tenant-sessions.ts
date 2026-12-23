@@ -357,6 +357,7 @@ export type SetupBuild = {
   prebuildId: string;
   headSha: string;
   prebuildConfigurationId: string;
+  paused: boolean;
   secretSets: SecretSetBinding[];
   base: ReleaseBaseImage | null;
 };
@@ -7025,7 +7026,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const snapshotSeq = Math.max(0, ...taken.map((snapshot) => snapshot.snapshotSeq)) + 1;
     const firstId = turnSnapshotIdOf(turnId);
     const snapshotId = taken.some((snapshot) => snapshot.snapshotId === firstId) ? newId() : firstId;
-    const capture = this.setupBuild(sessionId) === null ? "work" : "layer";
+    const build = this.setupBuild(sessionId);
+    const capture = build === null || build.paused ? "work" : "layer";
     const storageKey = `${tenantId}/${sessionId}/${capture}/${String(snapshotSeq).padStart(8, "0")}-${snapshotId}`;
     return { snapshotId, sessionId, turnId, boxId: session.boxId, snapshotSeq, storageKey, createdAt: Date.now() };
   }

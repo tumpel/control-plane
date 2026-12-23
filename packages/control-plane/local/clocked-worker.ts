@@ -126,6 +126,18 @@ export class Tenant extends LiveTenant {
     this.ctx.abort("the tenant restarted");
   }
 
+  refuseBucket(name: "STORE" | "RELEASES", operation: "list" | "delete"): void {
+    const { env } = this;
+    const refuse = async (): Promise<never> => {
+      this.env = env;
+      throw new Error(`${name} refused the ${operation}`);
+    };
+    const refusing = new Proxy(env[name], {
+      get: (bucket, key) => (key === operation ? refuse : Reflect.get(bucket, key).bind(bucket)),
+    });
+    this.env = { ...env, [name]: refusing };
+  }
+
   armedAt(): Promise<number | null> {
     return this.ctx.storage.getAlarm();
   }
