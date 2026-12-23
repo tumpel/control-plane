@@ -161,20 +161,11 @@ export const pastBound = (profile: TenantLimitsProfile, bound: TenantLimitsProfi
     .map((budget) => `usage needs ${budget.measure} per ${budget.window.toLowerCase()} at most ${budget.limit}`),
 ];
 
-const READ_NAME = /^(list|get|read)[A-Z]/;
+const READ_OPERATION =
+  /^(list|get|read)[A-Z]|^(transcriptCursor|connectedAccounts|runningTurnsByHost|followEvents|turnInBox|supervisorUpdates|openRouterSecretSets)$/;
 
-const READS: ReadonlySet<string> = new Set([
-  "arbiterKey",
-  "followEvents",
-  "openRouterSecretSets",
-  "repositoryReadToken",
-  "runningTurnsByHost",
-  "serveConnectorToken",
-  "supervisorUpdates",
-  "takeSteers",
-  "transcriptCursor",
-  "turnInBox",
-  "unknownConnectors",
-]);
+export const writes = (operation: string): boolean => !READ_OPERATION.test(operation);
 
-export const writes = (operation: string): boolean => !READ_NAME.test(operation) && !READS.has(operation);
+const BOX_POLL = /^(serveConnectorToken|takeSteers)$/;
+
+export const spendsWriteRate = (operation: string): boolean => writes(operation) && !BOX_POLL.test(operation);
