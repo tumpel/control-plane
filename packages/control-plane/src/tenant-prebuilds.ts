@@ -11,7 +11,7 @@ import {
   ProblemSchema,
   type ReleaseBaseImageSchema,
 } from "@tumpel/schemas";
-import { and, asc, count, desc, eq, gt, inArray, lt, lte, max, ne, or, type SQL, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, inArray, lt, lte, max, ne, notInArray, or, type SQL, sql } from "drizzle-orm";
 import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
@@ -597,7 +597,12 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         .onConflictDoNothing()
         .run();
       const kept = this.prebuildSettingsOf().keptBaseImages;
-      const dropped = droppedBases(db.select().from(baseImages).all(), kept).map(({ imageDigest }) => imageDigest);
+      const unbuilt = db
+        .select({ imageDigest: builds.guestImageDigest })
+        .from(builds)
+        .where(inArray(builds.state, RUNNING_BUILD_STATES));
+      const spare = db.select().from(baseImages).where(notInArray(baseImages.imageDigest, unbuilt)).all();
+      const dropped = droppedBases(spare, kept).map(({ imageDigest }) => imageDigest);
       if (dropped.length > 0) db.delete(baseImages).where(inArray(baseImages.imageDigest, dropped)).run();
       const rebuilt = db
         .select({ prebuildConfigurationId: configs.prebuildConfigurationId })
@@ -606,7 +611,10 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         .all();
       const startedBy = JSON.stringify({ kind: "BaseImageRelease", releaseVersion } satisfies PrebuildStartedBy);
       for (const { prebuildConfigurationId } of rebuilt) {
-        db.insert(keyReads).values({ prebuildConfigurationId, startedBy, dueAt: now }).onConflictDoNothing().run();
+        db.insert(keyReads)
+          .values({ prebuildConfigurationId, startedBy, dueAt: now })
+          .onConflictDoUpdate({ target: keyReads.prebuildConfigurationId, set: { dueAt: now } })
+          .run();
       }
       return { dropped, written: rebuilt.length };
     });
@@ -655,23 +663,32 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     if (due.length === 0) return;
     const base = await readPrebuildBase(this.env.RELEASES);
     for (const read of due) await this.takeKeyRead(tenantId, read, base, now);
+    await this.offerHeld(tenantId, null);
   }
 
-  private refuseKeyRead(
-    prebuildConfigurationId: string,
-    startedBy: PrebuildStartedBy,
-    code: ProblemCode,
-    detail: string,
-  ): void {
-    this.appendEvent(
-      {
-        event: "PrebuildStartRefused",
-        prebuildConfigurationId,
-        startedBy,
-        refusal: { code, detail: boundedTo(DETAIL_MAX, detail) },
-      },
-      Date.now(),
-    );
+  protected awaitsKeyRead(sessionId: string): boolean {
+    const read = this.prebuildDb()
+      .select({ id: keyReads.prebuildConfigurationId })
+      .from(keyReads)
+      .innerJoin(builds, eq(builds.prebuildConfigurationId, keyReads.prebuildConfigurationId))
+      .where(and(eq(builds.sessionId, sessionId), inArray(builds.state, RUNNING_BUILD_STATES)))
+      .get();
+    return read !== undefined;
+  }
+
+  private refuseKeyRead(read: KeyRead, startedBy: PrebuildStartedBy, code: ProblemCode, detail: string): void {
+    this.records.transaction(() => {
+      this.endKeyRead(read);
+      this.appendEvent(
+        {
+          event: "PrebuildStartRefused",
+          prebuildConfigurationId: read.prebuildConfigurationId,
+          startedBy,
+          refusal: { code, detail: boundedTo(DETAIL_MAX, detail) },
+        },
+        Date.now(),
+      );
+    });
   }
 
   private readEligible(startedBy: PrebuildStartedBy, row: ConfigRow): boolean {
@@ -685,13 +702,23 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     return trigger.state !== "Inactive";
   }
 
-  private readStands(read: KeyRead, row: ConfigRow): boolean {
-    const current = this.configRow(row.prebuildConfigurationId);
-    if (current === null) return false;
-    const { running } = this.unfinishedBuild(row.prebuildConfigurationId);
-    if (running === null && current.updatedAt === row.updatedAt) return true;
-    this.prebuildDb().insert(keyReads).values(read).onConflictDoNothing().run();
-    return false;
+  private endKeyRead({ prebuildConfigurationId, startedBy, dueAt }: KeyRead): void {
+    this.prebuildDb()
+      .delete(keyReads)
+      .where(
+        and(
+          eq(keyReads.prebuildConfigurationId, prebuildConfigurationId),
+          eq(keyReads.startedBy, startedBy),
+          eq(keyReads.dueAt, dueAt),
+        ),
+      )
+      .run();
+  }
+
+  private settlesKeyRead(read: KeyRead, row: ConfigRow): boolean {
+    if (this.configRow(row.prebuildConfigurationId)?.updatedAt !== row.updatedAt) return false;
+    this.endKeyRead(read);
+    return true;
   }
 
   private async takeKeyRead(
@@ -702,16 +729,9 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   ): Promise<void> {
     const id = read.prebuildConfigurationId;
     const startedBy = PrebuildStartedBySchema.parse(JSON.parse(read.startedBy));
-    const row = this.records.transaction(() => {
-      const taken = this.prebuildDb()
-        .delete(keyReads)
-        .where(and(eq(keyReads.prebuildConfigurationId, id), eq(keyReads.dueAt, read.dueAt)))
-        .returning({ id: keyReads.prebuildConfigurationId })
-        .get();
-      return taken === undefined ? null : this.configRow(id);
-    });
-    if (row === null || !this.readEligible(startedBy, row)) return;
-    const refuse = (code: ProblemCode, detail: string): void => this.refuseKeyRead(id, startedBy, code, detail);
+    const row = this.configRow(id);
+    if (row === null || !this.readEligible(startedBy, row)) return this.endKeyRead(read);
+    const refuse = (code: ProblemCode, detail: string): void => this.refuseKeyRead(read, startedBy, code, detail);
     if (!prebuildBase.ok) return refuse(prebuildBase.problem.code, prebuildBase.problem.detail);
     const { image: base, toolchains } = prebuildBase.value;
     const target = githubRepository(row.repository);
@@ -757,7 +777,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       return;
     }
     this.records.transaction(() => {
-      if (!this.readStands(read, row)) return;
+      if (!this.settlesKeyRead(read, row)) return;
       const { waiting } = this.unfinishedBuild(id);
       if (waiting !== null && !sameKey(waiting, key)) this.dropWaitingBuild(tenantId, waiting, NEWER_READ, now);
       if (!restoresActive(PrebuildConfigurationStateSchema.parse(row.state), key, newestKey)) return;
@@ -775,7 +795,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     now: number,
   ): void {
     this.records.transaction(() => {
-      if (!this.readStands(read, row)) return;
+      if (!this.settlesKeyRead(read, row)) return;
       const { waiting } = this.unfinishedBuild(row.prebuildConfigurationId);
       if (waiting !== null) this.dropWaitingBuild(tenantId, waiting, NEWER_READ, now);
       this.setPrebuildConfigurationFailing(row.prebuildConfigurationId, reason, detail, now);
@@ -793,11 +813,11 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     now: number,
   ): Promise<void> {
     const id = row.prebuildConfigurationId;
-    const refuse = (code: ProblemCode, detail: string): void => this.refuseKeyRead(id, startedBy, code, detail);
+    const refuse = (code: ProblemCode, detail: string): void => this.refuseKeyRead(read, startedBy, code, detail);
     const [entry] = HARNESS_CATALOG;
     if (entry === undefined)
       return refuse("HarnessNotInCatalog", "the harness catalog lists no harness to boot a setup box with");
-    const [host, ...others] = await this.layerHosts(tenantId, await this.hostRecords(tenantId));
+    const [host, ...others] = this.layerHosts(await this.hostRecords(tenantId), this.listHostUsage(tenantId));
     if (host === undefined) {
       return refuse(
         "NoHostAvailable",
@@ -817,10 +837,10 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       .run();
     const commit = { branch: row.branch, headSha, ...key, startedBy: JSON.stringify(startedBy), updatedAt: now };
     const settled = this.records.transaction(() => {
-      if (!this.readStands(read, row)) return true;
       const { waiting } = this.unfinishedBuild(id);
       const [turnId] = waiting === null ? [] : this.waitingTurns(waiting.sessionId);
       if (waiting === null || turnId === undefined) return false;
+      if (!this.settlesKeyRead(read, row)) return true;
       this.prebuildDb().update(builds).set(commit).where(eq(builds.prebuildId, waiting.prebuildId)).run();
       this.records.updateTurn(turnId, { prompt: setupPrompt(row.repository, headSha, waiting.prebuildId) });
       return true;
@@ -845,7 +865,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       },
       now,
       [host.hostId, ...others.map(({ hostId }) => hostId)],
-      () => this.readStands(read, row),
+      () => this.settlesKeyRead(read, row),
       (sessionId) =>
         this.prebuildDb()
           .insert(builds)

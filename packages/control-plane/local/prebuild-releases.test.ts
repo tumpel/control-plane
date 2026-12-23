@@ -8,7 +8,6 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { D1Database } from "@cloudflare/workers-types/index.ts";
@@ -43,6 +42,7 @@ type LocalEnv = {
       handle(request: object): Promise<object>;
       ring(): Promise<void>;
       armedAt(): Promise<number | null>;
+      restart(): Promise<void>;
     };
   };
 };
@@ -96,6 +96,8 @@ const connect = (hostId: string): Channel => {
   const guestProtocol = { guestProtocolOldest: GuestProtocol.Oldest, guestProtocolVersion: GuestProtocol.Version };
   return dial({ origin, hostId, key: keys.privateKey, guestProtocol });
 };
+
+const tenant = () => env.TENANT.getByName("tenant");
 
 const store = async (statement: string): Promise<unknown[]> =>
   (await worker.getDurableObjectStorage("TENANT", { name: "tenant" })).exec(statement);
@@ -392,46 +394,97 @@ test("a waiting build goes when its branch returns to the built key, and on a pa
   }
 });
 
-test("a merge that is read while the waiting build starts is built after it", async () => {
+const newerBase = { ...localRelease().bases[0], imageDigest: "9".repeat(64) };
+
+test("a waiting build keeps its base image after a newer release that rebuilds nothing", async () => {
   const sandbox = await configurationOf(SANDBOX.repository);
   const [first, second] = await fillHost();
   const pushed = push("three");
+  await call("updatePrebuildConfiguration", { ...sandbox, patch: { rebuildOnBaseImageChange: false } });
   await call("setPrebuildConfigurationStatus", { ...sandbox, status: "Active", principalId: "principal" });
-  await env.TENANT.getByName("tenant").ring();
+  await tenant().ring();
   await assertWaits(pushed);
 
-  const { asked, answer } = holdNextCommit();
-  const merged = merge("four");
-  await asked;
+  await call("updatePrebuildSettings", { patch: { keptBaseImages: 1 } });
+  await call("baseImageReleased", { releaseVersion: "0.0.51", baseImage: newerBase });
   await giveUpBox(first, second);
   const build = await claimTurn(host);
-  answer();
-  const newest = await merged;
-  assert.deepEqual(await unfinished(), [{ state: "Building", headSha: build.prebuildCommitSha, session: "Running" }]);
+  assert.equal(bootedOn(build), "b".repeat(64));
 
   await finishBuild(build);
   await finishTurn(second, host);
   await archive(second);
   await archive(first);
-  await env.TENANT.getByName("tenant").ring();
-  const [next] = await unfinished();
-  assert.equal((next as { headSha: string }).headSha, newest);
+  await store("DELETE FROM prebuild_settings");
+  await call("updatePrebuildConfiguration", { ...sandbox, patch: { rebuildOnBaseImageChange: true } });
+});
+
+test("a merge that is being read outlives a restart, and the waiting build starts at its commit when room comes first", async () => {
+  const [first, second] = await fillHost();
+  await assertWaits(await merge("four"));
+
+  const lost = holdNextCommit();
+  const interrupted = assert.rejects(merge("five"));
+  await lost.asked;
+  await assert.rejects(tenant().restart());
+  await interrupted;
+  lost.answer();
+  await tenant().ring();
+  const fifth = push("five");
+  await assertWaits(fifth);
+
+  const { asked, answer } = holdNextCommit();
+  const merged = merge("six");
+  await asked;
+  await giveUpBox(first, second);
+  await assertWaits(fifth);
+  await call("baseImageReleased", { releaseVersion: "0.0.52", baseImage: newerBase, now: NOW + 1 });
+  answer();
+  const newest = await merged;
+  assert.deepEqual(await store("SELECT due_at FROM prebuild_key_reads"), [{ due_at: NOW + 1 }]);
+  await tenant().ring();
+  const build = await claimTurn(host);
+  assert.equal(build.prebuildCommitSha, newest);
+
+  await finishBuild(build);
+  await finishTurn(second, host);
+  await archive(second);
+  await archive(first);
 });
 
 test("a merge that lands while a host refuses the build moves it to the newest commit", async () => {
-  const { turnId } = await host.next("TurnOffer");
-  const newest = await merge("five");
-  const reason = "PoolExhausted";
-  await host.send({ type: "TurnFailed", turnId, reason, detail: reason, failedAt: new Date(NOW).toISOString() });
-  const tenant = env.TENANT.getByName("tenant");
-  while ((await tenant.armedAt()) !== NOW) await setTimeout(20);
-  await tenant.ring();
-  await assertWaits(newest);
+  const refuse = async (reason: "HostUpdating" | "PoolExhausted", lockfile: string): Promise<[TurnOffer, string]> => {
+    const offer = await host.next("TurnOffer");
+    const newest = await merge(lockfile);
+    const failedAt = new Date(NOW).toISOString();
+    await host.send({ type: "TurnFailed", turnId: offer.turnId, reason, detail: reason, failedAt });
+    assert.equal(await tenant().armedAt(), NOW);
+    await tenant().ring();
+    return [offer, newest];
+  };
+  await merge("seven");
+  const [, eighth] = await refuse("HostUpdating", "eight");
+  const [offeredAgain, ninth] = await refuse("PoolExhausted", "nine");
+  assert.equal(offeredAgain.prebuildCommitSha, eighth);
+  await assertWaits(ninth);
 
   const sandbox = await configurationOf(SANDBOX.repository);
   for (const status of ["Inactive", "Active"])
     await call("setPrebuildConfigurationStatus", { ...sandbox, status, principalId: "principal" });
-  await tenant.ring();
+  await tenant().ring();
+});
+
+test("a later turn that is cancelled while the build runs leaves the build to finish", async () => {
+  const build = await claimTurn(host);
+  const { sessionId } = build;
+  const { sent } = (await call("sendTurn", { sessionId, send: { prompt: "Later" }, hosts: [], caller })) as {
+    sent: { turn: { turnId: string } };
+  };
+  await call("cancelTurn", { turnId: sent.turn.turnId, cancelledBy: "an Owner" });
+  await finishBuild(build);
+  assert.deepEqual(await store(`SELECT state FROM prebuild_records WHERE session_id = '${sessionId}'`), [
+    { state: "Done" },
+  ]);
 });
 
 const wake = async (offer: TurnOffer): Promise<TurnOffer> => {
@@ -452,7 +505,6 @@ const archive = async ({ sessionId, boxId }: TurnOffer): Promise<void> => {
 };
 
 test("a suspended session wakes on the base image its disk was booted on after a newer release, also when the last release stored that image", async () => {
-  await finishBuild();
   await store("UPDATE prebuild_configurations SET rebuild_on_base_image_change = 0");
   const [booted, newer] = ["b".repeat(64), "c".repeat(64)];
   const suspended: TurnOffer[] = [];

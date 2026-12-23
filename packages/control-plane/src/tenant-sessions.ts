@@ -873,7 +873,7 @@ const toTurn = (tenantId: string, row: TurnRow, session: SessionRecord, stale: S
     updatedAt: row.updated_at,
   });
 
-type FleetHost = HostRecord & { antigravityGuest: boolean; unnamedModelGuest: boolean };
+type FleetHost = HostRecord & { antigravityGuest: boolean; prebuildGuest: boolean; unnamedModelGuest: boolean };
 
 type DrainReads = { hosts: FleetHost[]; usages: ReportedHostUsage[]; held: HeldBox[] };
 
@@ -1056,6 +1056,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected abstract storedConnectorToken(connectorId: string, now: number): Promise<string | null>;
 
   protected abstract setupBuild(sessionId: string): SetupBuild | null;
+
+  protected abstract awaitsKeyRead(sessionId: string): boolean;
 
   protected abstract setupOwner(personaId: string): boolean;
 
@@ -2187,7 +2189,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
   ): void {
     this.recordTurnFailure(sessionId, turnId, reason, detail, iso(now), 0, now, reasonAdvancesStreak(reason));
-    this.recordBuildFailure(sessionId, "Dispatch", `turn ${turnId} failed ${reason}: ${detail}`, now);
+    if (this.records.presentTurn(turnId).details.previousTurnId === undefined)
+      this.recordBuildFailure(sessionId, "Dispatch", `turn ${turnId} failed ${reason}: ${detail}`, now);
   }
 
   private recordTurnFailure(
@@ -2321,7 +2324,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (!leaves && !isCold(session.state)) return null;
     const image = await this.imageAvailability(session.harness, this.bootEntry(session.harness).harnessVersion, now);
     const { hosts: fleet, usages, held } = await this.drainReads(tenantId, drain);
-    const hosts = await this.buildHosts(tenantId, session, this.harnessHosts(session.harness, fleet, usages));
+    const hosts = this.buildHosts(session, this.harnessHosts(session.harness, fleet, usages), usages);
     const currentState = this.sessionRow(session.session_id)?.state;
     const waits =
       queued === null
@@ -2470,7 +2473,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }
       const turn = this.turnRow(turnId);
       if (turn?.state !== "Offered" || turn.offer_sent === 1) return null;
-      if (this.deleting.has(session.session_id)) return null;
+      if (this.deleting.has(session.session_id) || this.awaitsKeyRead(session.session_id)) return null;
       const current = this.records.session(session.session_id);
       if (current === null || current.updatedAt !== session.updated_at) return null;
       const name = this.wakeName(current);
@@ -4580,10 +4583,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return null;
     }
     const from = `host ${await this.hostName(tenantId, session.host_id)}`;
-    const fleet = await this.buildHosts(tenantId, session, await this.hostRecords(tenantId, session.harness));
+    const fleet = await this.hostRecords(tenantId, session.harness);
+    if (this.awaitsKeyRead(session.session_id) && this.requeue(turn.turn_id, session, "Stopped")) return null;
     const discarding = this.discardingHosts(session.session_id);
-    const hosts = fleet.filter((host) => host.hostId !== session.host_id && movable);
     const usages = this.listHostUsage(tenantId);
+    const hosts = this.buildHosts(session, fleet, usages).filter((host) => host.hostId !== session.host_id && movable);
     const placement = placeSession(
       this.takingHosts(turn, hosts, usages).filter((host) => !discarding.has(host.hostId)),
       usages,
@@ -6100,7 +6104,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const settings = settingsOf(this.env);
     const host = await this.hostEntry(tenantId, hostId);
-    const boot = boots ? await this.chooseBoot(tenantId, session, build !== null, host, disk) : null;
+    const boot = boots ? await this.chooseBoot(session, build !== null, host, disk) : null;
     if (boot?.kind === "BaseImageGone") {
       this.records.transaction(() =>
         this.setPrebuildConfigurationFailing(boot.prebuildConfigurationId, "BaseImageGone", boot.detail, now),
@@ -6271,26 +6275,27 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  protected async layerHostIds(tenantId: string): Promise<Set<string>> {
-    const hostIds = new Set<string>();
-    for (const report of this.listHostUsage(tenantId)) {
-      if (report.channelProtocol < PREBUILD_CHANNEL_PROTOCOL) continue;
-      if (await takesPrebuildGuest(this.env.DB, report.hostId)) hostIds.add(report.hostId);
-    }
-    return hostIds;
+  private async takesLayers(hostId: string): Promise<boolean> {
+    return (
+      (this.hostHeadroom(hostId)?.channel_protocol ?? 0) >= PREBUILD_CHANNEL_PROTOCOL &&
+      takesPrebuildGuest(this.env.DB, hostId)
+    );
   }
 
-  protected async layerHosts(tenantId: string, hosts: FleetHost[]): Promise<FleetHost[]> {
-    const layered = await this.layerHostIds(tenantId);
-    return hosts.filter((host) => host.architecture === PREBUILD_ARCHITECTURE && layered.has(host.hostId));
+  protected layerHosts(hosts: FleetHost[], reports: ReportedHostUsage[]): FleetHost[] {
+    return hosts.filter(
+      ({ hostId, architecture, prebuildGuest }) =>
+        prebuildGuest &&
+        architecture === PREBUILD_ARCHITECTURE &&
+        reports.some((report) => report.hostId === hostId && report.channelProtocol >= PREBUILD_CHANNEL_PROTOCOL),
+    );
   }
 
-  private async buildHosts(tenantId: string, session: SessionRow, hosts: FleetHost[]): Promise<FleetHost[]> {
-    return this.setupBuild(session.session_id) === null ? hosts : this.layerHosts(tenantId, hosts);
+  private buildHosts(session: SessionRow, hosts: FleetHost[], reports: ReportedHostUsage[]): FleetHost[] {
+    return this.setupBuild(session.session_id) === null ? hosts : this.layerHosts(hosts, reports);
   }
 
   private async chooseBoot(
-    tenantId: string,
     session: SessionRow,
     buildsPrebuild: boolean,
     host: HostEntry,
@@ -6341,7 +6346,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       state: config === undefined ? null : PrebuildConfigurationStateSchema.parse(config.state),
       newest: newest === undefined ? null : { baseKept: base !== null },
       hostArchitecture: host.architecture,
-      hostTakesLayers: newest !== undefined && amd64 && (await this.layerHostIds(tenantId)).has(host.hostId),
+      hostTakesLayers: newest !== undefined && amd64 && (await this.takesLayers(host.hostId)),
     });
     if (choice.kind === "Plain") {
       return {
