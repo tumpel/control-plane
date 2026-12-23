@@ -833,13 +833,17 @@ const refuseTeardown = async (id: string, channel: Channel): Promise<void> => {
   });
 };
 
+const confirmTeardown = async (id: string, channel: Channel): Promise<void> => {
+  const { boxId } = await channel.next("BoxTeardown");
+  await channel.send({ type: "BoxGone", sessionId: id, boxId });
+};
+
 const stopHarness = async (id: string, channel: Channel): Promise<void> => {
   assert.equal((await channel.next("TurnCancel")).turnId, id);
   await channel.send({ type: "TurnFailed", turnId: id, reason: "Cancelled", detail: "cancelled", failedAt });
   const request = await channel.next("SnapshotRequest");
   assert.equal(request.capture, "Work");
   await answerSnapshot(request, channel);
-  await refuseTeardown(id, channel);
 };
 
 for (const [failing, refuse] of Object.entries<(id: string) => Promise<void>>({
@@ -865,6 +869,7 @@ for (const [failing, refuse] of Object.entries<(id: string) => Promise<void>>({
       await act(id);
       assert.deepEqual(await prebuildState(id), { configuration, builds: 0, reads, events: 0 });
       await stopHarness(id, channel);
+      await confirmTeardown(id, channel);
       await deleteConfiguration(id);
     });
   }
@@ -886,19 +891,21 @@ test("a build that finishes after a failed pause publishes nothing, and the next
   await deleteConfiguration(id);
 });
 
-test("a pause and a delete that are repeated after the host failed the teardown tear the box down again", async (t) => {
+test("a pause, an activation and a delete after the host failed the teardown each tear the box down again", async (t) => {
   const id = "stuck-box";
   const channel = await runBuild(id);
   t.after(channel.close);
   await setStatus(id, "Inactive");
   await stopHarness(id, channel);
-  await setStatus(id, "Inactive");
   await refuseTeardown(id, channel);
+  for (const status of ["Inactive", "Active", "Active"] as const) {
+    await setStatus(id, status);
+    await refuseTeardown(id, channel);
+  }
   assert.deepEqual(await deleteConfiguration(id), { deleted: true });
   await refuseTeardown(id, channel);
   assert.deepEqual(await deleteConfiguration(id), { deleted: true });
-  const { boxId } = await channel.next("BoxTeardown");
-  await channel.send({ type: "BoxGone", sessionId: id, boxId });
+  await confirmTeardown(id, channel);
   assert.deepEqual(await deleteConfiguration(id), { deleted: false });
 });
 

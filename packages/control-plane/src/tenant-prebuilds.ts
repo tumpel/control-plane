@@ -504,10 +504,9 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   }: TenantInput<"setPrebuildConfigurationStatus">): Promise<
     TenantResult<"setPrebuildConfigurationStatus">["updated"]
   > {
-    const row = this.configRow(prebuildConfigurationId);
-    if (row === null) return { kind: "NotFound" };
-    if (status === "Inactive" || row.state === "Inactive")
-      await this.pauseConfiguration(tenantId, prebuildConfigurationId, now);
+    if (this.configRow(prebuildConfigurationId) === null) return { kind: "NotFound" };
+    if (status === "Inactive") await this.pauseConfiguration(tenantId, prebuildConfigurationId, now);
+    else await this.stopLeftBuilds(tenantId, prebuildConfigurationId, now);
     const updated = this.records.transaction(() => {
       if (this.configRow(prebuildConfigurationId) === null) return { kind: "NotFound" as const };
       if (status === "Active") {
