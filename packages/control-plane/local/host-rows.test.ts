@@ -1153,6 +1153,7 @@ test("the host object forgets a snapshot order at the next order for its box, an
 });
 
 test("a running turn's box gets its tokens and reads its steers once the writes of the minute are used up", async () => {
+  const now = await pass("unused", 0);
   await env.DB.prepare(
     "INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('spent', 'spent', 1, 1)",
   ).run();
@@ -1161,7 +1162,7 @@ test("a running turn's box gets its tokens and reads its steers once the writes 
      VALUES ('persona', 'spent', 'persona', 'ClaudeCode', 1, 4096, 20480, 1, 1)`,
     session("polls", "unused", "Running", "polls"),
     `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
-     VALUES ('polls', 'polls', 1, 'Running', 'Working', 1, 'unused', 'box', 1, 1, 'prompt', '${TURN_DETAILS}')`,
+     VALUES ('polls', 'polls', 1, 'Running', 'Working', ${now}, 'unused', 'box', ${now}, ${now}, 'prompt', '${TURN_DETAILS}')`,
   ])
     await rowsIn("TENANT", "spent", statement);
   const keyStore = keyStoreOf({ SECRETS_KEK });
@@ -1179,7 +1180,8 @@ test("a running turn's box gets its tokens and reads its steers once the writes 
     input: { tenantId: "spent", turnId: "polls" },
   };
   const spend = (writes: number) => env.TENANT.getByName("spent").handleForTenant(read, writes, null);
-  assert.ok("result" in (await spend(120)));
+  const { limits } = await tenantApi(env.TENANT, "spent").call("readLimits", { tenantId: "spent" });
+  assert.ok("result" in (await spend(limits.profile.writesPerMinute)));
   assert.ok("writeRateLimited" in (await spend(1)));
 
   const key = await keyStore.signingKey(TURN_TOKEN_PURPOSE);
@@ -1193,7 +1195,7 @@ test("a running turn's box gets its tokens and reads its steers once the writes 
   };
   const gitHubToken = await post("github-tokens/local-user", "box.", "github/box/local-user");
   assert.match(GitHubAccessTokenSchema.parse(gitHubToken).accessToken, /^installation-2001-token-\d+$/);
-  const connectorToken = await post("connectors/tumpel/token", "", "tumpel");
-  assert.notEqual(ConnectorAccessTokenSchema.parse(connectorToken).accessToken, "");
+  const connectorToken = ConnectorAccessTokenSchema.parse(await post("connectors/tumpel/token", "", "tumpel"));
+  assert.ok(Date.parse(connectorToken.expiresAt ?? "") > now);
   await post("steer-inbox", "", "steer");
 });
