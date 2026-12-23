@@ -1,7 +1,7 @@
 import { BodyRefused, problem } from "./http";
 import { RateLimited, secondsUntil } from "./rate-limit.ts";
 import { storageFailed } from "./storage.ts";
-import { TenantLimited, TenantSkew, tenantSkewed } from "./tenant-api.ts";
+import { TenantLimited, TenantSkew, tenantReset, tenantRestarted, tenantSkewed } from "./tenant-api.ts";
 
 export const requestFailed = (error: unknown): Response => {
   if (error instanceof BodyRefused) return error.response;
@@ -42,6 +42,7 @@ export const requestFailed = (error: unknown): Response => {
     );
   }
   if (error instanceof TenantSkew) return tenantSkewed(error);
+  if (tenantReset(error)) return tenantRestarted();
   console.error("UnexpectedFault", error);
   const name = error instanceof Error ? error.name : typeof error;
   return problem(500, {

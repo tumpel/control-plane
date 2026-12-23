@@ -121,6 +121,7 @@ import {
 import { armLaterTenantAlarm, PLATFORM_ALARM_RETRY_LIMIT, ringTenantAlarm } from "./tenant-alarm.ts";
 import {
   serveTenantRequest,
+  TENANT_RESET,
   type TenantHandlers,
   type TenantInput,
   type TenantLimitRefusal,
@@ -239,6 +240,7 @@ const toPersona = (
 type SecretSetRow = typeof tenantSchema.secretSets.$inferSelect;
 
 const USAGE_KEY = "usage";
+const RESET_INTERVAL_MS = 5_000;
 
 type ClientRate = { kind: RateLimitKind; client: LimitClient; use: RateUse };
 type RatedCall = Pick<TenantInput<"admit">, "call" | "kind" | "budgets" | "now">;
@@ -251,6 +253,7 @@ export class Tenant extends TenantArbiters {
   private limitsRead: Promise<void> = Promise.resolve();
   private staleRead: Promise<void> | null = null;
   private readonly clientRates = new Map<string, ClientRate>();
+  private readonly startedAt = Date.now();
   private readonly opened: Promise<void>;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -787,12 +790,15 @@ export class Tenant extends TenantArbiters {
     return this.handle(request);
   }
 
+  private resetOntoDeployedCode(): void {
+    if (Date.now() - this.startedAt < RESET_INTERVAL_MS) return;
+    this.ctx.abort(TENANT_RESET);
+  }
+
   private async runOperation(request: TenantRequest): Promise<TenantResponse> {
     const admits = request.operation === "admit";
     if (!admits) this.expireSubscriptions(Date.now());
-    const response = await serveTenantRequest(request, this.operations, () =>
-      this.ctx.abort("Tenant API reset onto the deployed code"),
-    );
+    const response = await serveTenantRequest(request, this.operations, () => this.resetOntoDeployedCode());
     await this.meterUsage(null);
     if (!admits || this.eventsAppended) await this.finish();
     return response;

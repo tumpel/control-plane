@@ -10,14 +10,22 @@ import { sha256Hex } from "../src/crypto.ts";
 import { convertManifest } from "../src/github.ts";
 import { storeApp } from "../src/github-store.ts";
 import { keyStoreOf } from "../src/key-store.ts";
+import type { TenantRequest, TenantResponse } from "../src/tenant-api.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { mintTurnToken, TURN_TOKEN_SIGNING_PURPOSE } from "../src/turn-token.ts";
 import { listenGitHubStub } from "./github-stub.ts";
 
+type LocalTenant = {
+  ring(): Promise<void>;
+  started(): Promise<number>;
+  runOlderCode(): Promise<void>;
+  runDeployedCode(): Promise<void>;
+  handle(request: TenantRequest): Promise<TenantResponse>;
+};
 type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown> } };
   HOST: { getByName(name: string): { pass(ms: number, hostId: string): Promise<number> } };
-  TENANT: { getByName(name: string): { ring(): Promise<void> } };
+  TENANT: { getByName(name: string): LocalTenant };
 };
 export type SignedIn = { device: string; session: string; access: string };
 export type Point = { metric: string; dimensions: Record<string, string>; index: string };
@@ -159,6 +167,7 @@ export const openWorker = async (edgeLimit: number, vars: Record<string, unknown
     webhookSecret: gitHub.webhookSecret,
     pass: (ms: number): Promise<number> => env.HOST.getByName("clock").pass(ms, "clock"),
     ring: (tenantId: string): Promise<void> => env.TENANT.getByName(tenantId).ring(),
+    tenant: (tenantId: string): LocalTenant => env.TENANT.getByName(tenantId),
     inTenant,
     runTurn,
     signIn,
