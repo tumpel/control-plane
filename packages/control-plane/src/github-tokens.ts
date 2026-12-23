@@ -7,6 +7,7 @@ import { decodedSegment, json, problem } from "./http.ts";
 import { bearerOf } from "./identity";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
+import { nameSender } from "./rate-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
 
 const TOKEN_PATH = /^\/v1\/turns\/([^/]+)\/github-tokens\/([^/]+)$/;
@@ -52,6 +53,7 @@ export const handleGitHubTokens = async (request: Request, url: URL, env: Env): 
     `GitHub account ${owner}`,
   );
   if (bearer instanceof Response) return bearer;
+  nameSender(env, { tenantId: bearer.tenantId, turnId });
   const { admission } = await tenantApi(env.TENANT, bearer.tenantId).call("turnInBox", { turnId, boxId });
   if (admission === "Refused")
     return turnTokenRefused(`turn ${turnId} no longer runs in the box that holds this token`);

@@ -37,6 +37,12 @@ export const limitsOf = (env: { TUMPEL_LIMITS: unknown }): Limits => {
       `TUMPEL_LIMITS does not match ControlPlaneLimits in typespec: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "TUMPEL_LIMITS"}: ${issue.message}`).join("; ")}; fix the vars in wrangler.jsonc`,
     );
   }
+  const { softWritesPerMinute, writesPerMinute } = parsed.data;
+  if (softWritesPerMinute !== undefined && softWritesPerMinute >= writesPerMinute) {
+    throw new Error(
+      `TUMPEL_LIMITS has softWritesPerMinute ${softWritesPerMinute}, which is not below writesPerMinute ${writesPerMinute}, so writes are refused before anyone gets a signal; lower softWritesPerMinute in wrangler.jsonc`,
+    );
+  }
   const past = ceilingPastBindings(parsed.data);
   if (past.length === 0) return parsed.data;
   throw new Error(

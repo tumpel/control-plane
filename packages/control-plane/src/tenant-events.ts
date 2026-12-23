@@ -1,5 +1,6 @@
 import {
   type FollowEventsResultSchema,
+  LimitSignalSchema,
   type ListEventsInputSchema,
   type ListEventsResultSchema,
   TenantEventSchema,
@@ -19,6 +20,7 @@ type EventCursor = z.infer<typeof FollowEventsResultSchema>;
 
 export { EVENT_RETENTION_MS } from "./tenant-records.ts";
 export const PAGE_SIZE = 100;
+const LATEST_SIGNALS = 20;
 
 export const storedPayload = (event: NewTenantEvent): Record<string, unknown> =>
   event.event === "StartRefused" && event.model === undefined
@@ -53,3 +55,8 @@ export const listEvents = (records: TenantRecords, input: ListEventsInput): List
 
 export const tenantEvent = (tenantId: string, { payload, eventId, createdAt }: StoredEvent): TenantEvent =>
   TenantEventSchema.parse({ ...storedEvent(payload), eventId, tenantId, createdAt });
+
+export const latestSignals = (records: TenantRecords, tenantId: string): z.infer<typeof LimitSignalSchema>[] =>
+  records
+    .latestEvents(["SoftLimitPassed", "UsageNearLimit"], LATEST_SIGNALS)
+    .map(({ payload, eventId, createdAt }) => LimitSignalSchema.parse({ ...payload, eventId, tenantId, createdAt }));

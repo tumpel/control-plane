@@ -13,6 +13,7 @@ import { type CentralDb, centralDb } from "./db/client.ts";
 import { boundValue, singleRow } from "./db/values.ts";
 import { derivedId, newId } from "./id.ts";
 import type { TenantTier } from "./limits.ts";
+import type { SignedInClient } from "./soft-limit.ts";
 import { verifyTurnToken } from "./turn-token.ts";
 
 export type Whoami = z.infer<typeof WhoamiSchema>;
@@ -27,6 +28,8 @@ export interface Caller {
   role: Role;
   origin: Origin;
 }
+
+export type SignedInCaller = Caller & { client: SignedInClient };
 
 export const personCaller = (tenantId: string, principalId: string, role: Role): Caller => ({
   tenantId,
@@ -168,7 +171,11 @@ export const signUp = async (
   return { whoami: WhoamiSchema.parse(row), created: tenant.length === 1 };
 };
 
-export const callerForDeviceToken = async (binding: D1Database, token: string, now: number): Promise<Caller | null> => {
+export const callerForDeviceToken = async (
+  binding: D1Database,
+  token: string,
+  now: number,
+): Promise<SignedInCaller | null> => {
   if (!TOKEN_PATTERN.test(token)) return null;
   const db = centralDb(binding);
   const row = await db
@@ -176,6 +183,7 @@ export const callerForDeviceToken = async (binding: D1Database, token: string, n
       deviceId: devices.deviceId,
       tenantId: devices.tenantId,
       principalId: devices.principalId,
+      name: devices.name,
       lastUsedAt: devices.lastUsedAt,
       role: memberships.role,
     })
@@ -190,7 +198,10 @@ export const callerForDeviceToken = async (binding: D1Database, token: string, n
   if (now - row.lastUsedAt >= LAST_USED_RESOLUTION_MS) {
     await db.update(devices).set({ lastUsedAt: now }).where(eq(devices.deviceId, row.deviceId)).run();
   }
-  return personCaller(row.tenantId, row.principalId, PrincipalRoleSchema.parse(row.role));
+  return {
+    ...personCaller(row.tenantId, row.principalId, PrincipalRoleSchema.parse(row.role)),
+    client: { kind: "Device", deviceId: row.deviceId, name: row.name },
+  };
 };
 
 export const callerForTurnToken = async (
@@ -199,7 +210,7 @@ export const callerForTurnToken = async (
   token: string,
   now: number,
   readTurn: (tenantId: string, turnId: string) => Promise<{ sessionId: string; state: string } | null>,
-): Promise<Caller | null> => {
+): Promise<SignedInCaller | null> => {
   const claims = await verifyTurnToken(key, token, now);
   if (claims === null) return null;
   const turn = await readTurn(claims.tenantId, claims.turnId);
@@ -211,6 +222,7 @@ export const callerForTurnToken = async (
     principalId: claims.principalId,
     role: PrincipalRoleSchema.parse(membership.role),
     origin: { kind: "Turn", sessionId: claims.sessionId, turnId: claims.turnId },
+    client: { kind: "Session", sessionId: claims.sessionId },
   };
 };
 

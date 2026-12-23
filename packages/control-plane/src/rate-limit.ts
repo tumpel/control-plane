@@ -1,6 +1,8 @@
-import type { Caller } from "./identity.ts";
+import { callOf } from "./calls.ts";
+import type { SignedInCaller } from "./identity.ts";
 import { limitsOf, spendsWriteRate, WEBHOOK_DELIVERIES_PER_MINUTE } from "./limits.ts";
 import type { RateLimitWaker } from "./rate-limit-wake.ts";
+import type { ClientCall, SignedInClient } from "./soft-limit.ts";
 import type { TenantRequest, TenantResponse } from "./tenant-api.ts";
 
 export type RateLimit = { limit(options: { key: string }): Promise<{ success: boolean }> };
@@ -13,6 +15,8 @@ type TenantStub = {
     request: TenantRequest,
     writes: number,
     waker: RateLimitWaker | null,
+    by: ClientCall | null,
+    counted: number,
   ): Promise<TenantResponse | WriteRateRefusal>;
 };
 type TenantNamespace = { getByName(name: string): TenantStub };
@@ -38,7 +42,14 @@ export class RateLimited extends Error {
 
 type Charge = { rate: RateLimit; perMinute: number; what: string };
 
-const meters = new WeakMap<object, (caller: Caller, request: Request) => Promise<void>>();
+export type Sender = { tenantId: string; client?: SignedInClient; turnId?: string };
+
+type Meter = {
+  sender: Sender | null;
+  admit(caller: SignedInCaller, request: Request): Promise<void>;
+};
+
+const meters = new WeakMap<object, Meter>();
 
 export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<N>>(
   env: E,
@@ -72,7 +83,7 @@ export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<
     charged.set(key, charging);
     return charging;
   };
-  let turn: { tenantId: string; waker: RateLimitWaker } | null = null;
+  let admitted: { tenantId: string; by: ClientCall; waker: RateLimitWaker | null } | null = null;
   const wrote = new Set<string>();
   const stubOf = (tenantId: string, stub: TenantStub): TenantStub =>
     new Proxy(stub, {
@@ -82,12 +93,15 @@ export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<
           await charge(tenantId, "Request");
           const write = spendsWriteRate(request.operation);
           if (write) await charge(tenantId, "Write");
-          const counted = write && webhook === undefined && !wrote.has(tenantId);
+          const counted = write && !wrote.has(tenantId);
           if (counted) wrote.add(tenantId);
+          const own = admitted?.tenantId === tenantId ? admitted : null;
           const response = await target.handleForTenant(
             request,
+            counted && webhook === undefined ? 1 : 0,
+            own?.waker ?? null,
+            own?.by ?? null,
             counted ? 1 : 0,
-            turn?.tenantId === tenantId ? turn.waker : null,
           );
           if ("writeRateLimited" in response) {
             const { writeRateLimited, resetsAt } = response;
@@ -107,20 +121,36 @@ export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<
     },
   });
   const limited = { ...env, TENANT: tenants };
-  meters.set(limited, (caller, request) => {
-    const { origin, tenantId } = caller;
-    const action = `${request.method} ${new URL(request.url).pathname}`;
-    turn =
-      origin.kind === "Turn"
-        ? { tenantId, waker: { sessionId: origin.sessionId, turnId: origin.turnId, action } }
-        : null;
-    return charge(tenantId, "Request");
+  meters.set(limited, {
+    sender: null,
+    admit: ({ origin, tenantId, client }, request) => {
+      const { pathname } = new URL(request.url);
+      admitted = {
+        tenantId,
+        by: { client, call: callOf(request.method, pathname) },
+        waker:
+          origin.kind === "Turn"
+            ? { sessionId: origin.sessionId, turnId: origin.turnId, action: `${request.method} ${pathname}` }
+            : null,
+      };
+      return charge(tenantId, "Request");
+    },
   });
   return limited;
 };
 
-export const admitCaller = async (env: object, caller: Caller, request: Request): Promise<void> => {
-  await meters.get(env)?.(caller, request);
+export const nameSender = (env: object, sender: Sender): void => {
+  const meter = meters.get(env);
+  if (meter !== undefined) meter.sender = sender;
+};
+
+export const senderOf = (env: object): Sender | null => meters.get(env)?.sender ?? null;
+
+export const nameCaller = (env: object, { tenantId, client, origin }: SignedInCaller): void =>
+  nameSender(env, { tenantId, client, ...(origin.kind === "Turn" ? { turnId: origin.turnId } : {}) });
+
+export const admitCaller = async (env: object, caller: SignedInCaller, request: Request): Promise<void> => {
+  await meters.get(env)?.admit(caller, request);
 };
 
 export const secondsUntil = (at: string): number => Math.max(1, Math.ceil((Date.parse(at) - Date.now()) / 1000));

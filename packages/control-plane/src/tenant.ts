@@ -102,6 +102,7 @@ import {
   writeTenantTimeouts,
 } from "./session-lifecycle.ts";
 import { checkStart, refusalCode, sendFailure, startRefusal, stranded, unplaced } from "./sessions.ts";
+import { type ClientCall, WriteCount } from "./soft-limit.ts";
 import {
   recordSupervisorUpdate,
   type SupervisorUpdateMessage,
@@ -118,7 +119,7 @@ import {
   type TenantResult,
 } from "./tenant-api.ts";
 import { TenantArbiters } from "./tenant-arbiters.ts";
-import { eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
+import { eventCursor, type ListEventsInput, type Listed, latestSignals, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import {
   memberRows,
@@ -253,6 +254,7 @@ export class Tenant extends TenantArbiters {
   private tier: TenantTier;
   private limits: TenantLimitsView;
   private writeWindow: WriteWindow = { start: 0, writes: 0 };
+  private readonly writeCount = new WriteCount();
   private tierRead: Promise<void> | null = null;
   private readonly opened: Promise<void>;
 
@@ -551,9 +553,24 @@ export class Tenant extends TenantArbiters {
     return { kind: "Recorded" };
   }
 
+  private countWrites(writes: number, by: ClientCall | null, now: number): void {
+    this.writeCount.add(writes, by, now);
+    const { softWritesPerMinute } = limitsOf(this.env);
+    const pass = softWritesPerMinute === undefined ? null : this.writeCount.passed(softWritesPerMinute);
+    if (pass === null) return;
+    const client = pass.most?.client;
+    const session = client?.kind === "Session" ? { sessionId: client.sessionId } : {};
+    this.records.transaction(() => this.appendEvent({ event: "SoftLimitPassed", ...session, ...pass }, now));
+    this.writeCount.signalled();
+  }
+
+  private limitsRead(): TenantLimitsView {
+    return { ...this.limits, signals: latestSignals(this.records, this.tenantName()) };
+  }
+
   private async setLimits({ tenantId }: TenantInput<"setLimits">): Promise<TenantLimitsView> {
     this.relimit(await storedLimitsOf(this.env.DB, tenantId, limitsOf(this.env).defaultTier));
-    return this.limits;
+    return this.limitsRead();
   }
 
   private usageMeter(): UsageMeter {
@@ -743,6 +760,8 @@ export class Tenant extends TenantArbiters {
     request: TenantRequest,
     writes: number,
     waker: RateLimitWaker | null = null,
+    by: ClientCall | null = null,
+    counted = writes,
   ): Promise<TenantResponse | WriteRateRefusal> {
     await this.opened;
     const held = this.heldRefusal();
@@ -753,6 +772,7 @@ export class Tenant extends TenantArbiters {
     if (refused !== null) return refused;
     const spent = UNMETERED.has(operation) ? null : this.usageMeter().spent(operation, Date.now());
     if (spent !== null) return spent;
+    this.countWrites(counted, by, Date.now());
     return this.serve(request, operation);
   }
 
@@ -1153,7 +1173,7 @@ export class Tenant extends TenantArbiters {
     listHostUsage: (input) => this.pageHostUsage(input),
     readHostUsage: ({ tenantId, hostIds }) => ({ usage: this.readHostUsage(tenantId, hostIds) }),
     readUsage: () => ({ usage: this.usageMeter().usage(Date.now()) }),
-    readLimits: () => ({ limits: this.limits }),
+    readLimits: () => ({ limits: this.limitsRead() }),
     setLimits: async (input) => ({ limits: await this.setLimits(input) }),
     prepareOffer: async ({ tenantId, turnId, hostId, boxId, now }) => ({
       prepared: await this.prepareOffer(tenantId, turnId, hostId, boxId, now),

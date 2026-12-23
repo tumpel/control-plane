@@ -642,6 +642,18 @@ export class TenantRecords {
       .map(({ event }) => StoredEventSchema.parse(JSON.parse(event)));
   }
 
+  latestEvents(names: readonly string[], limit: number): StoredEvent[] {
+    return this.db()
+      .select({ event: sql<string>`entry.value` })
+      .from(eventPages)
+      .innerJoin(sql`json_each(${eventPages.events}) AS entry`, sql`true`)
+      .where(inJsonList(sql`json_extract(entry.value, '$.payload.event')`, names))
+      .orderBy(desc(eventPages.firstEventId), sql`entry.key DESC`)
+      .limit(limit)
+      .all()
+      .map(({ event }) => StoredEventSchema.parse(JSON.parse(event)));
+  }
+
   private eventsKeptSince(): number {
     const newest =
       this.unit?.events.at(-1) ??

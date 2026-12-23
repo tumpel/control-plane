@@ -91,6 +91,7 @@ import { and, eq, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { accessVerifier, type Verification, type Verify } from "./access";
 import { handleArbiters } from "./arbiters.ts";
+import { callOf } from "./calls.ts";
 import { CHANNEL_PATH } from "./channel/protocol.ts";
 import { handleClaudeSetups } from "./claude-setups";
 import { applyConfig, planConfig } from "./config-apply.ts";
@@ -165,6 +166,7 @@ import {
   listTenants,
   membershipsOfEmail,
   proofCaller,
+  type SignedInCaller,
   signUp,
   type Whoami,
   whoamiOf,
@@ -248,7 +250,7 @@ import { handlePrebuilds } from "./prebuilds";
 import { type SignerEnv, signerOf } from "./presign";
 import { requestFailed } from "./problems.ts";
 import { handlePushSubscriptions } from "./push-subscriptions.ts";
-import { admitCaller, type RateLimit, rateLimited } from "./rate-limit.ts";
+import { admitCaller, nameCaller, type RateLimit, rateLimited, senderOf } from "./rate-limit.ts";
 import { handleRecallWebhook, isRecallWebhook } from "./recall-webhooks.ts";
 import { RecoveryRequestSchema } from "./recovery.ts";
 import { noticeRelease } from "./release-notices.ts";
@@ -265,6 +267,7 @@ import { SecretSetQuery } from "./secret-set-list.ts";
 import { deleteSnapshots, type SnapshotDeletionMessage } from "./session-archive.ts";
 import { handleSessions, secretUnionConflict } from "./sessions";
 import { settingsOf } from "./settings";
+import { idOf } from "./soft-limit.ts";
 import { handleSubscriptions } from "./subscriptions.ts";
 import type { PersonaPatch, PersonaWrite, Tenant } from "./tenant";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
@@ -403,7 +406,7 @@ const handleSignUp = async (request: Request, url: URL, env: Env): Promise<Respo
 
 const connectorTokens = new WeakMap<Request, string>();
 
-const turnCaller = async (env: Env, token: string, now: number): Promise<Caller | null> =>
+const turnCaller = async (env: Env, token: string, now: number): Promise<SignedInCaller | null> =>
   callerForTurnToken(
     env.DB,
     await keyStoreOf(env).signingKey(TURN_TOKEN_SIGNING_PURPOSE),
@@ -513,6 +516,7 @@ const deviceCaller = async (request: Request, env: Env): Promise<Caller | Respon
       "Run tumpel login, or sign the dashboard in again",
     );
   }
+  nameCaller(env, caller);
   const refused = turnRefusal(caller, request);
   if (refused !== null) return refused;
   await admitCaller(env, caller, request);
@@ -2020,6 +2024,7 @@ const mcpCaller = async (request: Request, env: Env): Promise<Caller | Response>
       { "www-authenticate": `Bearer error="invalid_token", resource_metadata="${metadata}", scope="${SCOPE}"` },
     );
   }
+  nameCaller(env, caller);
   return caller;
 };
 
@@ -2429,8 +2434,22 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
   });
 };
 
-const dispatch = (request: Request, url: URL, env: Env): Promise<Response> =>
-  routeRequest(request, url, env).catch(requestFailed);
+const logged = (request: Request, url: URL, env: Env, answered: Response): Response => {
+  const { tenantId, client, turnId } = senderOf(env) ?? {};
+  console.log({
+    message: "RequestAnswered",
+    call: callOf(request.method, url.pathname),
+    status: answered.status,
+    tenantId,
+    clientKind: client?.kind,
+    clientId: client === undefined ? undefined : idOf(client),
+    turnId,
+  });
+  return answered;
+};
+
+const dispatch = async (request: Request, url: URL, env: Env): Promise<Response> =>
+  logged(request, url, env, await routeRequest(request, url, env).catch(requestFailed));
 
 const signedWebhook = (pathname: string): "GitHub" | "Recall" | undefined => {
   if (pathname === GITHUB_WEBHOOK_PATH) return "GitHub";
@@ -2439,9 +2458,10 @@ const signedWebhook = (pathname: string): "GitHub" | "Recall" | undefined => {
 };
 
 const answer = async (request: Request, url: URL, env: Env): Promise<Response> => {
+  const limited = rateLimited(env, signedWebhook(url.pathname));
   const bounded = await withinBodyBound(request, bodyBoundOf(request.method, url.pathname));
-  if (bounded instanceof Response) return bounded;
-  return routeRequest(bounded, url, rateLimited(env, signedWebhook(url.pathname)));
+  if (bounded instanceof Response) return logged(request, url, limited, bounded);
+  return dispatch(bounded, url, limited);
 };
 
 const statusClass = (status: number): "1xx" | "2xx" | "3xx" | "4xx" | "5xx" => {
