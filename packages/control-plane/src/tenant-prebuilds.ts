@@ -36,6 +36,7 @@ import {
   RUNNING_BUILD_STATES,
   releaseWritesRead,
   restoresActive,
+  SETUP_MODEL,
   sameKey,
   startRefusal,
 } from "./prebuild-rules.ts";
@@ -81,7 +82,6 @@ const detailsOf = ({ details }: Pick<BuildRow, "details">): PrebuildDetails =>
   PrebuildDetailsSchema.parse(JSON.parse(details));
 
 const DETAIL_MAX = ProblemSchema.shape.detail.maxLength;
-const SETUP_MODEL = "prebuild";
 const NEWER_READ = "a newer read of the branch";
 const setupPrompt = (repository: string, headSha: string, prebuildId: string): string =>
   `Run the setup step of ${repository} at ${headSha} for prebuild ${prebuildId}`;

@@ -15,6 +15,7 @@ export type LayerAbsence = z.infer<typeof PrebuildLayerAbsenceSchema>;
 type CheckoutLayer = z.infer<typeof SessionPrebuildHitSchema> | z.infer<typeof SessionPrebuildMissSchema>;
 
 export const PREBUILD_ARCHITECTURE = "Amd64";
+export const SETUP_MODEL = "prebuild";
 export const RUNNING_BUILD_STATES = ["Dispatched", "Building", "Converting"];
 
 export const sameKey = (left: PrebuildKey | null, right: PrebuildKey): boolean =>

@@ -782,6 +782,7 @@ const runBuild = async (id: string): Promise<Channel> => {
   await enrol(id);
   await runTurn(id, id, { result: "Success" });
   await store(`UPDATE session_records SET persona_id = '${id}', model = 'prebuild' WHERE session_id = '${id}'`);
+  await store(`UPDATE turn_records SET details = json_set(details, '$.model', 'prebuild') WHERE turn_id = '${id}'`);
   await store(
     `INSERT INTO prebuild_configurations (prebuild_configuration_id, repository, branch, automatic_builds,
        rebuild_on_base_image_change, state, failed_builds, principal_id, onboarded_at, created_at, updated_at)
@@ -889,6 +890,22 @@ test("a build that finishes after a failed pause publishes nothing, and the next
   assert.equal((await channel.next("BoxTeardown")).sessionId, id);
   assert.deepEqual(await prebuildState(id), { configuration: "Inactive", builds: 0, reads: 0, events: 0 });
   await deleteConfiguration(id);
+});
+
+test("a host that reconnects with the box of a stored layer tears it down after its configuration was deleted", async (t) => {
+  const id = "stored-layer";
+  const first = await runBuild(id);
+  await first.send(complete(id));
+  await answerSnapshot(await first.next("SnapshotRequest"), first);
+  await first.next("BoxTeardown");
+  await first.beat({ sessionIds: [id], turnIds: [] });
+  first.close();
+  assert.deepEqual(await deleteConfiguration(id), { deleted: true });
+
+  const second = await dial(id, first.received());
+  t.after(second.close);
+  await second.beat({ sessionIds: [id], turnIds: [] });
+  await confirmTeardown(id, second);
 });
 
 test("a pause, an activation and a delete after the host failed the teardown each tear the box down again", async (t) => {

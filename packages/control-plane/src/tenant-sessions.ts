@@ -200,7 +200,7 @@ import {
   shortOf,
   type Unplaceable,
 } from "./placement";
-import { bootChoice, checkoutLayer, type LayerAbsence, PREBUILD_ARCHITECTURE } from "./prebuild-rules.ts";
+import { bootChoice, checkoutLayer, type LayerAbsence, PREBUILD_ARCHITECTURE, SETUP_MODEL } from "./prebuild-rules.ts";
 import { signerOf } from "./presign";
 import {
   bootArchitectures,
@@ -689,8 +689,9 @@ const evictionFailed = (session: SessionRecord): boolean =>
 const seenAt = (session: SessionRecord, running: TurnRecord | null): number =>
   Math.max(session.updatedAt, running?.updatedAt ?? 0);
 
-const snapshotHeld = (session: SessionRecord, turnId: string): boolean =>
-  session.details.snapshots.some((snapshot) => snapshot.turnId === turnId);
+const snapshotHeld = (session: SessionRecord, turn: TurnRow): boolean =>
+  session.details.snapshots.some((snapshot) => snapshot.turnId === turn.turn_id) ||
+  (turn.model === SETUP_MODEL && turn.state === "Completed");
 
 const heldSnapshots = ({ details }: SessionRecord): (StoredSnapshot | FailedSnapshot)[] => [
   ...details.snapshots.filter(({ replaced }) => replaced !== true),
@@ -3026,7 +3027,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
           boxId,
           boxRetention: "Warm",
           idleSeconds: this.resolvedLifecycle(session.personaId).idleSeconds,
-          snapshotCurrent: latest === null || snapshotHeld(session, latest.turn_id),
+          snapshotCurrent: latest === null || snapshotHeld(session, latest),
         };
         const held = this.records
           .openTurns(session)
@@ -3065,7 +3066,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (session.state !== "Stopping") continue;
       const latest = this.lastRanTurn(sessionId);
       if (latest !== null) {
-        const order = this.snapshotOrTeardown(sessionId, boxId, latest.turn_id);
+        const order = this.snapshotOrTeardown(sessionId, boxId, latest);
         if (order !== null && order !== "Snapshot") orders.push(order);
       }
     }
@@ -5222,11 +5223,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private snapshotOrTeardown(
     sessionId: string,
     boxId: string,
-    turnId: string,
+    turn: TurnRow,
   ): Extract<BoxOrder, { type: "BoxTeardown" | "BoxSuspend" }> | "Snapshot" | null {
     const session = this.records.presentSession(sessionId);
     if (this.openRequests(session).length > 0) return null;
-    if (!snapshotHeld(session, turnId)) return "Snapshot";
+    if (!snapshotHeld(session, turn)) return "Snapshot";
     return this.suspending({ session_id: sessionId, box_id: boxId })
       ? { type: "BoxSuspend", sessionId, boxId }
       : { type: "BoxTeardown", sessionId, boxId };
@@ -5241,7 +5242,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.setSessionState(session.session_id, "Stopped", Date.now());
       return this.evictionSettled(tenantId, session.session_id);
     }
-    const order = this.snapshotOrTeardown(session.session_id, session.box_id, latest.turn_id);
+    const order = this.snapshotOrTeardown(session.session_id, session.box_id, latest);
     if (order === null) return;
     if (order === "Snapshot") return this.requestSnapshot(tenantId, session, latest.turn_id);
     await this.host(session.host_id).send(order);
