@@ -1,3 +1,4 @@
+import { durableObjectReset } from "./channel/failure.ts";
 import { BodyRefused, problem } from "./http";
 import { RateLimited, secondsUntil } from "./rate-limit.ts";
 import { storageFailed } from "./storage.ts";
@@ -42,6 +43,19 @@ export const requestFailed = (error: unknown): Response => {
     );
   }
   if (error instanceof TenantSkew) return tenantSkewed(error);
+  if (durableObjectReset(error)) {
+    console.error(`DurableObjectReset: ${String(error)}`, error);
+    return problem(
+      503,
+      {
+        code: "UnexpectedFault",
+        title: "Restarted during the request",
+        detail: "the control plane restarted while it served this request, so it may have done only part of it",
+        fix: "Try again in a minute; read the resource before you send a write again",
+      },
+      { "retry-after": "30" },
+    );
+  }
   console.error("UnexpectedFault", error);
   const name = error instanceof Error ? error.name : typeof error;
   return problem(500, {
