@@ -28,7 +28,9 @@ const USAGE = `usage:
     DevcontainerMissing. Writes that checkout digest to .git/tumpel-prebuild-digest. When it differs
     from the digest the layer recorded, also writes a notice for the agent to
     .git/tumpel-prebuild-notice. Then runs postStartCommand. tumpel-guest reads both files after
-    the script exits, with any exit code, and deletes them itself.
+    the script exits, with any exit code. It deletes the digest when it reads it. It deletes the
+    notice once it has delivered it, in the prompt or in a shell's transcript, so a notice whose
+    harness failed to launch reaches the next prompt. It also deletes the notice before each start.
   The guest bounds each step and stops it with the commands it started.`;
 
 const WORKSPACE = "root/workspace";

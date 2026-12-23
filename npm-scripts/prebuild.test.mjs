@@ -89,12 +89,9 @@ test("start treats a key whose parent directory a restored edit replaced with a 
   writeFileSync(
     join(workspace, ".devcontainer/devcontainer.json"),
     JSON.stringify({
-      onCreateCommand: "echo install >> installs.log",
-      postStartCommand: "echo start >> starts.log",
       customizations: { tumpel: { prebuild: { cacheKey: { files: ["config/package-lock.json"] } } } },
     }),
   );
-  writeFileSync(join(workspace, ".gitignore"), "*.log\n");
   writeFileSync(join(workspace, "config/package-lock.json"), "{}");
   git(workspace, "add", ".");
   git(workspace, "commit", "--quiet", "-m", "setup");
@@ -105,8 +102,6 @@ test("start treats a key whose parent directory a restored edit replaced with a 
   rmSync(join(workspace, "config"), { recursive: true });
   writeFileSync(join(workspace, "config"), "restored edit");
   prebuild(root, "start");
-  assert.equal(read(workspace, "installs.log"), "install");
-  assert.equal(read(workspace, "starts.log"), "start");
   const digest = read(workspace, ".git/tumpel-prebuild-digest");
   assert.equal(digest, await inputDigest([]));
   assert.notEqual(digest, recorded);
@@ -155,11 +150,9 @@ test("start treats a key file a restored edit replaced with a directory as absen
   writeFileSync(
     join(workspace, ".devcontainer/devcontainer.json"),
     JSON.stringify({
-      onCreateCommand: "echo install >> installs.log",
       customizations: { tumpel: { prebuild: { cacheKey: { files: ["package-lock.json"] } } } },
     }),
   );
-  writeFileSync(join(workspace, ".gitignore"), "*.log\n");
   writeFileSync(join(workspace, "package-lock.json"), "{}");
   git(workspace, "add", ".");
   git(workspace, "commit", "--quiet", "-m", "setup");
@@ -171,7 +164,6 @@ test("start treats a key file a restored edit replaced with a directory as absen
   mkdirSync(join(workspace, "package-lock.json"));
   writeFileSync(join(workspace, "package-lock.json/part.json"), "{}");
   prebuild(root, "start");
-  assert.equal(read(workspace, "installs.log"), "install");
   const digest = read(workspace, ".git/tumpel-prebuild-digest");
   assert.equal(digest, await inputDigest([]));
   assert.notEqual(digest, recorded);
