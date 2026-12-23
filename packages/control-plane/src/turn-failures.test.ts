@@ -7,9 +7,8 @@ const CLONE = "cloning https://github.com/acme/app with GITHUB_TOKEN failed (exi
 const PULL = "git pull --quiet --ff-only in /root/workspace failed (exit status: 1); git reported:";
 const START = "/opt/tumpel/prebuild.mjs start in /root/workspace";
 
-const UNREACHABLE = { reason: "RepositoryUnreachable", sessionState: "Stopped" };
-const REFUSED = { reason: "RepositoryCloneFailed", sessionState: "Failed" };
-const OTHER = { reason: "RepositoryCloneFailed", sessionState: "Stopped" };
+const UNREACHABLE = "RepositoryUnreachable";
+const OTHER = "RepositoryCloneFailed";
 
 const FAILURES = [
   ["Other", `${PULL} fatal: unable to access '${URL}': Could not resolve host: github.com`, UNREACHABLE],
@@ -23,12 +22,12 @@ const FAILURES = [
     UNREACHABLE,
   ],
   ["TimedOut", "cloning https://github.com/acme/app did not finish within 120 s", UNREACHABLE],
-  ["Refused", `${CLONE} remote: Repository not found.\nfatal: repository '${URL}' not found`, REFUSED],
-  ["Other", `${PULL} fatal: repository '${URL}' not found`, REFUSED],
-  ["Refused", `${CLONE} fatal: Authentication failed for '${URL}'`, REFUSED],
-  ["Refused", `${CLONE} fatal: could not read Username for 'https://github.com': terminal prompts disabled`, REFUSED],
-  ["Other", `${CLONE} fatal: unable to access '${URL}': The requested URL returned error: 403`, REFUSED],
-  ["Other", `${CLONE} error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403`, REFUSED],
+  ["Refused", `${CLONE} remote: Repository not found.\nfatal: repository '${URL}' not found`, OTHER],
+  ["Other", `${PULL} fatal: repository '${URL}' not found`, OTHER],
+  ["Refused", `${CLONE} fatal: Authentication failed for '${URL}'`, OTHER],
+  ["Refused", `${CLONE} fatal: could not read Username for 'https://github.com': terminal prompts disabled`, OTHER],
+  ["Other", `${CLONE} fatal: unable to access '${URL}': The requested URL returned error: 403`, OTHER],
+  ["Other", `${CLONE} error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403`, OTHER],
   ["Other", `${PULL} fatal: Not possible to fast-forward, aborting.`, OTHER],
   ["Other", `${CLONE} smudge filter: The requested URL returned error: 403`, OTHER],
   ["DirectoryNotEmpty", "the harness working directory /root/workspace holds files but no repository", OTHER],
@@ -45,8 +44,8 @@ const FAILURES = [
   ["TimedOut", `${START} did not finish within 90 s (cloneSeconds of the harness)`, OTHER],
 ] as const;
 
-for (const [cause, detail, outcome] of FAILURES) {
-  test(`${cause} with "${detail}" fails the turn ${outcome.reason} and leaves the session ${outcome.sessionState}`, () => {
-    assert.deepEqual(cloneFailureOf(cause, detail), outcome);
+for (const [cause, detail, reason] of FAILURES) {
+  test(`${cause} with "${detail}" fails the turn ${reason}`, () => {
+    assert.equal(cloneFailureOf(cause, detail), reason);
   });
 }

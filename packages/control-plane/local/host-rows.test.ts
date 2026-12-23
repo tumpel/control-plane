@@ -1230,3 +1230,21 @@ test("a clone failure whose transcript could not be read stores no discard for t
   assert.equal((await channel.next("BoxDiscard")).sessionId, id);
   assert.deepEqual(await settled(), { state: "Failed", reason: "RepositoryUnreachable", discards: 1 });
 });
+
+test("a turn that fails with a clone reason but keeps its box stores no discard", async (t) => {
+  const id = "kept-clone";
+  await enrol(id);
+  await runTurn(id, id);
+  const channel = await dial(id);
+  t.after(channel.close);
+  await channel.beat({ sessionIds: [id], turnIds: [id] });
+  await channel.send({
+    type: "TurnFailed",
+    turnId: id,
+    reason: "RepositoryCloneFailed",
+    detail: "the clone failed",
+    failedAt,
+  });
+  const query = `SELECT (SELECT state FROM session_records WHERE session_id = '${id}') AS state, (SELECT count(*) FROM box_discards WHERE session_id = '${id}') AS discards`;
+  assert.deepEqual(await rowsIn("TENANT", "tenant", query), { state: "Idle", discards: 0 });
+});

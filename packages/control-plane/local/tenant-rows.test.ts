@@ -495,6 +495,42 @@ test("a push delivery reports its rows once it has stored the outcome of its req
   assert.ok(delivery.written >= 2, `the delivery stored two updates and reported ${delivery.written} rows`);
 });
 
+test("a session that fails is pushed to the person who started it", async () => {
+  const now = Date.now();
+  const endpoint = "https://push.invalid/failed-session";
+  await call("createPushSubscription", {
+    principalId: "principal",
+    subscription: {
+      endpoint,
+      events: ["SessionFailed"],
+      keys: {
+        p256dh: createECDH("prime256v1").generateKeys("base64url"),
+        auth: randomBytes(16).toString("base64url"),
+      },
+    },
+    now,
+  });
+  await storeSessions("lost", 1, "Idle", "Completed", "lost-host");
+  const host = await worker.getDurableObjectStorage("HOST", { name: "lost-host" });
+  await host.exec("INSERT INTO host (host_id, public_key, revoked) VALUES ('lost-host', 'key', 1)");
+  await call("revokeHost", {
+    hostId: "lost-host",
+    hostName: "lost-host",
+    drainUntil: now,
+    alreadyRevoked: true,
+    now,
+  });
+
+  await rowsOf("deliverPushes");
+  assert.deepEqual(
+    await store(`
+      SELECT attempts, json_extract(payload, '$.event') AS event FROM push_event_deliveries
+      JOIN push_subscriptions USING (push_subscription_id) JOIN push_events USING (event_id)
+      WHERE endpoint = '${endpoint}'`),
+    [{ attempts: 1, event: "SessionFailed" }],
+  );
+});
+
 test("changes to different secret sets of a prebuild configuration at the same moment all hold, each writes its own row, and a repeat writes none", async () => {
   const token = "a".repeat(43);
   for (const statement of [

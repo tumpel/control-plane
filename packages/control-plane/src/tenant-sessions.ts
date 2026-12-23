@@ -1498,7 +1498,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       set !== undefined && sets.length === 1
         ? `GITHUB_TOKEN of secret set ${set.name}`
         : `GITHUB_TOKEN in the persona's secret sets (${sets.map(({ name }) => name).join(", ")})`;
-    return `${hostDetail}. Check that ${session.repository} exists and that the GitHub App installation or the ${token} can read it, then start a new session`;
+    return `${hostDetail}. Check that ${session.repository} exists and that the GitHub App installation or the ${token} can read it, then send the turn again`;
   }
 
   private refusedSetDetail(session: SessionRow, turnId: string, hostId: string, hostDetail: string): string {
@@ -6584,11 +6584,24 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (offered.type === "Refused") return offered;
     const { turn, session } = offered;
     const discard: HostReply = { type: "BoxDiscard", sessionId: session.session_id, boxId: turn.box_id };
-    const { reason, sessionState } = cloneFailureOf(message.cause, message.detail);
+    const reason = cloneFailureOf(message.cause, message.detail);
     if (turn.state === "Failed" && turn.reason === reason) return discard;
     if (!IN_FLIGHT.includes(turn.state)) return null;
-    const detail = sessionState === "Failed" ? this.cloneFailureDetail(session, message.detail) : message.detail;
-    await this.failTurn(tenantId, turn.turn_id, reason, detail, message.failedAt, sessionState);
+    const detail =
+      reason === "RepositoryCloneFailed" ? this.cloneFailureDetail(session, message.detail) : message.detail;
+    const discardBox = () => this.storeDiscard(session.session_id, hostId, turn.box_id);
+    await this.failTurn(
+      tenantId,
+      turn.turn_id,
+      reason,
+      detail,
+      message.failedAt,
+      "Stopped",
+      undefined,
+      undefined,
+      false,
+      discardBox,
+    );
     return discard;
   }
 
@@ -6917,6 +6930,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     resetsAt?: string,
     advancesStreak?: boolean,
     cancels = false,
+    onSettled?: () => void,
   ): Promise<void> {
     const turn = this.turnRow(turnId);
     if (turn === null || !IN_FLIGHT.includes(turn.state)) return;
@@ -6961,8 +6975,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const entered = unborn ? "Stopped" : sessionState;
       this.records.updateSession(turn.session_id, { state: entered, lastLineSeq: ended.lastLineSeq, updatedAt: now });
       if (entered === "Failed") this.recordSessionFailure(turn.session_id, failure.reason, failure.detail);
-      if (reason === "RepositoryCloneFailed" || reason === "RepositoryUnreachable")
-        this.storeDiscard(turn.session_id, turn.host_id, turn.box_id);
+      onSettled?.();
       buildFailed = this.recordBuildFailure(
         turn.session_id,
         turn.state === "Offered" ? "Dispatch" : "Build",

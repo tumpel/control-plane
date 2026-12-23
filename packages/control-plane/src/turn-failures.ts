@@ -69,7 +69,7 @@ export const FAILURE_ROUTES: Record<TurnFailureReason, FailureRoute> = {
   ),
   RepositoryCloneFailed: route(
     "Configuration",
-    "The box could not clone or pull the repository. Read the detail and fix what it names before you send the turn again. A Failed session takes no more turns, so start a new one.",
+    "The box could not clone or pull the repository. Read the detail and fix what it names, then send the turn again.",
   ),
   RepositoryUnreachable: platform(
     "The box could not reach the repository host, or the clone ran out of time. The session takes the next turn, so send the turn again. If it keeps failing, read the detail and tell a person to check the host's network or the size of the repository.",
@@ -137,19 +137,13 @@ export const routedEvent = (event: TenantEvent) =>
   event.event === "TurnFailed" ? { ...event, ...FAILURE_ROUTES[event.reason] } : event;
 
 const GIT_FAILED = /^(?:cloning |git )/;
-const REPOSITORY_REFUSED =
-  /(?:^|git reported: )(?:fatal: repository '[^']*' not found|fatal: Authentication failed for|fatal: could not read (?:Username|Password) for|fatal: unable to access 'https?:[^']*': The requested URL returned error: 403|error: RPC failed; HTTP 403)/m;
-const REPOSITORY_UNREACHABLE =
+const ACCESS_REFUSED = /returned error: 403|HTTP 403/;
+const CONNECTION_FAILED =
   /unable to access 'https?:|RPC failed|remote end hung up|early EOF|unexpected disconnect|told us to quit/;
 
-export const cloneFailureOf = (
-  cause: string,
-  detail: string,
-): { reason: "RepositoryCloneFailed" | "RepositoryUnreachable"; sessionState: "Failed" | "Stopped" } => {
-  if (!GIT_FAILED.test(detail)) return { reason: "RepositoryCloneFailed", sessionState: "Stopped" };
-  if (REPOSITORY_REFUSED.test(detail)) return { reason: "RepositoryCloneFailed", sessionState: "Failed" };
-  const unreachable = cause === "TimedOut" || REPOSITORY_UNREACHABLE.test(detail);
-  return { reason: unreachable ? "RepositoryUnreachable" : "RepositoryCloneFailed", sessionState: "Stopped" };
+export const cloneFailureOf = (cause: string, detail: string): "RepositoryCloneFailed" | "RepositoryUnreachable" => {
+  const unreachable = cause === "TimedOut" || (CONNECTION_FAILED.test(detail) && !ACCESS_REFUSED.test(detail));
+  return GIT_FAILED.test(detail) && unreachable ? "RepositoryUnreachable" : "RepositoryCloneFailed";
 };
 
 const NON_TRANSIENT_FAILURE_CODES: Partial<Record<TurnFailureReason, ProblemCode>> = {
