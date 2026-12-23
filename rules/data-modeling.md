@@ -14,4 +14,4 @@ Storage is SQLite: one central D1 database (`packages/control-plane/migrations`)
 10. Guard a concurrent write with a conditional update on `updated_at`.
 11. Filter in the query. A handler never fetches more rows than it uses.
 12. A column is the snake_case form of its TypeSpec name: `tenantId` is `tenant_id`.
-13. New tenant migrations may only create tables and add columns. They must preserve existing tables, columns and rows so the previous Worker can run after a rollback. Never rewrite a table or backfill rows in a tenant migration.
+13. New tenant migrations may only create tables and add columns, and rebuild an index under the same name when the previous release's queries can still use it. They must preserve existing tables, columns and rows so the previous Worker can run after a rollback. Never rewrite a table or backfill rows in a tenant migration.

@@ -318,6 +318,63 @@ test("a crew session that passes the soft limit shows in its foreman's next turn
   assert.ok(delivery.prompt.includes(JSON.stringify(signal)));
 });
 
+test("a crew session that passes the soft limits on wake-up triggers shows in its foreman's next turn and in the limits, with who holds most", async (t) => {
+  const { tenant, call, store, runTurn, stopSession, queueSessions, connect } = await openTenant("waits", ["waits"]);
+  await runTurn("full", "waits", 16_000);
+  await runTurn("crew", "waits", 64);
+  await store(
+    "UPDATE session_records SET details = json_set(details, '$.tags', json_array('crew:x')) WHERE session_id = 'crew'",
+  );
+  await store("UPDATE personas SET tumpel_mcp = 1");
+  const channel = await connect("waits", ["full", "crew"]);
+  t.after(channel.close);
+  await queueSessions(1);
+  const [queued] = (await store("SELECT session_id AS sessionId FROM queued_starts")) as { sessionId: string }[];
+  assert.ok(queued);
+  const created = await planFor(call, queued.sessionId, { events: ["WakeTriggersNearLimit"], crewTags: ["crew:x"] });
+  assert.equal(created.kind, "Created");
+
+  const limits = { wakeTriggersPerSession: { soft: 1, hard: 5 }, wakeTriggersPerTenant: { soft: 3, hard: 5 } };
+  await env.DB.prepare(
+    `INSERT INTO tenant_limit_overrides (tenant_id, overrides, updated_at) VALUES ('waits', '${JSON.stringify(limits)}', 1)`,
+  ).run();
+  const request = await turnRequests("waits", "crew", await tenant().pass(MINUTE));
+  const source = { kind: "GitHub", event: "status", conditions: [] };
+  const by = { principalId: "principal", caller: { kind: "Person", principalId: "principal" }, now: Date.now() };
+  const wake = (triggerId: string) => ({ triggerId, source, prompt: "Look" });
+  await call("setWakeTriggers", { sessionId: "full", wakeName: "pr-1", triggers: [wake("one")], ...by });
+  await call("setWakeTriggers", { sessionId: "crew", wakeName: "pr-2", triggers: [wake("two"), wake("three")], ...by });
+  const trigger = { name: "review", source, personaId: "persona", sessionId: "crew", prompt: "Look" };
+  const { created: added } = (await call("createTrigger", { trigger, ...by })) as { created: Created };
+  assert.equal(added.kind, "Created");
+
+  const { signals } = (await (await request("/v1/limits", {})).json()) as {
+    signals: { eventId: number; createdAt: number }[];
+  };
+  const signal = { event: "WakeTriggersNearLimit", tenantId: "waits", sessionId: "crew", hard: 5 };
+  const inTenant = [
+    { sessionId: "crew", used: 3 },
+    { sessionId: "full", used: 1 },
+  ];
+  assert.deepEqual(
+    signals.map(({ eventId: _eventId, createdAt: _createdAt, ...passed }) => passed),
+    [
+      { ...signal, scope: "Tenant", used: 4, soft: 3, holders: inTenant },
+      { ...signal, scope: "Session", used: 2, soft: 1, holders: [{ sessionId: "crew", used: 2 }] },
+    ],
+  );
+
+  await stopSession("full");
+  void channel.send(boxGone("full"));
+  const { turnId, boxId } = await channel.next("TurnOffer");
+  await channel.send({ type: "TurnClaim", turnId, boxId });
+  const failedAt = new Date().toISOString();
+  await channel.send({ type: "TurnFailed", turnId, reason: "HarnessExited", detail: "first turn ended", failedAt });
+  const delivery = await channel.next("TurnOffer");
+  assert.equal(delivery.sessionId, queued.sessionId);
+  for (const each of signals) assert.ok(delivery.prompt.includes(JSON.stringify(each)), delivery.prompt);
+});
+
 for (const ending of ["stopSession", "archiveSession", "cancelTurn", "deleteSession"]) {
   test(`${ending} on a queued start ends its subscription and leaves none of it behind`, async (t) => {
     const hostId = `ends-${ending}`;
