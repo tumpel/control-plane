@@ -3,12 +3,13 @@ import { json, parseBody, problem } from "./http";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
 import { ownerRequired } from "./members";
+import { nameCall } from "./rate-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 
 const SIGN_IN_PATH = "/v1/mistral-connection/sign-in";
-const SIGN_IN_READ_PATH = /^\/v1\/mistral-connection\/sign-ins\/([^/]+)$/;
+const SIGN_IN_READ_PATH = /^\/v1\/mistral-connection\/sign-ins\/(?<mistralSignInId>[^/]+)$/d;
 
 const signIn = async (request: Request, env: Env, caller: Caller): Promise<Response> => {
   const refused = ownerRequired(caller, "mistralConnections.signIn");
@@ -71,8 +72,10 @@ export const handleMistralSignIns = async (
   authenticate: Authenticate,
 ): Promise<Response | null> => {
   const starting = request.method === "POST" && url.pathname === SIGN_IN_PATH;
-  const reading = request.method === "GET" ? SIGN_IN_READ_PATH.exec(url.pathname)?.[1] : undefined;
+  const matched = request.method === "GET" ? SIGN_IN_READ_PATH.exec(url.pathname) : null;
+  const reading = matched?.[1];
   if (!starting && reading === undefined) return null;
+  nameCall(env, request, matched);
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
   if (reading !== undefined) return readSignIn(env, caller, decodeURIComponent(reading));

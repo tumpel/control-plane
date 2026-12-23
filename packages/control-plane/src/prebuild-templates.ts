@@ -35,6 +35,7 @@ import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
 import { listedPage, listQuery, pagedQuery, textMatches } from "./paging.ts";
 import { readDefaultBranch } from "./prebuild-inputs.ts";
+import { nameCall } from "./rate-limit.ts";
 import {
   catalog,
   findVersion,
@@ -85,7 +86,8 @@ export const templateNotFound = (detail: string): Response =>
 
 const COLLECTION = "/v1/prebuild-templates";
 const PULL_REQUEST = "/v1/prebuild-templates/pull-request";
-const VERSION = /^\/v1\/prebuild-templates\/([^/]+)\/versions\/([^/]+)$/;
+const VERSION =
+  /^\/v1\/prebuild-templates\/(?<prebuildTemplateId>[^/]+)\/versions\/(?<prebuildTemplateVersion>[^/]+)$/d;
 
 const gitHubRefused = (detail: string): Response =>
   problem(409, {
@@ -250,6 +252,7 @@ export const handlePrebuildTemplates = async (
   const list = pathname === COLLECTION && request.method === "GET";
   const pullRequest = pathname === PULL_REQUEST && (request.method === "GET" || request.method === "POST");
   if (!list && !pullRequest && !(version !== null && request.method === "GET")) return null;
+  nameCall(env, request, version);
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
   if (list) {

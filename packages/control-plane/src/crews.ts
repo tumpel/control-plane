@@ -10,13 +10,14 @@ import { json, noContent, parseBody, problem } from "./http.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
 import { listQuery, pagedQuery } from "./paging.ts";
+import { nameCall } from "./rate-limit.ts";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 type CrewBody = z.infer<typeof CrewCreateSchema>;
 
 const CREWS_PATH = "/v1/crews";
-const CREW_PATH = /^\/v1\/crews\/([^/]+)$/;
+const CREW_PATH = /^\/v1\/crews\/(?<crewId>[^/]+)$/d;
 
 const notFound = (crewId: string): Response =>
   problem(404, {
@@ -89,6 +90,7 @@ export const handleCrews = async (
     (url.pathname === CREWS_PATH && (request.method === "GET" || request.method === "POST")) ||
     (crewMatch !== null && ["GET", "PUT", "DELETE"].includes(request.method));
   if (!routed) return null;
+  nameCall(env, request, crewMatch);
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
   const { tenantId } = caller;

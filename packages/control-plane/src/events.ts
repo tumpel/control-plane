@@ -6,6 +6,7 @@ import type { Authenticate } from "./github-handlers.ts";
 import { issues, json, problem } from "./http.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
+import { nameCall } from "./rate-limit.ts";
 import { TenantSkew, tenantApi } from "./tenant-api.ts";
 import { routedEvent } from "./turn-failures.ts";
 
@@ -116,6 +117,7 @@ export const handleEvents = async (
   authenticate: Authenticate,
 ): Promise<Response | null> => {
   if (url.pathname !== EVENTS_PATH || request.method !== "GET") return null;
+  nameCall(env, request);
   const token = subprotocolBearer(request);
   const caller = await authenticate(token === null ? request : withBearer(request, token), env);
   if (caller instanceof Response) return caller;

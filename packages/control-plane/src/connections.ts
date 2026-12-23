@@ -12,6 +12,7 @@ import { json } from "./http";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
 import { listedPage, listQuery, pagedQuery, textMatches } from "./paging.ts";
+import { nameCall } from "./rate-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
 
 export type ConnectionSummary = z.infer<typeof ConnectionSummarySchema>;
@@ -44,6 +45,7 @@ export const handleConnections = async (
   authenticate: Authenticate,
 ): Promise<Response | null> => {
   if (url.pathname !== CONNECTIONS_PATH || request.method !== "GET") return null;
+  nameCall(env, request);
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
   const query = listQuery(url, pagedQuery(ConnectionListQuerySchema, "KindAscending"), "connections.list");

@@ -33,6 +33,7 @@ import { type Caller, membershipRole, personCaller, type Role, type Whoami, whoa
 import type { Env } from "./index";
 import { htmlPage, INVITATION_ACCEPT_PATH } from "./pages";
 import { listedPage, listQuery, orderedBy, pagedQuery, textMatches } from "./paging.ts";
+import { nameCall } from "./rate-limit.ts";
 
 type Principal = z.infer<typeof PrincipalSchema>;
 type Invitation = z.infer<typeof InvitationSchema>;
@@ -45,8 +46,8 @@ export const INVITATION_TTL_MS = 604_800_000;
 export const ACCEPT_PAGE_PATH = "/invitations/accept";
 const MEMBERS_PATH = "/v1/members";
 const INVITATIONS_PATH = "/v1/invitations";
-const MEMBER_PATH = /^\/v1\/members\/([^/]+)$/;
-const INVITATION_PATH = /^\/v1\/invitations\/([^/]+)$/;
+const MEMBER_PATH = /^\/v1\/members\/(?<principalId>[^/]+)$/d;
+const INVITATION_PATH = /^\/v1\/invitations\/(?<invitationId>[^/]+)$/d;
 
 const noContent = (): Response => new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
 
@@ -424,21 +425,26 @@ export const handleMembers = async (
   const { pathname } = url;
   const method = request.method;
   if (method === "GET" && pathname === ACCEPT_PAGE_PATH) {
+    nameCall(env, request);
     return handleAcceptPage(url, env, await routing.signedIn(request, env));
   }
   if (method === "POST" && pathname === INVITATION_ACCEPT_PATH) {
+    nameCall(env, request);
     return handleAccept(request, url, env, routing.signedIn, routing.sameOrigin, (reason) =>
       routing.signedOut(url, reason),
     );
   }
-  const memberId = MEMBER_PATH.exec(pathname)?.[1];
-  const invitationId = INVITATION_PATH.exec(pathname)?.[1];
+  const member = MEMBER_PATH.exec(pathname);
+  const memberId = member?.[1];
+  const invitation = INVITATION_PATH.exec(pathname);
+  const invitationId = invitation?.[1];
   const known =
     (pathname === MEMBERS_PATH && method === "GET") ||
     (pathname === INVITATIONS_PATH && (method === "GET" || method === "POST")) ||
     (memberId !== undefined && method === "DELETE") ||
     (invitationId !== undefined && method === "DELETE");
   if (!known) return null;
+  nameCall(env, request, member ?? invitation);
   const caller = await routing.authenticate(request, env);
   if (caller instanceof Response) return caller;
   if (pathname === MEMBERS_PATH) return handleListMembers(url, env, caller);

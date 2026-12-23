@@ -70,6 +70,15 @@ export const readBoundedJson = async (request: Request, maxBytes = MAX_BODY_BYTE
   return { ok: true, value: await new Response(bytes).json().catch(() => null) };
 };
 
+export class BodyRefused extends Error {
+  readonly response: Response;
+
+  constructor(response: Response) {
+    super("the body runs past the bound of its route");
+    this.response = response;
+  }
+}
+
 export const readJson = async (request: Request): Promise<unknown> => {
   const body = await readBoundedJson(request);
   return body.ok ? body.value : null;

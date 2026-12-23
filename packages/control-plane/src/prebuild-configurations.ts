@@ -14,6 +14,7 @@ import { ownerRequired } from "./members.ts";
 import { readBranchTree } from "./prebuild-inputs.ts";
 import { branchProblem, installationToken } from "./prebuild-templates.ts";
 import { answer, checkOnboarding } from "./prebuilds.ts";
+import { nameCall } from "./rate-limit.ts";
 import { PagedPrebuildConfigurationListQuerySchema, type TenantResult, tenantApi } from "./tenant-api.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
@@ -23,8 +24,9 @@ type Written =
   | TenantResult<"createPrebuildConfiguration">["created"];
 
 const CONFIGURATIONS_PATH = "/v1/prebuild-configurations";
-const CONFIGURATION_PATH = /^\/v1\/prebuild-configurations\/([^/]+)(\/status)?$/;
-const CONFIGURATION_SECRET_SET_PATH = /^\/v1\/prebuild-configurations\/([^/]+)\/secret-sets\/([^/]+)$/;
+const CONFIGURATION_PATH = /^\/v1\/prebuild-configurations\/(?<prebuildConfigurationId>[^/]+)(\/status)?$/d;
+const CONFIGURATION_SECRET_SET_PATH =
+  /^\/v1\/prebuild-configurations\/(?<prebuildConfigurationId>[^/]+)\/secret-sets\/(?<secretSetId>[^/]+)$/d;
 const SETTINGS_PATH = "/v1/prebuild-settings";
 
 const notFound = (prebuildConfigurationId: string): Response =>
@@ -253,6 +255,7 @@ export const handlePrebuildConfigurations = async (
     match !== null && (status ? request.method === "PUT" : ["GET", "PATCH", "DELETE"].includes(request.method));
   const setMatch = ["PUT", "DELETE"].includes(request.method) ? CONFIGURATION_SECRET_SET_PATH.exec(pathname) : null;
   if (!collection && !settingsRoute && !item && setMatch === null) return null;
+  nameCall(env, request, setMatch ?? match);
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
   if (settingsRoute) return settings(request, env, caller);

@@ -642,6 +642,26 @@ export class TenantRecords {
       .map(({ event }) => StoredEventSchema.parse(JSON.parse(event)));
   }
 
+  latestSignals(limit: number): StoredEvent[] {
+    const { firstEventId, events } = eventPages;
+    const entry = (path: string): SQL => sql`json_extract(entry.value, ${path})`;
+    return this.db()
+      .select({ event: sql<string>`entry.value` })
+      .from(sql`${eventPages} INDEXED BY event_pages_signals`)
+      .innerJoin(sql`json_each(${events}) AS entry`, sql`true`)
+      .where(
+        and(
+          sql`(instr(${events}, '"event":"SoftLimitPassed"') > 0 OR instr(${events}, '"event":"UsageNearLimit"') > 0)`,
+          inJsonList(entry("$.payload.event"), ["SoftLimitPassed", "UsageNearLimit"]),
+          gte(entry("$.createdAt"), this.eventsKeptSince()),
+        ),
+      )
+      .orderBy(desc(firstEventId), sql`entry.key DESC`)
+      .limit(limit)
+      .all()
+      .map(({ event }) => StoredEventSchema.parse(JSON.parse(event)));
+  }
+
   private eventsKeptSince(): number {
     const newest =
       this.unit?.events.at(-1) ??

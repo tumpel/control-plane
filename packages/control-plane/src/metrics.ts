@@ -10,12 +10,13 @@ import type { Outcome } from "./hosts";
 import { issues, json, problem } from "./http";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
+import { nameCall } from "./rate-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 
 const METRICS_PATH = "/v1/metrics";
-const METRIC_PATH = /^\/v1\/metrics\/([^/]+)\/(series|turns)$/;
+const METRIC_PATH = /^\/v1\/metrics\/(?<metric>[^/]+)\/(series|turns)$/d;
 const REPEATED = ["filter", "groupBy"];
 
 const queryOf = (url: URL): Record<string, unknown> => {
@@ -73,6 +74,7 @@ export const handleMetrics = async (
   if (request.method !== "GET") return null;
   const metricPath = METRIC_PATH.exec(url.pathname);
   if (url.pathname !== METRICS_PATH && metricPath === null) return null;
+  nameCall(env, request, metricPath);
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
   const store = env.TENANT_METRICS.getByName(caller.tenantId);

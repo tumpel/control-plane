@@ -12,11 +12,12 @@ import { json, parseBody, problem } from "./http.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
 import { listQuery, pagedQuery } from "./paging.ts";
+import { nameCall } from "./rate-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
 import type { RulingFound } from "./tenant-arbiters.ts";
 
 const RULINGS_PATH = "/v1/rulings";
-const RULING_PATH = /^\/v1\/rulings\/([^/]+)(\/outcome)?$/;
+const RULING_PATH = /^\/v1\/rulings\/(?<rulingId>[^/]+)(\/outcome)?$/d;
 const RulingDocumentSchema = RulingSchema.pick({ state: true, choices: true, probabilities: true });
 type RulingDocument = z.infer<typeof RulingDocumentSchema>;
 
@@ -103,6 +104,7 @@ export const handleRulings = async (
   const outcome = matched?.[2] !== undefined;
   const single = matched !== null && method === (outcome ? "PUT" : "GET");
   if (!listing && !single) return null;
+  nameCall(env, request, matched);
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
   if (listing) return list(env, caller, url);

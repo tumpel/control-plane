@@ -424,7 +424,7 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/limits",
     NO_ARGUMENTS,
-    "Read the limits the tenant runs under. Returns {source, profile}: source is Free or Configured for the preset of the tenant's tier, or Custom for a profile of its own; profile has writesPerMinute, hostFramesPerMinute and usage, its budgets of {measure, window, limit}; a request rate is a Requests per Minute budget.",
+    "Read the limits the tenant runs under. Returns {source, profile, signals}: source is Free or Configured for the preset of the tenant's tier, or Custom for a profile of its own; profile has writesPerMinute, hostFramesPerMinute and usage, its budgets of {measure, window, limit}; a request rate is a Requests per Minute budget; signals are the latest 20 warnings, newest first, that a soft limit was passed or a budget is nearly spent, and SoftLimitPassed names the client that sent most and its calls.",
   ),
   rest(
     "tumpel_limits_set",

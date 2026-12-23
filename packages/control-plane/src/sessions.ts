@@ -65,6 +65,7 @@ import {
   slotsHeldDetail,
   type Unplaceable,
 } from "./placement.ts";
+import { nameCall } from "./rate-limit.ts";
 import { imageNotReleased, releaseUnreadable } from "./releases.ts";
 import { type PersonaSecretRead, type SecretSetUnionRefused, unreadableSecretSet } from "./secret-members.ts";
 import { settingsOf } from "./settings.ts";
@@ -1376,15 +1377,15 @@ const answer = <T>(outcome: Outcome<T>): Response =>
   outcome.ok ? json(outcome.value) : problem(outcome.status, outcome.problem);
 
 const SESSION_PATH =
-  /^\/v1\/sessions\/([^/]+)(\/view|\/turns|\/transcript|\/snapshots|\/credential-handovers|\/stop-failures|\/stop|\/archive|\/tags)?$/;
+  /^\/v1\/sessions\/(?<sessionId>[^/]+)(\/view|\/turns|\/transcript|\/snapshots|\/credential-handovers|\/stop-failures|\/stop|\/archive|\/tags)?$/d;
 const SESSION_GETS = ["", "/view", "/turns", "/transcript", "/snapshots", "/credential-handovers", "/stop-failures"];
 const SESSION_POSTS = ["/turns", "/stop", "/archive"];
 const SESSION_TAG_METHODS = ["PUT", "PATCH"];
 const FROM_ISSUE_PATH = "/v1/sessions/from-issue";
 const BULK_EDIT_PATH = "/v1/sessions/bulk-edit";
 const STATUSES_PATH = "/v1/session-statuses";
-const TURN_PATH = /^\/v1\/turns\/([^/]+)(\/failure|\/cancel|\/steers)?$/;
-const SNAPSHOT_PATH = /^\/v1\/snapshots\/([^/]+)$/;
+const TURN_PATH = /^\/v1\/turns\/(?<turnId>[^/]+)(\/failure|\/cancel|\/steers)?$/d;
+const SNAPSHOT_PATH = /^\/v1\/snapshots\/(?<snapshotId>[^/]+)$/d;
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 
@@ -1485,9 +1486,9 @@ export const handleSessions = async (
   const turn = TURN_PATH.exec(pathname);
   const snapshot = SNAPSHOT_PATH.exec(pathname);
   const posting = request.method === "POST";
+  const editing = posting && (pathname === FROM_ISSUE_PATH || pathname === BULK_EDIT_PATH);
   const routed =
-    (pathname === FROM_ISSUE_PATH && posting) ||
-    (pathname === BULK_EDIT_PATH && posting) ||
+    editing ||
     (pathname === "/v1/sessions" && (posting || request.method === "GET")) ||
     (pathname === STATUSES_PATH && request.method === "GET") ||
     (session !== null &&
@@ -1498,6 +1499,7 @@ export const handleSessions = async (
       (posting ? ["/cancel", "/steers"].includes(turn[2] ?? "") : request.method === "GET" && turn[2] !== "/cancel")) ||
     (snapshot !== null && request.method === "GET");
   if (!routed) return null;
+  nameCall(env, request, editing ? null : (session ?? turn ?? snapshot));
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
   if (pathname === BULK_EDIT_PATH && posting) {

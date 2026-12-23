@@ -16,6 +16,7 @@ import { newId } from "./id.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
 import { listQuery, pagedQuery } from "./paging.ts";
+import { nameCall } from "./rate-limit.ts";
 import { settingsOf } from "./settings.ts";
 import { askSystemOne, systemOneBaseOf } from "./system-one.ts";
 import { tenantApi } from "./tenant-api.ts";
@@ -25,8 +26,8 @@ type Ruling = z.infer<typeof RulingSchema>;
 type SamplePoint = z.infer<typeof MetricBatchSchema>["samples"][number];
 
 const ARBITERS_PATH = "/v1/arbiters";
-const ARBITER_PATH = /^\/v1\/arbiters\/([^/]+)$/;
-const RULINGS_PATH = /^\/v1\/arbiters\/([^/]+)\/rulings$/;
+const ARBITER_PATH = /^\/v1\/arbiters\/(?<arbiterId>[^/]+)$/d;
+const RULINGS_PATH = /^\/v1\/arbiters\/(?<arbiterId>[^/]+)\/rulings$/d;
 
 const RULING_INSTRUMENTS: z.infer<typeof MetricBatchSchema>["instruments"] = [
   { metric: "arbiter.ruling.latency", unit: "s", kind: "Sample", description: "How long the provider took to rule" },
@@ -278,10 +279,13 @@ export const handleArbiters = async (
 ): Promise<Response | null> => {
   const { method } = request;
   const listing = url.pathname === ARBITERS_PATH && (method === "GET" || method === "POST");
-  const matched = ARBITER_PATH.exec(url.pathname)?.[1];
+  const arbiterMatch = ARBITER_PATH.exec(url.pathname);
+  const matched = arbiterMatch?.[1];
   const single = matched !== undefined && ["GET", "PUT", "DELETE"].includes(method);
-  const ruled = method === "POST" ? RULINGS_PATH.exec(url.pathname)?.[1] : undefined;
+  const rulingsMatch = method === "POST" ? RULINGS_PATH.exec(url.pathname) : null;
+  const ruled = rulingsMatch?.[1];
   if (!listing && !single && ruled === undefined) return null;
+  nameCall(env, request, arbiterMatch ?? rulingsMatch);
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
   const { tenantId } = caller;

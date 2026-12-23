@@ -165,6 +165,7 @@ import {
   listTenants,
   membershipsOfEmail,
   proofCaller,
+  type SignedInCaller,
   signUp,
   type Whoami,
   whoamiOf,
@@ -248,7 +249,16 @@ import { handlePrebuilds } from "./prebuilds";
 import { type SignerEnv, signerOf } from "./presign";
 import { requestFailed } from "./problems.ts";
 import { handlePushSubscriptions } from "./push-subscriptions.ts";
-import { admitCaller, type RateLimit, rateLimited } from "./rate-limit.ts";
+import {
+  admitCaller,
+  nameCall,
+  nameCaller,
+  nestedCall,
+  type RateLimit,
+  rateLimited,
+  refuseBody,
+  senderOf,
+} from "./rate-limit.ts";
 import { handleRecallWebhook, isRecallWebhook } from "./recall-webhooks.ts";
 import { RecoveryRequestSchema } from "./recovery.ts";
 import { noticeRelease } from "./release-notices.ts";
@@ -265,6 +275,7 @@ import { SecretSetQuery } from "./secret-set-list.ts";
 import { deleteSnapshots, type SnapshotDeletionMessage } from "./session-archive.ts";
 import { handleSessions, secretUnionConflict } from "./sessions";
 import { settingsOf } from "./settings";
+import { idOf } from "./soft-limit.ts";
 import { handleSubscriptions } from "./subscriptions.ts";
 import type { PersonaPatch, PersonaWrite, Tenant } from "./tenant";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
@@ -403,7 +414,7 @@ const handleSignUp = async (request: Request, url: URL, env: Env): Promise<Respo
 
 const connectorTokens = new WeakMap<Request, string>();
 
-const turnCaller = async (env: Env, token: string, now: number): Promise<Caller | null> =>
+const turnCaller = async (env: Env, token: string, now: number): Promise<SignedInCaller | null> =>
   callerForTurnToken(
     env.DB,
     await keyStoreOf(env).signingKey(TURN_TOKEN_SIGNING_PURPOSE),
@@ -513,6 +524,7 @@ const deviceCaller = async (request: Request, env: Env): Promise<Caller | Respon
       "Run tumpel login, or sign the dashboard in again",
     );
   }
+  nameCaller(env, caller);
   const refused = turnRefusal(caller, request);
   if (refused !== null) return refused;
   await admitCaller(env, caller, request);
@@ -578,12 +590,15 @@ const handleGrantsList = async (request: Request, url: URL, env: Env): Promise<R
   return json(OAuthGrantPageSchema.parse(page));
 };
 
-const OAUTH_GRANTS_PATH = "/v1/oauth-grants/";
+const OAUTH_GRANT_PATH = /^\/v1\/oauth-grants\/(?<grantId>.+)$/d;
 
-const handleGrantRevoke = async (request: Request, url: URL, env: Env): Promise<Response> => {
+const handleGrantRevoke = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
+  const matched = request.method === "DELETE" ? OAUTH_GRANT_PATH.exec(url.pathname) : null;
+  if (matched?.[1] === undefined) return null;
+  nameCall(env, request, matched);
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
-  const grantId = decodeURIComponent(url.pathname.slice(OAUTH_GRANTS_PATH.length));
+  const grantId = decodeURIComponent(matched[1]);
   if (!(await revokeCallerGrant(env.DB, caller, grantId))) {
     return problem(404, {
       code: "NotFound",
@@ -922,7 +937,7 @@ const handlePersonaCreate = async (request: Request, _url: URL, env: Env): Promi
   return json(await readPersona(env, written.value, Date.now()));
 };
 
-const PERSONA_PATH = /^\/v1\/personas\/([^/]+)(\/file-patches)?$/;
+const PERSONA_PATH = /^\/v1\/personas\/(?<personaId>[^/]+)(\/file-patches)?$/d;
 
 const updatePersona = async (
   env: Env,
@@ -948,9 +963,11 @@ const updatePersona = async (
 };
 
 const handlePersona = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
-  const [, matched, patching] = PERSONA_PATH.exec(url.pathname) ?? [];
+  const route = PERSONA_PATH.exec(url.pathname);
+  const [, matched, patching] = route ?? [];
   const methods = patching === undefined ? ["GET", "PUT", "DELETE"] : ["POST"];
   if (matched === undefined || !methods.includes(request.method)) return null;
+  nameCall(env, request, route);
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
   const raw = decodeURIComponent(matched);
@@ -1073,8 +1090,10 @@ const patchPersona = async (
 };
 
 const handlePersonaPatch = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
-  const [, matched, filePatches] = PERSONA_PATH.exec(url.pathname) ?? [];
+  const route = PERSONA_PATH.exec(url.pathname);
+  const [, matched, filePatches] = route ?? [];
   if (matched === undefined || filePatches !== undefined || request.method !== "PATCH") return null;
+  nameCall(env, request, route);
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
   const raw = decodeURIComponent(matched);
@@ -1177,11 +1196,13 @@ const handleSecretSetCreate = async (request: Request, _url: URL, env: Env): Pro
   return json(SecretSetSchema.parse(created.value));
 };
 
-const SECRET_SET_PATH = /^\/v1\/secret-sets\/([^/]+)$/;
+const SECRET_SET_PATH = /^\/v1\/secret-sets\/(?<secretSetId>[^/]+)$/d;
 
 const handleSecretSet = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
-  const matched = SECRET_SET_PATH.exec(url.pathname)?.[1];
+  const route = SECRET_SET_PATH.exec(url.pathname);
+  const matched = route?.[1];
   if (matched === undefined || !["GET", "PUT", "DELETE"].includes(request.method)) return null;
+  nameCall(env, request, route);
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
   const raw = decodeURIComponent(matched);
@@ -1255,8 +1276,10 @@ const handleSecretSet = async (request: Request, url: URL, env: Env): Promise<Re
 };
 
 const handleSecretSetPatch = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
-  const matched = SECRET_SET_PATH.exec(url.pathname)?.[1];
+  const route = SECRET_SET_PATH.exec(url.pathname);
+  const matched = route?.[1];
   if (matched === undefined || request.method !== "PATCH") return null;
+  nameCall(env, request, route);
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
   const raw = decodeURIComponent(matched);
@@ -1297,7 +1320,7 @@ const handleSecretSetPatch = async (request: Request, url: URL, env: Env): Promi
   });
 };
 
-const SECRET_MEMBERS_PATH = /^\/v1\/secret-sets\/([^/]+)\/members(?:\/([^/]+))?$/;
+const SECRET_MEMBERS_PATH = /^\/v1\/secret-sets\/(?<secretSetId>[^/]+)\/members(?:\/(?<name>[^/]+))?$/d;
 
 const handleSecretMember = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
   const matched = SECRET_MEMBERS_PATH.exec(url.pathname);
@@ -1306,6 +1329,7 @@ const handleSecretMember = async (request: Request, url: URL, env: Env): Promise
   const setting = request.method === "PUT" && rawName === undefined;
   const removing = request.method === "DELETE" && rawName !== undefined;
   if (!setting && !removing) return null;
+  nameCall(env, request, matched);
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
   const secretSetPath = SecretSetPathSchema.safeParse({ secretSetId: decodeURIComponent(rawSet) });
@@ -1489,12 +1513,15 @@ const handleLimitsSet = async (request: Request, _url: URL, env: Env): Promise<R
   return json(TenantLimitsSchema.parse(limits));
 };
 
-const DEVICES_PATH = "/v1/devices/";
+const DEVICE_PATH = /^\/v1\/devices\/(?<deviceId>.+)$/d;
 
-const handleDeviceRevoke = async (request: Request, url: URL, env: Env): Promise<Response> => {
+const handleDeviceRevoke = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
+  const matched = request.method === "DELETE" ? DEVICE_PATH.exec(url.pathname) : null;
+  if (matched?.[1] === undefined) return null;
+  nameCall(env, request, matched);
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
-  const deviceId = decodeURIComponent(url.pathname.slice(DEVICES_PATH.length));
+  const deviceId = decodeURIComponent(matched[1]);
   if (!(await revokeDevice(env.DB, caller, deviceId))) {
     return problem(404, {
       code: "NotFound",
@@ -1531,12 +1558,15 @@ const handleListEnrolmentTokens = async (request: Request, url: URL, env: Env): 
   return json(EnrolmentTokenPageSchema.parse(page));
 };
 
-const ENROLMENT_TOKENS_PATH = "/v1/enrolment-tokens/";
+const ENROLMENT_TOKEN_PATH = /^\/v1\/enrolment-tokens\/(?<enrolmentTokenId>.+)$/d;
 
-const handleRevokeEnrolmentToken = async (request: Request, url: URL, env: Env): Promise<Response> => {
+const handleRevokeEnrolmentToken = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
+  const matched = request.method === "DELETE" ? ENROLMENT_TOKEN_PATH.exec(url.pathname) : null;
+  if (matched?.[1] === undefined) return null;
+  nameCall(env, request, matched);
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
-  const enrolmentTokenId = decodeURIComponent(url.pathname.slice(ENROLMENT_TOKENS_PATH.length));
+  const enrolmentTokenId = decodeURIComponent(matched[1]);
   const revoked = await revokeEnrolmentToken(env.DB, caller.tenantId, enrolmentTokenId, Date.now());
   return revoked.ok ? noContent() : refusal(revoked);
 };
@@ -1597,7 +1627,7 @@ const handleListHostUsage = async (request: Request, url: URL, env: Env): Promis
   );
 };
 
-const RELEASE_DOWNLOAD_PATH = /^\/v1\/releases\/(supervisor|cli)\/([^/]+)$/;
+const RELEASE_DOWNLOAD_PATH = /^\/v1\/releases\/(supervisor|cli)\/(?<architecture>[^/]+)$/d;
 
 const RELEASE_BINARIES = {
   supervisor: {
@@ -1646,6 +1676,7 @@ const handleInstallScript = async (_request: Request, url: URL, env: Env): Promi
 const handleReleaseDownload = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
   const matched = RELEASE_DOWNLOAD_PATH.exec(url.pathname);
   if (matched?.[1] === undefined || matched[2] === undefined) return null;
+  nameCall(env, request, matched);
   const kind = matched[1] === "cli" ? "cli" : "supervisor";
   const binary = RELEASE_BINARIES[kind];
   const browser = wantsHtml(request);
@@ -1693,7 +1724,7 @@ const handleReleaseDownload = async (request: Request, url: URL, env: Env): Prom
   return new Response(null, { status: 302, headers: { location: found.downloadUrl, "cache-control": "no-store" } });
 };
 
-const HOST_PATH = /^\/v1\/hosts\/([^/]+)(\/revoke|\/labels)?$/;
+const HOST_PATH = /^\/v1\/hosts\/(?<hostId>[^/]+)(\/revoke|\/labels)?$/d;
 
 const hostPathOf = (segment: string): Parsed<z.infer<typeof HostPathSchema>> => {
   let hostId: string;
@@ -1718,6 +1749,7 @@ const hostPathOf = (segment: string): Parsed<z.infer<typeof HostPathSchema>> => 
 const handleHost = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
   const channel = CHANNEL_PATH.exec(url.pathname);
   if (request.method === "GET" && channel?.[1]) {
+    nameCall(env, request, channel);
     return env.HOST.get(env.HOST.idFromName(decodeURIComponent(channel[1]))).fetch(request);
   }
   const matched = HOST_PATH.exec(url.pathname);
@@ -1727,6 +1759,7 @@ const handleHost = async (request: Request, url: URL, env: Env): Promise<Respons
   const patching = action === undefined && request.method === "PATCH";
   const removing = action === undefined && request.method === "DELETE";
   if (matched?.[1] === undefined || (request.method !== method && !patching && !removing)) return null;
+  nameCall(env, request, matched);
   const hostPath = hostPathOf(matched[1]);
   if (!hostPath.ok) return hostPath.response;
   const { hostId } = hostPath.value;
@@ -1762,11 +1795,13 @@ const handleHost = async (request: Request, url: URL, env: Env): Promise<Respons
   return json(withUpdates);
 };
 
-const HOST_LABELS_PATH = /^\/v1\/hosts\/([^/]+)\/labels$/;
+const HOST_LABELS_PATH = /^\/v1\/hosts\/(?<hostId>[^/]+)\/labels$/d;
 
 const handleHostLabelsPatch = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
-  const matched = HOST_LABELS_PATH.exec(url.pathname)?.[1];
+  const route = HOST_LABELS_PATH.exec(url.pathname);
+  const matched = route?.[1];
   if (matched === undefined || request.method !== "PATCH") return null;
+  nameCall(env, request, route);
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
   const body = await parseBody(request, HostLabelsPatchSchema, "hosts.patchLabels");
@@ -1902,9 +1937,11 @@ const handleDeviceDeny = async (request: Request, url: URL, env: Env): Promise<R
 const handleIssuerHost = async (request: Request, url: URL, env: Env): Promise<Response> => {
   const issuer = issuerOf(env);
   if (request.method === "GET" && url.pathname === OPENID_CONFIGURATION_PATH) {
+    nameCall(env, request);
     return json(OpenIdConfigurationSchema.parse(openIdConfiguration(issuer.issuer)), 200, ISSUER_DOCUMENT_HEADERS);
   }
   if (request.method === "GET" && url.pathname === JWKS_PATH) {
+    nameCall(env, request);
     return json(IssuerJwksSchema.parse({ keys: await issuer.publishedKeys() }), 200, {
       ...ISSUER_DOCUMENT_HEADERS,
       "cache-control": "public, max-age=300",
@@ -2020,6 +2057,7 @@ const mcpCaller = async (request: Request, env: Env): Promise<Caller | Response>
       { "www-authenticate": `Bearer error="invalid_token", resource_metadata="${metadata}", scope="${SCOPE}"` },
     );
   }
+  nameCaller(env, caller);
   return caller;
 };
 
@@ -2027,7 +2065,8 @@ const asConnector =
   (env: Env, token: string): Dispatch =>
   async (request) => {
     connectorTokens.set(request, token);
-    return dispatch(request, new URL(request.url), env);
+    const nested = nestedCall(env);
+    return logged(nested, await routeRequest(request, new URL(request.url), nested).catch(requestFailed));
   };
 
 const handleMcp = (request: Request, env: Env): Promise<Response> =>
@@ -2336,35 +2375,27 @@ const ROUTES: Record<string, Route> = {
 };
 
 const routeRequest = async (request: Request, url: URL, env: Env): Promise<Response> => {
-  if (request.method === "GET" && url.pathname === "/healthz") return json(HealthSchema.parse({ status: "Ok" }));
+  if (request.method === "GET" && url.pathname === "/healthz") {
+    nameCall(env, request);
+    return json(HealthSchema.parse({ status: "Ok" }));
+  }
   const document = wellKnown(url.pathname);
   if (request.method === "GET" && document !== null) {
+    nameCall(env, request);
     return json(document(url.origin), 200, {
       "cache-control": "public, max-age=3600",
       "access-control-allow-origin": "*",
     });
   }
   const route = ROUTES[`${request.method} ${url.pathname}`];
-  if (route) return route(request, url, env);
-  if (
-    request.method === "DELETE" &&
-    url.pathname.startsWith(DEVICES_PATH) &&
-    url.pathname.length > DEVICES_PATH.length
-  ) {
-    return handleDeviceRevoke(request, url, env);
-  }
-  const deleting = request.method === "DELETE";
-  if (deleting && url.pathname.startsWith(OAUTH_GRANTS_PATH) && url.pathname.length > OAUTH_GRANTS_PATH.length) {
-    return handleGrantRevoke(request, url, env);
-  }
-  if (
-    deleting &&
-    url.pathname.startsWith(ENROLMENT_TOKENS_PATH) &&
-    url.pathname.length > ENROLMENT_TOKENS_PATH.length
-  ) {
-    return handleRevokeEnrolmentToken(request, url, env);
+  if (route) {
+    nameCall(env, request);
+    return route(request, url, env);
   }
   const resource =
+    (await handleDeviceRevoke(request, url, env)) ??
+    (await handleGrantRevoke(request, url, env)) ??
+    (await handleRevokeEnrolmentToken(request, url, env)) ??
     (await handlePersonaPatch(request, url, env)) ??
     (await handlePersona(request, url, env)) ??
     (await handleSecretSetPatch(request, url, env)) ??
@@ -2429,8 +2460,21 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
   });
 };
 
-const dispatch = (request: Request, url: URL, env: Env): Promise<Response> =>
-  routeRequest(request, url, env).catch(requestFailed);
+const logged = (env: Env, answered: Response): Response => {
+  const { call, tenantId, client, turnId } = senderOf(env);
+  console.log(
+    JSON.stringify({
+      message: "RequestAnswered",
+      call,
+      status: answered.status,
+      tenantId,
+      clientKind: client?.kind,
+      clientId: client === undefined ? undefined : idOf(client),
+      turnId,
+    }),
+  );
+  return answered;
+};
 
 const signedWebhook = (pathname: string): "GitHub" | "Recall" | undefined => {
   if (pathname === GITHUB_WEBHOOK_PATH) return "GitHub";
@@ -2439,9 +2483,13 @@ const signedWebhook = (pathname: string): "GitHub" | "Recall" | undefined => {
 };
 
 const answer = async (request: Request, url: URL, env: Env): Promise<Response> => {
+  if (url.hostname === env.ISSUER_HOSTNAME) return handleIssuerHost(request, url, env);
+  if (request.method === "OPTIONS") return noContent();
   const bounded = await withinBodyBound(request, bodyBoundOf(request.method, url.pathname));
-  if (bounded instanceof Response) return bounded;
-  return routeRequest(bounded, url, rateLimited(env, signedWebhook(url.pathname)));
+  if (!(bounded instanceof Response)) return routeRequest(bounded, url, env);
+  refuseBody(env, bounded);
+  await routeRequest(request, url, env);
+  return bounded;
 };
 
 const statusClass = (status: number): "1xx" | "2xx" | "3xx" | "4xx" | "5xx" => {
@@ -2459,12 +2507,10 @@ const routeOf = (request: Request, url: URL, env: Env): string => {
 };
 
 const serve = async (request: Request, url: URL, env: Env): Promise<Response> => {
-  if (url.hostname === env.ISSUER_HOSTNAME) return handleIssuerHost(request, url, env);
-  const cors = corsHeaders(request, env);
-  if (request.method === "OPTIONS") {
-    return new Response(null, { status: 204, headers: { ...cors, "cache-control": "no-store" } });
-  }
-  return withHeaders(await answer(request, url, env).catch(requestFailed), cors);
+  const limited = rateLimited(env, signedWebhook(url.pathname));
+  const answered = await answer(request, url, limited).catch(requestFailed);
+  const cors = url.hostname === env.ISSUER_HOSTNAME ? {} : corsHeaders(request, env);
+  return logged(limited, withHeaders(answered, cors));
 };
 
 export default {

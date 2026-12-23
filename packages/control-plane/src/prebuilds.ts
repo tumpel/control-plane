@@ -15,6 +15,7 @@ import type { Caller } from "./identity";
 import type { Env } from "./index";
 import { readPrebuildBase } from "./prebuild-base.ts";
 import { installationToken, SHIPPED_TEMPLATES, targetBranch } from "./prebuild-templates.ts";
+import { nameCall } from "./rate-limit.ts";
 import { TEMPLATE_PATH } from "./template-pull-request.ts";
 import { PagedPrebuildListQuerySchema, type TenantResult, tenantApi } from "./tenant-api.ts";
 
@@ -27,7 +28,7 @@ type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 
 const PREBUILDS_PATH = "/v1/prebuilds";
 const PREVIEW_PATH = "/v1/prebuilds/preview";
-const PREBUILD_PATH = /^\/v1\/prebuilds\/([^/]+)(\/failure)?$/;
+const PREBUILD_PATH = /^\/v1\/prebuilds\/(?<prebuildId>[^/]+)(\/failure)?$/d;
 
 const ok = <T>(value: T): Outcome<T> => ({ ok: true, value });
 
@@ -235,6 +236,7 @@ export const handlePrebuilds = async (
   const one = preview ? null : PREBUILD_PATH.exec(pathname);
   const collection = pathname === PREBUILDS_PATH && request.method === "GET";
   if (!preview && !collection && !(one !== null && request.method === "GET")) return null;
+  nameCall(env, request, one);
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
   if (preview) {

@@ -10,11 +10,12 @@ import { json, noContent, parseBody, problem } from "./http.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
 import { listQuery, pagedQuery } from "./paging.ts";
+import { nameCall } from "./rate-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
 import { importP256dh } from "./tenant-push-subscriptions.ts";
 
 const PUSH_SUBSCRIPTIONS_PATH = "/v1/push-subscriptions";
-const PUSH_SUBSCRIPTION_PATH = /^\/v1\/push-subscriptions\/([^/]+)$/;
+const PUSH_SUBSCRIPTION_PATH = /^\/v1\/push-subscriptions\/(?<pushSubscriptionId>[^/]+)$/d;
 const PUSH_KEY_PATH = "/v1/push-key";
 
 const notFound = (pushSubscriptionId: string): Response =>
@@ -99,9 +100,11 @@ export const handlePushSubscriptions = async (
   authenticate: Authenticate,
 ): Promise<Response | null> => {
   const listing = url.pathname === PUSH_SUBSCRIPTIONS_PATH && (request.method === "GET" || request.method === "POST");
-  const matched = request.method === "DELETE" ? PUSH_SUBSCRIPTION_PATH.exec(url.pathname)?.[1] : undefined;
+  const deleting = request.method === "DELETE" ? PUSH_SUBSCRIPTION_PATH.exec(url.pathname) : null;
+  const matched = deleting?.[1];
   const key = url.pathname === PUSH_KEY_PATH && request.method === "GET";
   if (!listing && matched === undefined && !key) return null;
+  nameCall(env, request, deleting);
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
   if (key) return pushKey(env);

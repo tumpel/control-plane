@@ -129,6 +129,7 @@ import {
   pagedQuery,
   textMatches,
 } from "./paging.ts";
+import { nameCall } from "./rate-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
 import { fireTriggers } from "./triggers.ts";
 
@@ -139,9 +140,9 @@ export type Authenticate = (request: Request, env: Env) => Promise<Caller | Resp
 const START_PATH = "/v1/github-connection/start";
 const CONNECTION_PATH = "/v1/github-connection";
 const INSTALLATIONS_PATH = "/v1/github-connection/installations";
-const INSTALLATION_PATH = /^\/v1\/github-connection\/installations\/([^/]+)$/;
+const INSTALLATION_PATH = /^\/v1\/github-connection\/installations\/(?<installationId>[^/]+)$/d;
 const REPOSITORIES_PATH = "/v1/github-connection/repositories";
-const ISSUES_PATH = /^\/v1\/github-connection\/repositories\/([^/]+)\/([^/]+)\/issues$/;
+const ISSUES_PATH = /^\/v1\/github-connection\/repositories\/(?<owner>[^/]+)\/(?<name>[^/]+)\/issues$/d;
 const fetcher: Fetch = (url, init) => fetch(url, init);
 const stateKey = (env: Env): Promise<CryptoKey> => keyStoreOf(env).signingKey(STATE_KEY_PURPOSE);
 const expiry = (now: number): string => new Date(now + STATE_TTL_MS).toISOString();
@@ -462,6 +463,7 @@ export const handleGitHubConnection = async (
   const issuesOf = getting ? ISSUES_PATH.exec(url.pathname) : null;
   const known = starting || reading || listing || repositories;
   if (!known && deleting === null && issuesOf === null) return null;
+  nameCall(env, request, deleting ?? issuesOf);
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
   if (deleting !== null) return handleDelete(caller, env, decodeURIComponent(deleting[1] ?? ""));
@@ -936,6 +938,7 @@ export const handleGitHubPage = async (
   const pages = [APP_SETUP_PATH, APP_CREATED_PATH, APP_INSTALLED_PATH];
   const confirming = request.method === "POST" && url.pathname === APP_INSTALLED_PATH;
   if (!confirming && (request.method !== "GET" || !pages.includes(url.pathname))) return null;
+  nameCall(env, request);
   const person = await signedIn(request, env);
   if (!person.ok) {
     return htmlPage(env, url, 401, (links) =>
@@ -1093,6 +1096,7 @@ const handleWorkflowRun = async (
 
 export const handleGitHubWebhook = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
   if (request.method !== "POST" || url.pathname !== WEBHOOK_PATH) return null;
+  nameCall(env, request);
   const deadline = AbortSignal.timeout(RELEASE_DEADLINE_MS);
   const secret = await webhookSecret(env.DB, keyStoreOf(env));
   if (secret === null) {

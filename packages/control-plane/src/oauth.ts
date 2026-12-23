@@ -21,7 +21,7 @@ import { type CentralDb, centralDb } from "./db/client.ts";
 import { boundValue } from "./db/values.ts";
 import { fromBase64 } from "./envelope";
 import type { OAuthErrorCode } from "./http";
-import { type Caller, personCaller } from "./identity";
+import { type Caller, personCaller, type SignedInCaller } from "./identity";
 
 export const AUTHORIZE_PATH = "/oauth/authorize";
 export const CONSENT_PATH = "/oauth/consent";
@@ -631,10 +631,21 @@ export const revokeToken = async (binding: D1Database, token: string, clientId: 
   return null;
 };
 
-export const callerForAccessToken = async (binding: D1Database, token: string, now: number): Promise<Caller | null> => {
+export const callerForAccessToken = async (
+  binding: D1Database,
+  token: string,
+  now: number,
+): Promise<SignedInCaller | null> => {
   const row = await centralDb(binding)
-    .select({ tenantId: memberships.tenantId, principalId: memberships.principalId, role: memberships.role })
+    .select({
+      tenantId: memberships.tenantId,
+      principalId: memberships.principalId,
+      role: memberships.role,
+      grantId: oauthTokens.grantId,
+      name: oauthClients.clientName,
+    })
     .from(oauthTokens)
+    .innerJoin(oauthClients, eq(oauthClients.clientId, oauthTokens.clientId))
     .innerJoin(
       memberships,
       and(eq(memberships.tenantId, oauthTokens.tenantId), eq(memberships.principalId, oauthTokens.principalId)),
@@ -647,7 +658,11 @@ export const callerForAccessToken = async (binding: D1Database, token: string, n
       ),
     )
     .get();
-  return row === undefined ? null : personCaller(row.tenantId, row.principalId, PrincipalRoleSchema.parse(row.role));
+  if (row === undefined) return null;
+  return {
+    ...personCaller(row.tenantId, row.principalId, PrincipalRoleSchema.parse(row.role)),
+    client: { kind: "SignIn", grantId: row.grantId, name: row.name },
+  };
 };
 
 const RegisteredRedirects = z.tuple([z.url()], z.url());
