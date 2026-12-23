@@ -664,8 +664,8 @@ export class TenantRecords {
       .innerJoin(sql`json_each(${events}) AS entry`, sql`true`)
       .where(
         and(
-          sql`(instr(${events}, '"event":"SoftLimitPassed"') > 0 OR instr(${events}, '"event":"UsageNearLimit"') > 0)`,
-          inJsonList(entry("$.payload.event"), ["SoftLimitPassed", "UsageNearLimit"]),
+          sql`(instr(${events}, '"event":"SoftLimitPassed"') > 0 OR instr(${events}, '"event":"UsageNearLimit"') > 0 OR instr(${events}, '"event":"WakeTriggersNearLimit"') > 0)`,
+          inJsonList(entry("$.payload.event"), ["SoftLimitPassed", "UsageNearLimit", "WakeTriggersNearLimit"]),
           gte(entry("$.createdAt"), this.eventsKeptSince()),
         ),
       )
