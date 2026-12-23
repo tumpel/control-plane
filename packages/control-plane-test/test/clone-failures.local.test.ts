@@ -83,11 +83,12 @@ test("a subscription's turn that cannot reach the repository host runs again on 
   await failClone(last, UNREACHABLE);
   const paused = await subscription();
   assert.deepEqual(paused.state === "Paused" && paused.reason, { kind: "DeliveryFailed", turnId: last.turnId });
-  const { state, lastTurn } = await read(sessionId);
-  assert.deepEqual(
-    { state, reason: lastTurn?.state === "Failed" && lastTurn.reason },
-    { state: "Stopped", reason: "RepositoryUnreachable" },
+  const failure = must(
+    await run.api.GET("/v1/turns/{turnId}/failure", { params: { path: { turnId: last.turnId } } }),
+    "GET /v1/turns/{turnId}/failure",
   );
+  assert.equal(failure.reason, "RepositoryUnreachable");
+  assert.equal((await read(sessionId)).state, "Stopped");
 
   const send = async (prompt: string) =>
     must(
