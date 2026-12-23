@@ -23,7 +23,6 @@ import type { NewTenantEvent } from "./tenant-events.ts";
 import {
   everySubscription,
   inFlight,
-  type SessionRecord,
   type StoredEvent,
   type SubscriptionDetails,
   type SubscriptionRecord,
@@ -59,6 +58,8 @@ type SavedBatch = { kind: "Saved"; prompt: string; lastEventId: number };
 
 const DELIVERY_FAILURE_LIMIT = 3;
 const START_REFUSAL_LIMIT = 10;
+const EVENTS_LOST =
+  "The session waited so long for a host that crew events may have left the event log unread. Delete this subscription and create a new one.";
 
 const { crews, subscriptionRecords } = tenantSchema;
 
@@ -336,9 +337,11 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }
 
   protected expireQueuedSubscriptions(now: number): void {
-    this.records.transaction(() => {
-      for (const row of this.openQueued()) if (Date.parse(row.expiresAt) <= now) this.end(row, "Expired", now);
-    });
+    this.records.transaction(() => this.endExpired(this.openQueued(), now));
+  }
+
+  private endExpired(open: SubscriptionRecord[], now: number): void {
+    for (const row of open) if (Date.parse(row.expiresAt) <= now) this.end(row, "Expired", now);
   }
 
   private openQueued(sessionId?: string): SubscriptionRecord[] {
@@ -655,9 +658,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
   protected override startPlaced(sessionId: string, subscriptions: SubscriptionRecord[], now: number): void {
     if (subscriptions.length === 0) return;
     for (const subscription of subscriptions) this.records.insertSubscription(subscription);
+    this.endExpired(this.records.openSubscriptions(sessionId), now);
     const oldest = this.oldestEventId();
     for (const row of this.activeSubscriptions(sessionId))
-      if (row.cursorEventId < oldest - 1) this.queueDelivery(row, this.records.presentSession(sessionId), now);
+      if (row.cursorEventId < oldest - 1) this.pause(row, { kind: "ByRequest", message: EVENTS_LOST }, now);
       else this.deliverIfDue(row.subscriptionId, now);
   }
 
@@ -682,15 +686,11 @@ export abstract class TenantSubscriptions extends TenantSessions {
       if (!this.records.hasEventAfter(row.cursorEventId, listened(row), (event) => reaches(row, event, subscribed)))
         return null;
     }
-    return this.queueDelivery(row, session, now);
-  }
-
-  private queueDelivery({ subscriptionId, prompt }: SubscriptionRecord, session: SessionRecord, now: number): string {
-    const turn = this.newTurn(session, session.hostId, session.boxId, { prompt }, now, {
+    const turn = this.newTurn(session, session.hostId, session.boxId, { prompt: row.prompt }, now, {
       kind: "Subscription",
       subscriptionId,
     });
-    this.due?.add(session.sessionId);
+    this.due?.add(row.sessionId);
     return turn.turn_id;
   }
 
