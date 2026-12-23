@@ -7118,10 +7118,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.collectSnapshots(tenantId, stored, Date.now());
       return null;
     };
-    const known = openRequest() ?? storedSnapshot();
-    const orders = known === undefined ? await this.ordersOut(hostId).catch(unprocessed) : [];
-    if (!Array.isArray(orders)) return orders;
-    const request = openRequest() ?? orders.find(isAnswered);
+    let request = openRequest();
+    if (request === undefined && storedSnapshot() === undefined) {
+      const orders = await this.ordersOut(hostId).catch(unprocessed);
+      if (!Array.isArray(orders)) return orders;
+      request = openRequest() ?? orders.find(isAnswered);
+    }
     if (request === undefined) {
       if (message.type === "SnapshotFailed") return null;
       return answered();
