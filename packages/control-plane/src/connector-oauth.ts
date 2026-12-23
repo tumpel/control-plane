@@ -403,21 +403,19 @@ export const turnTokenRefused = (detail: string): Response =>
     { "www-authenticate": "Bearer" },
   );
 
-export type TurnBearer = { tenantId: string; token: string };
-
 export const turnBearer = async (
   token: string,
   key: CryptoKey,
   turnId: string,
   holderId: string,
   holder: string,
-): Promise<TurnBearer | Response> => {
+): Promise<{ tenantId: string } | Response> => {
   const tenantId = tenantOfTurnToken(token);
   if (tenantId === null) return turnTokenRefused(`the request carries no turn credential for ${holder}`);
   if (!(await turnTokenMatches(key, token, turnId, holderId))) {
     return turnTokenRefused(`the token is not the one turn ${turnId} holds for ${holder}`);
   }
-  return { tenantId, token };
+  return { tenantId };
 };
 
 export const singleFlight = <T>(inFlight: Map<string, Promise<T>>, key: string, run: () => Promise<T>): Promise<T> => {

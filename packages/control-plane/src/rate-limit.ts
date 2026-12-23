@@ -121,7 +121,6 @@ export const rateRefused = ({ client, limit, hard, retryAt }: AdmissionRefused):
 const RECOVERY_CALL = "POST /ops/recovery";
 
 const READING_CALLS: ReadonlySet<string> = new Set([
-  "POST /v1/turns/{turnId}/steer-inbox",
   "POST /v1/turns/{turnId}/connectors/{connectorId}/token",
   "POST /v1/turns/{turnId}/github-tokens/{owner}",
   "POST /v1/triggers/test",

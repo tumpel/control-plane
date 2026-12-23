@@ -165,7 +165,7 @@ import {
   TIMESTAMP_ORDER,
   textMatches,
 } from "./paging.ts";
-import { personaFileKey, sha256Hex } from "./persona-files";
+import { personaFileKey } from "./persona-files";
 import {
   HARNESS_DEFAULT,
   type ModelSource,
@@ -254,7 +254,6 @@ import {
   packsPrefixKey,
   STORE_DELETE_BATCH,
 } from "./snapshot-keys.ts";
-import { STEER_CONNECTOR_ID, STEER_SETTINGS_PATH, steerSettings } from "./steer.ts";
 import { storageFailed } from "./storage.ts";
 import { clearSupersededFailure, forgetSupervisorUpdates, type SupervisorUpdateMessage } from "./supervisor-updates";
 import { armTenantAlarm } from "./tenant-alarm.ts";
@@ -705,7 +704,6 @@ const ON_HOST = ["Starting", "Running", "Idle", "Stopping", "Suspended"];
 
 const RECALL_TOKEN_VARIABLE = "CDE_CONNECTOR_RECALL";
 const RECALL_ENDPOINT_VARIABLE = "RECALL_ENDPOINT";
-const UNTYPED_PERSONA_FILE = "application/octet-stream";
 const IN_FLIGHT = ["Offered", "Running"];
 const MIB = 1024 ** 2;
 
@@ -4775,14 +4773,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
         kind: "Unsupported",
         detail: `turn ${turnId} runs ${session.harness}, and only Claude Code takes a steer`,
       };
-    if (!turn.takes_steers && !(await this.readsInbox(tenantId, session.personaId)))
-      return {
-        kind: "Unsupported",
-        detail: `turn ${turnId} runs in a box that takes a steer only when the persona's ${STEER_SETTINGS_PATH} is a JSON object`,
-      };
     if ((await this.ordersOutOf(turn)).length > 0) return { kind: "NotRunning", state: "Running" };
     const late = this.steerRefusal(tenantId, turnId);
     if (late !== null) return late;
+    const running = this.presentTurnRow(turnId);
+    if (!running.takes_steers)
+      return {
+        kind: "Unsupported",
+        detail: `turn ${turnId} runs in a box that takes no steer`,
+      };
     const steerId = newId();
     const { turnSteers: steers } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
@@ -4793,8 +4792,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .get();
     const createdAt = Math.max(now, (newest?.createdAt ?? 0) + 1);
     db.insert(steers).values({ steerId, turnId, prompt, createdAt, delivered: 0 }).run();
-    const running = this.presentTurnRow(turnId);
-    if (running.takes_steers) await this.pushSteers(running.host_id, [turnId]);
+    await this.pushSteers(running.host_id, [turnId]);
     return { kind: "Sent", steer: { steerId, turnId, prompt, state: "Pending", createdAt } };
   }
 
@@ -4895,62 +4893,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .run();
       return { kind: "Taken", prompts: pending.map((steer) => steer.prompt) };
     });
-  }
-
-  private async readsInbox(tenantId: string, personaId: string): Promise<boolean> {
-    const { personaFiles } = tenantSchema;
-    const held = durableDb(this.ctx.storage, tenantSchema)
-      .select({ digest: personaFiles.digest })
-      .from(personaFiles)
-      .where(and(eq(personaFiles.personaId, personaId), eq(personaFiles.path, STEER_SETTINGS_PATH)))
-      .get();
-    return (await this.mergedSteerSettings(tenantId, held?.digest ?? null)) !== null;
-  }
-
-  private async mergedSteerSettings(tenantId: string, digest: string | null): Promise<string | null> {
-    return steerSettings(digest === null ? null : await this.settingsText(tenantId, STEER_SETTINGS_PATH, digest));
-  }
-
-  private async steerInbox(
-    tenantId: string,
-    session: SessionRow,
-    turnId: string,
-    personaFiles: PersonaFileDownload[],
-    turnKey: CryptoKey,
-    seconds: number,
-    now: number,
-  ): Promise<{ connector: DispatchConnector; personaFiles: PersonaFileDownload[] } | null> {
-    if (session.harness !== "ClaudeCode") return null;
-    const held = personaFiles.find((file) => file.path === STEER_SETTINGS_PATH);
-    const merged = await this.mergedSteerSettings(tenantId, held?.digest ?? null);
-    if (merged === null) return null;
-    const bytes = new Uint8Array(new TextEncoder().encode(merged));
-    const digest = await sha256Hex(bytes);
-    await this.env.STORE.put(personaFileKey(tenantId, digest), bytes);
-    const signer = signerOf(
-      this.env,
-      this.env.R2_BUCKET_NAME,
-      this.env.R2_ACCESS_KEY_ID,
-      this.env.R2_SECRET_ACCESS_KEY,
-    );
-    const settings: PersonaFileDownload = {
-      path: STEER_SETTINGS_PATH,
-      mediaType: UNTYPED_PERSONA_FILE,
-      digest,
-      sizeBytes: bytes.byteLength,
-      downloadUrl: await signer.presign("GET", personaFileKey(tenantId, digest), seconds, new Date(now)),
-      downloadExpiresAt: iso(now + seconds * 1000),
-    };
-    const turn = encodeURIComponent(turnId);
-    return {
-      connector: {
-        connectorId: STEER_CONNECTOR_ID,
-        url: `${session.endpoint}/v1/turns/${turn}/steer-inbox`,
-        tokenUrl: `${session.endpoint}/v1/turns/${turn}/connectors/${STEER_CONNECTOR_ID}/token`,
-        tokenCredential: await turnToken(turnKey, tenantId, turnId, STEER_CONNECTOR_ID),
-      },
-      personaFiles: [...personaFiles.filter((file) => file.path !== STEER_SETTINGS_PATH), settings],
-    };
   }
 
   protected cancelTurn(tenantId: string, turnId: string, cancelledBy: string, now: number): CancelTurn {
@@ -6345,11 +6287,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
             },
           ]
         : [];
-    const files = build === null ? await this.personaFiles(tenantId, session.persona_id, credentialSeconds, now) : [];
-    const inbox =
-      build === null ? await this.steerInbox(tenantId, session, turnId, files, turnKey, credentialSeconds, now) : null;
-    const personaFiles = inbox === null ? files : inbox.personaFiles;
-    if (inbox !== null) connectors.push(inbox.connector);
+    const personaFiles =
+      build === null ? await this.personaFiles(tenantId, session.persona_id, credentialSeconds, now) : [];
     return {
       kind: "Ready",
       harnessVersion: guest.harnessVersion,
