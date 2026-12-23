@@ -86,7 +86,7 @@ export const guardEdge = async (env: GuardedEnv, key: string): Promise<void> => 
   const { success } = await env.EDGE_GUARD.limit({ key });
   if (success) return;
   throw new RateLimited(
-    `This sender passed the fixed limit that protects the platform. Nothing of this request was written. Send it again after ${EDGE_WINDOW_SECONDS} seconds.`,
+    `This sender passed the fixed limit that protects the platform. Nothing of this request was written. Send it again after ${EDGE_WINDOW_SECONDS} seconds`,
     EDGE_WINDOW_SECONDS,
   );
 };
@@ -113,7 +113,7 @@ export const secondsUntil = (at: string): number => Math.max(1, Math.ceil((Date.
 export const rateRefused = ({ client, limit, hard, retryAt }: AdmissionRefused): RateLimited => {
   const seconds = secondsUntil(retryAt);
   return new RateLimited(
-    `${passedHard(client, limit, hard)}. Nothing of this request was written. Send it again after ${seconds} ${seconds === 1 ? "second" : "seconds"}.`,
+    `${passedHard(client, limit, hard)}. Nothing of this request was written. Send it again after ${seconds} ${seconds === 1 ? "second" : "seconds"}`,
     seconds,
   );
 };

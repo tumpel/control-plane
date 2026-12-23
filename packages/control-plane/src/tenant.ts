@@ -26,7 +26,7 @@ import {
   useRate,
 } from "./client-rate.ts";
 import type { ConfigWrite } from "./configs.ts";
-import { centralDb, type DurableDb, durableDb } from "./db/client.ts";
+import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { dropTable, inJsonList, rowId, sqliteMaster } from "./db/values.ts";
 import { migrateDurableObject } from "./durable-migrate";

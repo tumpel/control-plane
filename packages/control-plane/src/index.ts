@@ -117,7 +117,7 @@ import {
 } from "./device";
 import type { EventChannel } from "./event-channel.ts";
 import { handleEvents } from "./events.ts";
-import { WEBHOOK_PATH as GITHUB_WEBHOOK_PATH, REPOSITORY_TOKEN } from "./github.ts";
+import { REPOSITORY_TOKEN } from "./github.ts";
 import { handleGitHubConnection, handleGitHubPage, handleGitHubWebhook } from "./github-handlers.ts";
 import { handleGitHubTokens } from "./github-tokens.ts";
 import { HARNESS_CATALOG } from "./harness-catalog";
