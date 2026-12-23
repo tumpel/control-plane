@@ -1,4 +1,6 @@
 import {
+  AdmitInputSchema,
+  AdmitResultSchema,
   ApplyConfigInputSchema,
   ApplyConfigResultSchema,
   ArbiterCreateSchema,
@@ -188,6 +190,8 @@ import {
   ReadUsageResultSchema,
   RecordSendRefusalInputSchema,
   RecordSendRefusalResultSchema,
+  RecordSoftLimitPassInputSchema,
+  RecordSoftLimitPassResultSchema,
   RecordStartRefusalInputSchema,
   RecordStartRefusalResultSchema,
   RemoveSecretMemberInputSchema,
@@ -788,6 +792,8 @@ export const TENANT_OPERATIONS = {
   readUsage: { input: ReadUsageInputSchema, result: ReadUsageResultSchema },
   readLimits: { input: ReadLimitsInputSchema, result: ReadLimitsResultSchema },
   setLimits: { input: SetLimitsInputSchema, result: SetLimitsResultSchema },
+  admit: { input: AdmitInputSchema, result: AdmitResultSchema },
+  recordSoftLimitPass: { input: RecordSoftLimitPassInputSchema, result: RecordSoftLimitPassResultSchema },
   readSessionLifecycle: { input: ReadSessionLifecycleInputSchema, result: ReadSessionLifecycleResultSchema },
   setSessionLifecycle: { input: SetSessionLifecycleInputSchema, result: SetSessionLifecycleResultSchema },
   prepareOffer: { input: PrepareOfferInputSchema, result: PrepareOfferResultSchema },
@@ -801,8 +807,12 @@ export type TenantResult<O extends TenantOperation> = z.infer<Operations[O]["res
 export type TenantRefusal = z.infer<typeof TenantRefusalSchema>;
 export type TenantRequest = { tenantApiVersion: number; operation: string; input: unknown };
 export type TenantResponse = { result: unknown } | TenantRefusal;
+type AdmittingOperation = "admit" | "connectorDelivered";
+type Answer<O extends TenantOperation> = O extends AdmittingOperation
+  ? TenantResult<O> | TenantLimitRefusal
+  : TenantResult<O>;
 type Handlers<Operation extends TenantOperation> = {
-  [O in Operation]: (input: TenantInput<O>) => TenantResult<O> | Promise<TenantResult<O>>;
+  [O in Operation]: (input: TenantInput<O>, tenantApiVersion: number) => Answer<O> | Promise<Answer<O>>;
 };
 export type TenantHandlers = Handlers<Exclude<TenantOperation, "listSecretSets">> & {
   listSecretSets: (input: TenantInput<"listSecretSets">) => TenantResult<"listSecretSets">;
@@ -822,6 +832,7 @@ const CALLER_CHECKED: ReadonlySet<string> = new Set([
 ]);
 
 export const REPLACED_WORKER_TENANT_API_VERSION = 90;
+export const ADMISSION_TENANT_API_VERSION = 110;
 
 const protocolOf = (operation: string): { Oldest: number; Version: number } =>
   operation === "hostMessage" || operation === "prepareOffer" || CALLER_CHECKED.has(operation)
@@ -834,14 +845,19 @@ const invalid = (operation: string, error: z.ZodError): TenantRefusal => ({
   issues: error.issues.map((issue) => `${issue.path.join(".") || "request"}: ${issue.message}`),
 });
 
+const isRefusal = (answer: object): answer is TenantLimitRefusal => "refusal" in answer;
+
 const run = <O extends Exclude<TenantOperation, "listSecretSets">>(
   handlers: Handlers<O>,
   operation: O,
   input: unknown,
+  tenantApiVersion: number,
 ) => {
   const parsed = TENANT_OPERATIONS[operation].input.safeParse(input);
   if (!parsed.success) return invalid(operation, parsed.error);
-  return Promise.resolve(handlers[operation](parsed.data as TenantInput<O>)).then((result) => ({ result }));
+  return Promise.resolve(handlers[operation](parsed.data as TenantInput<O>, tenantApiVersion)).then((answer) =>
+    isRefusal(answer) ? answer : { result: answer },
+  );
 };
 
 export const serveTenantRequest = async (
@@ -868,10 +884,11 @@ export const serveTenantRequest = async (
     if (!parsed.success) return invalid(operation, parsed.error);
     return { result: handlers.listSecretSets(parsed.data) };
   }
-  return run(handlers, operation, input);
+  return run(handlers, operation, input, tenantApiVersion);
 };
 
 type TenantStub = { handle(request: TenantRequest): Promise<TenantResponse> };
+export type TenantNamespace = { getByName(name: string): TenantStub };
 
 const refused = (tenantId: string, operation: string, refusal: TenantRefusal): Error => {
   if (refusal.refusal === "TenantLimitReached") return new TenantLimited(tenantId, refusal);
@@ -884,7 +901,7 @@ const refused = (tenantId: string, operation: string, refusal: TenantRefusal): E
   );
 };
 
-export const tenantApi = (namespace: { getByName(name: string): TenantStub }, tenantId: string) => ({
+export const tenantApi = (namespace: TenantNamespace, tenantId: string) => ({
   call: async <O extends TenantOperation>(operation: O, input: TenantInput<O>): Promise<TenantResult<O>> => {
     const response = await namespace
       .getByName(tenantId)

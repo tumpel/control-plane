@@ -17,7 +17,7 @@ import type { Caller } from "./identity";
 import type { Env } from "./index";
 import { listQuery, pagedQuery } from "./paging.ts";
 import { degradedOnly, placementRefusals } from "./placement";
-import { nameCall } from "./rate-limit.ts";
+import { guardAddress, nameCall } from "./rate-limit.ts";
 import { releaseUnreadable } from "./releases";
 import { placeableFix, why } from "./sessions.ts";
 import { tenantApi } from "./tenant-api.ts";
@@ -194,6 +194,7 @@ export const handleClaudeSetups = async (
   const raw = decodeURIComponent(rawId ?? "");
   const path = ClaudeSetupPathSchema.safeParse({ claudeSetupId: raw });
   if (tail === "/token") {
+    await guardAddress(env, request);
     if (!path.success) return boxTokenRefused(`no Claude setup ${raw} takes this token`);
     return writeToken(request, env, path.data.claudeSetupId);
   }

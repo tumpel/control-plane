@@ -35,6 +35,7 @@ const NOUNS = {
   PrebuildConfigurations: "prebuild-configuration",
   PrebuildConfigurationSecretSets: "prebuild-secret-set",
   PrebuildSettingsOperations: "prebuild-settings",
+  DeploymentLimitsOperations: "deployment-limits",
   Connections: "connection",
   GitHubActionsConnections: "github-actions",
   CircleCIConnections: "circleci",
@@ -67,6 +68,7 @@ const VERBS = {
   Sessions_listStopFailures: "stop-failures",
   Prebuilds_getFailure: "failure",
   PrebuildSettingsOperations_update: "set",
+  DeploymentLimitsOperations_update: "set",
   StaticConnectors_create: "create-static",
   OAuthConnectors_create: "create-oauth",
 };
@@ -160,6 +162,16 @@ const CLI_ONLY = {
 };
 
 const MCP_ONLY = {
+  DeploymentLimitsOperations_get: {
+    tool: "tumpel_deployment_limits_get",
+    reason:
+      "the pinned CLI has no tumpel deployment-limits get yet; it leaves this list when the CLI ships the command",
+  },
+  DeploymentLimitsOperations_update: {
+    tool: "tumpel_deployment_limits_set",
+    reason:
+      "the pinned CLI has no tumpel deployment-limits set yet; it leaves this list when the CLI ships the command",
+  },
   Crews_create: {
     tool: "tumpel_crew_create",
     reason: "the pinned CLI has no tumpel crew create yet; it leaves this list when the CLI ships the command",

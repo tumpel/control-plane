@@ -25,6 +25,7 @@ import {
   CrewListQuerySchema,
   CrewPathSchema,
   CrewUpdateSchema,
+  DeploymentLimitsPatchSchema,
   DeviceListQuerySchema,
   DevicePathSchema,
   DraftTriggerTestSchema,
@@ -280,7 +281,7 @@ export const TOOLS: ToolDefinition[] = [
   {
     name: "tumpel_whoami",
     description:
-      "Name the endpoint you signed in to, the tenant and principal this connector acts as, and the caller (Person or Turn). Returns {endpoint, tenant, principal, caller}.",
+      "Name the endpoint you signed in to, the tenant and principal this connector acts as, the caller (Person or Turn), and whether you are an operator, who may change the limits of the deployment. Returns {endpoint, tenant, principal, caller, operator}.",
     input: NO_ARGUMENTS,
     request: { method: "GET", path: "/v1/whoami" },
     answer: "rest",
@@ -424,14 +425,28 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/limits",
     NO_ARGUMENTS,
-    "Read the limits the tenant runs under. Returns {source, profile, signals}: source is Free or Configured for the preset of the tenant's tier, or Custom for a profile of its own; profile has writesPerMinute, hostFramesPerMinute and usage, its budgets of {measure, window, limit}; a request rate is a Requests per Minute budget; signals are the latest 20 warnings, newest first, that a soft limit was passed or a budget is nearly spent, and SoftLimitPassed names the client that sent most and its calls.",
+    "Read the limits the tenant runs under. Returns {source, limits, own, profile, signals}. limits holds what counts: writes and reads for each session, device or sign-in, webhookDeliveries for each source, hostFrames for each host, and usage, the budgets the whole tenant shares. Every one has a soft value, which leaves a warning, and a hard value, which refuses; a rate is {perMinute, burst}. own holds what an Owner set, which a lower ceiling may cap. source is Free or Configured for the preset of the tenant's tier, or Custom once an Owner set a limit. profile holds the hard values in the older shape. signals are the latest 20 warnings, newest first; SoftLimitPassed names the client that passed a limit and its calls.",
   ),
   rest(
     "tumpel_limits_set",
     "PUT",
     "/v1/limits",
     TenantLimitsSetSchema,
-    "Set the limits the tenant runs under, Owner only: pass {reset: true} to drop the tenant's own profile and run under the preset of its tier, or every field of a profile (writesPerMinute, hostFramesPerMinute, usage). Refused InvalidRequest past the deployment's ceiling. A Free tenant may set values at or below the Free preset only; anything higher is refused AboveFreeTier. This tool never changes the tier; only the operator of the deployment moves a tenant between tiers. A host takes a new frame limit when it next connects.",
+    "Set limits of the tenant, Owner only. Name the limits to change, each complete with its soft and hard value, such as {writes: {soft: {perMinute, burst}, hard: {perMinute, burst}}}; every limit left out stays. usage replaces the whole list of budgets. Pass {reset: true} to drop the tenant's own limits. A complete profile in the older shape (writesPerMinute, hostFramesPerMinute, usage) sets hard values. Refused InvalidRequest past the deployment's ceiling or with a soft value over its hard one, and AboveFreeTier for a Free tenant past the Free preset. It counts from the next request, and on a connected host within about a minute.",
+  ),
+  rest(
+    "tumpel_deployment_limits_get",
+    "GET",
+    "/v1/deployment-limits",
+    NO_ARGUMENTS,
+    "Read the default limits of this deployment. Returns {defaultTier, free, configured, ceiling}: free and configured are the presets a tenant of that tier starts from, and ceiling is the most an Owner may set. Any signed-in caller may read them.",
+  ),
+  rest(
+    "tumpel_deployment_limits_set",
+    "PATCH",
+    "/v1/deployment-limits",
+    DeploymentLimitsPatchSchema,
+    "Change the default limits or the ceiling of this deployment, operator only: name the limits to change under free, configured or ceiling, each complete with its soft and hard value, and every other value stays. A lower ceiling also lowers what counts for every tenant past it. Refused OperatorRequired for everyone who is not an Owner signed in to the tenant that runs this deployment, and for every session. It counts for every tenant within about a minute.",
   ),
   rest(
     "tumpel_session_lifecycle_get",

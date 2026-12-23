@@ -7,13 +7,13 @@ import {
 } from "@tumpel/schemas";
 import { and, eq, exists, notExists } from "drizzle-orm";
 import type { z } from "zod";
+import type { SignedInClient } from "./client-rate.ts";
 import { sha256Hex, TOKEN_PATTERN } from "./crypto";
 import { devices, memberships, principals, tenants } from "./db/central-schema.ts";
 import { type CentralDb, centralDb } from "./db/client.ts";
 import { boundValue, singleRow } from "./db/values.ts";
 import { derivedId, newId } from "./id.ts";
 import type { TenantTier } from "./limits.ts";
-import type { SignedInClient } from "./soft-limit.ts";
 import { verifyTurnToken } from "./turn-token.ts";
 
 export type Whoami = z.infer<typeof WhoamiSchema>;

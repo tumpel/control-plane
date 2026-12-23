@@ -8,7 +8,7 @@ import { keyStoreOf } from "./key-store.ts";
 import { ownerRequired } from "./members";
 import { CALLBACK_ROUTE, parseCallback, returnTo, STATE_PURPOSE, StateClaimsSchema } from "./openrouter-oauth.ts";
 import { dashboardOrigin, htmlPage } from "./pages";
-import { nameCall } from "./rate-limit.ts";
+import { nameCall, nameOpenCall } from "./rate-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
@@ -84,7 +84,7 @@ export const handleOpenRouterCallback = async (request: Request, url: URL, env: 
   if (request.method !== "GET") return null;
   const matched = CALLBACK_ROUTE.exec(url.pathname);
   if (matched?.[1] === undefined) return null;
-  nameCall(env, request, matched);
+  await nameOpenCall(env, request, matched);
   const refuse = (detail: string) =>
     htmlPage(env, new URL(url.origin), 400, (links) => openRouterNotConnectedPage(links, detail));
   const checked = await readSignedState(await keyStoreOf(env).signingKey(STATE_PURPOSE), matched[1], StateClaimsSchema);

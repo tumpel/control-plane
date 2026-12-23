@@ -4,7 +4,7 @@ Tenant operations have an MCP tool and a CLI command backed by the same REST han
 
 Naming: an operation `Group_op` is the tool `tumpel_<noun>_<verb>` and the command
 `tumpel <noun> <verb>`, where the verb is `op` in kebab-case and the noun comes from the group:
-Identity `(none)`, Devices `devices`, Members `member`, Invitations `invitation`, EnrolmentTokens `host`, Hosts `host`, HarnessCatalog `harness`, Releases `release`, Personas `persona`, Crews `crew`, SecretSets `secret-set`, GitHubConnections `github`, Sessions `session`, SessionStatuses `session`, SessionViews `session`, WakeTriggers `session`, Turns `turn`, Transcripts `transcript`, Snapshots `snapshot`, Prebuilds `prebuild`, PrebuildTemplates `prebuild-template`, PrebuildConfigurations `prebuild-configuration`, PrebuildConfigurationSecretSets `prebuild-secret-set`, PrebuildSettingsOperations `prebuild-settings`, Connections `connection`, GitHubActionsConnections `github-actions`, CircleCIConnections `circleci`, CircleCIProjects `circleci project`, NamespaceConnections `namespace`, TenantConfigs `config`, OAuthGrants `oauth-grant`, ClaudeSetups `claude-setup`, OpenRouterConnections `openrouter`, MistralConnections `mistral`, Connectors `connector`, Events `events`, StaticConnectors `connector`, OAuthConnectors `connector`, Subscriptions `subscription`, Triggers `trigger`, Arbiters `arbiter`, Rulings `ruling`.
+Identity `(none)`, Devices `devices`, Members `member`, Invitations `invitation`, EnrolmentTokens `host`, Hosts `host`, HarnessCatalog `harness`, Releases `release`, Personas `persona`, Crews `crew`, SecretSets `secret-set`, GitHubConnections `github`, Sessions `session`, SessionStatuses `session`, SessionViews `session`, WakeTriggers `session`, Turns `turn`, Transcripts `transcript`, Snapshots `snapshot`, Prebuilds `prebuild`, PrebuildTemplates `prebuild-template`, PrebuildConfigurations `prebuild-configuration`, PrebuildConfigurationSecretSets `prebuild-secret-set`, PrebuildSettingsOperations `prebuild-settings`, DeploymentLimitsOperations `deployment-limits`, Connections `connection`, GitHubActionsConnections `github-actions`, CircleCIConnections `circleci`, CircleCIProjects `circleci project`, NamespaceConnections `namespace`, TenantConfigs `config`, OAuthGrants `oauth-grant`, ClaudeSetups `claude-setup`, OpenRouterConnections `openrouter`, MistralConnections `mistral`, Connectors `connector`, Events `events`, StaticConnectors `connector`, OAuthConnectors `connector`, Subscriptions `subscription`, Triggers `trigger`, Arbiters `arbiter`, Rulings `ruling`.
 `EnrolmentTokens_mint`, `_list` and `_revoke` take the verbs `mint-token`, `list-tokens` and `revoke-token`,
 `Turns_getFailure` and `Prebuilds_getFailure` the verb `failure`, `PrebuildSettingsOperations_update` the verb `set`,
 `StaticConnectors_create` and `OAuthConnectors_create`
@@ -47,6 +47,8 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Crews_get`                              | `tumpel_crew_get`                            | `(none)`                                     |
 | `Crews_list`                             | `tumpel_crew_list`                           | `(none)`                                     |
 | `Crews_update`                           | `tumpel_crew_update`                         | `(none)`                                     |
+| `DeploymentLimitsOperations_get`         | `tumpel_deployment_limits_get`               | `(none)`                                     |
+| `DeploymentLimitsOperations_update`      | `tumpel_deployment_limits_set`               | `(none)`                                     |
 | `Devices_list`                           | `tumpel_devices_list`                        | `tumpel devices list`                        |
 | `Devices_revoke`                         | `tumpel_devices_revoke`                      | `tumpel devices revoke`                      |
 | `EnrolmentTokens_list`                   | `tumpel_host_list_tokens`                    | `tumpel host list-tokens`                    |
@@ -181,6 +183,8 @@ CLI only: tenant operations with a CLI command and no MCP tool:
 
 MCP only: tenant operations with an MCP tool and no CLI command:
 
+- `DeploymentLimitsOperations_get`: the pinned CLI has no tumpel deployment-limits get yet; it leaves this list when the CLI ships the command.
+- `DeploymentLimitsOperations_update`: the pinned CLI has no tumpel deployment-limits set yet; it leaves this list when the CLI ships the command.
 - `Crews_create`: the pinned CLI has no tumpel crew create yet; it leaves this list when the CLI ships the command.
 - `Crews_list`: the pinned CLI has no tumpel crew list yet; it leaves this list when the CLI ships the command.
 - `Crews_get`: the pinned CLI has no tumpel crew get yet; it leaves this list when the CLI ships the command.

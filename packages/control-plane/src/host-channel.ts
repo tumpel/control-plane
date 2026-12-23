@@ -5,7 +5,14 @@ import { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import * as control from "./channel/control.ts";
 import { durableObjectReset, refusal, resendable } from "./channel/failure.ts";
-import { admit, type FrameWindow, openWindow, rateLimitDetail } from "./channel/frame-rate.ts";
+import {
+  admitFrame,
+  type FrameRate,
+  type FramesOfPreviousRelease,
+  frameRateAt,
+  hasFrameRate,
+  signalled,
+} from "./channel/frame-rate.ts";
 import { HostLedger } from "./channel/ledger.ts";
 import type {
   BoxHold,
@@ -20,6 +27,7 @@ import type {
   TurnSteer,
 } from "./channel/protocol.ts";
 import { ANTIGRAVITY_CHANNEL_PROTOCOL, STEER_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
+import { passedHard, type SoftLimitPass } from "./client-rate.ts";
 import { sha256Hex } from "./crypto.ts";
 import { hostChannelProtocols, hostGuestProtocols, hosts } from "./db/central-schema.ts";
 import { centralDb, type DurableDb, durableDb } from "./db/client.ts";
@@ -29,8 +37,8 @@ import { HOST_MIGRATIONS } from "./host-migrations.ts";
 import { type OfferSent, supportsAntigravityGuest } from "./hosts";
 import { problem } from "./http";
 import type { Env } from "./index";
-import { hostLimitsOf, limitsOf } from "./limits.ts";
-import { metricSink, operationalIndex, writeOperationalMetric } from "./metrics-sink.ts";
+import { LIMITS_MAX_AGE_MS, limitsInForce, type RateLimit, readHostLimits } from "./limits.ts";
+import { metricSink, operationalIndex, writeOperationalMetric, writeRateRefused } from "./metrics-sink.ts";
 import {
   builtInRefusal,
   kindRefusal,
@@ -61,7 +69,7 @@ interface ForwardedBeat {
 interface Attachment {
   connection: control.ControlConnection;
   boxCapacity: number | null;
-  frames: FrameWindow;
+  frames: FramesOfPreviousRelease | FrameRate;
   forwarded: ForwardedBeat | null;
   wakes: number;
   heardAt: number | null;
@@ -307,24 +315,42 @@ export class HostChannel extends DurableObject<Env> {
       });
     }
     if (host.revoked === 1) return this.refuseUpgrade();
-    const limits = await hostLimitsOf(this.env.DB, limitsOf(this.env), host.hostId);
+    const { tenantId, limit } = await this.frameLimit(host.hostId);
     if (this.revokedMark()) return this.refuseUpgrade();
-    if (limits === null)
-      throw new Error(`host ${host.hostId} has a channel but no row in the hosts table; enrol it again`);
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
     this.ctx.acceptWebSocket(server);
     const attachment: Attachment = {
       connection: { phase: "Closed" },
       boxCapacity: null,
-      frames: openWindow(limits.hostFramesPerMinute),
+      frames: frameRateAt(limit, null, Date.now()),
       forwarded: null,
       wakes: 0,
       heardAt: null,
-      tenantId: limits.tenantId,
+      tenantId,
     };
     attachment.connection = control.challenge(this.port(server));
     server.serializeAttachment(attachment);
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  private async frameLimit(hostId: string): Promise<{ tenantId: string; limit: RateLimit }> {
+    const read = await readHostLimits(this.env.DB, hostId);
+    if (read === null) throw new Error(`host ${hostId} has a channel but no row in the hosts table; enrol it again`);
+    return { tenantId: read.tenantId, limit: limitsInForce(read.stored).limits.hostFrames };
+  }
+
+  private async readFrameLimitAgain(socket: WebSocket, hostId: string): Promise<void> {
+    const { limit } = await this.frameLimit(hostId);
+    const attachment = this.attachment(socket);
+    socket.serializeAttachment({ ...attachment, frames: frameRateAt(limit, attachment.frames, Date.now()) });
+  }
+
+  private async recordPass(socket: WebSocket, hostId: string, pass: SoftLimitPass, now: number): Promise<void> {
+    const tenantId = await this.tenantOf(hostId);
+    await tenantApi(this.env.TENANT, tenantId).call("recordSoftLimitPass", { tenantId, pass, now });
+    const attachment = this.attachment(socket);
+    if (!hasFrameRate(attachment.frames)) throw new Error(`host ${hostId} passed a frame limit its channel never read`);
+    socket.serializeAttachment({ ...attachment, frames: signalled(attachment.frames) });
   }
 
   private refuseUpgrade(): Response {
@@ -407,8 +433,10 @@ export class HostChannel extends DurableObject<Env> {
   private async handle(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
     const host = this.host();
     if (host === null) throw new Error("a message reached a host object that was never registered");
+    if (!hasFrameRate(this.attachment(socket).frames)) await this.readFrameLimitAgain(socket, host.hostId);
     const attachment = this.attachment(socket);
-    const context = this.context(socket, host, attachment);
+    const passes: SoftLimitPass[] = [];
+    const context = this.context(socket, host, attachment, (pass) => passes.push(pass));
     if (typeof message !== "string") {
       control.close(context.port, CloseCode.ProtocolError, "channel messages are JSON text, not binary");
       return;
@@ -425,6 +453,11 @@ export class HostChannel extends DurableObject<Env> {
         other.close(CloseCode.Replaced, "a newer connection from this host replaced this one");
       }
     }
+    for (const pass of passes) {
+      await this.recordPass(socket, host.hostId, pass, now).catch((error: unknown) => {
+        console.error(`host ${host.hostId} passed its soft frame limit, and the tenant did not record it`, error);
+      });
+    }
     if (event.kind === "FrameRefused") {
       console.error(`FrameRefused: host ${host.hostId} frame ${event.seq}: ${event.reason}`);
       this.recordRefused(operationalIndex(attachment.tenantId ?? this.tenantId), event.frameType, "Protocol", now);
@@ -432,6 +465,7 @@ export class HostChannel extends DurableObject<Env> {
     }
     if (event.kind === "FrameRateLimited") {
       this.recordRefused(operationalIndex(attachment.tenantId ?? this.tenantId), event.frameType, "RateLimited", now);
+      writeRateRefused(this.env, await this.tenantOf(host.hostId), "HostFrames", "Host", now);
       return;
     }
     if (event.kind === "Message") return this.take(socket, host.hostId, event.frame, attachment, context);
@@ -502,6 +536,13 @@ export class HostChannel extends DurableObject<Env> {
   ): Promise<void> {
     if (attachment.connection.phase !== "Open") return;
     await this.heard(socket, now);
+    const held = this.attachment(socket);
+    if (hasFrameRate(held.frames) && now - held.frames.readAt >= LIMITS_MAX_AGE_MS) {
+      socket.serializeAttachment({ ...held, frames: { ...held.frames, readAt: now } });
+      await this.readFrameLimitAgain(socket, hostId).catch((error: unknown) => {
+        console.error(`host ${hostId} keeps its frame limit for a minute, because reading it failed`, error);
+      });
+    }
     const tenantId = await this.tenantOf(hostId);
     const recorded = this.recording.then(() => this.telemetry(tenantId, hostId, beat.telemetry));
     this.recording = recorded.catch(() => undefined);
@@ -768,7 +809,12 @@ export class HostChannel extends DurableObject<Env> {
     };
   }
 
-  private context(socket: WebSocket | null, host: HostRow, attachment: Attachment | null): control.ControlContext {
+  private context(
+    socket: WebSocket | null,
+    host: HostRow,
+    attachment: Attachment | null,
+    softLimitPassed: (pass: SoftLimitPass) => unknown = () => undefined,
+  ): control.ControlContext {
     return {
       port: this.port(socket),
       host: { hostId: host.hostId, publicKey: host.publicKey, revoked: host.revoked === 1 },
@@ -802,15 +848,18 @@ export class HostChannel extends DurableObject<Env> {
         return prepared;
       },
       messageVersions: control.CONTROL_MESSAGE_VERSIONS,
-      admitFrame: () => {
-        if (attachment === null) throw new Error("a frame reached a host channel with no connection");
-        const { window, refused } = admit(attachment.frames, Date.now());
-        attachment.frames = window;
-        if (refused === null) return null;
-        const retryAfter = new Date(refused.retryAfter);
+      admitFrame: (type) => {
+        if (attachment === null || !hasFrameRate(attachment.frames))
+          throw new Error("a frame reached a host channel with no connection, or before its limit was read");
+        const { hard } = attachment.frames.limit;
+        const { frames, pass, retryAt } = admitFrame(attachment.frames, host.hostId, type, Date.now());
+        attachment.frames = frames;
+        if (pass !== null) softLimitPassed(pass);
+        if (retryAt === null) return null;
+        const retryAfter = new Date(retryAt);
         return {
-          reason: `${rateLimitDetail(host.hostId, refused.framesPerMinute)}, so the control plane recorded nothing of this frame; send no frames until ${retryAfter.toISOString()}`,
-          framesPerMinute: refused.framesPerMinute,
+          reason: `${passedHard({ kind: "Host", hostId: host.hostId }, "HostFrames", hard)}, so the control plane recorded nothing of this frame; send no frames until ${retryAfter.toISOString()}`,
+          framesPerMinute: hard.perMinute,
           retryAfter,
         };
       },

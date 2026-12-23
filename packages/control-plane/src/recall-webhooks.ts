@@ -1,5 +1,4 @@
 import {
-  type ConnectorDeliveredInputSchema,
   ConnectorDeliveryHeadersSchema,
   ConnectorPathSchema,
   RecallWakeRefusalSchema,
@@ -16,11 +15,16 @@ import * as tenantSchema from "./db/tenant-schema.ts";
 import { fromBase64, toBase64 } from "./envelope.ts";
 import { noContent, problem } from "./http.ts";
 import type { Env } from "./index.ts";
-import { nameCall } from "./rate-limit.ts";
+import { type AdmissionRefused, guardEdge, nameCall, rateRefused } from "./rate-limit.ts";
 import { sendFailure } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
-import type { ClientCall } from "./soft-limit.ts";
-import { tenantApi } from "./tenant-api.ts";
+import {
+  ADMISSION_TENANT_API_VERSION,
+  type TenantInput,
+  type TenantLimitRefusal,
+  type TenantResult,
+  tenantApi,
+} from "./tenant-api.ts";
 import type { RecallAccount } from "./tenant-connectors.ts";
 import type { SessionDetails, SessionRecord } from "./tenant-records.ts";
 import type { Claim } from "./tenant-sessions.ts";
@@ -45,6 +49,7 @@ export const handleRecallWebhook = async (request: Request, url: URL, env: Env):
   const route = RECALL_WEBHOOK_ROUTE.exec(url.pathname);
   if (route === null) return null;
   nameCall(env, request, route);
+  await guardEdge(env, `webhook ${url.pathname}`);
   const path = RecallWebhookPathSchema.safeParse({ tenantId: route[1], connectorId: route[2] });
   if (!path.success) return signatureRefused();
   const { tenantId, connectorId } = path.data;
@@ -61,17 +66,16 @@ export const handleRecallWebhook = async (request: Request, url: URL, env: Env):
   });
   if (!headers.success) return signatureRefused();
   const body = toBase64(new Uint8Array(await request.arrayBuffer()));
-  const { accepted } = await tenantApi(env.TENANT, tenantId).call("connectorDelivered", {
+  const { accepted, refused } = await tenantApi(env.TENANT, tenantId).call("connectorDelivered", {
     tenantId,
     connectorId,
     body,
     headers: headers.data,
     now: Date.now(),
   });
+  if (refused !== undefined) throw rateRefused(refused);
   return accepted ? noContent() : signatureRefused();
 };
-
-export const isRecallWebhook = (pathname: string): boolean => RECALL_WEBHOOK_ROUTE.test(pathname);
 
 const RECALL_EVENTS = [
   "item.created",
@@ -158,8 +162,10 @@ const recallPrompt = (event: RecallWorkEvent): string => {
 const wokenBy = ({ recallWakes }: SessionDetails, connectorId: string, seq: number): boolean =>
   recallWakes.some((wake) => wake.connectorId === connectorId && wake.seq === seq);
 
+export type DeliveryRefused = AdmissionRefused | TenantLimitRefusal;
+
 export abstract class TenantRecallWebhooks extends TenantConnectorWebhooks {
-  protected abstract countWrites(writes: number, by: ClientCall | null, now: number): void;
+  protected abstract admitDelivery(source: string, call: string, now: number): Promise<DeliveryRefused | null>;
 
   protected async readRecallAccount(origin: string, accessToken: string): Promise<RecallAccount> {
     const response = await recallRequest(new URL("/v2/me", origin), accessToken, "GET");
@@ -168,19 +174,17 @@ export abstract class TenantRecallWebhooks extends TenantConnectorWebhooks {
     return { origin, accountId: account.data.accountId };
   }
 
-  protected async connectorDelivered({
-    tenantId,
-    connectorId,
-    body,
-    headers,
-  }: z.infer<typeof ConnectorDeliveredInputSchema>): Promise<boolean> {
+  protected async connectorDelivered(
+    { tenantId, connectorId, body, headers, now }: TenantInput<"connectorDelivered">,
+    tenantApiVersion: number,
+  ): Promise<TenantResult<"connectorDelivered"> | TenantLimitRefusal> {
     const { recallWebhooks } = tenantSchema;
     const registered = durableDb(this.ctx.storage, tenantSchema)
       .select({ secret: recallWebhooks.secret })
       .from(recallWebhooks)
       .where(eq(recallWebhooks.connectorId, connectorId))
       .get();
-    if (registered === undefined) return false;
+    if (registered === undefined) return { accepted: false };
     const signed = {
       "webhook-id": headers.webhookId,
       "webhook-timestamp": headers.timestamp,
@@ -189,12 +193,16 @@ export abstract class TenantRecallWebhooks extends TenantConnectorWebhooks {
     try {
       new Webhook(registered.secret).verify(fromBase64(body), signed, { jsonParse: false });
     } catch (error) {
-      if (error instanceof WebhookVerificationError) return false;
+      if (error instanceof WebhookVerificationError) return { accepted: false };
       throw error;
     }
-    this.countWrites(1, null, Date.now());
+    const refused =
+      tenantApiVersion < ADMISSION_TENANT_API_VERSION
+        ? null
+        : await this.admitDelivery(`connector ${connectorId}`, "webhook delivery", now);
+    if (refused !== null) return "refusal" in refused ? refused : { accepted: true, refused };
     await this.catchUpRecall(tenantId, connectorId);
-    return true;
+    return { accepted: true };
   }
 
   private async recallAccessToken(connectorId: string): Promise<string> {

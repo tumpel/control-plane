@@ -11,8 +11,8 @@ export const requestFailed = (error: unknown): Response => {
       {
         code: "RateLimited",
         title: "Too many requests",
-        detail: `${error.message}; nothing of this request was written`,
-        fix: `Retry after ${error.retryAfterSeconds} seconds, and send fewer requests a minute`,
+        detail: error.message,
+        fix: "Send the same request again after that time. An Owner reads and raises the limits with /v1/limits",
       },
       { "retry-after": String(error.retryAfterSeconds) },
     );

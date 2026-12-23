@@ -20,6 +20,7 @@ import {
 import {
   BoxDiskLimit,
   BoxMemoryLimit,
+  DeploymentLimitsPatchSchema,
   DeviceApprovalSchema,
   DeviceAuthorizationSchema,
   DeviceCodeRequestSchema,
@@ -83,23 +84,21 @@ import {
   TenantConfigPlanRequestSchema,
   TenantLimitsSchema,
   TenantLimitsSetSchema,
-  TenantTierSchema,
   WhoamiSchema,
   WhoamiWithEndpointSchema,
 } from "@tumpel/schemas";
-import { and, eq, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { accessVerifier, type Verification, type Verify } from "./access";
 import { handleArbiters } from "./arbiters.ts";
+import { boundedTo } from "./bounded-detail.ts";
 import { CHANNEL_PATH } from "./channel/protocol.ts";
 import { handleClaudeSetups } from "./claude-setups";
+import { idOf } from "./client-rate.ts";
 import { applyConfig, planConfig } from "./config-apply.ts";
 import { handleConnections } from "./connections.ts";
 import { handleConnectors } from "./connectors.ts";
 import { handleCrews } from "./crews.ts";
 import { randomToken, sameSecret } from "./crypto";
-import { tenantLimits, tenants } from "./db/central-schema.ts";
-import { centralDb } from "./db/client.ts";
 import { handleReleaseRollout } from "./deploy-drain";
 import {
   approveDeviceCode,
@@ -118,7 +117,7 @@ import {
 } from "./device";
 import type { EventChannel } from "./event-channel.ts";
 import { handleEvents } from "./events.ts";
-import { WEBHOOK_PATH as GITHUB_WEBHOOK_PATH, REPOSITORY_TOKEN } from "./github.ts";
+import { REPOSITORY_TOKEN } from "./github.ts";
 import { handleGitHubConnection, handleGitHubPage, handleGitHubWebhook } from "./github-handlers.ts";
 import { handleGitHubTokens } from "./github-tokens.ts";
 import { HARNESS_CATALOG } from "./harness-catalog";
@@ -179,9 +178,23 @@ import {
   openIdConfiguration,
 } from "./issuer.ts";
 import { keyStoreOf } from "./key-store.ts";
-import { bodyBoundOf, freeProfile, limitsOf, pastBound, type TenantLimitsProfile, type TenantTier } from "./limits.ts";
+import {
+  bodyBoundOf,
+  deploymentFaults,
+  type LimitsPatch,
+  limitsInForce,
+  mergeDeploymentLimits,
+  mergeOwnLimits,
+  ownFromOldProfile,
+  pastMaximum,
+  readDeploymentLimits,
+  readStoredLimits,
+  resetOwnLimits,
+  type StoredLimits,
+  selfFaults,
+} from "./limits.ts";
 import { type Dispatch, mcpEndpoint, mcpRefusal } from "./mcp";
-import { handleMembers, ownerRequired } from "./members";
+import { handleMembers, isOperator, operatorRequired, ownerRequired } from "./members";
 import { handleMetrics } from "./metrics";
 import { CONTROL_PLANE_METRIC_INDEX, type MetricSinkEnv, writeOperationalMetric } from "./metrics-sink.ts";
 import { handleMistralSignIns } from "./mistral-connections.ts";
@@ -251,15 +264,17 @@ import { requestFailed } from "./problems.ts";
 import { handlePushSubscriptions } from "./push-subscriptions.ts";
 import {
   admitCaller,
+  type EdgeGuard,
+  guardAddress,
   nameCall,
   nameCaller,
+  nameOpenCall,
   nestedCall,
-  type RateLimit,
-  rateLimited,
   refuseBody,
   senderOf,
+  tracked,
 } from "./rate-limit.ts";
-import { handleRecallWebhook, isRecallWebhook } from "./recall-webhooks.ts";
+import { handleRecallWebhook } from "./recall-webhooks.ts";
 import { RecoveryRequestSchema } from "./recovery.ts";
 import { noticeRelease } from "./release-notices.ts";
 import { readPublishedRelease } from "./releases";
@@ -275,7 +290,6 @@ import { SecretSetQuery } from "./secret-set-list.ts";
 import { deleteSnapshots, type SnapshotDeletionMessage } from "./session-archive.ts";
 import { handleSessions, secretUnionConflict } from "./sessions";
 import { settingsOf } from "./settings";
-import { idOf } from "./soft-limit.ts";
 import { handleSubscriptions } from "./subscriptions.ts";
 import type { PersonaPatch, PersonaWrite, Tenant } from "./tenant";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
@@ -314,11 +328,9 @@ export interface Env extends SignerEnv, MetricSinkEnv {
   SESSION_ARCHIVE: Queue<SnapshotDeletionMessage>;
   SESSION_ARCHIVE_QUEUE: string;
   TUMPEL_SETTINGS: unknown;
-  TUMPEL_LIMITS: unknown;
+  OPERATOR_TENANT_ID?: string;
   TUMPEL_RECOVERY?: unknown;
-  TENANT_READ_RATE: RateLimit;
-  TENANT_WRITE_RATE: RateLimit;
-  WEBHOOK_RATE: RateLimit;
+  EDGE_GUARD: EdgeGuard;
   ACCESS_ISSUER: string;
   ACCESS_AUD: string;
   ACCESS_PROOF_COMMON_NAME?: string;
@@ -405,7 +417,8 @@ const handleSignUp = async (request: Request, url: URL, env: Env): Promise<Respo
   const body = await parseBody(request, SignUpSchema, "signUp");
   if (!body.ok) return body.response;
   const now = Date.now();
-  const { whoami, created } = await signUp(env.DB, signed.email, body.value.name, limitsOf(env).defaultTier, now);
+  const { defaultTier } = await readDeploymentLimits(env.DB);
+  const { whoami, created } = await signUp(env.DB, signed.email, body.value.name, defaultTier, now);
   if (created) {
     await tenantApi(env.TENANT, whoami.tenant.tenantId).call("open", { tenantId: whoami.tenant.tenantId, now });
   }
@@ -524,10 +537,10 @@ const deviceCaller = async (request: Request, env: Env): Promise<Caller | Respon
       "Run tumpel login, or sign the dashboard in again",
     );
   }
-  nameCaller(env, caller);
+  await nameCaller(env, caller);
   const refused = turnRefusal(caller, request);
   if (refused !== null) return refused;
-  await admitCaller(env, caller, request);
+  await admitCaller(env, caller);
   return caller;
 };
 
@@ -535,7 +548,9 @@ const handleWhoami = async (request: Request, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
   const endpoint = new URL(request.url).origin;
-  return json(WhoamiWithEndpointSchema.parse({ ...(await whoamiOf(env.DB, caller)), endpoint, caller: caller.origin }));
+  const whoami = await whoamiOf(env.DB, caller);
+  const operator = isOperator(caller, env.OPERATOR_TENANT_ID);
+  return json(WhoamiWithEndpointSchema.parse({ ...whoami, endpoint, caller: caller.origin, operator }));
 };
 
 const handleListTenants = async (request: Request, url: URL, env: Env): Promise<Response> => {
@@ -1436,32 +1451,26 @@ const aboveFreeTier = (detail: string): Response =>
     code: "AboveFreeTier",
     title: "Above the Free tier",
     detail: `the tenant is on the Free tier, and ${detail}`,
-    fix: "Set limits at or below the Free preset, or ask the operator of this deployment to move the tenant off the Free tier",
+    fix: "Set limits at or below the Free preset, or ask an operator of this deployment to raise it or to move the tenant off the Free tier",
   });
 
-const profileRefusal = (profile: TenantLimitsProfile, tier: TenantTier, env: Env): Response | null => {
-  const limits = limitsOf(env);
-  const pastFree = tier === "Free" ? pastBound(profile, freeProfile(limits)) : [];
-  if (pastFree.length > 0) return aboveFreeTier(`the profile goes past the Free preset: ${pastFree.join("; ")}`);
-  const pastCeiling = pastBound(profile, limits.ceiling);
-  if (pastCeiling.length > 0) {
-    return problem(400, {
-      code: "InvalidRequest",
-      title: "Limits past the ceiling",
-      detail: `the profile goes past the ceiling of this deployment: ${pastCeiling.join("; ")}`,
-      fix: "Lower each value to the ceiling or below it",
-    });
-  }
-  return null;
+const invalidLimits = (faults: string[]): Response =>
+  problem(400, {
+    code: "InvalidRequest",
+    title: "Limits refused",
+    detail: boundedTo(ProblemSchema.shape.detail.maxLength, `nothing was changed: ${faults.join("; ")}`),
+    fix: "Correct each value it names. GET /v1/deployment-limits returns the ceiling",
+  });
+
+const ownLimitsRefusal = (patch: LimitsPatch, { deployment, tier }: StoredLimits): Response | null => {
+  const faults = selfFaults(patch);
+  if (faults.length > 0) return invalidLimits(faults);
+  const past = pastMaximum(patch, tier === "Free" ? deployment.free : deployment.ceiling);
+  if (past.length === 0) return null;
+  return tier === "Free"
+    ? aboveFreeTier(`the change goes past the Free preset: ${past.join("; ")}`)
+    : invalidLimits(past.map((fault) => `past the ceiling of this deployment: ${fault}`));
 };
-
-const tierChanged = (tier: TenantTier): Response =>
-  problem(409, {
-    code: "Conflict",
-    title: "Tier changed",
-    detail: `the tenant left the ${tier} tier while these limits were checked against it; nothing was written`,
-    fix: "Read the limits with tumpel limits get and set them again",
-  });
 
 const handleLimitsSet = async (request: Request, _url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
@@ -1473,37 +1482,13 @@ const handleLimitsSet = async (request: Request, _url: URL, env: Env): Promise<R
   const set = body.value;
   const now = Date.now();
   if ("reset" in set) {
-    await centralDb(env.DB).delete(tenantLimits).where(eq(tenantLimits.tenantId, caller.tenantId)).run();
+    await resetOwnLimits(env.DB, caller.tenantId);
   } else {
-    const db = centralDb(env.DB);
-    const row = await db
-      .select({ tier: tenants.tier })
-      .from(tenants)
-      .where(eq(tenants.tenantId, caller.tenantId))
-      .get();
-    if (row === undefined)
-      throw new Error(`tenant ${caller.tenantId} has a signed-in caller but no row in the tenants table`);
-    const tier = TenantTierSchema.parse(row.tier);
-    const past = profileRefusal(set, tier, env);
+    const stored = await readStoredLimits(env.DB, caller.tenantId);
+    const patch = "writesPerMinute" in set ? ownFromOldProfile(set, limitsInForce(stored).limits) : set;
+    const past = ownLimitsRefusal(patch, stored);
     if (past !== null) return past;
-    const written = await db
-      .insert(tenantLimits)
-      .select(
-        db
-          .select({
-            tenantId: tenants.tenantId,
-            profile: sql<string>`${JSON.stringify(set)}`.as("profile"),
-            updatedAt: sql<number>`${now}`.as("updated_at"),
-          })
-          .from(tenants)
-          .where(and(eq(tenants.tenantId, caller.tenantId), eq(tenants.tier, tier))),
-      )
-      .onConflictDoUpdate({
-        target: tenantLimits.tenantId,
-        set: { profile: sql`excluded.profile`, updatedAt: sql`excluded.updated_at` },
-      })
-      .run();
-    if (written.meta.changes === 0) return tierChanged(tier);
+    await mergeOwnLimits(env.DB, caller.tenantId, patch, now);
   }
   const { limits } = await tenantApi(env.TENANT, caller.tenantId).call("setLimits", {
     tenantId: caller.tenantId,
@@ -1511,6 +1496,25 @@ const handleLimitsSet = async (request: Request, _url: URL, env: Env): Promise<R
     now,
   });
   return json(TenantLimitsSchema.parse(limits));
+};
+
+const handleDeploymentLimitsRead = async (request: Request, _url: URL, env: Env): Promise<Response> => {
+  const caller = await deviceCaller(request, env);
+  if (caller instanceof Response) return caller;
+  return json(await readDeploymentLimits(env.DB));
+};
+
+const handleDeploymentLimitsSet = async (request: Request, _url: URL, env: Env): Promise<Response> => {
+  const caller = await deviceCaller(request, env);
+  if (caller instanceof Response) return caller;
+  const refused = operatorRequired(caller, env.OPERATOR_TENANT_ID, "deploymentLimits.update");
+  if (refused !== null) return refused;
+  const body = await parseBody(request, DeploymentLimitsPatchSchema, "deploymentLimits.update");
+  if (!body.ok) return body.response;
+  const { ceiling } = await readDeploymentLimits(env.DB);
+  const faults = deploymentFaults(body.value, ceiling);
+  if (faults.length > 0) return invalidLimits(faults);
+  return json(await mergeDeploymentLimits(env.DB, body.value, Date.now()));
 };
 
 const DEVICE_PATH = /^\/v1\/devices\/(?<deviceId>.+)$/d;
@@ -1676,7 +1680,7 @@ const handleInstallScript = async (_request: Request, url: URL, env: Env): Promi
 const handleReleaseDownload = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
   const matched = RELEASE_DOWNLOAD_PATH.exec(url.pathname);
   if (matched?.[1] === undefined || matched[2] === undefined) return null;
-  nameCall(env, request, matched);
+  await nameOpenCall(env, request, matched);
   const kind = matched[1] === "cli" ? "cli" : "supervisor";
   const binary = RELEASE_BINARIES[kind];
   const browser = wantsHtml(request);
@@ -1749,7 +1753,7 @@ const hostPathOf = (segment: string): Parsed<z.infer<typeof HostPathSchema>> => 
 const handleHost = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
   const channel = CHANNEL_PATH.exec(url.pathname);
   if (request.method === "GET" && channel?.[1]) {
-    nameCall(env, request, channel);
+    await nameOpenCall(env, request, channel);
     return env.HOST.get(env.HOST.idFromName(decodeURIComponent(channel[1]))).fetch(request);
   }
   const matched = HOST_PATH.exec(url.pathname);
@@ -1862,7 +1866,8 @@ const signerMemberships = async (
     const expected = env.ACCESS_PROOF_COMMON_NAME ?? "";
     if (expected === "" || !sameSecret(signed.commonName, expected)) return notTheProofToken();
     const now = Date.now();
-    const proof = await proofCaller(env.DB, signed.commonName, url.hostname, limitsOf(env).defaultTier, now);
+    const { defaultTier } = await readDeploymentLimits(env.DB);
+    const proof = await proofCaller(env.DB, signed.commonName, url.hostname, defaultTier, now);
     if (proof.created) {
       await tenantApi(env.TENANT, proof.caller.tenantId).call("open", { tenantId: proof.caller.tenantId, now });
     }
@@ -1937,11 +1942,11 @@ const handleDeviceDeny = async (request: Request, url: URL, env: Env): Promise<R
 const handleIssuerHost = async (request: Request, url: URL, env: Env): Promise<Response> => {
   const issuer = issuerOf(env);
   if (request.method === "GET" && url.pathname === OPENID_CONFIGURATION_PATH) {
-    nameCall(env, request);
+    await nameOpenCall(env, request);
     return json(OpenIdConfigurationSchema.parse(openIdConfiguration(issuer.issuer)), 200, ISSUER_DOCUMENT_HEADERS);
   }
   if (request.method === "GET" && url.pathname === JWKS_PATH) {
-    nameCall(env, request);
+    await nameOpenCall(env, request);
     return json(IssuerJwksSchema.parse({ keys: await issuer.publishedKeys() }), 200, {
       ...ISSUER_DOCUMENT_HEADERS,
       "cache-control": "public, max-age=300",
@@ -2002,7 +2007,7 @@ const corsHeaders = (request: Request, env: Env): Record<string, string> => {
     "access-control-allow-origin": origin,
     "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
     "access-control-allow-headers": "authorization, content-type, accept, mcp-protocol-version, mcp-method, mcp-name",
-    "access-control-expose-headers": "www-authenticate",
+    "access-control-expose-headers": "www-authenticate, retry-after",
     "access-control-max-age": "86400",
     vary: "origin",
   };
@@ -2057,7 +2062,7 @@ const mcpCaller = async (request: Request, env: Env): Promise<Caller | Response>
       { "www-authenticate": `Bearer error="invalid_token", resource_metadata="${metadata}", scope="${SCOPE}"` },
     );
   }
-  nameCaller(env, caller);
+  await nameCaller(env, caller);
   return caller;
 };
 
@@ -2331,14 +2336,21 @@ const handleRecovery = async (request: Request, _url: URL, env: Env): Promise<Re
 
 type Route = (request: Request, url: URL, env: Env) => Promise<Response>;
 
+const open =
+  (route: Route): Route =>
+  async (request, url, env) => {
+    await guardAddress(env, request);
+    return route(request, url, env);
+  };
+
 const ROUTES: Record<string, Route> = {
   "POST /ops/recovery": handleRecovery,
-  [`POST ${SIGN_UP_PATH}`]: handleSignUp,
+  [`POST ${SIGN_UP_PATH}`]: open(handleSignUp),
   "GET /v1/whoami": (request, _url, env) => handleWhoami(request, env),
   "GET /v1/whoami/tenants": handleListTenants,
-  "POST /v1/device/code": handleDeviceStart,
-  [`POST ${DEVICE_APPROVE_PATH}`]: handleDeviceApprove,
-  [`POST ${DEVICE_DENY_PATH}`]: handleDeviceDeny,
+  "POST /v1/device/code": open(handleDeviceStart),
+  [`POST ${DEVICE_APPROVE_PATH}`]: open(handleDeviceApprove),
+  [`POST ${DEVICE_DENY_PATH}`]: open(handleDeviceDeny),
   "GET /v1/devices": handleDevicesList,
   "GET /v1/oauth-grants": handleGrantsList,
   "POST /v1/tenant-config/plan": handleConfigPlan,
@@ -2352,36 +2364,38 @@ const ROUTES: Record<string, Route> = {
   "GET /v1/harnesses": handleHarnessCatalog,
   "GET /v1/limits": handleLimitsRead,
   "PUT /v1/limits": handleLimitsSet,
+  "GET /v1/deployment-limits": handleDeploymentLimitsRead,
+  "PATCH /v1/deployment-limits": handleDeploymentLimitsSet,
   "GET /v1/session-lifecycle": handleSessionLifecycleRead,
   "PUT /v1/session-lifecycle": handleSessionLifecycleSet,
-  "POST /v1/device/token": (request, _url, env) => handleDeviceToken(request, env),
+  "POST /v1/device/token": open((request, _url, env) => handleDeviceToken(request, env)),
   "POST /v1/enrolment-tokens": handleMint,
   "GET /v1/enrolment-tokens": handleListEnrolmentTokens,
-  "POST /v1/hosts/enrol": handleEnrol,
+  "POST /v1/hosts/enrol": open(handleEnrol),
   "GET /v1/hosts": handleListHosts,
   "GET /v1/hosts/usage": handleListHostUsage,
-  "GET /v1/releases/current": handleCurrentRelease,
-  "GET /v1/releases/rollout": handleReleaseRollout,
-  "GET /v1/releases/install.sh": handleInstallScript,
-  [`GET ${DEVICE_PAGE}`]: handleDevicePage,
+  "GET /v1/releases/current": open(handleCurrentRelease),
+  "GET /v1/releases/rollout": open(handleReleaseRollout),
+  "GET /v1/releases/install.sh": open(handleInstallScript),
+  [`GET ${DEVICE_PAGE}`]: open(handleDevicePage),
   [`POST /mcp`]: (request, _url, env) => handleMcp(request, env),
   [`GET /mcp`]: (request, _url, env) => handleMcp(request, env),
-  [`POST ${REGISTER_PATH}`]: (request, _url, env) => handleRegister(request, env),
-  [`GET ${AUTHORIZE_PATH}`]: handleAuthorize,
-  [`GET ${CONSENT_PATH}`]: handleConsent,
-  [`POST ${CONSENT_PATH}`]: handleConsent,
-  [`POST ${TOKEN_PATH}`]: handleToken,
-  [`POST ${REVOKE_PATH}`]: (request, _url, env) => handleRevoke(request, env),
+  [`POST ${REGISTER_PATH}`]: open((request, _url, env) => handleRegister(request, env)),
+  [`GET ${AUTHORIZE_PATH}`]: open(handleAuthorize),
+  [`GET ${CONSENT_PATH}`]: open(handleConsent),
+  [`POST ${CONSENT_PATH}`]: open(handleConsent),
+  [`POST ${TOKEN_PATH}`]: open(handleToken),
+  [`POST ${REVOKE_PATH}`]: open((request, _url, env) => handleRevoke(request, env)),
 };
 
 const routeRequest = async (request: Request, url: URL, env: Env): Promise<Response> => {
   if (request.method === "GET" && url.pathname === "/healthz") {
-    nameCall(env, request);
+    await nameOpenCall(env, request);
     return json(HealthSchema.parse({ status: "Ok" }));
   }
   const document = wellKnown(url.pathname);
   if (request.method === "GET" && document !== null) {
-    nameCall(env, request);
+    await nameOpenCall(env, request);
     return json(document(url.origin), 200, {
       "cache-control": "public, max-age=3600",
       "access-control-allow-origin": "*",
@@ -2449,6 +2463,7 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
     const download = await handleReleaseDownload(request, url, env);
     if (download) return download;
   }
+  await guardAddress(env, request);
   if (wantsHtml(request)) {
     return htmlPage(env, url, 404, (links) => noSuchPage(links, url.pathname));
   }
@@ -2476,12 +2491,6 @@ const logged = (env: Env, answered: Response): Response => {
   return answered;
 };
 
-const signedWebhook = (pathname: string): "GitHub" | "Recall" | undefined => {
-  if (pathname === GITHUB_WEBHOOK_PATH) return "GitHub";
-  if (isRecallWebhook(pathname)) return "Recall";
-  return undefined;
-};
-
 const answer = async (request: Request, url: URL, env: Env): Promise<Response> => {
   if (url.hostname === env.ISSUER_HOSTNAME) return handleIssuerHost(request, url, env);
   if (request.method === "OPTIONS") return noContent();
@@ -2507,7 +2516,7 @@ const routeOf = (request: Request, url: URL, env: Env): string => {
 };
 
 const serve = async (request: Request, url: URL, env: Env): Promise<Response> => {
-  const limited = rateLimited(env, signedWebhook(url.pathname));
+  const limited = tracked(env);
   const answered = await answer(request, url, limited).catch(requestFailed);
   const cors = url.hostname === env.ISSUER_HOSTNAME ? {} : corsHeaders(request, env);
   return logged(limited, withHeaders(answered, cors));

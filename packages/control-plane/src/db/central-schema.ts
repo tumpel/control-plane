@@ -11,6 +11,12 @@ import {
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
 
+export const deploymentLimits = sqliteTable("deployment_limits", {
+  singleton: integer("singleton").primaryKey(),
+  limits: text("limits").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
 export const deviceApprovals = sqliteTable(
   "device_approvals",
   {
@@ -312,6 +318,14 @@ export const principals = sqliteTable(
   },
   (table) => [unique().on(table.email)],
 );
+
+export const tenantLimitOverrides = sqliteTable("tenant_limit_overrides", {
+  tenantId: text("tenant_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => tenants.tenantId, { onDelete: "cascade" }),
+  overrides: text("overrides").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
 
 export const tenantLimits = sqliteTable("tenant_limits", {
   tenantId: text("tenant_id")

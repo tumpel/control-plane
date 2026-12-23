@@ -94,7 +94,7 @@ export interface ControlContext {
   prepareOffer(offer: StoredOffer): Promise<PreparedOffer>;
   prepareClaudeSetup(stored: StoredClaudeSetupOffer | StoredClaudeSetupCode): Promise<PreparedClaudeSetup>;
   messageVersions: MessageVersions;
-  admitFrame(): FrameRateRefusal | null;
+  admitFrame(type: HostMessage["type"]): FrameRateRefusal | null;
   now(): Date;
 }
 
@@ -587,7 +587,7 @@ export const receive = async (
   const { message } = envelope;
   const arrived = arrival(connection.cursor, envelope.seq);
   if (arrived.kind === "Duplicate") return duplicate(connection, envelope.seq, context);
-  const overRate = context.admitFrame();
+  const overRate = context.admitFrame(message.type);
   if (overRate !== null) {
     refuseOverRate(context.port, envelope.seq, overRate);
     return {

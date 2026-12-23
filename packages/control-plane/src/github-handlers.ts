@@ -129,7 +129,7 @@ import {
   pagedQuery,
   textMatches,
 } from "./paging.ts";
-import { nameCall } from "./rate-limit.ts";
+import { admitDelivery, guardAddress, guardEdge, nameCall, nameOpenCall, nameSender } from "./rate-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
 import { fireTriggers } from "./triggers.ts";
 
@@ -938,7 +938,7 @@ export const handleGitHubPage = async (
   const pages = [APP_SETUP_PATH, APP_CREATED_PATH, APP_INSTALLED_PATH];
   const confirming = request.method === "POST" && url.pathname === APP_INSTALLED_PATH;
   if (!confirming && (request.method !== "GET" || !pages.includes(url.pathname))) return null;
-  nameCall(env, request);
+  await nameOpenCall(env, request);
   const person = await signedIn(request, env);
   if (!person.ok) {
     return htmlPage(env, url, 401, (links) =>
@@ -986,10 +986,9 @@ const handleTriggerEvent = async (
   env: Env,
   event: string,
   deliveryId: string | null,
-  body: ArrayBuffer,
+  payload: unknown,
   noContent: Response,
 ): Promise<Response> => {
-  const payload = parseJson(new TextDecoder().decode(body));
   const delivery = GitHubTriggerDeliverySchema.safeParse(payload);
   if (!delivery.success || deliveryId === null) {
     return problem(400, {
@@ -1003,6 +1002,8 @@ const handleTriggerEvent = async (
   }
   const tenantId = await tenantOfInstallation(env.DB, delivery.data.installation.id);
   if (tenantId === null) return noContent;
+  nameSender(env, { tenantId });
+  await admitDelivery(env, tenantId, `GitHub installation ${delivery.data.installation.id}`, event);
   const repository = delivery.data.repository.html_url;
   await fireTriggers(env, { tenantId, event, deliveryId, repository, payload });
   if (event === "push") return pushed(env, tenantId, repository, deliveryId, payload, noContent);
@@ -1052,11 +1053,10 @@ const RELEASE_DEADLINE_MS = 8_000;
 const handleWorkflowRun = async (
   env: Env,
   url: URL,
-  body: ArrayBuffer,
+  payload: unknown,
   noContent: Response,
   deadline: AbortSignal,
 ): Promise<Response> => {
-  const payload = parseJson(new TextDecoder().decode(body));
   const candidate = GitHubReleaseCandidateSchema.safeParse(payload);
   if (!candidate.success) return noContent;
   const { repository, workflow_run: run } = candidate.data;
@@ -1094,6 +1094,8 @@ const handleWorkflowRun = async (
   });
 };
 
+const InstallationDeliverySchema = z.object({ installation: z.object({ id: z.int() }) });
+
 export const handleGitHubWebhook = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
   if (request.method !== "POST" || url.pathname !== WEBHOOK_PATH) return null;
   nameCall(env, request);
@@ -1116,16 +1118,21 @@ export const handleGitHubWebhook = async (request: Request, url: URL, env: Env):
       fix: "Send deliveries from the stage's GitHub App, whose webhook secret the control plane stored at creation",
     });
   }
+  const payload = parseJson(new TextDecoder().decode(body));
+  const delivered = InstallationDeliverySchema.safeParse(payload);
+  await (delivered.success
+    ? guardEdge(env, `installation ${delivered.data.installation.id}`)
+    : guardAddress(env, request));
   const noContent = new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
   const event = request.headers.get("x-github-event");
   const triggered = GitHubTriggerEventSchema.safeParse(event);
   if (triggered.success) {
     const deliveryId = request.headers.get("x-github-delivery");
-    return handleTriggerEvent(env, triggered.data, deliveryId, body, noContent);
+    return handleTriggerEvent(env, triggered.data, deliveryId, payload, noContent);
   }
-  if (event === "workflow_run") return handleWorkflowRun(env, url, body, noContent, deadline);
+  if (event === "workflow_run") return handleWorkflowRun(env, url, payload, noContent, deadline);
   if (event !== "installation") return noContent;
-  const delivery = GitHubInstallationEventSchema.safeParse(parseJson(new TextDecoder().decode(body)));
+  const delivery = GitHubInstallationEventSchema.safeParse(payload);
   if (!delivery.success) {
     return problem(400, {
       code: "InvalidRequest",

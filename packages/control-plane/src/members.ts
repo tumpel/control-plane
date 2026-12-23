@@ -33,7 +33,7 @@ import { type Caller, membershipRole, personCaller, type Role, type Whoami, whoa
 import type { Env } from "./index";
 import { htmlPage, INVITATION_ACCEPT_PATH } from "./pages";
 import { listedPage, listQuery, orderedBy, pagedQuery, textMatches } from "./paging.ts";
-import { nameCall } from "./rate-limit.ts";
+import { nameCall, nameOpenCall } from "./rate-limit.ts";
 
 type Principal = z.infer<typeof PrincipalSchema>;
 type Invitation = z.infer<typeof InvitationSchema>;
@@ -60,6 +60,30 @@ export const ownerRequired = (caller: Caller, operation: string): Response | nul
         detail: `${operation} is for an Owner of the tenant, and you are a ${caller.role} of it`,
         fix: "Ask an Owner of the tenant to do it",
       });
+
+export const isOperator = (caller: Caller, operatorTenantId: string | undefined): boolean =>
+  caller.origin.kind === "Person" && caller.role === "Owner" && caller.tenantId === operatorTenantId;
+
+export const operatorRequired = (
+  caller: Caller,
+  operatorTenantId: string | undefined,
+  operation: string,
+): Response | null => {
+  if (isOperator(caller, operatorTenantId)) return null;
+  const operator =
+    operatorTenantId === undefined
+      ? "this deployment names no operator, because its config value OPERATOR_TENANT_ID is unset"
+      : "you are not one: an operator is an Owner of the tenant that runs this deployment, signed in to that tenant";
+  return problem(403, {
+    code: "OperatorRequired",
+    title: "Operator only",
+    detail: `${operation} is for an operator of this deployment, and ${operator}`,
+    fix:
+      operatorTenantId === undefined
+        ? "Set OPERATOR_TENANT_ID to the id of the tenant that runs this deployment, and deploy"
+        : "Ask an operator of this deployment to do it",
+  });
+};
 
 export const listMembers = async (db: D1Database, tenantId: string): Promise<Principal[]> => {
   const rows = await centralDb(db)
@@ -425,11 +449,11 @@ export const handleMembers = async (
   const { pathname } = url;
   const method = request.method;
   if (method === "GET" && pathname === ACCEPT_PAGE_PATH) {
-    nameCall(env, request);
+    await nameOpenCall(env, request);
     return handleAcceptPage(url, env, await routing.signedIn(request, env));
   }
   if (method === "POST" && pathname === INVITATION_ACCEPT_PATH) {
-    nameCall(env, request);
+    await nameOpenCall(env, request);
     return handleAccept(request, url, env, routing.signedIn, routing.sameOrigin, (reason) =>
       routing.signedOut(url, reason),
     );
