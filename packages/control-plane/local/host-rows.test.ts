@@ -2,14 +2,19 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { CloseCode } from "@tumpel/schemas";
+import { CloseCode, ConnectorAccessTokenSchema, GitHubAccessTokenSchema, TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { type Channel, dial as dialHost, type HostMessage } from "../../control-plane-test/test/channel.ts";
+import { TURN_TOKEN_PURPOSE, turnToken } from "../src/connector-oauth.ts";
+import { convertManifest } from "../src/github.ts";
+import { storeApp } from "../src/github-store.ts";
 import { turnSnapshotIdOf } from "../src/id.ts";
+import { keyStoreOf } from "../src/key-store.ts";
 import { baseHoldKey } from "../src/release-prune.ts";
 import { tenantApi } from "../src/tenant-api.ts";
 import { emptySessionDetails, emptyTurnDetails, type SnapshotRequest } from "../src/tenant-records.ts";
 import { chunkKey } from "../src/transcript.ts";
+import { listenGitHubStub } from "./github-stub.ts";
 
 type HostStub = {
   closeHandled(): Promise<void>;
@@ -36,6 +41,7 @@ type LocalEnv = {
       restart(): Promise<void>;
       refuseBucket(name: "STORE" | "RELEASES", operation: "list" | "delete"): Promise<void>;
       deleteSnapshot(message: { tenantId: string; storageKey: string }): Promise<void>;
+      handleForTenant(request: object, writes: number, waker: null): Promise<object>;
     };
   };
   TENANT_METRICS: { getByName(name: string): { recorded(count: number): Promise<unknown[]> } };
@@ -44,6 +50,8 @@ type LocalEnv = {
 const GRACE_MS = 90_000;
 const IDLE = { sessionIds: [], turnIds: [] };
 const root = fileURLToPath(new URL("..", import.meta.url));
+const gitHub = await listenGitHubStub();
+const SECRETS_KEK = randomBytes(32).toString("base64");
 const harness = createTestHarness({
   root,
   workers: [
@@ -53,12 +61,12 @@ const harness = createTestHarness({
         main: "local/clocked-worker.ts",
         triggers: { crons: [] },
       },
-      vars: { DASHBOARD_ORIGIN: "http://dashboard.localhost" },
+      vars: { DASHBOARD_ORIGIN: "http://dashboard.localhost", GITHUB_API_ORIGIN: gitHub.origin },
       secrets: {
         R2_ACCOUNT_ID: "account",
         R2_ACCESS_KEY_ID: "key",
         R2_SECRET_ACCESS_KEY: "secret",
-        SECRETS_KEK: randomBytes(32).toString("base64"),
+        SECRETS_KEK,
       },
     },
   ],
@@ -1142,4 +1150,52 @@ test("the host object forgets a snapshot order at the next order for its box, an
   const second = await dial("forgets", first.received());
   t.after(second.close);
   assert.deepEqual(await host.askedSnapshots(), []);
+});
+
+test("a running turn's box gets its tokens and reads its steers once the writes of the minute are used up", async () => {
+  const now = await pass("unused", 0);
+  await env.DB.prepare(
+    "INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('spent', 'spent', 1, 1)",
+  ).run();
+  for (const statement of [
+    `INSERT INTO personas (persona_id, tenant_id, name, harness, tumpel_mcp, box_memory_mib, box_disk_mib, created_at, updated_at)
+     VALUES ('persona', 'spent', 'persona', 'ClaudeCode', 1, 4096, 20480, 1, 1)`,
+    session("polls", "unused", "Running", "polls"),
+    `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
+     VALUES ('polls', 'polls', 1, 'Running', 'Working', ${now}, 'unused', 'box', ${now}, ${now}, 'prompt', '${TURN_DETAILS}')`,
+  ])
+    await rowsIn("TENANT", "spent", statement);
+  const keyStore = keyStoreOf({ SECRETS_KEK });
+  const converted = await convertManifest(fetch, gitHub.origin, "code");
+  assert.ok(converted.ok);
+  await storeApp(env.DB as Parameters<typeof storeApp>[0], keyStore, converted.value, null, 1);
+  await env.DB.prepare(
+    `INSERT INTO github_installations (installation_id, tenant_id, account_login, account_type, status, created_at, updated_at)
+     VALUES (2001, 'spent', 'local-user', 'User', 'Active', 1, 1)`,
+  ).run();
+
+  const read = {
+    tenantApiVersion: TenantApiProtocol.Version,
+    operation: "getTurn",
+    input: { tenantId: "spent", turnId: "polls" },
+  };
+  const spend = (writes: number) => env.TENANT.getByName("spent").handleForTenant(read, writes, null);
+  const { limits } = await tenantApi(env.TENANT, "spent").call("readLimits", { tenantId: "spent" });
+  assert.ok("result" in (await spend(limits.profile.writesPerMinute)));
+  assert.ok("writeRateLimited" in (await spend(1)));
+
+  const key = await keyStore.signingKey(TURN_TOKEN_PURPOSE);
+  const post = async (path: string, box: string, holder: string): Promise<unknown> => {
+    const authorization = `Bearer ${box}${await turnToken(key, "spent", "polls", holder)}`;
+    const headers = { authorization, "x-tumpel-steer": "PostToolUse" };
+    const response = await fetch(new URL(`/v1/turns/polls/${path}`, origin), { method: "POST", headers });
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+    return body;
+  };
+  const gitHubToken = await post("github-tokens/local-user", "box.", "github/box/local-user");
+  assert.match(GitHubAccessTokenSchema.parse(gitHubToken).accessToken, /^installation-2001-token-\d+$/);
+  const connectorToken = ConnectorAccessTokenSchema.parse(await post("connectors/tumpel/token", "", "tumpel"));
+  assert.ok(Date.parse(connectorToken.expiresAt ?? "") > now);
+  await post("steer-inbox", "", "steer");
 });

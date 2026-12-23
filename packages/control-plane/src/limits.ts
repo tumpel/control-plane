@@ -161,6 +161,11 @@ export const pastBound = (profile: TenantLimitsProfile, bound: TenantLimitsProfi
     .map((budget) => `usage needs ${budget.measure} per ${budget.window.toLowerCase()} at most ${budget.limit}`),
 ];
 
-const READ_OPERATION = /^(list|get|read)[A-Z]|^(transcriptCursor|connectedAccounts|runningTurnsByHost|followEvents)$/;
+const READ_OPERATION =
+  /^(list|get|read)[A-Z]|^(transcriptCursor|connectedAccounts|runningTurnsByHost|followEvents|turnInBox|supervisorUpdates|openRouterSecretSets)$/;
 
 export const writes = (operation: string): boolean => !READ_OPERATION.test(operation);
+
+const BOX_POLL = /^(serveConnectorToken|takeSteers)$/;
+
+export const spendsWriteRate = (operation: string): boolean => writes(operation) && !BOX_POLL.test(operation);

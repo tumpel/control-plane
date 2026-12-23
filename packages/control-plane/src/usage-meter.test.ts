@@ -41,3 +41,11 @@ test("a tier read after the object opened keeps the counts it already holds", ()
     [{ used: 2, limit: 5 }],
   );
 });
+
+test("a write budget that is used up refuses a box its steers and connector tokens, and not its GitHub token", () => {
+  const meter = new UsageMeter("Configured", [{ measure: "Writes", window: "Hour", limit: 1 }], [], [], START);
+  meter.count("takeSteers", START);
+
+  const refused = (operation: string) => meter.spent(operation, START)?.measure;
+  assert.deepEqual(["takeSteers", "serveConnectorToken", "turnInBox"].map(refused), ["Writes", "Writes", undefined]);
+});
