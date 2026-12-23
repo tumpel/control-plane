@@ -2345,7 +2345,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       queued === null
         ? this.turnRow(turnId)?.state === "Offered" && currentState !== undefined && (leaves || isCold(currentState))
         : this.queuedAttempt(turnId) !== null;
-    if (!waits) return null;
+    if (!waits || this.awaitsKeyRead(session.session_id)) return null;
     if (image.kind === "ReleaseUnreadable") {
       if (!isCold(session.state)) return null;
       if (queued !== null) return this.failQueued(turnId, "ImageNotReleased", image.detail, now);
@@ -4038,9 +4038,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.insertStart(session, newId(), start, record);
       return true;
     });
-    if (!stored) return null;
-    await this.offerHeld(tenantId, null);
-    await this.wakeDiskShort(tenantId, [session.box_disk_mib]);
+    if (stored) await this.wakeDiskShort(tenantId, [session.box_disk_mib]);
     return null;
   }
 

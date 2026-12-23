@@ -433,23 +433,43 @@ test("a merge that is being read outlives a restart, and the waiting build start
   const fifth = push("five");
   await assertWaits(fifth);
 
+  const older = holdNextCommit();
+  const returned = merge("three");
+  await older.asked;
+  await call("prebuildPushed", { ...SANDBOX, deliveryId: "newer", now: NOW + 1 });
+  older.answer();
+  await returned;
+  await assertWaits(fifth);
+  push("five");
+  await tenant().ring();
+  await assertWaits(fifth);
+
   const { asked, answer } = holdNextCommit();
   const merged = merge("six");
   await asked;
-  await giveUpBox(first, second);
+  await finishTurn(first, host);
+  await host.beat({ sessionIds: [first.sessionId, second.sessionId], turnIds: [second.turnId] });
+  assert.deepEqual(await store(`SELECT state FROM session_records WHERE session_id = '${first.sessionId}'`), [
+    { state: "Idle" },
+  ]);
+  await archive(first);
   await assertWaits(fifth);
+
+  const sandbox = await configurationOf(SANDBOX.repository);
+  await call("updatePrebuildConfiguration", { ...sandbox, patch: { automaticBuilds: false } });
+  await publish("0.0.52", newerBase.imageDigest);
   await call("baseImageReleased", { releaseVersion: "0.0.52", baseImage: newerBase, now: NOW + 1 });
   answer();
   const newest = await merged;
-  assert.deepEqual(await store("SELECT due_at FROM prebuild_key_reads"), [{ due_at: NOW + 1 }]);
   await tenant().ring();
   const build = await claimTurn(host);
-  assert.equal(build.prebuildCommitSha, newest);
+  assert.deepEqual([build.prebuildCommitSha, bootedOn(build)], [newest, newerBase.imageDigest]);
 
   await finishBuild(build);
   await finishTurn(second, host);
   await archive(second);
-  await archive(first);
+  await publish("0.0.53", "b".repeat(64));
+  await call("updatePrebuildConfiguration", { ...sandbox, patch: { automaticBuilds: true } });
 });
 
 test("a merge that lands while a host refuses the build moves it to the newest commit", async () => {
