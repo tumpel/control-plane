@@ -8,6 +8,7 @@ const RefusedWakesSchema = z.strictObject({
   notice: z.strictObject({ turnId: z.string(), wakeNames: z.array(z.string()) }).optional(),
 });
 type RefusedWakes = z.infer<typeof RefusedWakesSchema>;
+type Notice = NonNullable<RefusedWakes["notice"]>;
 
 const refusedWakesOf = ({ refusedWakes }: SessionRecord): RefusedWakes =>
   RefusedWakesSchema.parse(JSON.parse(refusedWakes));
@@ -22,16 +23,23 @@ const dropNames = (records: TenantRecords, sessionId: string, dropped: readonly 
   if (wakeNames.length < refused.wakeNames.length) store(records, sessionId, { ...refused, wakeNames });
 };
 
-export const wakeRefused = (
+const carries = ({ turnId, details }: TurnRecord, notice: Notice): boolean =>
+  [turnId, ...details.foldedTurnIds].includes(notice.turnId);
+
+export const keepRefusedWake = (
   records: TenantRecords,
   { sessionId, turnId }: { sessionId: string; turnId: string },
   wakeName: string,
 ): void => {
-  const refused = refusedWakesOf(records.presentSession(sessionId));
-  const { wakeNames, notice } = refused;
-  if (notice?.turnId === turnId && records.presentTurn(turnId).details.foldedTurnIds.length === 0) return;
-  if (wakeNames.includes(wakeName) || wakeNames.length === WAKE_NAMES_KEPT) return;
-  store(records, sessionId, { ...refused, wakeNames: [...wakeNames, wakeName] });
+  const { wakeNames, notice } = refusedWakesOf(records.presentSession(sessionId));
+  const others = (names: string[]): string[] => names.filter((name) => name !== wakeName);
+  const turn = records.turn(turnId);
+  const listed = notice?.wakeNames.includes(wakeName) === true && turn !== null && carries(turn, notice);
+  if (wakeNames.includes(wakeName) && !listed) return;
+  store(records, sessionId, {
+    wakeNames: [...others(wakeNames), wakeName].slice(-WAKE_NAMES_KEPT),
+    notice: listed ? { ...notice, wakeNames: others(notice.wakeNames) } : notice,
+  });
 };
 
 export const wakeAccepted = (records: TenantRecords, sessionId: string, wakeName: string): void =>
@@ -41,30 +49,28 @@ export const forgetRefusedWakes = (records: TenantRecords, sessionId: string): v
   records.updateSession(sessionId, { refusedWakes: "{}" });
 };
 
-export const untoldWakes = (records: TenantRecords, sessionId: string): string[] => {
-  const { wakeNames, notice } = refusedWakesOf(records.presentSession(sessionId));
-  const noticeTurn = notice === undefined ? null : records.turn(notice.turnId);
-  return noticeTurn !== null && inFlight(noticeTurn) ? [] : wakeNames;
-};
+export const refusedWakeNames = (records: TenantRecords, sessionId: string): string[] =>
+  refusedWakesOf(records.presentSession(sessionId)).wakeNames;
 
-export const noticeQueued = (
-  records: TenantRecords,
-  sessionId: string,
-  notice: NonNullable<RefusedWakes["notice"]>,
-): void => {
+export const noticeQueued = (records: TenantRecords, sessionId: string, notice: Notice): void => {
   store(records, sessionId, { ...refusedWakesOf(records.presentSession(sessionId)), notice });
 };
 
-export const noticeOf = (records: TenantRecords, { sessionId, turnId }: TurnRecord): RefusedWakes["notice"] => {
+export const noticeOf = (records: TenantRecords, sessionId: string, turnId: string): Notice | undefined => {
   const { notice } = refusedWakesOf(records.presentSession(sessionId));
   return notice?.turnId === turnId ? notice : undefined;
 };
 
-export const noticeStarted = (records: TenantRecords, { sessionId, turnId, details }: TurnRecord): void => {
+export const waitingNotice = (records: TenantRecords, sessionId: string): TurnRecord | null => {
   const { notice } = refusedWakesOf(records.presentSession(sessionId));
-  if (notice === undefined || ![turnId, ...details.foldedTurnIds].includes(notice.turnId)) return;
-  dropNames(records, sessionId, notice.wakeNames);
+  const turn = notice === undefined ? null : records.turn(notice.turnId);
+  return turn !== null && inFlight(turn) ? turn : null;
+};
+
+export const noticeCompleted = (records: TenantRecords, turn: TurnRecord): void => {
+  const { notice } = refusedWakesOf(records.presentSession(turn.sessionId));
+  if (notice !== undefined && carries(turn, notice)) dropNames(records, turn.sessionId, notice.wakeNames);
 };
 
 export const refusedWakesPrompt = (wakeNames: readonly string[]): string =>
-  `Tumpel refused the wake-up triggers you asked for under ${wakeNames.join(", ")}, because they went past a limit on wake-up triggers, and your turn ended without them. This lists at most ${WAKE_NAMES_KEPT} names. Those calls changed nothing, so nothing wakes this session for what they asked. Look now at what you were waiting for. If you still have to wait, set the triggers again with a list that fits, or set a Schedule trigger, which no limit counts, and look again then. Tumpel sends no other notice when this turn is refused again.`;
+  `Tumpel refused the wake-up triggers you asked for under ${wakeNames.join(", ")}, because they went past a limit on wake-up triggers, and your turn ended without them. This lists the last ${WAKE_NAMES_KEPT} names at most. Those calls changed nothing. Unless you have set another trigger since, nothing wakes this session for what they asked. Look now at what you were waiting for. If you still have to wait, set the triggers again with a list that fits, or set a Schedule trigger, which no limit counts, and look again then. Tumpel sends no other notice when this turn is refused again.`;

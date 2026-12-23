@@ -26,7 +26,7 @@ import { newId } from "./id.ts";
 import type { LimitsProfile } from "./limits.ts";
 import { keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { SettingsUnreadError, UNNAMED_MODEL } from "./persona-model.ts";
-import { forgetRefusedWakes, wakeAccepted, wakeRefused } from "./refused-wakes.ts";
+import { forgetRefusedWakes, wakeAccepted } from "./refused-wakes.ts";
 import { placed, sendFailure, sessionNotFound } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
@@ -524,7 +524,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     }
     if (sessionId !== undefined) {
       const refused = this.targetRefused(sessionId, create);
-      if (refused?.kind === "LimitReached" && caller.kind === "Turn") wakeRefused(this.records, caller, create.name);
+      if (refused?.kind === "LimitReached" && caller.kind === "Turn") this.wakeRefused(caller, create.name);
       if (refused !== null) return refused;
     }
     const wokenId = sessionId ?? handover?.sessionId;
@@ -592,7 +592,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       others,
       held.length - others.length,
     );
-    if (untargeted?.kind === "LimitReached" && caller.kind === "Turn") wakeRefused(this.records, caller, wakeName);
+    if (untargeted?.kind === "LimitReached" && caller.kind === "Turn") this.wakeRefused(caller, wakeName);
     if (untargeted !== null) return untargeted;
 
     const armedBySessionId = caller.kind === "Turn" ? caller.sessionId : undefined;
