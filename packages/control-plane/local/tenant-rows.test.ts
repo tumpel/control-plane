@@ -831,7 +831,7 @@ test("a subscription of a queued session writes its row and an index entry, and 
   await call("archiveSession", { sessionId: session.sessionId, now: Date.now() });
 });
 
-test("a set of wake triggers writes two rows per new one and one per dropped one, a repeat writes none and a refused one writes its wake name once", async () => {
+test("a set of wake triggers writes two rows per new one, two for the signal past the soft limit and one per dropped one, a repeat writes none and a refused one writes its wake name once", async () => {
   const sessionId = "running-4";
   const wake = (field: string) => ({
     source: {
@@ -870,7 +870,7 @@ test("a set of wake triggers writes two rows per new one and one per dropped one
   assert.deepEqual([repeated.set.triggers, repeated.written], [first.set.triggers, 0]);
 
   const fields = Array.from({ length: 10 }, (_, index) => wake(`field-${index}`));
-  await set("pr-0", fields);
+  assert.equal((await set("pr-0", fields)).written, 22);
   const refused = await set("pr-2", fields);
   const limit = { kind: "LimitReached", scope: "Session", held: 13, hard: 20, place: 8 };
   assert.deepEqual([refused.set, refused.written], [limit, 1]);

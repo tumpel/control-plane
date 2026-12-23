@@ -35,7 +35,6 @@ export const keepRefusedWake = (
   const others = (names: string[]): string[] => names.filter((name) => name !== wakeName);
   const turn = records.turn(turnId);
   const listed = notice?.wakeNames.includes(wakeName) === true && turn !== null && carries(turn, notice);
-  if (wakeNames.includes(wakeName) && !listed) return;
   store(records, sessionId, {
     wakeNames: [...others(wakeNames), wakeName].slice(-WAKE_NAMES_KEPT),
     notice: listed ? { ...notice, wakeNames: others(notice.wakeNames) } : notice,

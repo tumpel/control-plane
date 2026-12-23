@@ -2853,9 +2853,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.turnOf(turn);
   }
 
-  private onlyTells(sessionId: string, turnId: string): boolean {
-    if (noticeOf(this.records, sessionId, turnId) === undefined) return false;
-    if (this.records.presentTurn(turnId).details.foldedTurnIds.length > 0) return false;
+  private namesOnlyTold(sessionId: string, turnId: string): string[] | undefined {
+    const notice = noticeOf(this.records, sessionId, turnId);
+    if (notice === undefined || this.records.presentTurn(turnId).details.foldedTurnIds.length > 0) return undefined;
     const { turnSteers: steers } = tenantSchema;
     const steer = durableDb(this.ctx.storage, tenantSchema)
       .select({ steerId: steers.steerId })
@@ -2863,16 +2863,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .where(eq(steers.turnId, turnId))
       .limit(1)
       .get();
-    return steer === undefined;
+    return steer === undefined ? notice.wakeNames : undefined;
   }
 
   protected wakeRefused(caller: { sessionId: string; turnId: string }, wakeName: string): void {
-    if (!this.onlyTells(caller.sessionId, caller.turnId)) keepRefusedWake(this.records, caller, wakeName);
+    if (this.namesOnlyTold(caller.sessionId, caller.turnId) === undefined)
+      keepRefusedWake(this.records, caller, wakeName);
   }
 
   private tellRefusedWakes(sessionId: string, endedTurnId: string, now: number): void {
     const wakeNames = refusedWakeNames(this.records, sessionId);
-    if (wakeNames.length === 0 || this.onlyTells(sessionId, endedTurnId)) return;
+    const told = this.namesOnlyTold(sessionId, endedTurnId) ?? [];
+    if (wakeNames.every((wakeName) => told.includes(wakeName))) return;
     const prompt = refusedWakesPrompt(wakeNames);
     const waiting = waitingNotice(this.records, sessionId);
     if (waiting !== null) {
