@@ -908,6 +908,55 @@ test("a host that reconnects with the box of a stored layer tears it down after 
   await confirmTeardown(id, second);
 });
 
+test("a setup session that an older release asked for its layer twice stops when its host reconnects, and keeps the layer", {
+  timeout: 10_000,
+}, async (t) => {
+  const id = "asked-twice";
+  const first = await runBuild(id);
+  await first.send(complete(id));
+  const { type: _type, sessionId: _session, turnId: _turn, ...order } = await first.next("SnapshotRequest");
+  await answerSnapshot(order, first);
+  await first.next("BoxTeardown");
+  await first.beat({ sessionIds: [id], turnIds: [] });
+  first.close();
+  const { snapshotId, boxId, snapshotSeq, storageKey } = order;
+  const repeated = JSON.stringify([{ snapshotId, boxId, snapshotSeq, storageKey, createdAt: 1 }]);
+  await store(
+    `UPDATE turn_records SET is_open = 1, details = json_set(details, '$.snapshotRequests', json('${repeated}')) WHERE turn_id = '${id}'`,
+  );
+  await store(
+    `UPDATE session_records SET details = json_set(details, '$.openTurnIds', json_array('${id}')) WHERE session_id = '${id}'`,
+  );
+  await restart("TENANT", "tenant");
+
+  const second = await dial(id, first.received());
+  t.after(second.close);
+  await confirmTeardown(id, second);
+  const { state } = await rowsIn("TENANT", "tenant", `SELECT state FROM session_records WHERE session_id = '${id}'`);
+  assert.equal(state, "Stopped");
+  assert.deepEqual(await ended(id), { state: "Completed", reason: undefined, stored: 0, failed: 0 });
+  await deleteConfiguration(id);
+});
+
+test("a setup session with a stored layer reads Stopped when its host is revoked before the box is gone", async (t) => {
+  const id = "revoked-build";
+  const channel = await runBuild(id);
+  t.after(channel.close);
+  await channel.send(complete(id));
+  await answerSnapshot(await channel.next("SnapshotRequest"), channel);
+  await channel.next("BoxTeardown");
+  await tenantApi(env.TENANT, "tenant").call("revokeHost", {
+    tenantId: "tenant",
+    hostId: id,
+    hostName: id,
+    drainUntil: await pass(id, 0),
+    alreadyRevoked: false,
+  });
+  const { state } = await rowsIn("TENANT", "tenant", `SELECT state FROM session_records WHERE session_id = '${id}'`);
+  assert.equal(state, "Stopped");
+  await deleteConfiguration(id);
+});
+
 test("a pause, an activation and a delete after the host failed the teardown each tear the box down again", async (t) => {
   const id = "stuck-box";
   const channel = await runBuild(id);
