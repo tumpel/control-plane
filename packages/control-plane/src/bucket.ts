@@ -11,7 +11,7 @@ export const FULL_BUCKETS: Buckets = { softLeft: 0, hardLeft: 0, countedAt: 0 };
 const refill = ({ perMinute, burst }: Rate, left: number, elapsed: number): number =>
   Math.min(burst * REQUEST_COST, left + elapsed * perMinute);
 
-const fillTime = ({ perMinute }: Rate, missing: number): number => Math.ceil(missing / perMinute);
+const fillTime = ({ perMinute }: Rate, missing: number): number => Math.ceil(Math.max(0, missing) / perMinute);
 
 export const fullAt = ({ soft, hard }: RateLimit, buckets: Buckets): { soft: number; hard: number } => ({
   soft: buckets.countedAt + fillTime(soft, soft.burst * REQUEST_COST - buckets.softLeft),

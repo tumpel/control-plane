@@ -82,6 +82,7 @@ test("a changed limit keeps what a client in debt has left and fills it at the n
   const lowered = { soft: { perMinute: 10, burst: 20 }, hard: { perMinute: 20, burst: 30 } };
   assert.equal(take(lowered, buckets, NOON).retryAt, NOON + 3 * SECOND);
   const { buckets: sixtyLeft } = send(10, WRITES, FULL_BUCKETS, NOON);
+  assert.deepEqual(fullAt(lowered, sixtyLeft), { soft: NOON, hard: NOON });
   const { passedSoft, refused } = send(31, lowered, sixtyLeft, NOON);
   assert.equal(passedSoft[0], 21);
   assert.deepEqual(refused, [31]);
