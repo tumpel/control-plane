@@ -1,5 +1,5 @@
 import type { Caller } from "./identity.ts";
-import { limitsOf, WEBHOOK_DELIVERIES_PER_MINUTE, writes } from "./limits.ts";
+import { limitsOf, spendsWriteRate, WEBHOOK_DELIVERIES_PER_MINUTE } from "./limits.ts";
 import type { RateLimitWaker } from "./rate-limit-wake.ts";
 import type { TenantRequest, TenantResponse } from "./tenant-api.ts";
 
@@ -80,8 +80,9 @@ export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<
         if (property !== "handle") return Reflect.get(target, property);
         return async (request: TenantRequest): Promise<TenantResponse> => {
           await charge(tenantId, "Request");
-          if (writes(request.operation)) await charge(tenantId, "Write");
-          const counted = writes(request.operation) && webhook === undefined && !wrote.has(tenantId);
+          const write = spendsWriteRate(request.operation);
+          if (write) await charge(tenantId, "Write");
+          const counted = write && webhook === undefined && !wrote.has(tenantId);
           if (counted) wrote.add(tenantId);
           const response = await target.handleForTenant(
             request,
