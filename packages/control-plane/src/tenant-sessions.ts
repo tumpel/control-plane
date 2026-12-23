@@ -689,9 +689,6 @@ const evictionFailed = (session: SessionRecord): boolean =>
 const seenAt = (session: SessionRecord, running: TurnRecord | null): number =>
   Math.max(session.updatedAt, running?.updatedAt ?? 0);
 
-const snapshotHeld = (session: SessionRecord, turnId: string): boolean =>
-  session.details.snapshots.some((snapshot) => snapshot.turnId === turnId);
-
 const heldSnapshots = ({ details }: SessionRecord): (StoredSnapshot | FailedSnapshot)[] => [
   ...details.snapshots.filter(({ replaced }) => replaced !== true),
   ...details.snapshotFailures,
@@ -3026,7 +3023,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
           boxId,
           boxRetention: "Warm",
           idleSeconds: this.resolvedLifecycle(session.personaId).idleSeconds,
-          snapshotCurrent: latest === null || snapshotHeld(session, latest.turn_id),
+          snapshotCurrent: latest === null || this.snapshotHeld(session, latest.turn_id),
         };
         const held = this.records
           .openTurns(session)
@@ -5219,6 +5216,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
+  private snapshotHeld(session: SessionRecord, turnId: string): boolean {
+    if (session.details.snapshots.some((snapshot) => snapshot.turnId === turnId)) return true;
+    return this.records.presentTurn(turnId).state === "Completed" && this.setupBuild(session.sessionId) !== null;
+  }
+
   private snapshotOrTeardown(
     sessionId: string,
     boxId: string,
@@ -5226,7 +5228,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): Extract<BoxOrder, { type: "BoxTeardown" | "BoxSuspend" }> | "Snapshot" | null {
     const session = this.records.presentSession(sessionId);
     if (this.openRequests(session).length > 0) return null;
-    if (!snapshotHeld(session, turnId)) return "Snapshot";
+    if (!this.snapshotHeld(session, turnId)) return "Snapshot";
     return this.suspending({ session_id: sessionId, box_id: boxId })
       ? { type: "BoxSuspend", sessionId, boxId }
       : { type: "BoxTeardown", sessionId, boxId };

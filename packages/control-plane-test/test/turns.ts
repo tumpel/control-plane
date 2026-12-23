@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import type { Channel, ControlMessage } from "./channel.ts";
 
-export const storeSnapshot = async (on: Channel) => {
+export const storeSnapshot = async (on: Channel, content = "ct snapshot"): Promise<string> => {
   const snapshot = await on.next("SnapshotRequest");
-  const bytes = Buffer.from("ct snapshot");
+  const bytes = Buffer.from(content);
   assert.equal((await fetch(snapshot.uploadUrl, { method: "PUT", body: bytes })).status, 200);
   await on.send({
     type: "SnapshotDone",
@@ -12,6 +12,7 @@ export const storeSnapshot = async (on: Channel) => {
     sizeBytes: bytes.byteLength,
     digest: createHash("sha256").update(bytes).digest("hex"),
   });
+  return snapshot.storageKey;
 };
 
 export type TurnOffer = Extract<ControlMessage, { type: "TurnOffer" }>;
