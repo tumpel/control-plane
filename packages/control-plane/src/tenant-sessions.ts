@@ -303,6 +303,7 @@ import { cloneFailureOf, advancesStreak as reasonAdvancesStreak } from "./turn-f
 import { usedMibOf } from "./turn-memory.ts";
 import { costBasisOf } from "./turn-metrics.ts";
 import { mintTurnToken, TUMPEL_CONNECTOR_ID, TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
+import { refusedWakesPrompt, takeUntoldWakes } from "./wake-records.ts";
 
 export type Session = z.infer<typeof SessionSchema>;
 export type Turn = z.infer<typeof TurnSchema>;
@@ -2833,6 +2834,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
       },
     });
     return this.turnOf(turn);
+  }
+
+  private tellRefusedWakes(sessionId: string, now: number): void {
+    const wakeNames = takeUntoldWakes(durableDb(this.ctx.storage, tenantSchema), sessionId);
+    if (wakeNames.length === 0) return;
+    const session = this.records.presentSession(sessionId);
+    const send = { prompt: refusedWakesPrompt(wakeNames) };
+    this.newTurn(session, session.hostId, session.boxId, send, now, { kind: "ControlPlane" });
   }
 
   protected abstract releaseRoom(hostId: string, code: ReleaseCode): void;
@@ -6890,13 +6899,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
     turn: TurnRow,
     now: number,
     cancels: boolean,
-    record: (ended: EndedTranscript) => { entered: SessionState; emit: boolean; resetsAt: string | undefined },
+    record: (ended: EndedTranscript) => {
+      entered: SessionState;
+      emit: boolean;
+      resetsAt: string | undefined;
+      tells: boolean;
+    },
   ): Promise<void> {
     const ended = await this.endedTranscript(tenantId, turn);
     const advanced = this.records.transaction(() => {
       const current = this.turnRow(turn.turn_id);
       if (current === null || !IN_FLIGHT.includes(current.state) || current.host_id !== turn.host_id) return null;
-      const { entered, emit, resetsAt } = record(ended);
+      const { entered, emit, resetsAt, tells } = record(ended);
       this.recordCost(turn.turn_id, ended.cost);
       const reset = resetsAt === undefined ? null : Date.parse(resetsAt);
       const resendScheduled =
@@ -6905,6 +6919,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         this.records.updateSession(turn.session_id, {
           details: { resend: { turnId: turn.turn_id, resendAt: iso(reset), attempts: 0 } },
         });
+      else if (tells) this.tellRefusedWakes(turn.session_id, now);
       if (emit) this.sessionEntered(turn.session_id, entered, now, turn.turn_id);
       else this.restartStep(turn.session_id, now);
       this.releaseConnectors();
@@ -7078,6 +7093,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         entered,
         emit: entered !== before || (entered !== "Archived" && entered !== "Suspended"),
         resetsAt: failure.reason === "PlanLimitReached" && entered === "Idle" ? resetsAt : undefined,
+        tells: turn.state === "Running" && reason !== "Cancelled" && entered !== "Failed",
       };
     });
     if (buildFailed) await this.armAlarm();
@@ -7351,6 +7367,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.records.updateSession(sessionId, { state, lastLineSeq: ended.lastLineSeq, updatedAt: now });
       this.appendEvent({ event: "TurnCompleted", turnId, sessionId, ...this.missedSteers(turnId) }, now);
       this.turnSettled({ kind: "Completed", sessionId: request.sessionId, turnId: request.turnId }, now);
+      this.tellRefusedWakes(request.sessionId, now);
       this.sessionEntered(request.sessionId, state, now, request.turnId);
       this.releaseConnectors();
       return this.takeNextWaiting(request.sessionId, now);

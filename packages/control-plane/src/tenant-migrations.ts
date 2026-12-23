@@ -182,6 +182,7 @@ import tenant0175 from "../migrations/tenant/0175_event_pages_signals.sql";
 import tenant0176 from "../migrations/tenant/0176_turn_takes_steers.sql";
 import tenant0177 from "../migrations/tenant/0177_next_box.sql";
 import tenant0178 from "../migrations/tenant/0178_turn_memory.sql";
+import tenant0179 from "../migrations/tenant/0179_refused_wake_names.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -369,4 +370,5 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0176_turn_takes_steers", sql: tenant0176 },
   { name: "0177_next_box", sql: tenant0177 },
   { name: "0178_turn_memory", sql: tenant0178 },
+  { name: "0179_refused_wake_names", sql: tenant0179 },
 ];
