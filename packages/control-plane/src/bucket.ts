@@ -1,28 +1,37 @@
 type Rate = { perMinute: number; burst: number };
 type RateLimit = { soft: Rate; hard: Rate };
 
-export type Buckets = { softFullAt: number; hardFullAt: number };
+export type Buckets = { softLeft: number; hardLeft: number; countedAt: number };
 export type Taken = { buckets: Buckets; passedSoft: boolean; retryAt: number | null };
 
-const MINUTE_MS = 60_000;
+const REQUEST_COST = 60_000;
 
-export const FULL_BUCKETS: Buckets = { softFullAt: 0, hardFullAt: 0 };
+export const FULL_BUCKETS: Buckets = { softLeft: 0, hardLeft: 0, countedAt: 0 };
 
-const fitsAt = ({ perMinute, burst }: Rate, fullAt: number): number =>
-  Math.floor(fullAt - ((burst - 1) * MINUTE_MS) / perMinute);
+const refill = ({ perMinute, burst }: Rate, left: number, elapsed: number): number =>
+  Math.min(burst * REQUEST_COST, left + elapsed * perMinute);
+
+const fillTime = ({ perMinute }: Rate, missing: number): number => Math.ceil(missing / perMinute);
+
+export const fullAt = ({ soft, hard }: RateLimit, buckets: Buckets): { soft: number; hard: number } => ({
+  soft: buckets.countedAt + fillTime(soft, soft.burst * REQUEST_COST - buckets.softLeft),
+  hard: buckets.countedAt + fillTime(hard, hard.burst * REQUEST_COST - buckets.hardLeft),
+});
 
 export const take = ({ soft, hard }: RateLimit, buckets: Buckets, now: number): Taken => {
-  const softFullAt = Math.max(buckets.softFullAt, now);
-  const hardFullAt = Math.max(buckets.hardFullAt, now);
-  const passedSoft = fitsAt(soft, softFullAt) > now;
-  const retryAt = fitsAt(hard, hardFullAt);
-  if (retryAt > now) return { buckets, passedSoft, retryAt };
+  const countedAt = Math.max(buckets.countedAt, now);
+  const elapsed = countedAt - buckets.countedAt;
+  const softLeft = refill(soft, buckets.softLeft, elapsed);
+  const hardLeft = refill(hard, buckets.hardLeft, elapsed);
+  const passedSoft = softLeft < REQUEST_COST;
+  if (hardLeft < REQUEST_COST) {
+    return { buckets, passedSoft, retryAt: countedAt + fillTime(hard, REQUEST_COST - hardLeft) };
+  }
   return {
     buckets: {
-      softFullAt: passedSoft
-        ? Math.max(softFullAt, now + (soft.burst * MINUTE_MS) / soft.perMinute)
-        : softFullAt + MINUTE_MS / soft.perMinute,
-      hardFullAt: hardFullAt + MINUTE_MS / hard.perMinute,
+      softLeft: Math.max(0, softLeft - REQUEST_COST),
+      hardLeft: hardLeft - REQUEST_COST,
+      countedAt,
     },
     passedSoft,
     retryAt: null,

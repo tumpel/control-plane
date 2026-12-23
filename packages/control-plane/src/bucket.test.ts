@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Buckets, FULL_BUCKETS, take } from "./bucket.ts";
+import { type Buckets, FULL_BUCKETS, fullAt, take } from "./bucket.ts";
 
 const NOON = Date.UTC(2026, 11, 23, 12);
 const SECOND = 1_000;
@@ -24,36 +24,37 @@ test("a session bursts, waits two seconds, keeps on and gets quiet, as the timed
   const burst = send(71, WRITES, FULL_BUCKETS, NOON);
   assert.equal(burst.passedSoft[0], 41);
   assert.deepEqual(burst.refused, [71]);
-  assert.equal(take(WRITES, burst.buckets, NOON).retryAt, NOON + 1.5 * SECOND);
 
   const again = send(1, WRITES, burst.buckets, NOON + 2 * SECOND);
   assert.deepEqual(again.refused, []);
 
   let { buckets } = again;
   for (let now = NOON + MINUTE; now <= NOON + 5 * MINUTE; now += 2 * SECOND) {
-    assert.ok(buckets.softFullAt > now);
+    assert.ok(fullAt(WRITES, buckets).soft > now);
     const taken = take(WRITES, buckets, now);
     assert.equal(taken.retryAt, null);
     buckets = taken.buckets;
   }
-  assert.equal(buckets.softFullAt, NOON + 7 * MINUTE);
+  assert.equal(fullAt(WRITES, buckets).soft, NOON + 7 * MINUTE);
 
   const next = send(41, WRITES, buckets, NOON + 8 * MINUTE);
   assert.deepEqual(next.passedSoft, [41]);
   assert.deepEqual(next.refused, []);
 });
 
-test("a jump straight past the hard limit passes the soft one first, and a refused request takes nothing", () => {
+test("a refused request takes nothing, and the next one fits at the moment the refusal names", () => {
   const { buckets } = send(70, WRITES, FULL_BUCKETS, NOON);
-  const jump = send(500, WRITES, FULL_BUCKETS, NOON);
-  assert.equal(jump.passedSoft[0], 41);
-  assert.equal(jump.refused[0], 71);
-  assert.equal(jump.refused.length, 430);
-  assert.deepEqual(jump.buckets, buckets);
+  const refusal = take(WRITES, buckets, NOON);
+  assert.deepEqual(refusal, { buckets, passedSoft: true, retryAt: NOON + 1.5 * SECOND });
+  assert.deepEqual(send(2, WRITES, buckets, NOON + 1.5 * SECOND).refused, [2]);
+});
 
-  const retryAt = NOON + 1.5 * SECOND;
-  assert.equal(take(WRITES, jump.buckets, retryAt - 1).retryAt, retryAt);
-  assert.deepEqual(send(2, WRITES, jump.buckets, retryAt).refused, [2]);
+test("a request fits only once its bucket has earned it, at a rate that is no whole number of milliseconds", () => {
+  const rate = { perMinute: 90, burst: 1 };
+  const limit = { soft: rate, hard: rate };
+  const { buckets } = take(limit, FULL_BUCKETS, NOON);
+  assert.equal(take(limit, buckets, NOON + 666).retryAt, NOON + 667);
+  assert.equal(take(limit, buckets, NOON + 667).retryAt, null);
 });
 
 test("with equal soft and hard values the first refused request is the one that passes the soft limit", () => {
@@ -63,23 +64,36 @@ test("with equal soft and hard values the first refused request is the one that 
   assert.deepEqual(refused, [71, 72]);
 });
 
-test("a rate that changes keeps the moment a client in debt has full buckets again", () => {
-  const { buckets } = send(70, WRITES, FULL_BUCKETS, NOON);
-  assert.deepEqual(buckets, { softFullAt: NOON + 120 * SECOND, hardFullAt: NOON + 105 * SECOND });
-
-  const raised = { soft: { perMinute: 60, burst: 40 }, hard: { perMinute: 120, burst: 70 } };
-  assert.equal(take(raised, buckets, NOON).retryAt, NOON + 70.5 * SECOND);
-  const { passedSoft } = send(1, raised, buckets, NOON + 80 * SECOND);
-  assert.deepEqual(passedSoft, [1]);
-  assert.equal(take(raised, buckets, NOON + 80 * SECOND).buckets.softFullAt, NOON + 120 * SECOND);
-
-  const lowered = { soft: { perMinute: 10, burst: 40 }, hard: { perMinute: 20, burst: 70 } };
-  assert.equal(send(70, lowered, buckets, NOON).refused[0], 36);
+test("a request with an earlier clock than the last one gives a client nothing extra", () => {
+  const { buckets } = send(69, WRITES, FULL_BUCKETS, NOON);
+  const late = take(WRITES, buckets, NOON - 5 * SECOND);
+  assert.equal(late.retryAt, null);
+  assert.equal(take(WRITES, late.buckets, NOON).retryAt, NOON + 1.5 * SECOND);
 });
 
-test("a whole burst fits at a rate that is no whole number of milliseconds a request", () => {
-  const rate = { perMinute: 90, burst: 600 };
-  const { buckets, refused } = send(601, { soft: rate, hard: rate }, FULL_BUCKETS, NOON);
-  assert.deepEqual(refused, [601]);
-  assert.equal(take({ soft: rate, hard: rate }, buckets, NOON).retryAt, NOON + 666);
+test("a changed limit keeps what a client in debt has left and fills it at the new rate", () => {
+  const { buckets } = send(70, WRITES, FULL_BUCKETS, NOON);
+
+  const raised = { soft: { perMinute: 60, burst: 80 }, hard: { perMinute: 120, burst: 140 } };
+  assert.equal(take(raised, buckets, NOON).retryAt, NOON + 0.5 * SECOND);
+  assert.deepEqual(send(3, raised, buckets, NOON + SECOND).refused, [3]);
+  assert.deepEqual(fullAt(raised, buckets), { soft: NOON + 80 * SECOND, hard: NOON + 70 * SECOND });
+
+  const lowered = { soft: { perMinute: 10, burst: 20 }, hard: { perMinute: 20, burst: 30 } };
+  assert.equal(take(lowered, buckets, NOON).retryAt, NOON + 3 * SECOND);
+  const { buckets: sixtyLeft } = send(10, WRITES, FULL_BUCKETS, NOON);
+  const { passedSoft, refused } = send(31, lowered, sixtyLeft, NOON);
+  assert.equal(passedSoft[0], 21);
+  assert.deepEqual(refused, [31]);
+});
+
+test("a raised burst gives a full soft bucket nothing extra while the hard one is in debt", () => {
+  const limit = { soft: { perMinute: 40, burst: 40 }, hard: { perMinute: 40, burst: 70 } };
+  const { buckets } = send(70, limit, FULL_BUCKETS, NOON);
+  assert.deepEqual(fullAt(limit, buckets), { soft: NOON + 60 * SECOND, hard: NOON + 105 * SECOND });
+
+  const raised = { soft: { perMinute: 40, burst: 100 }, hard: { perMinute: 40, burst: 200 } };
+  const { passedSoft, refused } = send(41, raised, buckets, NOON + 60 * SECOND);
+  assert.deepEqual(passedSoft, [41]);
+  assert.deepEqual(refused, [41]);
 });
