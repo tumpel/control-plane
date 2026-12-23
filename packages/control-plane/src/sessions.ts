@@ -1096,10 +1096,9 @@ const patchSession = async (
       fix: "Start a new session with this boxMemoryMib",
     });
   }
-  return neverPlaceableProblem(
-    patched.cause,
-    "change the memory again; until then the session waits with the memory it had",
-  );
+  const retry = "change the memory again; until then the session waits with the memory it had";
+  if (patched.kind === "ReleaseUnreadable") return refuse(422, releaseUnreadable(patched.detail, retry));
+  return neverPlaceableProblem(patched.cause, retry);
 };
 
 export const deleteSession = async (env: Env, caller: Caller, sessionId: string): Promise<Outcome<null>> => {
