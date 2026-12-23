@@ -3,45 +3,50 @@ import { test } from "node:test";
 import { cloneFailureOf } from "./turn-failures.ts";
 
 const URL = "https://github.com/acme/app/";
+const CLONE = "cloning https://github.com/acme/app with GITHUB_TOKEN failed (exit status: 128); git reported:";
+const PULL = "git pull --quiet --ff-only in /root/workspace failed (exit status: 1); git reported:";
+const START = "/opt/tumpel/prebuild.mjs start in /root/workspace";
+
+const UNREACHABLE = { reason: "RepositoryUnreachable", sessionState: "Stopped" };
+const REFUSED = { reason: "RepositoryCloneFailed", sessionState: "Failed" };
+const OTHER = { reason: "RepositoryCloneFailed", sessionState: "Stopped" };
 
 const FAILURES = [
-  ["Other", `fatal: unable to access '${URL}': Could not resolve host: github.com`, "RepositoryUnreachable", "Stopped"],
-  ["Refused", `fatal: unable to access '${URL}': Empty reply from server`, "RepositoryUnreachable", "Stopped"],
+  ["Other", `${PULL} fatal: unable to access '${URL}': Could not resolve host: github.com`, UNREACHABLE],
+  ["Refused", `${CLONE} fatal: unable to access '${URL}': Empty reply from server`, UNREACHABLE],
+  ["Other", `${CLONE} fatal: unable to access '${URL}': The requested URL returned error: 503`, UNREACHABLE],
+  ["Other", `${CLONE} error: RPC failed; curl 18 transfer closed\nfatal: protocol error`, UNREACHABLE],
+  ["Refused", `${CLONE} tumpel: no GitHub token\nfatal: credential helper '!f() {}' told us to quit`, UNREACHABLE],
   [
     "Other",
-    `fatal: unable to access '${URL}': The requested URL returned error: 503`,
-    "RepositoryUnreachable",
-    "Stopped",
+    `git reset --quiet --hard 1a2b3c in /root/workspace failed (exit status: 128); git reported: fatal: unable to access '${URL}': Could not resolve host: github.com`,
+    UNREACHABLE,
   ],
-  ["Other", "error: RPC failed; curl 18 transfer closed\nfatal: protocol error", "RepositoryUnreachable", "Stopped"],
-  ["Refused", "fatal: credential helper '!f() {}' told us to quit", "RepositoryUnreachable", "Stopped"],
-  ["TimedOut", "git was stopped after 120 s", "RepositoryUnreachable", "Stopped"],
-  ["Refused", `fatal: repository '${URL}' not found`, "RepositoryCloneFailed", "Failed"],
-  ["Refused", `fatal: Authentication failed for '${URL}'`, "RepositoryCloneFailed", "Failed"],
+  ["TimedOut", "cloning https://github.com/acme/app did not finish within 120 s", UNREACHABLE],
+  ["Refused", `${CLONE} remote: Repository not found.\nfatal: repository '${URL}' not found`, REFUSED],
+  ["Other", `${PULL} fatal: repository '${URL}' not found`, REFUSED],
+  ["Refused", `${CLONE} fatal: Authentication failed for '${URL}'`, REFUSED],
+  ["Refused", `${CLONE} fatal: could not read Username for 'https://github.com': terminal prompts disabled`, REFUSED],
+  ["Other", `${CLONE} fatal: unable to access '${URL}': The requested URL returned error: 403`, REFUSED],
+  ["Other", `${CLONE} error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403`, REFUSED],
+  ["Other", `${PULL} fatal: Not possible to fast-forward, aborting.`, OTHER],
+  ["Other", `${CLONE} smudge filter: The requested URL returned error: 403`, OTHER],
+  ["DirectoryNotEmpty", "the harness working directory /root/workspace holds files but no repository", OTHER],
   [
-    "Refused",
-    "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
-    "RepositoryCloneFailed",
-    "Failed",
+    "Other",
+    `PostStartFailed: ${START} failed (exit status: 1); /opt/tumpel/prebuild.mjs reported: curl: (22) The requested URL returned error: 403`,
+    OTHER,
   ],
   [
     "Other",
-    `fatal: unable to access '${URL}': The requested URL returned error: 403`,
-    "RepositoryCloneFailed",
-    "Failed",
+    `PostStartFailed: ${START} failed (exit status: 1); /opt/tumpel/prebuild.mjs reported: cloning\nfatal: repository '${URL}' not found`,
+    OTHER,
   ],
-  [
-    "Other",
-    "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403",
-    "RepositoryCloneFailed",
-    "Failed",
-  ],
-  ["Other", "fatal: Not possible to fast-forward, aborting.", "RepositoryCloneFailed", "Stopped"],
-  ["DirectoryNotEmpty", "the directory holds files but no repository", "RepositoryCloneFailed", "Stopped"],
+  ["TimedOut", `${START} did not finish within 90 s (cloneSeconds of the harness)`, OTHER],
 ] as const;
 
-for (const [cause, detail, reason, sessionState] of FAILURES) {
-  test(`a clone that reports "${detail}" fails the turn ${reason} and leaves the session ${sessionState}`, () => {
-    assert.deepEqual(cloneFailureOf(cause, detail), { reason, sessionState });
+for (const [cause, detail, outcome] of FAILURES) {
+  test(`${cause} with "${detail}" fails the turn ${outcome.reason} and leaves the session ${outcome.sessionState}`, () => {
+    assert.deepEqual(cloneFailureOf(cause, detail), outcome);
   });
 }

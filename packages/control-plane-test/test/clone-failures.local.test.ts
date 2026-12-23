@@ -17,9 +17,10 @@ const channel = (await enrolTestHost(run, "Open")).dial();
 after(() => channel.close());
 await channel.welcome;
 
-const UNREACHABLE =
-  "fatal: unable to access 'https://github.com/ct-owner/sandbox/': Could not resolve host: github.com";
-const MISSING = "fatal: repository 'https://github.com/ct-owner/sandbox/' not found";
+const REPORTED =
+  "cloning https://github.com/ct-owner/sandbox with GITHUB_TOKEN failed (exit status: 128); git reported:";
+const UNREACHABLE = `${REPORTED} fatal: unable to access 'https://github.com/ct-owner/sandbox/': Could not resolve host: github.com`;
+const MISSING = `${REPORTED} fatal: repository 'https://github.com/ct-owner/sandbox/' not found`;
 
 const start = async (prompt: string): Promise<string> => {
   const { session } = must(

@@ -6588,7 +6588,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (turn.state === "Failed" && turn.reason === reason) return discard;
     if (!IN_FLIGHT.includes(turn.state)) return null;
     const detail = sessionState === "Failed" ? this.cloneFailureDetail(session, message.detail) : message.detail;
-    this.storeDiscard(session.session_id, hostId, turn.box_id);
     await this.failTurn(tenantId, turn.turn_id, reason, detail, message.failedAt, sessionState);
     return discard;
   }
@@ -6962,6 +6961,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const entered = unborn ? "Stopped" : sessionState;
       this.records.updateSession(turn.session_id, { state: entered, lastLineSeq: ended.lastLineSeq, updatedAt: now });
       if (entered === "Failed") this.recordSessionFailure(turn.session_id, failure.reason, failure.detail);
+      if (reason === "RepositoryCloneFailed" || reason === "RepositoryUnreachable")
+        this.storeDiscard(turn.session_id, turn.host_id, turn.box_id);
       buildFailed = this.recordBuildFailure(
         turn.session_id,
         turn.state === "Offered" ? "Dispatch" : "Build",

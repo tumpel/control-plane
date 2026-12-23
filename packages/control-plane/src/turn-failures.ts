@@ -136,8 +136,9 @@ export const FAILURE_ROUTES: Record<TurnFailureReason, FailureRoute> = {
 export const routedEvent = (event: TenantEvent) =>
   event.event === "TurnFailed" ? { ...event, ...FAILURE_ROUTES[event.reason] } : event;
 
+const GIT_FAILED = /^(?:cloning |git )/;
 const REPOSITORY_REFUSED =
-  /repository '[^']*' not found|Authentication failed for|could not read (?:Username|Password) for|returned error: 403/;
+  /(?:^|git reported: )(?:fatal: repository '[^']*' not found|fatal: Authentication failed for|fatal: could not read (?:Username|Password) for|fatal: unable to access 'https?:[^']*': The requested URL returned error: 403|error: RPC failed; HTTP 403)/m;
 const REPOSITORY_UNREACHABLE =
   /unable to access 'https?:|RPC failed|remote end hung up|early EOF|unexpected disconnect|told us to quit/;
 
@@ -145,6 +146,7 @@ export const cloneFailureOf = (
   cause: string,
   detail: string,
 ): { reason: "RepositoryCloneFailed" | "RepositoryUnreachable"; sessionState: "Failed" | "Stopped" } => {
+  if (!GIT_FAILED.test(detail)) return { reason: "RepositoryCloneFailed", sessionState: "Stopped" };
   if (REPOSITORY_REFUSED.test(detail)) return { reason: "RepositoryCloneFailed", sessionState: "Failed" };
   const unreachable = cause === "TimedOut" || REPOSITORY_UNREACHABLE.test(detail);
   return { reason: unreachable ? "RepositoryUnreachable" : "RepositoryCloneFailed", sessionState: "Stopped" };

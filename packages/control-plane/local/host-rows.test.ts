@@ -1199,3 +1199,34 @@ test("a running turn's box gets its tokens and reads its steers once the writes 
   assert.ok(Date.parse(connectorToken.expiresAt ?? "") > now);
   await post("steer-inbox", "", "steer");
 });
+
+test("a clone failure whose transcript could not be read stores no discard for the box that still runs its turn", async (t) => {
+  const id = "unread-clone";
+  await enrol(id);
+  await runTurn(id, id);
+  const channel = await dial(id);
+  t.after(channel.close);
+  await channel.beat({ sessionIds: [id], turnIds: [id] });
+  const settled = async () => {
+    const query = `SELECT count(*) AS discards FROM box_discards WHERE session_id = '${id}'`;
+    const { discards } = await rowsIn("TENANT", "tenant", query);
+    const { state, reason } = await ended(id);
+    return { state, reason, discards };
+  };
+  const failClone = () =>
+    channel.send({
+      type: "TurnRepositoryCloneFailed",
+      turnId: id,
+      cause: "Other",
+      detail: "git pull --quiet --ff-only in /root/workspace failed (exit status: 1); git reported: fatal: early EOF",
+      failedAt,
+    });
+
+  await env.TENANT.getByName("tenant").refuseBucket("STORE", "list");
+  await assert.rejects(failClone());
+  assert.deepEqual(await settled(), { state: "Running", reason: undefined, discards: 0 });
+
+  await failClone();
+  assert.equal((await channel.next("BoxDiscard")).sessionId, id);
+  assert.deepEqual(await settled(), { state: "Failed", reason: "RepositoryUnreachable", discards: 1 });
+});
