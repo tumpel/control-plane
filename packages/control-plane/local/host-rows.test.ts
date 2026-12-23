@@ -596,8 +596,7 @@ for (const [ending, end] of Object.entries<(id: string, channel: Channel) => unk
     await stopSession(id);
     assert.equal((await channel.next("TurnCancel")).turnId, id);
     await channel.send({ type: "TurnFailed", turnId: id, reason: "Cancelled", detail: "cancelled", failedAt });
-    const { snapshotId } = await channel.next("SnapshotRequest");
-    await answerSnapshot({ snapshotId, storageKey: `tenant/${id}/work/00000001-${snapshotId}` }, channel);
+    await answerSnapshot(await channel.next("SnapshotRequest"), channel);
     assert.equal((await channel.next("BoxTeardown")).sessionId, id);
     await channel.send({ type: "BoxGone", sessionId: id, boxId: "box" });
     const { state } = await rowsIn("TENANT", "tenant", `SELECT state FROM session_records WHERE session_id = '${id}'`);

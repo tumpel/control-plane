@@ -3035,9 +3035,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const requests = this.boxSnapshotRequests(sessionId, boxId);
       for (const request of requests) orders.push(this.snapshotOrder(request, request.createdAt));
 
-      for (const { turnId } of this.openCancels(sessionId, hostId, boxId)) orders.push({ type: "TurnCancel", turnId });
+      const session = this.records.presentSession(sessionId);
+      for (const { turnId } of this.openCancels(session, hostId, boxId)) orders.push({ type: "TurnCancel", turnId });
 
-      if (this.records.presentSession(sessionId).state !== "Stopping") continue;
+      if (session.state !== "Stopping") continue;
       const latest = this.lastRanTurn(sessionId);
       if (latest !== null) {
         const order = this.snapshotOrTeardown(sessionId, boxId, latest.turn_id);
@@ -4936,7 +4937,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
           ? current
           : null;
       };
-      const cancels = this.openCancels(sessionId, session.host_id, session.box_id);
+      const cancels = this.openCancels(this.records.presentSession(sessionId), session.host_id, session.box_id);
       for (const { turnId } of cancels) await this.host(session.host_id).send({ type: "TurnCancel", turnId });
       const evicted = cancels.some(({ details }) => details.failure?.reason === "Evicted");
       if (evicted || stoppingOnBox() === null)
@@ -6490,9 +6491,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.requestSnapshot(tenantId, session, turnId);
   }
 
-  private openCancels(sessionId: string, hostId: string, boxId: string): TurnRecord[] {
+  private openCancels(session: SessionRecord, hostId: string, boxId: string): TurnRecord[] {
     return this.records
-      .openTurns(this.records.presentSession(sessionId))
+      .openTurns(session)
       .filter((turn) => turn.details.cancelRequested && turn.hostId === hostId && turn.boxId === boxId);
   }
 
