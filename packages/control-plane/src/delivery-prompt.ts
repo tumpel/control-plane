@@ -100,7 +100,7 @@ export const deliveryPrompt = (plan: string, tenantId: string, events: StoredEve
   const context: EventReference =
     first.event === "StartRefused"
       ? { code: first.refusal.code }
-      : "sessionId" in first
+      : "sessionId" in first && first.sessionId !== undefined
         ? { sessionId: first.sessionId }
         : {};
   const prompt = `${plan}\n\n${eventReference(first.eventId, first.event, context)}`;

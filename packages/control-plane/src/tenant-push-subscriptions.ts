@@ -46,6 +46,11 @@ type PushOutcome =
 
 type PreparedPush = { kind: "Ready"; payload: Awaited<ReturnType<typeof buildPushPayload>> };
 
+type PushedEvent = { event: "SubscriptionPaused" | "SubscriptionEnded" | "SessionFailed" };
+
+const isPushed = <E extends { event: string }>(event: E): event is Extract<E, PushedEvent> =>
+  event.event === "SubscriptionPaused" || event.event === "SubscriptionEnded" || event.event === "SessionFailed";
+
 const PUSH_SUBSCRIPTION_NAMESPACE = uuidV5("tumpel:push-subscription", uuidV5.URL);
 const PUSH_TTL_SECONDS = 86_400;
 const PUSH_RETRIES = 10;
@@ -537,7 +542,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       tenantId,
       createdAt: row.eventCreatedAt,
     });
-    if (event.event !== "SubscriptionPaused" && event.event !== "SubscriptionEnded") {
+    if (!isPushed(event)) {
       throw new Error(`push delivery ${row.eventId} holds unsupported event ${event.event}`);
     }
     const repository = githubRepository(row.repository);
@@ -571,16 +576,22 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
                   }[event.reason.kind],
             path,
           }
-        : {
-            title: `Subscription ended in ${repository.name}`,
-            body: {
-              SessionArchived: "The session was archived.",
-              SessionFailed: "The session failed.",
-              Expired: "The subscription expired.",
-              GoalMet: "The subscription reached its goal.",
-            }[event.reason],
-            path,
-          };
+        : event.event === "SessionFailed"
+          ? {
+              title: `Session failed in ${repository.name}`,
+              body: "The session takes no more turns. Open it to read what failed.",
+              path,
+            }
+          : {
+              title: `Subscription ended in ${repository.name}`,
+              body: {
+                SessionArchived: "The session was archived.",
+                SessionFailed: "The session failed.",
+                Expired: "The subscription expired.",
+                GoalMet: "The subscription reached its goal.",
+              }[event.reason],
+              path,
+            };
     const payload = await buildPushPayload(
       { data: PushNotificationSchema.parse(data), options: { ttl: PUSH_TTL_SECONDS } },
       {
@@ -739,7 +750,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
 
   protected override appendEvent(event: NewTenantEvent, now: number): number {
     const eventId = super.appendEvent(event, now);
-    if (event.event !== "SubscriptionPaused" && event.event !== "SubscriptionEnded") return eventId;
+    if (!isPushed(event)) return eventId;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const session = this.sessionOrStart(event.sessionId);
     if (session === null) return eventId;
