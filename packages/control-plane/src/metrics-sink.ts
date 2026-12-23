@@ -94,6 +94,8 @@ export const CONTROL_PLANE_METRIC_INDEX = "control-plane";
 export const operationalIndex = (tenantId: string | undefined): string =>
   tenantId === undefined ? CONTROL_PLANE_METRIC_INDEX : `${CONTROL_PLANE_METRIC_INDEX}:${tenantId}`;
 
+export const turnIndex = (tenantId: string): string => `turn:${tenantId}`;
+
 export const writeOperationalMetric = (env: MetricSinkEnv, point: MetricPoint): void => {
   try {
     metricSink(env).write(point);

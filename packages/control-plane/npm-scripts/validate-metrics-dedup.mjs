@@ -4,7 +4,8 @@ import { startRemoteProxySession, unstable_readConfig } from "wrangler";
 import { newId } from "../src/id.ts";
 import { queryAnalytics } from "../src/metrics-analytics.ts";
 import { planCatalog, planSeriesQuery, planTurnQuery, readCatalog, seriesSet, turnPage } from "../src/metrics-query.ts";
-import { METRICS_LIMITS, normaliseDimensions } from "../src/metrics-store.ts";
+import { normaliseDimensions, turnIndex } from "../src/metrics-sink.ts";
+import { METRICS_LIMITS } from "../src/metrics-store.ts";
 
 const HOUR = 3_600_000;
 
@@ -89,7 +90,7 @@ const main = async () => {
     const canonicalOf = (dimensions) => normaliseDimensions(dimensions, METRICS_LIMITS).canonical;
     const baseBlob = `turn.tokens|${canonicalOf(base)}`;
     const stampedBlob = `turn.tokens|${canonicalOf(stamped)}`;
-    const rawSql = `SELECT blob1, blob2 FROM ${table.dataset} WHERE index1 = '${tenantId}' GROUP BY blob1, blob2`;
+    const rawSql = `SELECT blob1, blob2 FROM ${table.dataset} WHERE index1 IN ('${tenantId}', '${turnIndex(tenantId)}') GROUP BY blob1, blob2`;
     const rawBlobs = async () =>
       new Set(value(await queryAnalytics(env, rawSql)).map((row) => `${row.blob1}|${row.blob2}`));
     const settle = async (ready) => {
