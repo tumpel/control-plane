@@ -1006,6 +1006,7 @@ export const sessionRecords = sqliteTable(
     details: text("details").notNull(),
     boot: text("boot").notNull().default(sql`'{}'`),
     nextBox: text("next_box").notNull().default(sql`'{}'`),
+    refusedWakes: text("refused_wakes").notNull().default(sql`'{}'`),
   },
   (table) => [
     index("session_records_closed_created").on(table.createdAt, table.sessionId).where(sql`is_open = 0`),

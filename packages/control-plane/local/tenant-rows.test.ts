@@ -172,7 +172,7 @@ const storeSessions = async (
       '1', 'model', '${hostId}', 'box-' || session_id, 4096, 20480, 0, 0, 'turn-' || session_id, '${last}', i, i, i,
       json_set('${DETAILS}', '$.newestTurnId', 'turn-' || session_id,
         '$.openTurnIds', ${isOpen === 1 ? "json_array('turn-' || session_id)" : "json_array()"},
-        '$.tags', json_array('${prefix}-crew-' || (i / 8))), '{}', '{}'
+        '$.tags', json_array('${prefix}-crew-' || (i / 8))), '{}', '{}', '{}'
     FROM named`);
   await store(`
     INSERT INTO session_record_tags (tag, session_id)
@@ -831,7 +831,7 @@ test("a subscription of a queued session writes its row and an index entry, and 
   await call("archiveSession", { sessionId: session.sessionId, now: Date.now() });
 });
 
-test("a set of wake triggers writes two rows per new one and one per dropped one, a repeat writes none and a refused one changes nothing", async () => {
+test("a set of wake triggers writes two rows per new one and one per dropped one, a repeat writes none and a refused one writes its wake name once", async () => {
   const sessionId = "running-4";
   const wake = (field: string) => ({
     source: {
@@ -873,7 +873,9 @@ test("a set of wake triggers writes two rows per new one and one per dropped one
   await set("pr-0", fields);
   const refused = await set("pr-2", fields);
   const limit = { kind: "LimitReached", scope: "Session", held: 13, hard: 20, place: 8 };
-  assert.deepEqual([refused.set, refused.written], [limit, 0]);
+  assert.deepEqual([refused.set, refused.written], [limit, 1]);
+  assert.equal((await set("pr-2", fields)).written, 0);
+  assert.equal((await set("pr-2", [])).written, 1);
   await set("pr-0", []);
 
   const replaced = await set("pr-1", ["sha", "label", "author"].map(wake));

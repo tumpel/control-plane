@@ -203,6 +203,15 @@ import {
 import { bootChoice, checkoutLayer, type LayerAbsence, PREBUILD_ARCHITECTURE, SETUP_MODEL } from "./prebuild-rules.ts";
 import { signerOf } from "./presign";
 import {
+  keepRefusedWake,
+  noticeCompleted,
+  noticeOf,
+  noticeQueued,
+  refusedWakeNames,
+  refusedWakesPrompt,
+  waitingNotice,
+} from "./refused-wakes.ts";
+import {
   bootArchitectures,
   bootFor,
   bootImage,
@@ -349,7 +358,11 @@ export type NewSession = Omit<TenantInput<"startSession">["input"], "hosts">;
 export type SessionFilter = TenantInput<"listSessions">["filter"];
 type SessionStartedBy = Session["startedBy"];
 type TurnSender = z.infer<typeof TurnSenderSchema>;
-export type SentBy = SessionStartedBy | TurnSender | { kind: "ControlPlane" };
+export type SentBy =
+  | SessionStartedBy
+  | TurnSender
+  | { kind: "ControlPlane" }
+  | { kind: "WakeNotice"; wakeNames: string[] };
 type SessionTagsPatch = z.infer<typeof SessionTagsPatchSchema>;
 type PatchTags = z.infer<typeof PatchSessionTagsResultSchema>["tagged"];
 type PatchSession = TenantResult<"patchSession">["patched"];
@@ -2717,7 +2730,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected resentBy(turn: TurnRecord): { sender: SentBy; caller: TenantInput<"sendTurn">["caller"] } {
     const session = this.records.presentSession(turn.sessionId);
-    const sender = senderOf(turn.details, session) ?? { kind: "ControlPlane" };
+    const notice = noticeOf(this.records, turn.sessionId, turn.turnId);
+    const sender: SentBy =
+      notice === undefined
+        ? (senderOf(turn.details, session) ?? { kind: "ControlPlane" })
+        : { kind: "WakeNotice", wakeNames: notice.wakeNames };
     const caller =
       sender.kind === "Person" || sender.kind === "Turn"
         ? sender
@@ -2832,7 +2849,41 @@ export abstract class TenantSessions extends DurableObject<Env> {
         ...sentDetails(sender),
       },
     });
+    if (sender.kind === "WakeNotice") noticeQueued(this.records, sessionId, { turnId, wakeNames: sender.wakeNames });
     return this.turnOf(turn);
+  }
+
+  private onlyTells(sessionId: string, turnId: string): boolean {
+    if (noticeOf(this.records, sessionId, turnId) === undefined) return false;
+    if (this.records.presentTurn(turnId).details.foldedTurnIds.length > 0) return false;
+    const { turnSteers: steers } = tenantSchema;
+    const steer = durableDb(this.ctx.storage, tenantSchema)
+      .select({ steerId: steers.steerId })
+      .from(steers)
+      .where(eq(steers.turnId, turnId))
+      .limit(1)
+      .get();
+    return steer === undefined;
+  }
+
+  protected wakeRefused(caller: { sessionId: string; turnId: string }, wakeName: string): void {
+    if (!this.onlyTells(caller.sessionId, caller.turnId)) keepRefusedWake(this.records, caller, wakeName);
+  }
+
+  private tellRefusedWakes(sessionId: string, endedTurnId: string, now: number): void {
+    const wakeNames = refusedWakeNames(this.records, sessionId);
+    if (wakeNames.length === 0 || this.onlyTells(sessionId, endedTurnId)) return;
+    const prompt = refusedWakesPrompt(wakeNames);
+    const waiting = waitingNotice(this.records, sessionId);
+    if (waiting !== null) {
+      const { turnId, details } = waiting;
+      const { warning } = details;
+      this.records.updateTurn(turnId, { prompt: warning === undefined ? prompt : `${prompt}\n\n${warning}` });
+      noticeQueued(this.records, sessionId, { turnId, wakeNames });
+      return;
+    }
+    const session = this.records.presentSession(sessionId);
+    this.newTurn(session, session.hostId, session.boxId, { prompt }, now, { kind: "WakeNotice", wakeNames });
   }
 
   protected abstract releaseRoom(hostId: string, code: ReleaseCode): void;
@@ -4402,6 +4453,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       boxId: session.box_id,
       boxMemoryMib: session.box_memory_mib,
       nextBox: toNextBox({}),
+      refusedWakes: "{}",
       boxDiskMib: session.box_disk_mib,
       lastLineSeq: session.last_line_seq,
       createdAt: session.created_at,
@@ -6890,13 +6942,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
     turn: TurnRow,
     now: number,
     cancels: boolean,
-    record: (ended: EndedTranscript) => { entered: SessionState; emit: boolean; resetsAt: string | undefined },
+    record: (ended: EndedTranscript) => {
+      entered: SessionState;
+      emit: boolean;
+      resetsAt: string | undefined;
+      tells: boolean;
+    },
   ): Promise<void> {
     const ended = await this.endedTranscript(tenantId, turn);
     const advanced = this.records.transaction(() => {
       const current = this.turnRow(turn.turn_id);
       if (current === null || !IN_FLIGHT.includes(current.state) || current.host_id !== turn.host_id) return null;
-      const { entered, emit, resetsAt } = record(ended);
+      const { entered, emit, resetsAt, tells } = record(ended);
       this.recordCost(turn.turn_id, ended.cost);
       const reset = resetsAt === undefined ? null : Date.parse(resetsAt);
       const resendScheduled =
@@ -6905,6 +6962,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         this.records.updateSession(turn.session_id, {
           details: { resend: { turnId: turn.turn_id, resendAt: iso(reset), attempts: 0 } },
         });
+      else if (tells) this.tellRefusedWakes(turn.session_id, turn.turn_id, now);
       if (emit) this.sessionEntered(turn.session_id, entered, now, turn.turn_id);
       else this.restartStep(turn.session_id, now);
       this.releaseConnectors();
@@ -7078,6 +7136,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         entered,
         emit: entered !== before || (entered !== "Archived" && entered !== "Suspended"),
         resetsAt: failure.reason === "PlanLimitReached" && entered === "Idle" ? resetsAt : undefined,
+        tells: turn.state === "Running" && reason !== "Cancelled" && entered !== "Failed",
       };
     });
     if (buildFailed) await this.armAlarm();
@@ -7351,6 +7410,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.records.updateSession(sessionId, { state, lastLineSeq: ended.lastLineSeq, updatedAt: now });
       this.appendEvent({ event: "TurnCompleted", turnId, sessionId, ...this.missedSteers(turnId) }, now);
       this.turnSettled({ kind: "Completed", sessionId: request.sessionId, turnId: request.turnId }, now);
+      noticeCompleted(this.records, this.records.presentTurn(turnId));
+      this.tellRefusedWakes(sessionId, turnId, now);
       this.sessionEntered(request.sessionId, state, now, request.turnId);
       this.releaseConnectors();
       return this.takeNextWaiting(request.sessionId, now);
