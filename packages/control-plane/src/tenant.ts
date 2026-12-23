@@ -52,6 +52,7 @@ import {
   LIMIT_OF,
   LIMITS_MAX_AGE_MS,
   type LimitsInForce,
+  type LimitsProfile,
   limitsInForce,
   oldProfileOf,
   type RateLimit,
@@ -477,8 +478,12 @@ export class Tenant extends TenantArbiters {
     return this.inForce;
   }
 
+  protected override limitsProfile(): LimitsProfile {
+    return this.limitsNow().limits.limits;
+  }
+
   private limitOf(kind: RateLimitKind): RateLimit {
-    return this.limitsNow().limits.limits[LIMIT_OF[kind]];
+    return this.limitsProfile()[LIMIT_OF[kind]];
   }
 
   private async admit({ sender, ...rated }: TenantInput<"admit">): Promise<TenantResult<"admit"> | TenantLimitRefusal> {
@@ -523,6 +528,15 @@ export class Tenant extends TenantArbiters {
     }
     writeRateRefused(this.env, this.tenantName(), kind, client.kind, now);
     return { kind: "Refused", client, limit: kind, hard: limit.hard, retryAt: new Date(retryAt).toISOString() };
+  }
+
+  private countWakeRefused(
+    { scope }: { scope: "Session" | "Tenant" },
+    { kind }: TenantInput<"setWakeTriggers">["caller"],
+    now: number,
+  ): void {
+    const clientKind = kind === "Turn" ? "Session" : "Person";
+    writeRateRefused(this.env, this.tenantName(), `WakeTriggersPer${scope}`, clientKind, now);
   }
 
   private recordSoftLimitPass(pass: SoftLimitPass, now: number): void {
@@ -1071,9 +1085,14 @@ export class Tenant extends TenantArbiters {
     createTrigger: async ({ tenantId, trigger, principalId, now, caller }) => {
       const created = this.createTrigger(tenantId, trigger, principalId, now, caller);
       if (created.kind === "Created") await this.armAlarm();
+      if (created.kind === "LimitReached") this.countWakeRefused(created, caller, now);
       return { created };
     },
-    setWakeTriggers: (input) => ({ set: this.setWakeTriggers(input) }),
+    setWakeTriggers: (input) => {
+      const set = this.setWakeTriggers(input);
+      if (set.kind === "LimitReached") this.countWakeRefused(set, input.caller, input.now);
+      return { set };
+    },
     listTriggers: (input) => this.listTriggers(input),
     getTrigger: ({ tenantId, triggerId }) => ({ trigger: this.getTrigger(tenantId, triggerId) }),
     pauseTrigger: async ({ tenantId, triggerId, now }) => {

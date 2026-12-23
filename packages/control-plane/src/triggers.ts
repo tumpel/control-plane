@@ -21,7 +21,7 @@ import { nameCall } from "./rate-limit.ts";
 import { referencedSession, startable, startTarget } from "./sessions.ts";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
 import { scheduleIssue } from "./tenant-schedules.ts";
-import { TARGETS_PER_SESSION, TARGETS_PER_TENANT, type Trigger } from "./tenant-triggers.ts";
+import type { Trigger } from "./tenant-triggers.ts";
 import { fillPrompt, matches, verdicts } from "./trigger-match.ts";
 import { dropRoute, dropRoutes, matchedTriggers, projectRoute, projectRoutes } from "./trigger-routes.ts";
 
@@ -139,16 +139,22 @@ const connectorNotAttached = (sessionId: string): Refused =>
     fix: "Target a session that has the connector attached",
   });
 
-const limitReached = (sessionId: string, scope: string): Response =>
-  problem(409, {
+type WakeSet = TenantResult<"setWakeTriggers">["set"];
+type LimitReached = Omit<Extract<WakeSet, { kind: "LimitReached" }>, "place">;
+
+const limitReached = (
+  sessionId: string,
+  { scope, held, hard }: LimitReached,
+  { asked, unchanged, fix }: { asked: string; unchanged: string; fix: string },
+): Response => {
+  const holder = scope === "Session" ? `session ${sessionId}` : "your tenant";
+  return problem(409, {
     code: "TriggerLimitReached",
-    title: "Too many targeted triggers",
-    detail:
-      scope === "Session"
-        ? `session ${sessionId} already has ${TARGETS_PER_SESSION} targeted triggers, the most one session may have`
-        : `your tenant already has ${TARGETS_PER_TENANT} targeted triggers, the most one tenant may have`,
-    fix: "Delete a targeted trigger you no longer wait on, then create this one again",
+    title: "Too many wake-up triggers",
+    detail: `${holder} may have at most ${hard} wake-up triggers and holds ${held}${asked}. ${unchanged}`,
+    fix: `${fix}. Or set a Schedule trigger, which no limit counts, and look again then. An Owner can raise the limit`,
   });
+};
 
 const targetedImmutable = (triggerId: string): Response =>
   problem(400, {
@@ -333,7 +339,13 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
   if (sessionId !== undefined) {
     if (created.kind === "NotFound") return targetNotFound(sessionId);
     if (created.kind === "SessionMismatch") return sessionMismatch(sessionId, created);
-    if (created.kind === "LimitReached") return limitReached(sessionId, created.scope);
+    if (created.kind === "LimitReached") {
+      return limitReached(sessionId, created, {
+        asked: ", so there is no room for one more",
+        unchanged: `${trigger.name} was not created, so it never wakes session ${sessionId}`,
+        fix: `Delete a trigger that session ${sessionId} no longer needs, then create this one again`,
+      });
+    }
     if (created.kind === "ConnectorNotAttached") return answer(connectorNotAttached(sessionId));
     return targetEnded(sessionId, created.kind);
   }
@@ -342,29 +354,18 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
   );
 };
 
-type WakeRefused = Extract<TenantResult<"setWakeTriggers">["set"], { place: number }>;
+type WakeRefused = Exclude<Extract<WakeSet, { place: number }>, { kind: "LimitReached" }>;
 
 const inList = (place: number, { status, problem: refused }: Refused): Response =>
   problem(status, { ...refused, detail: `trigger ${place} of the list was refused: ${refused.detail}` });
 
 const wakeRefused = (sessionId: string, refused: WakeRefused): Response => {
   const { kind, place } = refused;
-  const at = `trigger ${place} of the list`;
-  if (kind === "LimitReached") {
-    const [limit, holder] =
-      refused.scope === "Session" ? [TARGETS_PER_SESSION, `session ${sessionId}`] : [TARGETS_PER_TENANT, "your tenant"];
-    return problem(409, {
-      code: "TriggerLimitReached",
-      title: "Too many targeted triggers",
-      detail: `${at} would give ${holder} more than ${limit} targeted triggers, the most it may have`,
-      fix: "Send fewer triggers, or delete targeted triggers you no longer wait on, then send this list again",
-    });
-  }
   if (kind === "ConnectorNotAttached") return inList(place, connectorNotAttached(sessionId));
   return problem(409, {
     code: "Conflict",
     title: "Trigger name taken",
-    detail: `${at} takes a name that another trigger of your tenant already has`,
+    detail: `trigger ${place} of the list takes a name that another trigger of your tenant already has`,
     fix: "Choose another wake name, or delete the other trigger",
   });
 };
@@ -419,6 +420,14 @@ const setWakes = async (
   const armed = new Set(set.kind === "Set" ? set.triggers.map(({ triggerId }) => triggerId) : []);
   const unused = wanted.map(({ triggerId }) => triggerId).filter((triggerId) => !armed.has(triggerId));
   await dropRoutes(env.DB, tenantId, [...(set.kind === "Set" ? set.removedTriggerIds : []), ...unused]);
+  if (set.kind === "LimitReached") {
+    const { place } = set;
+    return limitReached(sessionId, set, {
+      asked: ` without the ones this list replaces, so there is room for ${place - 1} and the list has ${wanted.length}`,
+      unchanged: `Trigger ${place} of the list is the first that does not fit. Nothing changed for ${wakeName.data}, so this list wakes nobody`,
+      fix: "Send a list that fits, or one no longer than the list it replaces. Send an empty list for a wake name you no longer need",
+    });
+  }
   if ("place" in set) return wakeRefused(sessionId, set);
   if (set.kind === "NotFound") return targetNotFound(sessionId);
   if (set.kind !== "Set") return targetEnded(sessionId, set.kind);

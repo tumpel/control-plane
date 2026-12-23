@@ -279,7 +279,7 @@ import {
   TranscriptCursorResultSchema,
   TriggerFiredInputSchema,
   TriggerFiredResultSchema,
-  TriggerLimitScopeSchema,
+  TriggerLimitReachedSchema,
   TriggerSchema,
   TurnFailureSchema,
   UnknownConnectorsInputSchema,
@@ -474,7 +474,7 @@ const SetWakeTriggersResultSchema = z.object({
       removedTriggerIds: z.string().array(),
     }),
     z.object({ kind: z.enum(["NotFound", "Archived", "Failed"]) }),
-    z.object({ kind: z.literal("LimitReached"), scope: TriggerLimitScopeSchema, place: RefusedPlaceSchema }),
+    TriggerLimitReachedSchema.extend({ place: RefusedPlaceSchema }),
     z.object({ kind: z.enum(["ConnectorNotAttached", "NameTaken"]), place: RefusedPlaceSchema }),
   ]),
 });

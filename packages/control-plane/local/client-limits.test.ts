@@ -52,6 +52,7 @@ const {
   pass,
   ring,
   inTenant,
+  runTurn,
   signIn,
   request,
   connectGitHub,
@@ -211,6 +212,7 @@ test("a limit past the ceiling, a soft value past its hard one and a misspelled 
   const wrong: [object, RegExp][] = [
     [{ reads: over }, /past the ceiling of this deployment: reads\.hard\.burst 1201 is over 1200/],
     [{ reads: { soft: rate(9), hard: rate(8) } }, /reads\.soft\.perMinute 9 is over its hard value 8/],
+    [{ wakeTriggersPerTenant: { soft: 9, hard: 8 } }, /wakeTriggersPerTenant\.soft 9 is over its hard value 8/],
     [{ usage: configured.usage.slice(1) }, /usage needs RowsWritten per hour/],
     [{ usage: [...configured.usage, ...configured.usage.slice(1)] }, /usage names RowsRead per hour more than once/],
     [{ write: limit(1, 2) }, /limits\.set/],
@@ -431,6 +433,61 @@ test("a busy webhook source is refused while a session still writes, and a wrong
         dimensions: { clientKind: "Webhook", limit: "WebhookDeliveries" },
       },
     ],
+  );
+});
+
+test("a tenant past its lowered limit on wake-up triggers renews a list, refuses a longer one and still takes a schedule", async () => {
+  const tenantId = "waking";
+  const { device } = await signIn(tenantId);
+  const [mine, others] = ["00000000-0000-4000-8000-00000000000a", "00000000-0000-4000-8000-00000000000b"];
+  const [session, other] = [await runTurn(tenantId, mine), await runTurn(tenantId, others)];
+  const secrets = [{ kind: "ApiKey", name: "ANTHROPIC_API_KEY", provider: "Anthropic", value: "sk-ant-key" }];
+  const { secretSetId } = (await (await request("POST", "/v1/secret-sets", device, { name: "s", secrets })).json()) as {
+    secretSetId: string;
+  };
+  const persona = { name: "p", harness: "ClaudeCode", connectorIds: [], secretSetId };
+  const { personaId } = (await (await request("POST", "/v1/personas", device, persona)).json()) as {
+    personaId: string;
+  };
+  await inTenant(tenantId, `UPDATE session_records SET persona_id = '${personaId}'`);
+  const status = { kind: "GitHub", event: "status", conditions: [] };
+  const setWakes = (sessionId: string, token: string, prompts: string[]) =>
+    request("PUT", `/v1/sessions/${sessionId}/wake-triggers/pr-1`, token, {
+      triggers: prompts.map((prompt) => ({ source: status, prompt })),
+    });
+  assert.equal((await setWakes(others, other, ["1", "2", "3"])).status, 200);
+  assert.equal((await setWakes(mine, session, ["1", "2"])).status, 200);
+  await setLimits(device, { wakeTriggersPerTenant: { soft: 2, hard: 2 } });
+
+  assert.deepEqual(await refusal(await setWakes(mine, session, ["1", "2", "3"])), {
+    status: 409,
+    code: "TriggerLimitReached",
+    detail:
+      "your tenant may have at most 2 wake-up triggers and holds 3 without the ones this list replaces, so there is room for 0 and the list has 3. Trigger 1 of the list is the first that does not fit. Nothing changed for pr-1, so this list wakes nobody",
+  });
+  assert.equal((await setWakes(mine, session, ["3", "4"])).status, 200);
+
+  const create = (name: string, source: object) =>
+    request("POST", "/v1/triggers", session, { name, source, personaId, sessionId: mine, prompt: "Look" });
+  assert.deepEqual(await refusal(await create("review", status)), {
+    status: 409,
+    code: "TriggerLimitReached",
+    detail: `your tenant may have at most 2 wake-up triggers and holds 5, so there is no room for one more. review was not created, so it never wakes session ${mine}`,
+  });
+  const at = new Date((await pass(0)) + DAY).toISOString();
+  const scheduled = await create("later", { kind: "Schedule", when: { kind: "At", at } });
+  assert.equal(scheduled.status, 200, await scheduled.text());
+
+  const past = await refusal(
+    await request("PUT", "/v1/limits", device, { wakeTriggersPerTenant: { soft: 2, hard: 291 } }),
+  );
+  assert.deepEqual([past.status, past.code], [400, "InvalidRequest"]);
+  assert.match(past.detail, /past the ceiling of this deployment: wakeTriggersPerTenant\.hard 291 is over 290/);
+  assert.deepEqual(
+    points
+      .filter(({ metric, index }) => metric === "controlplane.rate.refused" && index.endsWith(`:${tenantId}`))
+      .map(({ dimensions }) => dimensions),
+    Array.from({ length: 2 }, () => ({ clientKind: "Session", limit: "WakeTriggersPerTenant" })),
   );
 });
 

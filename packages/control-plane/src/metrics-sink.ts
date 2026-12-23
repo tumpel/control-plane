@@ -1,3 +1,5 @@
+import type { TriggerLimitScopeSchema } from "@tumpel/schemas";
+import type { z } from "zod";
 import type { LimitClient } from "./client-rate.ts";
 import type { RateLimitKind } from "./limits.ts";
 import { binOf } from "./metrics-histogram.ts";
@@ -107,8 +109,8 @@ export const writeOperationalMetric = (env: MetricSinkEnv, point: MetricPoint): 
 export const writeRateRefused = (
   env: MetricSinkEnv,
   tenantId: string,
-  limit: RateLimitKind,
-  clientKind: LimitClient["kind"],
+  limit: RateLimitKind | `WakeTriggersPer${z.infer<typeof TriggerLimitScopeSchema>}`,
+  clientKind: LimitClient["kind"] | "Person",
   at: number,
 ): void =>
   writeOperationalMetric(env, {

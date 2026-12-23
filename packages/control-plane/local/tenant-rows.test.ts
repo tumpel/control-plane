@@ -869,11 +869,12 @@ test("a set of wake triggers writes two rows per new one and one per dropped one
   const repeated = await set("pr-1", ["sha", "context", "branch"].map(wake));
   assert.deepEqual([repeated.set.triggers, repeated.written], [first.set.triggers, 0]);
 
-  const refused = await set(
-    "pr-2",
-    Array.from({ length: 8 }, (_, index) => wake(`field-${index}`)),
-  );
-  assert.deepEqual([refused.set, refused.written], [{ kind: "LimitReached", scope: "Session", place: 8 }, 0]);
+  const fields = Array.from({ length: 10 }, (_, index) => wake(`field-${index}`));
+  await set("pr-0", fields);
+  const refused = await set("pr-2", fields);
+  const limit = { kind: "LimitReached", scope: "Session", held: 13, hard: 20, place: 8 };
+  assert.deepEqual([refused.set, refused.written], [limit, 0]);
+  await set("pr-0", []);
 
   const replaced = await set("pr-1", ["sha", "label", "author"].map(wake));
   assert.deepEqual(replaced.set.triggers[0], first.set.triggers[0]);

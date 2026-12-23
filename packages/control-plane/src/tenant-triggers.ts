@@ -23,6 +23,7 @@ import type { HarnessCatalogEntry } from "./harness-catalog.ts";
 import type { Outcome } from "./hosts.ts";
 import { type Refused, refuse } from "./http.ts";
 import { newId } from "./id.ts";
+import type { LimitsProfile } from "./limits.ts";
 import { keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { SettingsUnreadError, UNNAMED_MODEL } from "./persona-model.ts";
 import { placed, sendFailure, sessionNotFound } from "./sessions.ts";
@@ -100,13 +101,7 @@ type PlacedRefusal = { kind: "ConnectorNotAttached"; place: number } | Extract<W
 const endedState = ({ state }: SessionRecord): { kind: "Archived" | "Failed" } | null =>
   state === "Archived" || state === "Failed" ? { kind: state } : null;
 
-const limitOf = (wanted: number, ofSession: number, ofTenant: number): PlacedRefusal | null => {
-  if (ofSession + wanted > TARGETS_PER_SESSION)
-    return { kind: "LimitReached", scope: "Session", place: TARGETS_PER_SESSION - ofSession + 1 };
-  if (ofTenant + wanted > TARGETS_PER_TENANT)
-    return { kind: "LimitReached", scope: "Tenant", place: TARGETS_PER_TENANT - ofTenant + 1 };
-  return null;
-};
+const roomOf = ({ held, hard }: { held: number; hard: number }): number => Math.max(hard - held, 0);
 
 const refusalOf = ({ problem }: Refused): TriggerStartRefusal => {
   const detail = `${problem.detail}. ${problem.fix}`;
@@ -293,10 +288,9 @@ const {
   wakeTriggers,
 } = tenantSchema;
 
-export const TARGETS_PER_SESSION = 10;
-export const TARGETS_PER_TENANT = 50;
-
 export abstract class TenantTriggers extends TenantWebhooks {
+  protected abstract limitsProfile(): LimitsProfile;
+
   protected override retireSession(sessionId: string, by: "Stop" | "Archive"): void {
     super.retireSession(sessionId, by);
     const stoppedByPerson = by === "Stop" && this.records.openSubscriptions(sessionId).length > 0;
@@ -588,6 +582,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       session,
       wanted.map(({ source }) => source),
       others,
+      held.length - others.length,
     );
     if (untargeted !== null) return untargeted;
 
@@ -640,13 +635,20 @@ export abstract class TenantTriggers extends TenantWebhooks {
     { sessionId, details }: SessionRecord,
     sources: readonly TriggerCreate["source"][],
     others: readonly { sessionId: string }[],
+    replaced: number,
   ): PlacedRefusal | null {
     const unattached = sources.findIndex(
       (source) => source.kind === "Connector" && !details.connectorIds.includes(source.connectorId),
     );
     if (unattached !== -1) return { kind: "ConnectorNotAttached", place: unattached + 1 };
+    if (sources.length <= replaced) return null;
+    const { wakeTriggersPerSession, wakeTriggersPerTenant } = this.limitsProfile();
     const ofSession = others.filter((wake) => wake.sessionId === sessionId);
-    return limitOf(sources.length, ofSession.length, others.length);
+    const inSession = { scope: "Session", held: ofSession.length, hard: wakeTriggersPerSession.hard } as const;
+    const inTenant = { scope: "Tenant", held: others.length, hard: wakeTriggersPerTenant.hard } as const;
+    const fullest = roomOf(inTenant) < roomOf(inSession) ? inTenant : inSession;
+    const room = roomOf(fullest);
+    return sources.length <= room ? null : { kind: "LimitReached", ...fullest, place: room + 1 };
   }
 
   private targetRefused(sessionId: string, create: TriggerCreate): Exclude<Created, { kind: "Created" }> | null {
@@ -660,7 +662,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       return { kind: "SessionMismatch", personaId: session.personaId, model };
     }
     if (create.source.kind === "Schedule") return null;
-    const refused = this.wakesRefused(session, [create.source], this.heldWakes());
+    const refused = this.wakesRefused(session, [create.source], this.heldWakes(), 0);
     if (refused === null) return null;
     const { place: _place, ...refusal } = refused;
     return refusal;
