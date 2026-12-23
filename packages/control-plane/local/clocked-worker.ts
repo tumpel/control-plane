@@ -18,6 +18,8 @@ export class HostChannel extends LiveHostChannel {
   private readonly askStarts = Promise.withResolvers<void>();
   private readonly askEnds = Promise.withResolvers<void>();
   private onAsk = (): Promise<void> => Promise.resolve();
+  private readonly cancelRefusals = Promise.withResolvers<void>();
+  private refusesCancel = false;
 
   override async webSocketClose(socket: WebSocket): Promise<void> {
     await super.webSocketClose(socket);
@@ -32,6 +34,21 @@ export class HostChannel extends LiveHostChannel {
     const asked = await super.askedSnapshots();
     await this.onAsk();
     return asked;
+  }
+
+  override send(...input: Parameters<LiveHostChannel["send"]>): ReturnType<LiveHostChannel["send"]> {
+    if (!this.refusesCancel || input[0].type !== "TurnCancel") return super.send(...input);
+    this.refusesCancel = false;
+    this.cancelRefusals.resolve();
+    return Promise.reject(new Error("the host object did not take the cancel"));
+  }
+
+  refuseCancel(): void {
+    this.refusesCancel = true;
+  }
+
+  cancelRefused(): Promise<void> {
+    return this.cancelRefusals.promise;
   }
 
   restart(): void {

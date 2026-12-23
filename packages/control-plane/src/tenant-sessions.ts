@@ -3035,13 +3035,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const requests = this.boxSnapshotRequests(sessionId, boxId);
       for (const request of requests) orders.push(this.snapshotOrder(request, request.createdAt));
 
-      const session = this.records.presentSession(sessionId);
-      for (const turn of this.records.openTurns(session)) {
-        if (turn.details.cancelRequested && turn.boxId === boxId && turn.hostId === hostId)
-          orders.push({ type: "TurnCancel", turnId: turn.turnId });
-      }
+      for (const { turnId } of this.openCancels(sessionId, hostId, boxId)) orders.push({ type: "TurnCancel", turnId });
 
-      if (session.state !== "Stopping") continue;
+      if (this.records.presentSession(sessionId).state !== "Stopping") continue;
       const latest = this.lastRanTurn(sessionId);
       if (latest !== null) {
         const order = this.snapshotOrTeardown(sessionId, boxId, latest.turn_id);
@@ -4934,7 +4930,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
             this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
         });
       }
-      if (this.evictionCancelPending(session))
+      const stoppingOnBox = (): SessionRow | null => {
+        const current = this.sessionRow(sessionId);
+        return current?.state === "Stopping" && current.box_id === session.box_id && current.host_id === session.host_id
+          ? current
+          : null;
+      };
+      const cancels = this.openCancels(sessionId, session.host_id, session.box_id);
+      for (const { turnId } of cancels) await this.host(session.host_id).send({ type: "TurnCancel", turnId });
+      const evicted = cancels.some(({ details }) => details.failure?.reason === "Evicted");
+      if (evicted || stoppingOnBox() === null)
         return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
       const pending = this.openRequests(this.records.presentSession(sessionId));
       const live: SnapshotRequest[] = [];
@@ -4950,12 +4955,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         await this.stopBox(tenantId, session);
         return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
       }
-      const stoppingOnBox = (): SessionRow | null => {
-        const current = this.sessionRow(sessionId);
-        return current?.state === "Stopping" && current.box_id === session.box_id && current.host_id === session.host_id
-          ? current
-          : null;
-      };
       for (const request of live) {
         const order = await this.snapshotOrder(request, request.createdAt);
         const current = stoppingOnBox();
@@ -6491,13 +6490,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.requestSnapshot(tenantId, session, turnId);
   }
 
-  private evictionCancelPending(session: SessionRow): boolean {
+  private openCancels(sessionId: string, hostId: string, boxId: string): TurnRecord[] {
     return this.records
-      .turns(session.details.openTurnIds)
-      .some(
-        ({ boxId, details }) =>
-          boxId === session.box_id && details.cancelRequested && details.failure?.reason === "Evicted",
-      );
+      .openTurns(this.records.presentSession(sessionId))
+      .filter((turn) => turn.details.cancelRequested && turn.hostId === hostId && turn.boxId === boxId);
   }
 
   private uploadExpiresAt(createdAt: number): number {
