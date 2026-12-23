@@ -21,6 +21,30 @@ await channel.welcome;
 
 const INSTALLATION_ID = 2001;
 
+const { principal } = must(await run.api.GET("/v1/whoami"), "GET /v1/whoami");
+const cookie = await accessCookie(principal.email);
+const page = (path: string): Promise<Response> => fetch(new URL(path, apiUrl), { headers: { cookie } });
+
+const linkInstallation = async (installationId: number): Promise<void> => {
+  const started = must(await run.api.POST("/v1/github-connection/start"), "POST /v1/github-connection/start");
+  const state = new URL(started.installUrl).searchParams.get("state") ?? "";
+  const query = { installation_id: String(installationId), setup_action: "install", code: "user-code", state };
+  const installed = await page(`/github/app/installed?${new URLSearchParams(query)}`);
+  run.ledger.record("GitHubInstallation", String(installationId));
+  assert.equal(installed.status, 200, await installed.text());
+};
+
+const missing = must(await run.api.GET("/v1/github-connection"), "GET /v1/github-connection");
+assert.equal(missing.app.state, "AppMissing");
+const setup = await page("/github/app/setup");
+assert.equal(setup.status, 200);
+const manifestState = /action="[^"]*\?state=([^"&]+)"/.exec(await setup.text())?.[1] ?? "";
+const created = await page(`/github/app/created?code=manifest-code&state=${manifestState}`);
+assert.equal(created.status, 200, await created.text());
+const ready = must(await run.api.GET("/v1/github-connection"), "GET /v1/github-connection");
+assert.deepEqual(ready.app, { state: "Ready", appSlug: "tumpel-local" });
+await linkInstallation(INSTALLATION_ID);
+
 const rowsOf = async (sessionId: string): Promise<string[]> => {
   const { tenantId } = must(
     await run.api.GET("/v1/personas/{personaId}", { params: { path: { personaId: personas.agent?.personaId ?? "" } } }),
@@ -115,28 +139,6 @@ test("a start writes one row per name and tag, a first turn without a prebuild a
 });
 
 test("an Owner installs the GitHub App, and an event that fires a trigger while the only host is full starts one session once a box is freed", async () => {
-  const { principal } = must(await run.api.GET("/v1/whoami"), "GET /v1/whoami");
-  const cookie = await accessCookie(principal.email);
-  const page = (path: string): Promise<Response> => fetch(new URL(path, apiUrl), { headers: { cookie } });
-
-  const missing = must(await run.api.GET("/v1/github-connection"), "GET /v1/github-connection");
-  assert.equal(missing.app.state, "AppMissing");
-  const setup = await page("/github/app/setup");
-  assert.equal(setup.status, 200);
-  const manifestState = /action="[^"]*\?state=([^"&]+)"/.exec(await setup.text())?.[1] ?? "";
-  const created = await page(`/github/app/created?code=manifest-code&state=${manifestState}`);
-  assert.equal(created.status, 200, await created.text());
-  const ready = must(await run.api.GET("/v1/github-connection"), "GET /v1/github-connection");
-  assert.deepEqual(ready.app, { state: "Ready", appSlug: "tumpel-local" });
-
-  const started = must(await run.api.POST("/v1/github-connection/start"), "POST /v1/github-connection/start");
-  const installState = new URL(started.installUrl).searchParams.get("state") ?? "";
-  const installed = await page(
-    `/github/app/installed?${new URLSearchParams({ installation_id: String(INSTALLATION_ID), setup_action: "install", code: "user-code", state: installState })}`,
-  );
-  run.ledger.record("GitHubInstallation", String(INSTALLATION_ID));
-  assert.equal(installed.status, 200, await installed.text());
-
   const installations = must(
     await run.api.GET("/v1/github-connection/installations"),
     "GET /v1/github-connection/installations",
@@ -442,21 +444,12 @@ test("a running turn renews the GitHub token of every account from the box that 
     assert.equal(delivered.status, 204, await delivered.text());
   };
   const second = { id: 1002, login: "Second-Org", type: "Organization" };
-  const { principal } = must(await run.api.GET("/v1/whoami"), "GET /v1/whoami");
-  const cookie = await accessCookie(principal.email);
   for (const [installationId, account] of [
     [2002, second],
     [2003, { id: 1003, login: "Refusing-Org", type: "Organization" }],
   ] as const) {
     await deliverInstallation("created", installationId, account);
-    const started = must(await run.api.POST("/v1/github-connection/start"), "POST /v1/github-connection/start");
-    const state = new URL(started.installUrl).searchParams.get("state") ?? "";
-    const query = { installation_id: String(installationId), setup_action: "install", code: "user-code", state };
-    const installed = await fetch(new URL(`/github/app/installed?${new URLSearchParams(query)}`, apiUrl), {
-      headers: { cookie },
-    });
-    run.ledger.record("GitHubInstallation", String(installationId));
-    assert.equal(installed.status, 200, await installed.text());
+    await linkInstallation(installationId);
   }
 
   const { sessionId } = must(

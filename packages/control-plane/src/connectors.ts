@@ -261,7 +261,7 @@ const connectorBearer = async (
   if (!path.success) return turnTokenRefused("the request names no turn and connector");
   const { turnId, connectorId } = path.data;
   const key = await keyStoreOf(env).signingKey(TURN_TOKEN_PURPOSE);
-  const bearer = await turnBearer(bearerOf(request), key, turnId, connectorId, `connector ${connectorId}`);
+  const bearer = await turnBearer(bearerOf(request).trim(), key, turnId, connectorId, `connector ${connectorId}`);
   if (bearer instanceof Response) return bearer;
   return { ...bearer, turnId, connectorId };
 };

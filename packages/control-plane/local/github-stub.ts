@@ -57,7 +57,7 @@ export const listenGitHubStub = async (): Promise<{ origin: string; webhookSecre
   const bearer = (incoming: IncomingMessage, token: string): boolean =>
     incoming.headers.authorization === `Bearer ${token}`;
   const byInstallation = (incoming: IncomingMessage): boolean =>
-    installationTokens.has((incoming.headers.authorization ?? "").slice("Bearer ".length));
+    [...installationTokens].some((token) => bearer(incoming, token));
 
   const answer = async (incoming: IncomingMessage, outgoing: ServerResponse): Promise<void> => {
     const asked = `${incoming.method} ${new URL(incoming.url ?? "/", origin).pathname}`;
