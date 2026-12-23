@@ -31,6 +31,7 @@ export type Channel = {
   beat(held: Held, memoryAvailableMib?: number, telemetry?: Schemas["MetricBatch"], health?: Health): Promise<void>;
   received(): number;
   unacked(): HostMessage[];
+  resend(): Promise<void>[];
   close(): void;
 };
 
@@ -69,6 +70,7 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0, boxCapa
         type: "Hello",
         hostId,
         protocolVersion: ChannelProtocol.Version,
+        channelProtocolOldest: ChannelProtocol.Oldest,
         supervisorVersion: "ct-test-host",
         signature: sign(null, helloBytes(envelope.nonce, hostId), key).toString("base64"),
         boxCapacity,
@@ -146,6 +148,13 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0, boxCapa
     },
     received: () => cursor,
     unacked: () => [...unacked.values()].map(({ message }) => message),
+    resend: () =>
+      [...unacked].map(([seq, { message }]) => {
+        const frame = Promise.withResolvers<void>();
+        unacked.set(seq, { message, frame });
+        write({ type: "Frame", seq, ack: cursor, message });
+        return frame.promise;
+      }),
     close: () => socket.close(),
   };
 };

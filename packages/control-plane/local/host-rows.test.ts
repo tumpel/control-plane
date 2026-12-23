@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { CloseCode, ConnectorAccessTokenSchema, GitHubAccessTokenSchema, TenantApiProtocol } from "@tumpel/schemas";
+import { CloseCode, ConnectorAccessTokenSchema, GitHubAccessTokenSchema } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { type Channel, dial as dialHost, type HostMessage } from "../../control-plane-test/test/channel.ts";
 import { TURN_TOKEN_PURPOSE, turnToken } from "../src/connector-oauth.ts";
@@ -41,7 +41,6 @@ type LocalEnv = {
       restart(): Promise<void>;
       refuseBucket(name: "STORE" | "RELEASES", operation: "list" | "delete"): Promise<void>;
       deleteSnapshot(message: { tenantId: string; storageKey: string }): Promise<void>;
-      handleForTenant(request: object, writes: number, waker: null): Promise<object>;
     };
   };
   TENANT_METRICS: { getByName(name: string): { recorded(count: number): Promise<unknown[]> } };
@@ -249,6 +248,13 @@ const enrol = async (hostId: string): Promise<void> => {
     `INSERT INTO host (host_id, public_key, revoked) VALUES ('${hostId}', '${publicKey}', 0)`,
   );
 };
+
+const rate = (perMinute: number, burst: number) => ({ soft: { perMinute, burst }, hard: { perMinute, burst } });
+
+const ownLimits = (tenantId: string, own: object): Promise<unknown> =>
+  env.DB.prepare(
+    `INSERT INTO tenant_limit_overrides (tenant_id, overrides, updated_at) VALUES ('${tenantId}', '${JSON.stringify(own)}', 1)`,
+  ).run();
 
 const dial = async (hostId: string, received = 0): Promise<Channel> => {
   const channel = dialHost({ origin, hostId, key: keys.privateKey, received });
@@ -1152,7 +1158,7 @@ test("the host object forgets a snapshot order at the next order for its box, an
   assert.deepEqual(await host.askedSnapshots(), []);
 });
 
-test("a running turn's box gets its tokens and reads its steers once the writes of the minute are used up", async () => {
+test("a running turn's box gets its tokens and reads its steers once its session may write no more", async () => {
   const now = await pass("unused", 0);
   await env.DB.prepare(
     "INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('spent', 'spent', 1, 1)",
@@ -1174,15 +1180,17 @@ test("a running turn's box gets its tokens and reads its steers once the writes 
      VALUES (2001, 'spent', 'local-user', 'User', 'Active', 1, 1)`,
   ).run();
 
-  const read = {
-    tenantApiVersion: TenantApiProtocol.Version,
-    operation: "getTurn",
-    input: { tenantId: "spent", turnId: "polls" },
-  };
-  const spend = (writes: number) => env.TENANT.getByName("spent").handleForTenant(read, writes, null);
-  const { limits } = await tenantApi(env.TENANT, "spent").call("readLimits", { tenantId: "spent" });
-  assert.ok("result" in (await spend(limits.profile.writesPerMinute)));
-  assert.ok("writeRateLimited" in (await spend(1)));
+  await ownLimits("spent", { writes: rate(1, 1) });
+  const write = async () =>
+    tenantApi(env.TENANT, "spent").call("admit", {
+      tenantId: "spent",
+      sender: { kind: "Turn", turnId: "polls" },
+      call: "POST /v1/sessions",
+      kind: "Writes",
+      budgets: "All",
+      now,
+    });
+  assert.deepEqual([(await write()).kind, (await write()).kind], ["Admitted", "Refused"]);
 
   const key = await keyStore.signingKey(TURN_TOKEN_PURPOSE);
   const post = async (path: string, box: string, holder: string): Promise<unknown> => {
@@ -1258,3 +1266,61 @@ test("a turn that fails with a clone reason but keeps its box stores no discard"
   const query = `SELECT (SELECT state FROM session_records WHERE session_id = '${id}') AS state, (SELECT count(*) FROM box_discards WHERE session_id = '${id}') AS discards`;
   assert.deepEqual(await rowsIn("TENANT", "tenant", query), { state: "Idle", discards: 0 });
 });
+
+for (const burst of [2, 1]) {
+  test(`a quiet host takes a lowered frame limit after a minute and sends a refused backlog again in order, with a burst of ${burst}`, async (t) => {
+    const id = `burst-${burst}`;
+    await enrol(id);
+    await store(session(id, id, "Archived"));
+    const channel = await dial(id);
+    t.after(channel.close);
+    const frame = { type: "BoxGone", sessionId: id, boxId: "box" } as const;
+    const settled = async (sent: Promise<void>[]) => (await Promise.allSettled(sent)).map(({ status }) => status);
+    const backlog = (count: number) => settled(Array.from({ length: count }, () => channel.send(frame)));
+    t.after(() => env.DB.prepare("DELETE FROM tenant_limit_overrides WHERE tenant_id = 'tenant'").run());
+    await ownLimits("tenant", { hostFrames: { soft: rate(1, 1).soft, hard: rate(60, burst).hard } });
+
+    await channel.beat(IDLE);
+    assert.deepEqual(await backlog(5), Array(5).fill("fulfilled"));
+    await pass(id, 60_000);
+    await channel.beat(IDLE);
+
+    const size = 3 * burst;
+    const waiting = size - burst;
+    const refused = (count: number) => Array(count).fill("rejected");
+    assert.deepEqual(await backlog(size), [...Array(burst).fill("fulfilled"), ...refused(waiting)]);
+    for (let left = waiting; left > 0; left -= 1) {
+      assert.deepEqual(await settled(channel.resend()), refused(left));
+      await pass(id, 1_000);
+      assert.deepEqual(await settled(channel.resend()), ["fulfilled", ...refused(left - 1)]);
+    }
+    await channel.beat(IDLE);
+
+    const { listed } = await tenantApi(env.TENANT, "tenant").call("listEvents", {
+      tenantId: "tenant",
+      afterEventId: 0,
+      events: ["SoftLimitPassed"],
+      sessionId: null,
+      triggerId: null,
+    });
+    assert.ok(listed.kind === "Read");
+    const signals = listed.page.events.flatMap((event) =>
+      event.event === "SoftLimitPassed" && event.most?.client.kind === "Host" && event.most.client.hostId === id
+        ? [event]
+        : [],
+    );
+    assert.deepEqual(
+      signals.map(({ limit, most }) => ({ limit, most })),
+      [
+        {
+          limit: "HostFrames",
+          most: {
+            client: { kind: "Host", hostId: id },
+            used: Math.min(burst, 2),
+            calls: [{ call: "BoxGone", used: Math.min(burst, 2) }],
+          },
+        },
+      ],
+    );
+  });
+}
