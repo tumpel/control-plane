@@ -1441,7 +1441,9 @@ test("a host that went back below channel 63 gets no steer until it returns", as
   assert.equal((await back.next("TurnSteer")).steerId, steerId);
 });
 
-test("a steer sent while a Welcome or a claim sends the waiting ones again reaches the host after them", async (t) => {
+test("a steer sent while a Welcome or a claim sends the waiting ones again reaches the host after them", {
+  timeout: 10_000,
+}, async (t) => {
   for (const id of ["ordered-welcome", "ordered-claim"]) {
     const claim = { type: "TurnClaim", turnId: id, boxId: "box", takesSteers: true } as const;
     const host = env.HOST.getByName(id);
