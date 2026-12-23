@@ -22,15 +22,18 @@ await channel.welcome;
 const INSTALLATION_ID = 2001;
 
 const { principal } = must(await run.api.GET("/v1/whoami"), "GET /v1/whoami");
-const cookie = await accessCookie(principal.email);
-const page = (path: string): Promise<Response> => fetch(new URL(path, apiUrl), { headers: { cookie } });
+const pageOf = async (email: string) => {
+  const cookie = await accessCookie(email);
+  return (path: string): Promise<Response> => fetch(new URL(path, apiUrl), { headers: { cookie } });
+};
+const page = await pageOf(principal.email);
 
-const linkInstallation = async (installationId: number): Promise<void> => {
-  const started = must(await run.api.POST("/v1/github-connection/start"), "POST /v1/github-connection/start");
+const linkInstallation = async (installationId: number, by = run, read = page): Promise<void> => {
+  const started = must(await by.api.POST("/v1/github-connection/start"), "POST /v1/github-connection/start");
   const state = new URL(started.installUrl).searchParams.get("state") ?? "";
   const query = { installation_id: String(installationId), setup_action: "install", code: "user-code", state };
-  const installed = await page(`/github/app/installed?${new URLSearchParams(query)}`);
-  run.ledger.record("GitHubInstallation", String(installationId));
+  const installed = await read(`/github/app/installed?${new URLSearchParams(query)}`);
+  by.ledger.record("GitHubInstallation", String(installationId));
   assert.equal(installed.status, 200, await installed.text());
 };
 
@@ -542,4 +545,50 @@ test("a running turn renews the GitHub token of every account from the box that 
   );
   await takeover.next("BoxDiscard");
   await takeover.send({ type: "BoxGone", sessionId, boxId: moved.boxId });
+});
+
+test("a running turn's box gets its tokens and reads its steers while the tenant's writes are used up", async () => {
+  const spent = await startOwnTenantRun("spent-writes");
+  const { api } = spent;
+  const personaId = (await seed(spent, profile("session"))).personas.agent?.personaId ?? "";
+  must(
+    await api.PATCH("/v1/personas/{personaId}", { params: { path: { personaId } }, body: { tumpelMcp: true } }),
+    "PATCH /v1/personas/{personaId}",
+  );
+  const owner = must(await api.GET("/v1/whoami"), "GET /v1/whoami").principal;
+  await run.ledger.remove(run.api, "GitHubInstallation", String(INSTALLATION_ID));
+  await linkInstallation(INSTALLATION_ID, spent, await pageOf(owner.email));
+  const on = (await enrolTestHost(spent, "Open")).dial();
+  after(() => on.close());
+  await on.welcome;
+  must(
+    await api.POST("/v1/sessions", {
+      body: { personaId, repository: "local-user/sandbox", model: "haiku", prompt: "Keep running" },
+    }),
+    "POST /v1/sessions",
+  );
+  const { credential } = await claimTurn(on);
+
+  const { profile: limits } = must(await api.GET("/v1/limits"), "GET /v1/limits");
+  must(await api.PUT("/v1/limits", { body: { ...limits, writesPerMinute: 1 } }), "PUT /v1/limits");
+  const crewId = "00000000-0000-4000-8000-000000000000";
+  let written = 0;
+  while (written !== 429) {
+    written = (await api.DELETE("/v1/crews/{crewId}", { params: { path: { crewId } } })).response.status;
+  }
+
+  const answered = async (url = "", token = "") => {
+    const headers = { authorization: `Bearer ${token}`, "x-tumpel-steer": "PostToolUse" };
+    const response = await fetch(url, { method: "POST", headers });
+    return [response.status, await response.json()];
+  };
+  const [account] = credential.gitHubAccounts ?? [];
+  const [status, token] = await answered(account?.tokenUrl, account?.tokenCredential);
+  assert.equal(status, 200, JSON.stringify(token));
+  assert.match(token.accessToken, /^installation-2001-token-\d+$/);
+  const connectorOf = (id: string) => credential.connectors.find(({ connectorId }) => connectorId === id);
+  const tumpel = connectorOf("tumpel");
+  assert.equal((await answered(tumpel?.tokenUrl, tumpel?.tokenCredential))[0], 200);
+  const steer = connectorOf("steer");
+  assert.equal((await answered(steer?.url, steer?.tokenCredential))[0], 200);
 });
