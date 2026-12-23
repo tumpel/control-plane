@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { CloseCode, GitHubAccessTokenSchema, TenantApiProtocol } from "@tumpel/schemas";
+import { CloseCode, ConnectorAccessTokenSchema, GitHubAccessTokenSchema, TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { type Channel, dial as dialHost, type HostMessage } from "../../control-plane-test/test/channel.ts";
 import { TURN_TOKEN_PURPOSE, turnToken } from "../src/connector-oauth.ts";
@@ -1152,37 +1152,48 @@ test("the host object forgets a snapshot order at the next order for its box, an
   assert.deepEqual(await host.askedSnapshots(), []);
 });
 
-test("a running turn's box gets its GitHub token and reads its steers once the writes of the minute are used up", async () => {
-  await runTurn("limited-writes", "unused");
+test("a running turn's box gets its tokens and reads its steers once the writes of the minute are used up", async () => {
+  await env.DB.prepare(
+    "INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('spent', 'spent', 1, 1)",
+  ).run();
+  for (const statement of [
+    `INSERT INTO personas (persona_id, tenant_id, name, harness, tumpel_mcp, box_memory_mib, box_disk_mib, created_at, updated_at)
+     VALUES ('persona', 'spent', 'persona', 'ClaudeCode', 1, 4096, 20480, 1, 1)`,
+    session("polls", "unused", "Running", "polls"),
+    `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
+     VALUES ('polls', 'polls', 1, 'Running', 'Working', 1, 'unused', 'box', 1, 1, 'prompt', '${TURN_DETAILS}')`,
+  ])
+    await rowsIn("TENANT", "spent", statement);
   const keyStore = keyStoreOf({ SECRETS_KEK });
   const converted = await convertManifest(fetch, gitHub.origin, "code");
   assert.ok(converted.ok);
   await storeApp(env.DB as Parameters<typeof storeApp>[0], keyStore, converted.value, null, 1);
   await env.DB.prepare(
     `INSERT INTO github_installations (installation_id, tenant_id, account_login, account_type, status, created_at, updated_at)
-     VALUES (2001, 'tenant', 'local-user', 'User', 'Active', 1, 1)`,
+     VALUES (2001, 'spent', 'local-user', 'User', 'Active', 1, 1)`,
   ).run();
+
   const read = {
     tenantApiVersion: TenantApiProtocol.Version,
     operation: "getTurn",
-    input: { tenantId: "tenant", turnId: "limited-writes" },
+    input: { tenantId: "spent", turnId: "polls" },
   };
-  const spend = (writes: number) => env.TENANT.getByName("tenant").handleForTenant(read, writes, null);
+  const spend = (writes: number) => env.TENANT.getByName("spent").handleForTenant(read, writes, null);
   assert.ok("result" in (await spend(120)));
   assert.ok("writeRateLimited" in (await spend(1)));
 
   const key = await keyStore.signingKey(TURN_TOKEN_PURPOSE);
   const post = async (path: string, box: string, holder: string): Promise<unknown> => {
-    const authorization = `Bearer ${box}${await turnToken(key, "tenant", "limited-writes", holder)}`;
+    const authorization = `Bearer ${box}${await turnToken(key, "spent", "polls", holder)}`;
     const headers = { authorization, "x-tumpel-steer": "PostToolUse" };
-    const response = await fetch(new URL(`/v1/turns/limited-writes/${path}`, origin), { method: "POST", headers });
+    const response = await fetch(new URL(`/v1/turns/polls/${path}`, origin), { method: "POST", headers });
     const body = await response.json();
     assert.equal(response.status, 200, JSON.stringify(body));
     return body;
   };
-  const renewed = GitHubAccessTokenSchema.parse(
-    await post("github-tokens/local-user", "box.", "github/box/local-user"),
-  );
-  assert.match(renewed.accessToken, /^installation-2001-token-\d+$/);
+  const gitHubToken = await post("github-tokens/local-user", "box.", "github/box/local-user");
+  assert.match(GitHubAccessTokenSchema.parse(gitHubToken).accessToken, /^installation-2001-token-\d+$/);
+  const connectorToken = await post("connectors/tumpel/token", "", "tumpel");
+  assert.notEqual(ConnectorAccessTokenSchema.parse(connectorToken).accessToken, "");
   await post("steer-inbox", "", "steer");
 });

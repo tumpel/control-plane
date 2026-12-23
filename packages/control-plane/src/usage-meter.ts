@@ -2,7 +2,6 @@ import type { TenantUsageMeasureSchema, TenantUsageSchema } from "@tumpel/schema
 import type { z } from "zod";
 import {
   NEAR_LIMIT_SHARE,
-  spendsWriteRate,
   type TenantLimit,
   type TenantTier,
   type UsageWindow,
@@ -38,8 +37,7 @@ const REACHED = 2;
 
 const counts = (counter: Counter, operation: string | null): boolean => {
   if (operation === null) return counter.measure === "RowsWritten" || counter.measure === "RowsRead";
-  if (counter.measure === "Writes") return spendsWriteRate(operation);
-  if (counter.measure === "RowsWritten") return writes(operation);
+  if (counter.measure === "Writes" || counter.measure === "RowsWritten") return writes(operation);
   return true;
 };
 
@@ -120,7 +118,7 @@ export class UsageMeter {
     const drained = this.cursors.splice(0);
     const added: Record<Measure, number> = {
       Requests: operation === null ? 0 : 1,
-      Writes: operation !== null && spendsWriteRate(operation) ? 1 : 0,
+      Writes: operation !== null && writes(operation) ? 1 : 0,
       RowsWritten: drained.reduce((sum, cursor) => sum + cursor.rowsWritten, 0),
       RowsRead: drained.reduce((sum, cursor) => sum + cursor.rowsRead, 0),
     };

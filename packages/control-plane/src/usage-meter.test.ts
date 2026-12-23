@@ -42,27 +42,10 @@ test("a tier read after the object opened keeps the counts it already holds", ()
   );
 });
 
-test("a box that polls spends no writes, and is refused once the row budget is used up", () => {
-  const rows = { rowsRead: 0, rowsWritten: 1 };
-  const limits = [
-    { measure: "Writes", window: "Hour", limit: 5 },
-    { measure: "RowsWritten", window: "Hour", limit: 1 },
-  ] as const;
-  const meter = new UsageMeter("Configured", [...limits], [], [rows], START);
-
+test("a write budget that is used up refuses a box its steers and connector tokens, and not its GitHub token", () => {
+  const meter = new UsageMeter("Configured", [{ measure: "Writes", window: "Hour", limit: 1 }], [], [], START);
   meter.count("takeSteers", START);
 
-  assert.deepEqual(
-    meter.usage(START).counters.map(({ measure, used }) => [measure, used]),
-    [
-      ["Writes", 0],
-      ["RowsWritten", 1],
-    ],
-  );
   const refused = (operation: string) => meter.spent(operation, START)?.measure;
-  assert.deepEqual(["takeSteers", "serveConnectorToken", "turnInBox"].map(refused), [
-    "RowsWritten",
-    "RowsWritten",
-    undefined,
-  ]);
+  assert.deepEqual(["takeSteers", "serveConnectorToken", "turnInBox"].map(refused), ["Writes", "Writes", undefined]);
 });
