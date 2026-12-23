@@ -126,6 +126,10 @@ export class Tenant extends LiveTenant {
     this.ctx.abort("the tenant restarted");
   }
 
+  armedAt(): Promise<number | null> {
+    return this.ctx.storage.getAlarm();
+  }
+
   async ring(): Promise<void> {
     if ((await this.ctx.storage.getAlarm()) === null) return;
     await this.ctx.storage.deleteAlarm();

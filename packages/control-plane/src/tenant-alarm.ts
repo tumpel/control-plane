@@ -1,6 +1,6 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
-import { and, type Column, eq, gt, inArray, lt, notExists, type SQL, type SQLWrapper, sql } from "drizzle-orm";
-import { durableDb } from "./db/client.ts";
+import { and, type Column, eq, gt, inArray, lt, ne, notExists, type SQL, type SQLWrapper, sql } from "drizzle-orm";
+import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import {
   hostDrains,
@@ -8,6 +8,7 @@ import {
   prebuildRecords,
   pushDeliveries,
   pushEventDeliveries,
+  sessionRecords,
   snapshotDeletions,
   triggerScheduleDues,
   wakeSchedules,
@@ -20,6 +21,21 @@ export const PLATFORM_ALARM_RETRY_LIMIT = 6;
 
 export const epochMillis = (column: Column): SQL<number> =>
   sql<number>`cast((julianday(${column}) - 2440587.5) * 86400000 + 0.5 as integer)`;
+
+export const noBuildRuns = (db: DurableDb<typeof tenantSchema>): SQL =>
+  notExists(
+    db
+      .select({ prebuildId: prebuildRecords.prebuildId })
+      .from(prebuildRecords)
+      .innerJoin(sessionRecords, eq(sessionRecords.sessionId, prebuildRecords.sessionId))
+      .where(
+        and(
+          eq(prebuildRecords.prebuildConfigurationId, prebuildKeyReads.prebuildConfigurationId),
+          inArray(prebuildRecords.state, RUNNING_BUILD_STATES),
+          ne(sessionRecords.state, "Stopped"),
+        ),
+      ),
+  );
 
 type AlarmStorage = Pick<DurableObjectStorage, "sql" | "transactionSync" | "getAlarm" | "setAlarm" | "deleteAlarm">;
 
@@ -86,22 +102,7 @@ const earliestDueAt = (storage: AlarmStorage, { sessionDueTimes, pushRecoveryAt,
   const keyRead = db
     .select({ dueAt: prebuildKeyReads.dueAt })
     .from(prebuildKeyReads)
-    .where(
-      and(
-        notExists(
-          db
-            .select({ prebuildId: prebuildRecords.prebuildId })
-            .from(prebuildRecords)
-            .where(
-              and(
-                eq(prebuildRecords.prebuildConfigurationId, prebuildKeyReads.prebuildConfigurationId),
-                inArray(prebuildRecords.state, RUNNING_BUILD_STATES),
-              ),
-            ),
-        ),
-        isLater(prebuildKeyReads.dueAt),
-      ),
-    )
+    .where(and(noBuildRuns(db), isLater(prebuildKeyReads.dueAt)))
     .orderBy(prebuildKeyReads.dueAt)
     .limit(1)
     .get();

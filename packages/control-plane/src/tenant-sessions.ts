@@ -418,7 +418,6 @@ type ReadToken = { kind: "Token"; token: string } | { kind: "Refused"; detail: s
 export type Started<T> =
   | { kind: "Started"; started: T }
   | { kind: "Draining" }
-  | { kind: "Unplaced"; hosts: Unplaceable[] }
   | { kind: "NeverPlaceable"; cause: NeverPlaceableCause }
   | { kind: "ConnectorDisconnected"; names: string[] }
   | ReleaseUnreadable
@@ -878,7 +877,7 @@ const toTurn = (tenantId: string, row: TurnRow, session: SessionRecord, stale: S
     updatedAt: row.updated_at,
   });
 
-type FleetHost = HostRecord & { antigravityGuest: boolean; unnamedModelGuest: boolean };
+type FleetHost = HostRecord & { antigravityGuest: boolean; prebuildGuest: boolean; unnamedModelGuest: boolean };
 
 type DrainReads = { hosts: FleetHost[]; usages: ReportedHostUsage[]; held: HeldBox[] };
 
@@ -899,7 +898,7 @@ type Admitted = {
   start: AdmittedStart;
 };
 
-type StartNotAdmitted = Exclude<SessionStarted<never>, { kind: "Started" | "Unplaced" }>;
+type StartNotAdmitted = Exclude<SessionStarted<never>, { kind: "Started" }>;
 
 type QueuedStart = AdmittedStart & { boxId: string; issue: IssueOfSession | null; name?: string };
 
@@ -1061,6 +1060,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected abstract storedConnectorToken(connectorId: string, now: number): Promise<string | null>;
 
   protected abstract setupBuild(sessionId: string): SetupBuild | null;
+
+  protected abstract awaitsKeyRead(sessionId: string): boolean;
 
   protected abstract setupOwner(personaId: string): boolean;
 
@@ -2197,6 +2198,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
   ): void {
     this.recordTurnFailure(sessionId, turnId, reason, detail, iso(now), 0, now, reasonAdvancesStreak(reason));
+    if (this.records.presentTurn(turnId).details.previousTurnId === undefined)
+      this.recordBuildFailure(sessionId, "Dispatch", `turn ${turnId} failed ${reason}: ${detail}`, now);
   }
 
   private recordTurnFailure(
@@ -2339,13 +2342,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (!leaves && !isCold(session.state)) return null;
     const image = await this.imageAvailability(session.harness, this.bootEntry(session.harness).harnessVersion, now);
     const { hosts: fleet, usages, held } = await this.drainReads(tenantId, drain);
-    const hosts = this.harnessHosts(session.harness, fleet, usages);
+    const hosts = this.buildHosts(session, this.harnessHosts(session.harness, fleet, usages), usages);
     const currentState = this.sessionRow(session.session_id)?.state;
     const waits =
       queued === null
         ? this.turnRow(turnId)?.state === "Offered" && currentState !== undefined && (leaves || isCold(currentState))
         : this.queuedAttempt(turnId) !== null;
-    if (!waits) return null;
+    if (!waits || this.awaitsKeyRead(session.session_id)) return null;
     if (image.kind === "ReleaseUnreadable") {
       if (!isCold(session.state)) return null;
       if (queued !== null) return this.failQueued(turnId, "ImageNotReleased", image.detail, now);
@@ -2490,7 +2493,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }
       const turn = this.turnRow(turnId);
       if (turn?.state !== "Offered" || turn.offer_sent === 1) return null;
-      if (this.deleting.has(session.session_id)) return null;
+      if (this.deleting.has(session.session_id) || this.awaitsKeyRead(session.session_id)) return null;
       const current = this.records.session(session.session_id);
       if (current === null || current.updatedAt !== session.updated_at) return null;
       const name = this.wakeName(current);
@@ -2531,6 +2534,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         return false;
       this.offeringTurns.delete(turnId);
       this.records.updateTurn(turnId, { phase: "Waiting", unheldHeartbeats: 0, updatedAt: now });
+      this.lifecycleAlarmDirty ||= this.setupBuild(attempt.session_id) !== null;
       const session = this.records.presentSession(attempt.session_id);
       if (session.hostId === attempt.host_id && session.boxId === attempt.box_id)
         this.records.updateSession(session.sessionId, {
@@ -4019,36 +4023,26 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  protected async begin(
+  protected async queueSetup(
     tenantId: string,
     input: NewSession,
     now: number,
-    eligible: ReadonlySet<string> | null = null,
-    record?: (sessionId: string) => void,
-    current: () => boolean = () => true,
-  ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }> {
-    const admitted = await this.admitStart(tenantId, input, now, eligible);
+    hostIds: readonly [string, ...string[]],
+    current: () => boolean,
+    record: (sessionId: string) => void,
+  ): Promise<StartNotAdmitted | null> {
+    const admitted = await this.admitStart(tenantId, input, now, new Set(hostIds));
     if (admitted.kind !== "Admitted") return admitted;
     const { start, placement } = admitted;
-    if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
-    const session = startRow(newId(), start, placement.host.hostId, newId(), now);
+    const hostId = placement.kind === "Placed" ? placement.host.hostId : hostIds[0];
+    const session = { ...startRow(newId(), start, hostId, newId(), now), state: "Stopped" };
     const stored = this.records.transaction(() => {
-      const refused = this.prebuildStartRefusal(input.start.repository, input.start.noPrebuild === true);
-      if (refused !== null) return { kind: "Refused" as const, refused };
-      if (!current()) return { kind: "Superseded" as const };
-      return { kind: "Stored" as const, turn: this.insertStart(session, newId(), start, record) };
+      if (!current()) return false;
+      this.insertStart(session, newId(), start, record);
+      return true;
     });
-    if (stored.kind === "Refused") return stored.refused;
-    if (stored.kind === "Superseded") return { kind: "NotFound" };
-    const { turn } = stored;
-    await this.offerAfter(tenantId, session, turn, placement.evict);
-    return {
-      kind: "Started",
-      started: {
-        session: this.presentSession(tenantId, session.session_id),
-        turn: toTurn(tenantId, turn, this.records.presentSession(turn.session_id), NONE_STALE),
-      },
-    };
+    if (stored) await this.wakeDiskShort(tenantId, [session.box_disk_mib]);
+    return null;
   }
 
   private queueStart(
@@ -4609,15 +4603,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return null;
     }
     const from = `host ${await this.hostName(tenantId, session.host_id)}`;
-    const layered = this.setupBuild(session.session_id) === null ? null : await this.layerHostIds(tenantId);
+    const fleet = await this.hostRecords(tenantId, session.harness);
+    if (this.awaitsKeyRead(session.session_id) && this.requeue(turn.turn_id, session, "Stopped")) return null;
     const discarding = this.discardingHosts(session.session_id);
-    const hosts = (await this.hostRecords(tenantId, session.harness)).filter(
-      (host) =>
-        host.hostId !== session.host_id &&
-        movable &&
-        (layered === null || (layered.has(host.hostId) && host.architecture === PREBUILD_ARCHITECTURE)),
-    );
     const usages = this.listHostUsage(tenantId);
+    const hosts = this.buildHosts(session, fleet, usages).filter((host) => host.hostId !== session.host_id && movable);
     const placement = placeSession(
       this.takingHosts(turn, hosts, usages).filter((host) => !discarding.has(host.hostId)),
       usages,
@@ -6134,7 +6124,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const settings = settingsOf(this.env);
     const host = await this.hostEntry(tenantId, hostId);
-    const boot = boots ? await this.chooseBoot(tenantId, session, build !== null, host, disk) : null;
+    const boot = boots ? await this.chooseBoot(session, build !== null, host, disk) : null;
     if (boot?.kind === "BaseImageGone") {
       this.records.transaction(() =>
         this.setPrebuildConfigurationFailing(boot.prebuildConfigurationId, "BaseImageGone", boot.detail, now),
@@ -6320,17 +6310,27 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  protected async layerHostIds(tenantId: string): Promise<Set<string>> {
-    const hostIds = new Set<string>();
-    for (const report of this.listHostUsage(tenantId)) {
-      if (report.channelProtocol < PREBUILD_CHANNEL_PROTOCOL) continue;
-      if (await takesPrebuildGuest(this.env.DB, report.hostId)) hostIds.add(report.hostId);
-    }
-    return hostIds;
+  private async takesLayers(hostId: string): Promise<boolean> {
+    return (
+      (this.hostHeadroom(hostId)?.channel_protocol ?? 0) >= PREBUILD_CHANNEL_PROTOCOL &&
+      takesPrebuildGuest(this.env.DB, hostId)
+    );
+  }
+
+  protected layerHosts(hosts: FleetHost[], reports: ReportedHostUsage[]): FleetHost[] {
+    return hosts.filter(
+      ({ hostId, architecture, prebuildGuest }) =>
+        prebuildGuest &&
+        architecture === PREBUILD_ARCHITECTURE &&
+        reports.some((report) => report.hostId === hostId && report.channelProtocol >= PREBUILD_CHANNEL_PROTOCOL),
+    );
+  }
+
+  private buildHosts(session: SessionRow, hosts: FleetHost[], reports: ReportedHostUsage[]): FleetHost[] {
+    return this.setupBuild(session.session_id) === null ? hosts : this.layerHosts(hosts, reports);
   }
 
   private async chooseBoot(
-    tenantId: string,
     session: SessionRow,
     buildsPrebuild: boolean,
     host: HostEntry,
@@ -6381,7 +6381,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       state: config === undefined ? null : PrebuildConfigurationStateSchema.parse(config.state),
       newest: newest === undefined ? null : { baseKept: base !== null },
       hostArchitecture: host.architecture,
-      hostTakesLayers: newest !== undefined && amd64 && (await this.layerHostIds(tenantId)).has(host.hostId),
+      hostTakesLayers: newest !== undefined && amd64 && (await this.takesLayers(host.hostId)),
     });
     if (choice.kind === "Plain") {
       return {

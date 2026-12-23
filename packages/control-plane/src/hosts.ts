@@ -273,6 +273,7 @@ export const listHosts = async (env: Pick<Env, "DB">, tenantId: string) => {
   return rows.map(({ host, guest }) => ({
     ...toHost(host),
     antigravityGuest: speaks(guest, ANTIGRAVITY_GUEST_PROTOCOL),
+    prebuildGuest: speaks(guest, PREBUILD_GUEST_PROTOCOL),
     unnamedModelGuest: speaks(guest, UNNAMED_MODEL_GUEST_PROTOCOL),
   }));
 };

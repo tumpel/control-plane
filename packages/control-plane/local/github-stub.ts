@@ -25,10 +25,10 @@ const BLOBS: Record<string, string> = {
   [sha(DEVCONTAINER)]: DEVCONTAINER,
   [sha(LOCAL_NODE_VERSION)]: LOCAL_NODE_VERSION,
 };
-const TREE = [
+const treeOf = (lockfile: string) => [
   { path: ".devcontainer/devcontainer.json", type: "blob", sha: sha(DEVCONTAINER) },
   { path: ".nvmrc", type: "blob", sha: sha(LOCAL_NODE_VERSION) },
-  { path: "package-lock.json", type: "blob", sha: sha("package-lock.json") },
+  { path: "package-lock.json", type: "blob", sha: sha(lockfile) },
 ];
 
 const reply = (outgoing: ServerResponse, status: number, body: unknown): void => {
@@ -36,13 +36,37 @@ const reply = (outgoing: ServerResponse, status: number, body: unknown): void =>
   outgoing.end(JSON.stringify(body));
 };
 
-export const listenGitHubStub = async (): Promise<{ origin: string; webhookSecret: string }> => {
+type GitHubStub = {
+  origin: string;
+  webhookSecret: string;
+  push(lockfile: string): string;
+  holdNextCommit(): { asked: Promise<void>; answer: () => void };
+};
+
+export const listenGitHubStub = async (): Promise<GitHubStub> => {
   const keys = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const pem = keys.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
   const userToken = newId();
   const installationTokens = new Set<string>();
   const webhookSecret = newId();
   let origin = "";
+  let head = { commit: "commit", lockfile: "package-lock.json" };
+  let onCommit = (): Promise<void> => Promise.resolve();
+
+  const push = (lockfile: string): string => {
+    head = { commit: `commit of ${lockfile}`, lockfile };
+    return sha(head.commit);
+  };
+  const holdNextCommit = () => {
+    const asked = Promise.withResolvers<void>();
+    const answered = Promise.withResolvers<void>();
+    onCommit = () => {
+      onCommit = () => Promise.resolve();
+      asked.resolve();
+      return answered.promise;
+    };
+    return { asked: asked.promise, answer: () => answered.resolve() };
+  };
 
   const signedByApp = (incoming: IncomingMessage): boolean => {
     const [header = "", payload = "", signature = ""] = (incoming.headers.authorization ?? "").slice(7).split(".");
@@ -97,10 +121,12 @@ export const listenGitHubStub = async (): Promise<{ origin: string; webhookSecre
       return reply(outgoing, 200, { total_count: 1, repositories: [{ ...REPOSITORY, html_url }] });
     }
     if (route === `${REPOSITORY_ROUTE}/commits/${REPOSITORY.default_branch}` && byInstallation(incoming)) {
-      return reply(outgoing, 200, { sha: sha("commit"), commit: { tree: { sha: sha("tree") } } });
+      const commit = { sha: sha(head.commit), commit: { tree: { sha: sha("tree") } } };
+      await onCommit();
+      return reply(outgoing, 200, commit);
     }
     if (route === `${REPOSITORY_ROUTE}/git/trees/${sha("tree")}` && byInstallation(incoming)) {
-      return reply(outgoing, 200, { tree: TREE, truncated: false });
+      return reply(outgoing, 200, { tree: treeOf(head.lockfile), truncated: false });
     }
     const blob = BLOBS[route.replace(`${REPOSITORY_ROUTE}/git/blobs/`, "")];
     if (blob !== undefined && byInstallation(incoming)) {
@@ -115,5 +141,5 @@ export const listenGitHubStub = async (): Promise<{ origin: string; webhookSecre
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   server.unref();
   origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  return { origin, webhookSecret };
+  return { origin, webhookSecret, push, holdNextCommit };
 };

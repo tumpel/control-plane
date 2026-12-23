@@ -1557,7 +1557,9 @@ const handleListHosts = async (request: Request, url: URL, env: Env): Promise<Re
   if (!query.ok) return query.response;
   const { search, state, architecture, label = [] } = query.value;
   const hosts = (await listHosts(env, caller.tenantId))
-    .map(({ antigravityGuest: _antigravity, unnamedModelGuest: _unnamedModel, ...host }) => host)
+    .map(
+      ({ antigravityGuest: _antigravity, prebuildGuest: _prebuild, unnamedModelGuest: _unnamedModel, ...host }) => host,
+    )
     .filter(
       (host) =>
         (architecture === undefined || host.architecture === architecture) &&
