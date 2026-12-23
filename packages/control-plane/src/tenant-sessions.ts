@@ -969,12 +969,12 @@ const startRow = (
 
 type AttemptTarget = { kind: "Warm" } | { kind: "Placed"; host: HostRecord; boxId: string };
 
-type Drain = { reads: DrainReads | null; refused: Set<string>; evicts: boolean };
+type Drain = { reads: DrainReads | null; refused: Set<string>; evicts: boolean; failsStarts: boolean };
 
 const DISPATCH_ATTEMPTS = 2;
 const OFFER_TRIES = 10;
 
-const newDrain = (): Drain => ({ reads: null, refused: new Set(), evicts: true });
+const newDrain = (): Drain => ({ reads: null, refused: new Set(), evicts: true, failsStarts: true });
 
 const undelivered = (host: string, sent: Exclude<OfferSent, "Sent">): [TurnFailureReason, string] => {
   if (sent === "Incompatible")
@@ -1928,6 +1928,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     turnId: string,
     session: SessionRow,
     { model, model_source }: RunModel,
+    { failsStarts }: Drain = newDrain(),
   ): Promise<RunModel | null> {
     if (model_source === "Call") return { model, model_source };
     return this.followedModel(tenantId, session.persona_id, session.harness).catch(async (error: unknown) => {
@@ -1937,7 +1938,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }
       const detail = `the control plane could not read the persona's harness settings file: ${errorOf(error).message}; send the turn again`;
       const now = Date.now();
-      this.failQueued(turnId, "StorageFailed", detail, now);
+      if (failsStarts) this.failQueued(turnId, "StorageFailed", detail, now);
       const waiting = this.turnRow(turnId);
       const claimed =
         waiting?.state === "Offered" &&
@@ -2343,7 +2344,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const session = queued?.session ?? (turn === null ? null : this.sessionRow(turn.session_id));
     if (session === null || (queued === null && turn?.state !== "Offered")) return null;
     const now = Date.now();
-    const runs = await this.offerModel(tenantId, turnId, session, turn ?? session);
+    const runs = await this.offerModel(tenantId, turnId, session, turn ?? session, drain);
     if (runs === null) return null;
     const leaves = session.state === "Idle" && this.hostHeadroom(session.host_id)?.reported_health === "Deteriorated";
     if (session.state === "Idle" && !leaves) {
@@ -2371,6 +2372,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (!waits || this.awaitsKeyRead(session.session_id)) return null;
     if (image.kind === "ReleaseUnreadable") {
       if (!isCold(session.state)) return null;
+      if (queued !== null && !drain.failsStarts) return null;
       if (queued !== null) return this.failQueued(turnId, "ImageNotReleased", image.detail, now);
       await this.failTurn(tenantId, turnId, "ImageNotReleased", image.detail, iso(now), session.state);
       return null;
@@ -2394,6 +2396,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     if (this.holdsTurn(session, turnId, placement, hosts, usages, image.image, now)) return null;
     if (placement.kind === "Refused") {
+      if (queued !== null && !drain.failsStarts) return null;
       const detail = `no host of your tenant can ever take this box: ${placement.hosts.map(why).join(", ")}; ${refusedAction(placement.hosts, "send the turn again")}`;
       if (queued !== null) return this.failQueued(turnId, "PoolExhausted", detail, now);
       await this.failTurn(tenantId, turnId, "PoolExhausted", detail, iso(now), session.state);
@@ -4106,7 +4109,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const sessionId = newId();
     const turnId = newId();
     const { hosts, usages, placement } = admitted;
-    const drain: Drain = { reads: { hosts, usages, held: this.heldBoxes() }, refused: new Set(), evicts: true };
+    const drain: Drain = { ...newDrain(), reads: { hosts, usages, held: this.heldBoxes() } };
     const claimStart = (): StartPrebuildRefused | "Superseded" | null => {
       const refused = this.prebuildStartRefusal(input.start.repository, input.start.noPrebuild === true);
       if (refused !== null) return refused;
@@ -4641,6 +4644,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const from = `host ${await this.hostName(tenantId, session.host_id)}`;
     const fleet = await this.hostRecords(tenantId, session.harness);
     if (this.awaitsKeyRead(session.session_id) && this.requeue(turn.turn_id, session, "Stopped")) return null;
+    const nextMemoryMib = nextBoxMemoryMib(this.records.presentSession(session.session_id));
+    const moving: SessionRow = { ...session, next_box_memory_mib: nextMemoryMib };
     const discarding = this.discardingHosts(session.session_id);
     const usages = this.listHostUsage(tenantId);
     const hosts = this.buildHosts(session, fleet, usages).filter((host) => host.hostId !== session.host_id && movable);
@@ -4648,11 +4653,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.takingHosts(turn, hosts, usages).filter((host) => !discarding.has(host.hostId)),
       usages,
       image.image,
-      () => nextBoxSizeOf(session),
+      () => nextBoxSizeOf(moving),
       this.heldBoxes().filter((each) => each.sessionId !== session.session_id),
       this.retainedDisks().filter((each) => each.sessionId !== session.session_id),
     );
-    if (this.holdsTurn(session, turn.turn_id, placement, hosts, usages, image.image, now)) {
+    if (this.holdsTurn(moving, turn.turn_id, placement, hosts, usages, image.image, now)) {
       await this.wakeDiskShort(tenantId, [session.box_disk_mib]);
       return null;
     }
@@ -4665,7 +4670,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.failTurn(tenantId, turn.turn_id, healthy ? "PoolExhausted" : "HostDegraded", detail, iso(now));
       return null;
     }
-    const moved = inNextBox(session, placement.host.hostId, newId());
+    const moved = inNextBox(moving, placement.host.hostId, newId());
     const { host_id: hostId, box_id: boxId, box_memory_mib: boxMemoryMib } = moved;
     this.settleSnapshotRequests(session, from, placement.host.name, iso(now));
     this.records.transaction(() => {
@@ -5758,7 +5763,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     patch: { boxMemoryMib },
   }: TenantInput<"patchSession">): Promise<PatchSession> {
     const waiting = this.queuedStartRow("session_id", sessionId);
-    const cause = waiting === null ? null : await this.nextBoxNeverPlaceable(tenantId, waiting.session, boxMemoryMib);
+    const cause =
+      waiting?.failed_at === null ? await this.nextBoxNeverPlaceable(tenantId, waiting.session, boxMemoryMib) : null;
     const refusal = this.records.transaction((): Exclude<PatchSession, { kind: "Patched" }> | null => {
       const session = this.sessionOrStart(sessionId);
       if (session === null || this.deleting.has(sessionId)) return { kind: "NotFound" };
@@ -5777,7 +5783,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return null;
     });
     if (refusal !== null) return refusal;
-    await this.offerHeld(tenantId, [sessionId]);
+    await this.offerHeld(tenantId, [sessionId], { ...newDrain(), failsStarts: false });
     return { kind: "Patched", session: this.presentSession(tenantId, sessionId) };
   }
 
@@ -5788,7 +5794,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): Promise<NeverPlaceableCause | null> {
     const { harness } = session;
     const image = await this.imageAvailability(harness, this.bootEntry(harness).harnessVersion, Date.now());
-    if (image.kind === "ReleaseUnreadable") return null;
+    if (image.kind === "ReleaseUnreadable")
+      throw new Error(
+        `the published release is unreadable: ${image.detail}; publish a release with the release workflow, then change the memory again`,
+      );
     const hosts = await this.hostRecords(tenantId, harness);
     const box = { boxMemoryMib, boxDiskMib: session.box_disk_mib };
     return neverPlaceable(hosts, this.listHostUsage(tenantId), image.image, box);

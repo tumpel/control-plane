@@ -1096,16 +1096,10 @@ const patchSession = async (
       fix: "Start a new session with this boxMemoryMib",
     });
   }
-  const { cause } = patched;
-  if (cause.reason !== "OverBudget") return neverPlaceableProblem(cause, "change the memory again");
-  const waiting = await getSession(env, caller, sessionId);
-  if (!waiting.ok) return waiting;
-  return refuse(409, {
-    code: "NoHostAvailable",
-    title: "No host can take the session",
-    detail: `the session's box would need ${cause.boxMemoryMib} MiB of memory and ${cause.boxDiskMib} MiB of disk, and the largest admission budget of any host is ${cause.memoryBudgetMib} MiB of memory and ${cause.diskBudgetMib} MiB of disk`,
-    fix: `Send a smaller boxMemoryMib, raise a host's oversubscription percent, or enrol a larger host. The session still waits with ${waiting.value.boxMemoryMib} MiB`,
-  });
+  return neverPlaceableProblem(
+    patched.cause,
+    "change the memory again; until then the session waits with the memory it had",
+  );
 };
 
 export const deleteSession = async (env: Env, caller: Caller, sessionId: string): Promise<Outcome<null>> => {

@@ -8,7 +8,7 @@ import { type Channel, dial, type HostMessage } from "../../control-plane-test/t
 import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
 import { keyStoreOf } from "../src/key-store.ts";
 import { personaFileKey } from "../src/persona-files.ts";
-import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
+import { CURRENT_RELEASE_KEY, RELEASE_CACHE_MS } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { mintTurnToken, TURN_TOKEN_SIGNING_PURPOSE } from "../src/turn-token.ts";
 import { localRelease } from "./release.ts";
@@ -20,9 +20,9 @@ type LocalEnv = {
       handle(request: object): Promise<object>;
       failNext(failure: "Depth" | "Read" | "Lookup", failures?: number): Promise<void>;
       resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
-      holdLookup(step?: "Lookup" | "Fleet" | "Wake"): Promise<void>;
-      lookupStarted(): Promise<void>;
-      finishLookup(): Promise<void>;
+      hold(step: "Lookup" | "Fleet" | "Wake"): Promise<void>;
+      reached(): Promise<void>;
+      release(): Promise<void>;
       reset(): Promise<void>;
       pass(ms: number): Promise<number>;
       ring(): Promise<void>;
@@ -218,11 +218,14 @@ const openTenant = async (tenantId: string, hostIds: string[]) => {
   };
 };
 
+const publish = (release: object | string): Promise<unknown> =>
+  env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify(release)));
+
 before(async () => {
   origin = (await harness.listen()).url.href;
   await worker.applyD1Migrations("DB");
   env = (await worker.getEnv()) as LocalEnv;
-  await env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify(localRelease())));
+  await publish(localRelease());
 });
 
 after(() => harness.close());
@@ -388,9 +391,9 @@ test("a queued turn starts after a release resets the tenant while the freed box
   const broken = await connect("released", ["full"]);
   await queueSessions(1);
   await stopSession("full");
-  await tenant().holdLookup();
+  await tenant().hold("Lookup");
   void broken.send({ type: "BoxSuspended", sessionId: "full", boxId: "full", diskBytes: 1 });
-  await tenant().lookupStarted();
+  await tenant().reached();
   await assert.rejects(tenant().reset());
   assert.equal((await broken.closed).code, CloseCode.StoreFailed);
 
@@ -410,13 +413,13 @@ test("a queued turn waits when its host closes and its credential is refused whi
   t.after(stays.close);
   await queueSessions(1);
   await stopSession("full-leaves");
-  await tenant().holdLookup();
+  await tenant().hold("Lookup");
   void leaves.send(boxGone("full-leaves"));
-  await tenant().lookupStarted();
+  await tenant().reached();
   leaves.close();
   await env.HOST.getByName("leaves").untilClosed();
   await store("DELETE FROM secret_set_github_users");
-  await tenant().finishLookup();
+  await tenant().release();
 
   await store("INSERT INTO secret_set_github_users SELECT secret_set_id, 1, 'user', 1 FROM secret_sets");
   await Promise.all([claimOffer(stays), stays.send(boxGone("full-stays"))]);
@@ -739,11 +742,15 @@ test("a changed memory leaves the box that is up alone and counts for each next 
 
   await stopSession("full");
   await away.send(boxGone("full"));
-  await patch(sessionId, 5120);
-  assert.equal(await reservedOn("home"), 4096);
   const failedAt = new Date().toISOString();
   const { turnId } = waited;
-  await home.send({ type: "TurnFailed", turnId, reason: "HostUpdating", detail: "updating", failedAt });
+  await tenant().hold("Fleet");
+  const handedOver = home.send({ type: "TurnFailed", turnId, reason: "HostUpdating", detail: "updating", failedAt });
+  await tenant().reached();
+  await patch(sessionId, 5120);
+  assert.equal(await reservedOn("home"), 4096);
+  await tenant().release();
+  await handedOver;
   assert.equal((await away.next("TurnOffer")).boxMemoryMib, 5120);
   assert.equal(await reservedOn("away"), 64 + 5120);
   assert.equal((await sessionOf(sessionId)).boxMemoryMib, 5120);
@@ -771,11 +778,11 @@ for (const step of ["Fleet", "Wake"] as const) {
     t.after(channel.close);
     const { sessionId } = await start({ boxMemoryMib: 3000 });
     await stopSession("full");
-    await tenant().holdLookup(step);
+    await tenant().hold(step);
     const freed = channel.send(boxGone("full"));
-    await tenant().lookupStarted();
+    await tenant().reached();
     await patch(sessionId, 12_000);
-    await tenant().finishLookup();
+    await tenant().release();
     await freed;
     const { state, boxMemoryMib } = await sessionOf(sessionId);
     assert.deepEqual([state, boxMemoryMib, await reservedOn(id)], ["Queued", 12_000, 8000]);
@@ -785,6 +792,72 @@ for (const step of ["Fleet", "Wake"] as const) {
     assert.equal((await channel.next("TurnOffer")).boxMemoryMib, 12_000);
   });
 }
+
+const waitingStart = async (tenantId: string) => {
+  const opened = await openTenant(tenantId, [tenantId]);
+  const { runTurn, stopSession, start, sessionOf, connect } = opened;
+  await runTurn("full", tenantId, 16_000);
+  const channel = await connect(tenantId, ["full"]);
+  const { sessionId } = await start({ boxMemoryMib: 3000 });
+  return {
+    ...opened,
+    channel,
+    sessionId,
+    waitsWith: async (boxMemoryMib: number) => {
+      const session = await sessionOf(sessionId);
+      assert.deepEqual([session.state, session.boxMemoryMib], ["Queued", boxMemoryMib]);
+    },
+    placedWith: async (boxMemoryMib: number) => {
+      await stopSession("full");
+      await channel.send(boxGone("full"));
+      assert.equal((await channel.next("TurnOffer")).boxMemoryMib, boxMemoryMib);
+    },
+  };
+};
+
+test("a memory changed while the release is unreadable is not stored, and the start waits on", async (t) => {
+  const { tenant, channel, sessionId, patch, waitsWith, placedWith } = await waitingStart("unreadable");
+  t.after(channel.close);
+  t.after(() => publish(localRelease()));
+  await publish("unreadable");
+  await tenant().pass(RELEASE_CACHE_MS);
+  await assert.rejects(patch(sessionId, 2048));
+  await waitsWith(3000);
+  await publish(localRelease());
+  await placedWith(3000);
+});
+
+for (const [id, release] of [
+  ["unreadable", "unreadable"],
+  ["imageless", { ...localRelease(), images: [], harnessLayers: [] }],
+] as const) {
+  test(`a change of memory never ends a waiting start, also when the release turns ${id} after its check`, async (t) => {
+    const { tenant, channel, sessionId, patch, waitsWith, placedWith } = await waitingStart(`turns-${id}`);
+    t.after(channel.close);
+    t.after(() => publish(localRelease()));
+    await tenant().hold("Fleet");
+    const changed = patch(sessionId, 2048);
+    await tenant().reached();
+    await publish(release);
+    await tenant().pass(RELEASE_CACHE_MS);
+    await tenant().release();
+    assert.equal((await changed).kind, "Patched");
+    await waitsWith(2048);
+    await publish(localRelease());
+    await tenant().pass(RELEASE_CACHE_MS);
+    await placedWith(2048);
+  });
+}
+
+test("a change of memory never ends a waiting start whose persona's settings file cannot be read", async (t) => {
+  const { store, channel, sessionId, patch, waitsWith, placedWith } = await waitingStart("settingless");
+  t.after(channel.close);
+  await store("UPDATE persona_files SET digest = 'missing'");
+  await patch(sessionId, 2048);
+  await waitsWith(2048);
+  await store("UPDATE persona_files SET digest = 'settings'");
+  await placedWith(2048);
+});
 
 test("a turn is told what to do when no host can hold the memory it asks for a Queued session, and when the session Failed", async (t) => {
   const { tenant, store, runTurn, stopSession, start, sessionOf, connect } = await openTenant("refused", ["refused"]);
@@ -811,8 +884,8 @@ test("a turn is told what to do when no host can hold the memory it asks for a Q
     status: 409,
     code: "NoHostAvailable",
     detail:
-      "the session's box would need 60000 MiB of memory and 1024 MiB of disk, and the largest admission budget of any host is 16384 MiB of memory and 400000 MiB of disk",
-    fix: "Send a smaller boxMemoryMib, raise a host's oversubscription percent, or enrol a larger host. The session still waits with 3000 MiB",
+      "the session's box needs 60000 MiB of memory and 1024 MiB of disk, and the largest admission budget of any host is 16384 MiB of memory and 400000 MiB of disk",
+    fix: "Lower the session's boxMemoryMib or the persona's boxDiskMib, raise a host's oversubscription percent, or enrol a larger host, then change the memory again; until then the session waits with the memory it had",
   });
   const { state, boxMemoryMib } = await sessionOf(sessionId);
   assert.deepEqual([state, boxMemoryMib], ["Queued", 3000]);
