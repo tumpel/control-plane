@@ -88,7 +88,7 @@ export const FAILURE_ROUTES: Record<TurnFailureReason, FailureRoute> = {
     "No guest image exists for this harness on the host. Move the crew member to another listed harness.",
   ),
   HarnessOutOfMemory: runtime(
-    "The box ran out of memory. Resend with lighter work, such as fewer parallel builds, or ask a person for more boxMemoryMib.",
+    "The box ran out of memory. Set a higher boxMemoryMib with tumpel_session_patch, stop the session and send the turn again. Or send it again with lighter work, such as fewer parallel builds.",
   ),
   BoxDiskFull: runtime("The disk filled up. Resend with less output on disk, or ask a person for more boxDiskMib."),
   TurnTimedOut: runtime("The turn ran past its time limit. Split the work into smaller turns and resend."),

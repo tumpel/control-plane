@@ -138,6 +138,7 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Sessions_list`                          | `tumpel_session_list`                        | `tumpel session list`                        |
 | `Sessions_listCredentialHandovers`       | `tumpel_session_handovers`                   | `tumpel session handovers`                   |
 | `Sessions_listStopFailures`              | `tumpel_session_stop_failures`               | `tumpel session stop-failures`               |
+| `Sessions_patch`                         | `tumpel_session_patch`                       | `(none)`                                     |
 | `Sessions_patchTags`                     | `tumpel_session_patch_tags`                  | `tumpel session patch-tags`                  |
 | `Sessions_setTags`                       | `tumpel_session_set_tags`                    | `tumpel session set-tags`                    |
 | `Sessions_start`                         | `tumpel_session_start`                       | `tumpel session start`                       |
@@ -210,6 +211,7 @@ MCP only: tenant operations with an MCP tool and no CLI command:
 - `Rulings_recordOutcome`: the pinned CLI has no tumpel ruling record-outcome yet; it leaves this list when the CLI ships the command.
 - `SessionLifecycle_get`: the pinned CLI has no tumpel session-lifecycle get yet; it leaves this list when the CLI ships the command.
 - `SessionLifecycle_set`: the pinned CLI has no tumpel session-lifecycle set yet; it leaves this list when the CLI ships the command.
+- `Sessions_patch`: the pinned CLI has no tumpel session patch yet; it leaves this list when the CLI ships the command.
 - `Sessions_bulkEdit`: the pinned CLI has no tumpel session bulk-edit yet; it leaves this list when the CLI ships the command.
 - `PrebuildConfigurations_create`: the pinned CLI has no tumpel prebuild-configuration create yet; it leaves this list when the CLI ships the command.
 - `PrebuildConfigurations_list`: the pinned CLI has no tumpel prebuild-configuration list yet; it leaves this list when the CLI ships the command.

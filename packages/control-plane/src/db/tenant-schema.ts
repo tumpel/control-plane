@@ -1003,6 +1003,7 @@ export const sessionRecords = sqliteTable(
     updatedAt: integer("updated_at").notNull(),
     details: text("details").notNull(),
     boot: text("boot").notNull().default(sql`'{}'`),
+    nextBox: text("next_box").notNull().default(sql`'{}'`),
   },
   (table) => [
     index("session_records_closed_created").on(table.createdAt, table.sessionId).where(sql`is_open = 0`),

@@ -172,7 +172,7 @@ const storeSessions = async (
       '1', 'model', '${hostId}', 'box-' || session_id, 4096, 20480, 0, 0, 'turn-' || session_id, '${last}', i, i, i,
       json_set('${DETAILS}', '$.newestTurnId', 'turn-' || session_id,
         '$.openTurnIds', ${isOpen === 1 ? "json_array('turn-' || session_id)" : "json_array()"},
-        '$.tags', json_array('${prefix}-crew-' || (i / 8))), '{}'
+        '$.tags', json_array('${prefix}-crew-' || (i / 8))), '{}', '{}'
     FROM named`);
   await store(`
     INSERT INTO session_record_tags (tag, session_id)
@@ -274,6 +274,15 @@ test("a heartbeat reads the open sessions and the waiting turns, not the archive
     waiting.read > idle.read && waiting.read <= 1500,
     `a heartbeat with four turns waiting read ${waiting.read} rows`,
   );
+});
+
+test("a change of a session's memory writes one row, and the same change again writes none", async () => {
+  const written: number[] = [];
+  for (const boxMemoryMib of [6144, 6144]) {
+    await call("patchSession", { sessionId: "running-1", patch: { boxMemoryMib } });
+    written.push((await rowsOf("patchSession")).written);
+  }
+  assert.deepEqual(written, [1, 0]);
 });
 
 test("a list by tag reads that tag's sessions and pages them newest first", async () => {

@@ -8,6 +8,7 @@ import {
   SessionBaseSchema,
   SessionListQuerySchema,
   SessionPageSchema,
+  SessionPatchSchema,
   SessionPathSchema,
   SessionStartFromIssueSchema,
   SessionStartSchema,
@@ -225,7 +226,7 @@ export const why = (refused: Unplaceable): string => {
   if (refused.reason === "NoDisk") {
     return `${named} ${diskShortDetail(refused.usage, refused.host.diskOversubscriptionPercent, refused.boxDiskMib)}`;
   }
-  return `${named} has ${reservationLimit(refused.usage, refused.host.memoryOversubscriptionPercent)}, its boxes reserve ${refused.usage.memoryHeldMib} MiB of it, and the persona's boxes need ${refused.boxMemoryMib} MiB`;
+  return `${named} has ${reservationLimit(refused.usage, refused.host.memoryOversubscriptionPercent)}, its boxes reserve ${refused.usage.memoryHeldMib} MiB of it, and this box needs ${refused.boxMemoryMib} MiB`;
 };
 
 const capitalized = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
@@ -345,8 +346,8 @@ export const neverPlaceableProblem = (
       return refuse(409, {
         code: "NoHostAvailable",
         title: "No host can take the session",
-        detail: `the persona's boxes need ${cause.boxMemoryMib} MiB of memory and ${cause.boxDiskMib} MiB of disk, and the largest admission budget of any host is ${cause.memoryBudgetMib} MiB of memory and ${cause.diskBudgetMib} MiB of disk`,
-        fix: `Lower the persona's boxMemoryMib or boxDiskMib, raise a host's oversubscription percent, or enrol a larger host, then ${retry}`,
+        detail: `the session's box needs ${cause.boxMemoryMib} MiB of memory and ${cause.boxDiskMib} MiB of disk, and the largest admission budget of any host is ${cause.memoryBudgetMib} MiB of memory and ${cause.diskBudgetMib} MiB of disk`,
+        fix: `Lower the session's boxMemoryMib or the persona's boxDiskMib, raise a host's oversubscription percent, or enrol a larger host, then ${retry}`,
       });
   }
 };
@@ -752,6 +753,7 @@ export const startSessionFromIssue = async (
       prompt,
       tags: start.tags,
       ...(start.noPrebuild === undefined ? {} : { noPrebuild: start.noPrebuild }),
+      ...(start.boxMemoryMib === undefined ? {} : { boxMemoryMib: start.boxMemoryMib }),
     },
     endpoint,
     checked.value,
@@ -1076,6 +1078,30 @@ export const patchSessionTags = async (
   });
 };
 
+const patchSession = async (
+  env: Env,
+  caller: Caller,
+  sessionId: string,
+  patch: z.infer<typeof SessionPatchSchema>,
+): Promise<Outcome<Session>> => {
+  const tenant = tenantOf(env, caller);
+  const { patched } = await tenant.call("patchSession", { tenantId: caller.tenantId, sessionId, patch });
+  if (patched.kind === "Patched") return ok(patched.session);
+  if (patched.kind === "NotFound") return sessionNotFound(sessionId);
+  if (patched.kind === "NotPatchable") {
+    return refuse(409, {
+      code: "SessionFailed",
+      title: "Session failed",
+      detail: `session ${sessionId} failed, so it boots no box again and its memory cannot change`,
+      fix: "Start a new session with this boxMemoryMib",
+    });
+  }
+  return neverPlaceableProblem(
+    patched.cause,
+    "change the memory again; until then the session waits with the memory it had",
+  );
+};
+
 export const deleteSession = async (env: Env, caller: Caller, sessionId: string): Promise<Outcome<null>> => {
   const tenant = tenantOf(env, caller);
   const { session } = await tenant.call("getSession", { tenantId: caller.tenantId, sessionId });
@@ -1384,6 +1410,7 @@ const SESSION_PATH =
 const SESSION_GETS = ["", "/view", "/turns", "/transcript", "/snapshots", "/credential-handovers", "/stop-failures"];
 const SESSION_POSTS = ["/turns", "/stop", "/archive"];
 const SESSION_TAG_METHODS = ["PUT", "PATCH"];
+const SESSION_METHODS = ["PATCH", "DELETE"];
 const FROM_ISSUE_PATH = "/v1/sessions/from-issue";
 const BULK_EDIT_PATH = "/v1/sessions/bulk-edit";
 const STATUSES_PATH = "/v1/session-statuses";
@@ -1448,6 +1475,11 @@ const sessionRoute = async (
     if (!body.ok) return body.response;
     return answer(await patchSessionTags(env, caller, sessionId, body.value, Date.now()));
   }
+  if (request.method === "PATCH") {
+    const body = await parseBody(request, SessionPatchSchema, "sessions.patch");
+    if (!body.ok) return body.response;
+    return answer(await patchSession(env, caller, sessionId, body.value));
+  }
   if (request.method === "DELETE") {
     const deleted = await deleteSession(env, caller, sessionId);
     return deleted.ok ? noContent() : answer(deleted);
@@ -1497,7 +1529,7 @@ export const handleSessions = async (
     (session !== null &&
       (posting ? SESSION_POSTS : request.method === "GET" ? SESSION_GETS : []).includes(session[2] ?? "")) ||
     (session?.[2] === "/tags" && SESSION_TAG_METHODS.includes(request.method)) ||
-    (session !== null && request.method === "DELETE" && session[2] === undefined) ||
+    (session !== null && SESSION_METHODS.includes(request.method) && session[2] === undefined) ||
     (turn !== null &&
       (posting ? ["/cancel", "/steers"].includes(turn[2] ?? "") : request.method === "GET" && turn[2] !== "/cancel")) ||
     (snapshot !== null && request.method === "GET");
