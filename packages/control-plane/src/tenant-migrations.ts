@@ -179,6 +179,7 @@ import tenant0172 from "../migrations/tenant/0172_turn_boots.sql";
 import tenant0173 from "../migrations/tenant/0173_drop_old_tenant_tables.sql";
 import tenant0174 from "../migrations/tenant/0174_queued_start_subscriptions.sql";
 import tenant0175 from "../migrations/tenant/0175_event_pages_signals.sql";
+import tenant0176 from "../migrations/tenant/0176_turn_takes_steers.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -363,4 +364,5 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0173_drop_old_tenant_tables", sql: tenant0173 },
   { name: "0174_queued_start_subscriptions", sql: tenant0174 },
   { name: "0175_event_pages_signals", sql: tenant0175 },
+  { name: "0176_turn_takes_steers", sql: tenant0176 },
 ];

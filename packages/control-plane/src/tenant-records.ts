@@ -1095,6 +1095,7 @@ export class TenantRecords {
         costBasis: "NotReported",
         costMicroUsd: 0,
         boot: toBoot({}),
+        takesSteers: 0,
         updatedAt: turn.createdAt,
       };
       this.held().turns.set(turn.turnId, { stored: null, current });

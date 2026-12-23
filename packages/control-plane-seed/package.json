@@ -14,8 +14,8 @@
     "purge": "node src/purge.ts"
   },
   "dependencies": {
-    "@tumpel/openapi": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.84/tumpel-openapi-2.0.0-rc.84.tgz",
-    "@tumpel/schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.84/tumpel-schemas-2.0.0-rc.84.tgz",
+    "@tumpel/openapi": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.85/tumpel-openapi-2.0.0-rc.85.tgz",
+    "@tumpel/schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.85/tumpel-schemas-2.0.0-rc.85.tgz",
     "openapi-fetch": "^0.17.0",
     "zod": "^4.6.7"
   },
