@@ -2366,7 +2366,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         const { hosts, usages } = await this.drainReads(tenantId, drain);
         const eligible = this.harnessHosts(session.harness, hosts, usages);
         if (!eligible.some(({ hostId }) => hostId === session.host_id)) {
-          await this.sendSettled(tenantId, turnId, session.host_id, "Incompatible");
+          if (drain.failsWaiting) await this.sendSettled(tenantId, turnId, session.host_id, "Incompatible");
           return null;
         }
       }

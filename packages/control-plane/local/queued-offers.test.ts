@@ -927,6 +927,19 @@ for (const { id, cause, release, settings } of UNPLACEABLE) {
   });
 }
 
+test("a change of memory never ends a turn that waits in an Idle session whose host can no longer run its harness", async (t) => {
+  const { store, runTurn, patch, turnOf, connect } = await openTenant("downgraded", ["downgraded"]);
+  await runTurn("waiting", "downgraded", 3000);
+  const channel = await connect("downgraded", ["waiting"]);
+  t.after(channel.close);
+  await store("UPDATE session_records SET state = 'Idle', harness = 'Antigravity'");
+  await store("UPDATE turn_records SET state = 'Offered', phase = 'Waiting'");
+
+  const { kind, session } = await patch("waiting", 2048);
+  assert.deepEqual([kind, session.state, session.boxMemoryMib], ["Patched", "Idle", 2048]);
+  assert.equal((await turnOf("waiting")).state, "Offered");
+});
+
 test("a turn that waits in a session that had a box outlasts a memory no host can hold, also when a host frees room", async (t) => {
   const opened = await openTenant("outgrown", ["outgrown"]);
   const { tenant, store, runTurn, stopSession, start, patch, turnOf, connect } = opened;

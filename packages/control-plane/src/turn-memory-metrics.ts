@@ -53,7 +53,7 @@ export const splitTurnMemory = ({
     .map(({ turnId, value }) => ({ turnId, usedMib: value })),
 });
 
-const storedFrom = (from: number): number => Math.max(from, Date.now() - METRICS_LIMITS.retentionMs);
+const readFrom = (from: number): number => Math.max(from, Date.now() - METRICS_LIMITS.retentionMs);
 
 const isDimension = (text: string): text is Dimension => TurnMemoryDimensionSchema.safeParse(text).success;
 
@@ -110,7 +110,7 @@ export const turnMemoryCatalog = async (
   const { from, to } = window.value;
   const groups = await groupsIn(tenant, query, {
     tenantId,
-    from: storedFrom(from),
+    from: readFrom(from),
     to,
     filter: filter.value,
     bucketMs: to - from,
@@ -197,7 +197,7 @@ export const turnMemoryTurns = async (
   const { from, to, offset } = window.value;
   const { turns } = await tenant.call("listTurnMemory", {
     tenantId,
-    from: storedFrom(from),
+    from: readFrom(from),
     to,
     filter: filter.value,
     sessionId,
