@@ -56,10 +56,10 @@
         { "measure": "RowsRead", "window": "Hour", "limit": 100000000 }
       ],
       "readsPerMinute": 600,
-      "writesPerMinute": 120,
+      "writesPerMinute": 600,
       "hostFramesPerMinute": 600,
       "ceiling": {
-        "writesPerMinute": 120,
+        "writesPerMinute": 600,
         "hostFramesPerMinute": 600,
         "usage": [
           { "measure": "RowsWritten", "window": "Hour", "limit": 3300000 },
@@ -89,7 +89,7 @@
   },
   "ratelimits": [
     { "name": "TENANT_READ_RATE", "namespace_id": "1001", "simple": { "limit": 600, "period": 60 } },
-    { "name": "TENANT_WRITE_RATE", "namespace_id": "1002", "simple": { "limit": 120, "period": 60 } },
+    { "name": "TENANT_WRITE_RATE", "namespace_id": "1002", "simple": { "limit": 600, "period": 60 } },
     { "name": "WEBHOOK_RATE", "namespace_id": "1004", "simple": { "limit": 600, "period": 60 } }
   ],
   "durable_objects": {
@@ -163,10 +163,10 @@
             { "measure": "RowsRead", "window": "Hour", "limit": 100000000 }
           ],
           "readsPerMinute": 600,
-          "writesPerMinute": 120,
+          "writesPerMinute": 600,
           "hostFramesPerMinute": 600,
           "ceiling": {
-            "writesPerMinute": 120,
+            "writesPerMinute": 600,
             "hostFramesPerMinute": 600,
             "usage": [
               { "measure": "RowsWritten", "window": "Hour", "limit": 3300000 },
@@ -196,7 +196,7 @@
       },
       "ratelimits": [
         { "name": "TENANT_READ_RATE", "namespace_id": "2001", "simple": { "limit": 600, "period": 60 } },
-        { "name": "TENANT_WRITE_RATE", "namespace_id": "2002", "simple": { "limit": 120, "period": 60 } },
+        { "name": "TENANT_WRITE_RATE", "namespace_id": "2002", "simple": { "limit": 600, "period": 60 } },
         { "name": "WEBHOOK_RATE", "namespace_id": "2004", "simple": { "limit": 600, "period": 60 } }
       ],
       "durable_objects": {
