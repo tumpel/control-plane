@@ -48,7 +48,7 @@ import { signerOf } from "./presign";
 import { bootFor, bootImage, readRelease } from "./releases";
 import { why } from "./sessions.ts";
 import { settingsOf } from "./settings";
-import type { TenantInput, TenantResult } from "./tenant-api.ts";
+import type { TenantInput, TenantResult, Unprocessed } from "./tenant-api.ts";
 import { TenantPrebuilds } from "./tenant-prebuilds.ts";
 import { type HostReply, sealContext, type TenantHostMessage } from "./tenant-sessions";
 
@@ -589,7 +589,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     tenantId: string,
     hostId: string,
     message: TenantHostMessage,
-  ): Promise<HostReply | null> {
+  ): Promise<HostReply | Unprocessed | null> {
     if (!isClaudeSetupMessage(message)) return super.hostMessage(tenantId, hostId, message);
     const row = this.claudeSetupRow(message.claudeSetupId);
     if (row === null || row.host_id !== hostId) {

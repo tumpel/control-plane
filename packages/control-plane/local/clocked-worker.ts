@@ -17,7 +17,7 @@ export class HostChannel extends LiveHostChannel {
   });
   private readonly askStarts = Promise.withResolvers<void>();
   private readonly askEnds = Promise.withResolvers<void>();
-  private onAsk = (): Promise<void> => Promise.resolve();
+  private onAsk = <Answer>(answer: () => Promise<Answer>): Promise<Answer> => answer();
   private readonly cancelRefusals = Promise.withResolvers<void>();
   private refusesCancel = false;
 
@@ -30,10 +30,14 @@ export class HostChannel extends LiveHostChannel {
     return this.hangUp;
   }
 
-  override async askedSnapshots(): ReturnType<LiveHostChannel["askedSnapshots"]> {
-    const asked = await super.askedSnapshots();
-    await this.onAsk();
-    return asked;
+  override askedSnapshots(): ReturnType<LiveHostChannel["askedSnapshots"]> {
+    return this.onAsk(() => super.askedSnapshots());
+  }
+
+  override askSnapshot(
+    ...input: Parameters<LiveHostChannel["askSnapshot"]>
+  ): ReturnType<LiveHostChannel["askSnapshot"]> {
+    return this.onAsk(() => super.askSnapshot(...input));
   }
 
   override send(...input: Parameters<LiveHostChannel["send"]>): ReturnType<LiveHostChannel["send"]> {
@@ -57,17 +61,19 @@ export class HostChannel extends LiveHostChannel {
 
   refuseAsk(): void {
     this.onAsk = () => {
-      this.onAsk = () => Promise.resolve();
+      this.onAsk = (answer) => answer();
       this.askStarts.resolve();
       return Promise.reject(new Error("the host object did not answer"));
     };
   }
 
   holdAsk(): void {
-    this.onAsk = () => {
-      this.onAsk = () => Promise.resolve();
+    this.onAsk = async (answer) => {
+      this.onAsk = (next) => next();
+      const answered = await answer();
       this.askStarts.resolve();
-      return this.askEnds.promise;
+      await this.askEnds.promise;
+      return answered;
     };
   }
 
