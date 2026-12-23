@@ -34,7 +34,7 @@ An Owner onboards a repository once, in a wizard on the dashboard. From then on,
 
 The Owner picks the branch that prebuilds come from. They attach the secret sets the install needs, such as a registry token. When the Owner turns the two build settings on, prebuilds stay fresh by themselves. A merge that changes the dependencies starts a new build. So does a Tumpel release that ships a new base image. An Owner can also rebuild them now, pause them or delete them.
 
-A session whose dependencies differ from the prebuild installs them itself. That work stays in the session.
+When a session's dependencies differ from the prebuild, the agent reads that in its first prompt. It installs them when its work needs them. That work stays in the session.
 
 Each repository shows one status that says whether its prebuild works. While the prebuild is broken, Tumpel refuses a new session. The refusal says why, and tells the developer to start without the prebuild.
 
@@ -66,7 +66,7 @@ The work touches the dashboard, session start, the merge and release triggers, a
 
 - **FR-15. Start from the prebuild.** A session on an Active repository starts from the newest prebuild.
 - **FR-16. Skip the install.** When the key files of a session match the prebuild's, the session skips the install.
-- **FR-17. Install on a change.** If any key file changed, the session runs the install itself, with its own secrets.
+- **FR-17. Install on demand.** If any key file changed, the agent starts without waiting for an install. Its first prompt says that the dependencies differ and what to run. The agent runs the install when its work needs it, with the session's own secrets.
 - **FR-18. Sessions keep their work.** Nothing a session installs ends up in a prebuild.
 - **FR-19. Checkout branch.** The branch a session checks out never picks its prebuild and never changes the status.
 - **FR-20. Refused session.** A developer who starts a session while the status is Failing or Failed gets a refusal that names the reason.
@@ -155,7 +155,7 @@ An Owner gets a working configuration in one pass through the wizard. The wizard
 
 ### Cache key
 
-The key decides whether a session can skip the install. Tumpel computes it as a digest of the files that `customizations.tumpel.prebuild.cacheKey.files` matches at one commit, plus the base image digest. A build reads its key at the head of the build branch, on the current release's base image. A session compares only the input digest of its checkout. Its base image part matches by construction, because the session boots on the prebuild's base image. Tumpel hashes the named files of a merge without a box. (FR-11, FR-12, FR-16, NFR-1)
+The key decides whether the prebuild's dependencies match a session's checkout. Tumpel computes it as a digest of the files that `customizations.tumpel.prebuild.cacheKey.files` matches at one commit, plus the base image digest. A build reads its key at the head of the build branch, on the current release's base image. A session compares only the input digest of its checkout. Its base image part matches by construction, because the session boots on the prebuild's base image. Tumpel hashes the named files of a merge without a box. (FR-11, FR-12, FR-16, NFR-1)
 
 ### Base images
 
@@ -163,7 +163,7 @@ A prebuild keeps working across releases. A session boots the prebuild on the ba
 
 ### Session start
 
-A developer gets the fastest start the prebuild allows. An unchanged lockfile skips the install. A pull request that changes the lockfile installs on top in its own session. Tumpel saves nothing from that install. Every prebuild comes from a build with the configuration's secret sets. A session's install holds a persona's secrets and runs on an unmerged checkout. An Active repository without a successful prebuild boots the base image. A session without a prebuild reports why. A refusal carries the failed key when one exists, and its fix names the no-prebuild flag. Both a plain start and a start from an issue accept the flag, and the flag works in every status. (BR-4, FR-15 to FR-22)
+A developer gets the fastest start the prebuild allows. The agent starts without waiting for an install, whether or not the checkout matches the prebuild. With an unchanged lockfile, the dependencies are already installed. When a pull request changes the lockfile, the box keeps the prebuild's dependencies. The agent's first prompt then says that they differ from the checkout's. It tells the agent to run the setup commands in the devcontainer config before it builds or tests. Only the agent knows whether its work needs them, so it runs them in its own turn. Tumpel saves nothing from that install. Every prebuild comes from a build with the configuration's secret sets. A session's install holds a persona's secrets and runs on an unmerged checkout. An Active repository without a successful prebuild boots the base image. A session without a prebuild reports why. A refusal carries the failed key when one exists, and its fix names the no-prebuild flag. Both a plain start and a start from an issue accept the flag, and the flag works in every status. (BR-4, FR-15 to FR-22)
 
 ### Builds
 
@@ -200,7 +200,7 @@ Each refusal returns status 409, except `OwnerRequired`, which keeps its existin
 
 A Failing status refuses every session on the repository that lacks the no-prebuild flag. That includes sessions that triggers start. The cost is interrupted work until someone starts again with the flag. Tumpel always accepts the flag, so a broken prebuild never stops a new change or its own fix. In return, nobody misses a broken prebuild.
 
-A long-lived branch with a changed lockfile pays the full install on every session until a build covers its key.
+On a long-lived branch with a changed lockfile, an agent that needs the dependencies pays the full install in every fresh box until a build covers the branch's key. An agent that ignores the notice in its prompt builds and tests against the prebuild's dependencies, and CI catches the difference before the merge.
 
 With base image rebuilds off, a repository boots an older base image until a merge or an activate builds. Once the tenant's kept base images are all newer, three releases by default, its sessions fail and the configuration turns Failing.
 
@@ -218,7 +218,7 @@ Tenet 1 says a failure fails once, loudly, with a reason. A broken prebuild stop
 
 ### What happens when my pull request changes the lockfile?
 
-Your session installs on top, with its own secrets, and Tumpel saves nothing. After the merge, automatic builds produce a new prebuild that replaces the old one.
+The agent reads in its first prompt that the dependencies differ. It installs them when its work needs them, with the session's own secrets, and Tumpel saves nothing. After the merge, automatic builds produce a new prebuild that replaces the old one.
 
 ### Why does setting Active build when the key already matches?
 
@@ -465,7 +465,7 @@ model SessionPrebuildHit {
   layerDigest: Sha256Digest;
 }
 
-@doc("The box booted the newest prebuild and the checkout's key missed, so the install ran on top.")
+@doc("The box booted the newest prebuild and the checkout's key missed, so the installed dependencies differ from the checkout's. The agent installs the checkout's when its work needs them.")
 model SessionPrebuildMiss {
   layer: "Miss";
   prebuildId: EntityId;
@@ -597,7 +597,7 @@ sequenceDiagram
     else checkout key matches
       H-->>T: install skipped
     else checkout key misses
-      H-->>T: install ran on top, nothing saved
+      H-->>T: no install, first prompt says dependencies differ
     end
   end
 ```
