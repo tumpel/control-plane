@@ -253,7 +253,9 @@ export const eventPages = sqliteTable(
   (table) => [
     index("event_pages_signals")
       .on(table.firstEventId)
-      .where(sql`instr(events, '"event":"SoftLimitPassed"') > 0 OR instr(events, '"event":"UsageNearLimit"') > 0`),
+      .where(
+        sql`instr(events, '"event":"SoftLimitPassed"') > 0 OR instr(events, '"event":"UsageNearLimit"') > 0 OR instr(events, '"event":"WakeTriggersNearLimit"') > 0`,
+      ),
   ],
 );
 

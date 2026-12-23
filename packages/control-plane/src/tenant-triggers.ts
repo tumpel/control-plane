@@ -51,6 +51,7 @@ import {
   wakesSession,
   wakeTrigger,
 } from "./wake-records.ts";
+import { wakeSignals } from "./wake-signals.ts";
 
 export type Trigger = z.infer<typeof TriggerSchema>;
 export type TriggerRouteDelta =
@@ -291,6 +292,8 @@ const {
 } = tenantSchema;
 
 export abstract class TenantTriggers extends TenantWebhooks {
+  private signalledWakes: ReadonlyMap<string, number> = new Map();
+
   protected abstract limitsProfile(): LimitsProfile;
 
   protected override retireSession(sessionId: string, by: "Stop" | "Archive"): void {
@@ -562,7 +565,8 @@ export abstract class TenantTriggers extends TenantWebhooks {
       return;
     }
     const wake = wakeOf({ sessionId, wakeName: name, name }, source, shared, now);
-    insertWakeTrigger(this.db(), { ...wake, triggerId });
+    const held = this.heldWakes();
+    this.storeWakes(sessionId, held, [...held, wake], now, () => insertWakeTrigger(this.db(), { ...wake, triggerId }));
   }
 
   protected setWakeTriggers({
@@ -623,7 +627,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const current = replaced.flatMap((id) => wakeTrigger(db, id) ?? []);
     const set = wakes.map((wake) => current.find((stored) => contentOf(stored) === contentOf(wake)) ?? wake);
     const removedTriggerIds = replaced.filter((id) => set.every((wake) => wake.triggerId !== id));
-    this.records.transaction(() => {
+    this.storeWakes(sessionId, held, [...others, ...set], now, () => {
       if (removedTriggerIds.length > 0) {
         db.delete(wakeTriggers).where(inJsonList(wakeTriggers.triggerId, removedTriggerIds)).run();
       }
@@ -632,6 +636,21 @@ export abstract class TenantTriggers extends TenantWebhooks {
       if (removedTriggerIds.length > 0) this.restartStoppedTimer(sessionId, now);
     });
     return { kind: "Set", triggers: set.map((wake) => summaryOf(triggerOfWake(tenantId, wake))), removedTriggerIds };
+  }
+
+  private storeWakes(
+    sessionId: string,
+    before: readonly { sessionId: string }[],
+    after: readonly { sessionId: string }[],
+    now: number,
+    store: () => void,
+  ): void {
+    const { signalled, signals } = wakeSignals(this.signalledWakes, sessionId, before, after, this.limitsProfile());
+    this.records.transaction(() => {
+      store();
+      for (const signal of signals) this.appendEvent(signal, now);
+    });
+    this.signalledWakes = signalled;
   }
 
   private heldWakes() {
