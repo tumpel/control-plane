@@ -919,6 +919,15 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       refuse("NoHostAvailable", `no host took the setup turn of prebuild ${prebuildId}: ${refused.kind}`);
   }
 
+  protected layerKey(sessionId: string): string | undefined {
+    const build = this.prebuildDb()
+      .select({ details: builds.details })
+      .from(builds)
+      .where(eq(builds.sessionId, sessionId))
+      .get();
+    return build === undefined ? undefined : detailsOf(build).layer?.storageKey;
+  }
+
   protected setupBuild(sessionId: string): SetupBuild | null {
     const db = this.prebuildDb();
     const row = db

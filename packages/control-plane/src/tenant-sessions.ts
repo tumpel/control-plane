@@ -689,9 +689,10 @@ const evictionFailed = (session: SessionRecord): boolean =>
 const seenAt = (session: SessionRecord, running: TurnRecord | null): number =>
   Math.max(session.updatedAt, running?.updatedAt ?? 0);
 
-const snapshotHeld = (session: SessionRecord, turn: TurnRow): boolean =>
-  session.details.snapshots.some((snapshot) => snapshot.turnId === turn.turn_id) ||
-  (turn.model === SETUP_MODEL && turn.state === "Completed");
+const layerStored = ({ state, details }: TurnRecord): boolean => details.model === SETUP_MODEL && state === "Completed";
+
+const snapshotHeld = (session: SessionRecord, turn: TurnRecord): boolean =>
+  layerStored(turn) || session.details.snapshots.some((snapshot) => snapshot.turnId === turn.turnId);
 
 const heldSnapshots = ({ details }: SessionRecord): (StoredSnapshot | FailedSnapshot)[] => [
   ...details.snapshots.filter(({ replaced }) => replaced !== true),
@@ -1062,6 +1063,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected abstract setupBuild(sessionId: string): SetupBuild | null;
 
+  protected abstract layerKey(sessionId: string): string | undefined;
+
   protected abstract awaitsKeyRead(sessionId: string): boolean;
 
   protected abstract setupOwner(personaId: string): boolean;
@@ -1231,12 +1234,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return latest === null ? null : this.turnOf(latest);
   }
 
-  private lastRanTurn(sessionId: string): TurnRow | null {
-    const ran = this.records.newestTurn(
+  private lastRanTurn(sessionId: string): TurnRecord | null {
+    return this.records.newestTurn(
       this.records.presentSession(sessionId),
       (turn) => isHead(turn) && this.turnOf(turn).offer_sent === 1,
     );
-    return ran === null ? null : this.turnOf(ran);
   }
 
   private setSessionState(sessionId: string, state: SessionState, now: number): void {
@@ -3493,9 +3495,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private unstoredWork(session: SessionRecord): boolean {
-    const stored = new Set(session.details.snapshots.map(({ turnId }) => turnId));
     for (const turn of this.records.newestFirst(session)) {
-      if (stored.has(turn.turnId)) return false;
+      if (snapshotHeld(session, turn)) return false;
       if (isHead(turn) && turn.state !== "Offered") return true;
     }
     return false;
@@ -3775,10 +3776,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private unsnapshottedTurns(sessionId: string): string[] {
     const session = this.records.presentSession(sessionId);
-    const stored = new Set(session.details.snapshots.map(({ turnId }) => turnId));
     const missing: string[] = [];
     for (const turn of this.records.newestFirst(session)) {
-      if (stored.has(turn.turnId)) break;
+      if (snapshotHeld(session, turn)) break;
       if (turn.state === "Completed") missing.unshift(turn.turnId);
     }
     return missing;
@@ -3787,6 +3787,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private openRequests(session: SessionRecord): SnapshotRequest[] {
     return this.records
       .openTurns(session)
+      .filter((turn) => !layerStored(turn))
       .flatMap(({ turnId, sessionId, details }) =>
         details.snapshotRequests.map((request) => ({ ...request, sessionId, turnId })),
       );
@@ -5048,9 +5049,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }
       const archived = this.records.presentSession(sessionId);
       const { snapshotFailures } = archived.details;
+      const layerKey = this.layerKey(sessionId);
       const keys = [...this.openRequests(archived), ...snapshotFailures, ...archived.details.snapshots]
         .map(({ storageKey }) => storageKey)
-        .filter((storageKey) => storageKey !== "");
+        .filter((storageKey) => storageKey !== "" && storageKey !== layerKey);
       const storageKeys = [...new Set(keys)];
       for (const { turnId, state } of this.records.openTurns(archived)) {
         if (state !== "Offered")
@@ -5151,11 +5153,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): Promise<void> {
     const session = this.records.session(stored.sessionId);
     const replaced = this.replacedSnapshots(stored.sessionId);
+    const layerKey = this.layerKey(stored.sessionId);
     const failed =
       session === null || this.openRequests(session).length > 0
         ? []
         : session.details.snapshotFailures.filter(
-            ({ snapshotSeq, storageKey }) => snapshotSeq < stored.snapshotSeq && storageKey !== "",
+            ({ snapshotSeq, storageKey }) =>
+              snapshotSeq < stored.snapshotSeq && storageKey !== "" && storageKey !== layerKey,
           );
     const failedKeys = failed.map(({ storageKey }) => storageKey);
     const undeleted = await this.deleteReplaced([...replaced, ...failedKeys]);
@@ -5223,7 +5227,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private snapshotOrTeardown(
     sessionId: string,
     boxId: string,
-    turn: TurnRow,
+    turn: TurnRecord,
   ): Extract<BoxOrder, { type: "BoxTeardown" | "BoxSuspend" }> | "Snapshot" | null {
     const session = this.records.presentSession(sessionId);
     if (this.openRequests(session).length > 0) return null;
@@ -5244,7 +5248,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const order = this.snapshotOrTeardown(session.session_id, session.box_id, latest);
     if (order === null) return;
-    if (order === "Snapshot") return this.requestSnapshot(tenantId, session, latest.turn_id);
+    if (order === "Snapshot") return this.requestSnapshot(tenantId, session, latest.turnId);
     await this.host(session.host_id).send(order);
   }
 
