@@ -3,7 +3,9 @@ import { createHmac } from "node:crypto";
 import { after, test } from "node:test";
 import { apiUrl, done, fromEnv, must } from "@tumpel/control-plane-seed/client";
 import { profile, seed } from "@tumpel/control-plane-seed/seed";
+import type { paths } from "@tumpel/openapi/paths";
 import { GuestProtocol, SessionPrebuildLayerSchema } from "@tumpel/schemas";
+import createClient from "openapi-fetch";
 import { accessCookie, startOwnTenantRun } from "./own-tenant.ts";
 import { enrolTestHost } from "./test-host.ts";
 import { claimTurn, completeTurn, finishTurn, runTurn, storeSnapshot, type TurnOffer } from "./turns.ts";
@@ -18,6 +20,30 @@ after(() => channel.close());
 await channel.welcome;
 
 const INSTALLATION_ID = 2001;
+
+const { principal } = must(await run.api.GET("/v1/whoami"), "GET /v1/whoami");
+const cookie = await accessCookie(principal.email);
+const page = (path: string): Promise<Response> => fetch(new URL(path, apiUrl), { headers: { cookie } });
+
+const linkInstallation = async (installationId: number): Promise<void> => {
+  const started = must(await run.api.POST("/v1/github-connection/start"), "POST /v1/github-connection/start");
+  const state = new URL(started.installUrl).searchParams.get("state") ?? "";
+  const query = { installation_id: String(installationId), setup_action: "install", code: "user-code", state };
+  const installed = await page(`/github/app/installed?${new URLSearchParams(query)}`);
+  run.ledger.record("GitHubInstallation", String(installationId));
+  assert.equal(installed.status, 200, await installed.text());
+};
+
+const missing = must(await run.api.GET("/v1/github-connection"), "GET /v1/github-connection");
+assert.equal(missing.app.state, "AppMissing");
+const setup = await page("/github/app/setup");
+assert.equal(setup.status, 200);
+const manifestState = /action="[^"]*\?state=([^"&]+)"/.exec(await setup.text())?.[1] ?? "";
+const created = await page(`/github/app/created?code=manifest-code&state=${manifestState}`);
+assert.equal(created.status, 200, await created.text());
+const ready = must(await run.api.GET("/v1/github-connection"), "GET /v1/github-connection");
+assert.deepEqual(ready.app, { state: "Ready", appSlug: "tumpel-local" });
+await linkInstallation(INSTALLATION_ID);
 
 const rowsOf = async (sessionId: string): Promise<string[]> => {
   const { tenantId } = must(
@@ -113,28 +139,6 @@ test("a start writes one row per name and tag, a first turn without a prebuild a
 });
 
 test("an Owner installs the GitHub App, and an event that fires a trigger while the only host is full starts one session once a box is freed", async () => {
-  const { principal } = must(await run.api.GET("/v1/whoami"), "GET /v1/whoami");
-  const cookie = await accessCookie(principal.email);
-  const page = (path: string): Promise<Response> => fetch(new URL(path, apiUrl), { headers: { cookie } });
-
-  const missing = must(await run.api.GET("/v1/github-connection"), "GET /v1/github-connection");
-  assert.equal(missing.app.state, "AppMissing");
-  const setup = await page("/github/app/setup");
-  assert.equal(setup.status, 200);
-  const manifestState = /action="[^"]*\?state=([^"&]+)"/.exec(await setup.text())?.[1] ?? "";
-  const created = await page(`/github/app/created?code=manifest-code&state=${manifestState}`);
-  assert.equal(created.status, 200, await created.text());
-  const ready = must(await run.api.GET("/v1/github-connection"), "GET /v1/github-connection");
-  assert.deepEqual(ready.app, { state: "Ready", appSlug: "tumpel-local" });
-
-  const started = must(await run.api.POST("/v1/github-connection/start"), "POST /v1/github-connection/start");
-  const installState = new URL(started.installUrl).searchParams.get("state") ?? "";
-  const installed = await page(
-    `/github/app/installed?${new URLSearchParams({ installation_id: String(INSTALLATION_ID), setup_action: "install", code: "user-code", state: installState })}`,
-  );
-  run.ledger.record("GitHubInstallation", String(INSTALLATION_ID));
-  assert.equal(installed.status, 200, await installed.text());
-
   const installations = must(
     await run.api.GET("/v1/github-connection/installations"),
     "GET /v1/github-connection/installations",
@@ -180,6 +184,7 @@ test("an Owner installs the GitHub App, and an event that fires a trigger while 
   run.ledger.record("Session", filler.sessionId);
   const filling = await claimTurn(channel);
   assert.equal(filling.sessionId, filler.sessionId);
+  assert.equal(filling.credential.gitHubAccounts, undefined);
 
   const { triggerId } = must(
     await run.api.POST("/v1/triggers", {
@@ -425,4 +430,116 @@ test("a turn that boots a prebuild or a retained disk writes 9 rows, and its ses
   }
   must(await run.api.POST("/v1/hosts/{hostId}/revoke", waking), "POST /v1/hosts/{hostId}/revoke");
   await place("Open");
+});
+
+test("a running turn renews the GitHub token of every account from the box that runs it, and from no other", async () => {
+  const deliverInstallation = async (action: "created" | "suspend", id: number, account: object) => {
+    const body = JSON.stringify({ action, installation: { id, account }, sender: { id: 1001 } });
+    const signature = createHmac("sha256", fromEnv("TUMPEL_GITHUB_WEBHOOK_SECRET")).update(body).digest("hex");
+    const delivered = await fetch(new URL("/github/webhook", apiUrl), {
+      method: "POST",
+      headers: { "x-github-event": "installation", "x-hub-signature-256": `sha256=${signature}` },
+      body,
+    });
+    assert.equal(delivered.status, 204, await delivered.text());
+  };
+  const second = { id: 1002, login: "Second-Org", type: "Organization" };
+  for (const [installationId, account] of [
+    [2002, second],
+    [2003, { id: 1003, login: "Refusing-Org", type: "Organization" }],
+  ] as const) {
+    await deliverInstallation("created", installationId, account);
+    await linkInstallation(installationId);
+  }
+
+  const { sessionId } = must(
+    await run.api.POST("/v1/sessions", {
+      body: {
+        personaId: personas.agent?.personaId ?? "",
+        repository: "local-user/sandbox",
+        model: "haiku",
+        prompt: "Run for hours",
+        tags: [run.prefix.slice(0, -1)],
+      },
+    }),
+    "POST /v1/sessions",
+  ).session;
+  run.ledger.record("Session", sessionId);
+
+  const accountOf = (offer: TurnOffer, owner: string) => {
+    const account = offer.credential.gitHubAccounts?.find((each) => each.owner === owner);
+    if (account === undefined) assert.fail(`the offer names no GitHub account ${owner}`);
+    return account;
+  };
+  const renew = async (offer: TurnOffer, owner: string, credential = accountOf(offer, owner).tokenCredential) => {
+    const { tokenUrl } = accountOf(offer, owner);
+    const box = createClient<paths>({
+      baseUrl: new URL(tokenUrl).origin,
+      headers: { authorization: `Bearer ${credential}` },
+    });
+    const { data, error, response } = await box.POST("/v1/turns/{turnId}/github-tokens/{owner}", {
+      params: { path: { turnId: offer.turnId, owner } },
+    });
+    assert.equal(response.url, tokenUrl);
+    return { status: response.status, code: error?.code, detail: error?.detail, token: data };
+  };
+  const answered = async (...asked: Parameters<typeof renew>) => {
+    const { status, code } = await renew(...asked);
+    return [status, code];
+  };
+
+  const offer = await channel.next("TurnOffer");
+  assert.deepEqual(
+    offer.credential.gitHubAccounts?.map(({ owner }) => owner),
+    ["local-user", "second-org", "refusing-org"],
+  );
+  assert.deepEqual(await answered(offer, "local-user"), [409, "ConnectorTurnNotRunning"]);
+  await channel.send({ type: "TurnClaim", turnId: offer.turnId, boxId: offer.boxId });
+  await channel.next("TurnClaimed");
+
+  const { token } = await renew(offer, "second-org");
+  assert.match(token?.accessToken ?? "", /^installation-2002-token-\d+$/);
+  const offered = offer.credential.variables.map(({ value }) => value).join(" ");
+  assert.match(offered, /second-org=installation-2002-token-\d+/);
+  assert.ok(!offered.split(/[ =]/).includes(token?.accessToken ?? ""));
+  assert.ok(Math.abs(Date.parse(token?.expiresAt ?? "") - Date.now() - 3_600_000) < 60_000);
+
+  const refused = [401, "ConnectorTurnTokenRefused"];
+  assert.deepEqual(await answered(offer, "second-org", ""), refused);
+  assert.deepEqual(await answered(offer, "second-org", accountOf(offer, "local-user").tokenCredential), refused);
+  const malformed = await fetch(new URL("/v1/turns/%E0%A4%A/github-tokens/%E0%A4%A", apiUrl), { method: "POST" });
+  assert.equal(malformed.status, 401);
+
+  const unminted = await renew(offer, "refusing-org");
+  assert.deepEqual([unminted.status, unminted.code], [503, "ConnectorRefreshFailed"]);
+  assert.match(unminted.detail ?? "", /503: GitHub mints nothing/);
+  await deliverInstallation("suspend", 2002, second);
+  assert.deepEqual(await answered(offer, "second-org"), [409, "ConnectorDisconnected"]);
+
+  const { dial } = await enrolTestHost(run, "Open", "takeover-host");
+  const takeover = dial();
+  after(() => takeover.close());
+  await takeover.welcome;
+  await channel.send({
+    type: "TurnFailed",
+    turnId: offer.turnId,
+    reason: "HostUpdating",
+    detail: "this host updates",
+    failedAt: new Date().toISOString(),
+  });
+  const moved = await claimTurn(takeover);
+  assert.equal(moved.turnId, offer.turnId);
+  assert.deepEqual(await answered(offer, "local-user"), refused);
+  assert.equal((await renew(moved, "local-user")).status, 200);
+  await channel.next("BoxDiscard");
+  await channel.send({ type: "BoxGone", sessionId, boxId: offer.boxId });
+
+  await finishTurn(moved, takeover);
+  assert.deepEqual(await answered(moved, "local-user"), [409, "ConnectorTurnNotRunning"]);
+  must(
+    await run.api.POST("/v1/sessions/{sessionId}/archive", { params: { path: { sessionId } } }),
+    "POST /v1/sessions/{sessionId}/archive",
+  );
+  await takeover.next("BoxDiscard");
+  await takeover.send({ type: "BoxGone", sessionId, boxId: moved.boxId });
 });

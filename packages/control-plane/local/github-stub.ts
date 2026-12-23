@@ -7,6 +7,12 @@ import { LOCAL_NODE_VERSION } from "./release.ts";
 const APP = { id: 1, slug: "tumpel-local", clientId: "Iv1.tumpel-local", botId: 900 };
 const USER = { id: 1001, login: "local-user", type: "User" };
 const INSTALLATION = { id: 2001, account: USER, permissions: { metadata: "read", contents: "write" } };
+const REFUSING_INSTALLATION = 2003;
+const INSTALLATIONS = [
+  INSTALLATION,
+  { ...INSTALLATION, id: 2002, account: { id: 1002, login: "Second-Org", type: "Organization" } },
+  { ...INSTALLATION, id: REFUSING_INSTALLATION, account: { id: 1003, login: "Refusing-Org", type: "Organization" } },
+];
 const REPOSITORY = { name: "sandbox", owner: { login: USER.login }, default_branch: "main", private: false };
 const REPOSITORY_ROUTE = `GET /repos/${USER.login}/${REPOSITORY.name}`;
 const SAME_FILES_ROUTE = `GET /repos/${USER.login}/workshop`;
@@ -34,7 +40,7 @@ export const listenGitHubStub = async (): Promise<{ origin: string; webhookSecre
   const keys = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const pem = keys.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
   const userToken = newId();
-  const installationToken = newId();
+  const installationTokens = new Set<string>();
   const webhookSecret = newId();
   let origin = "";
 
@@ -50,6 +56,8 @@ export const listenGitHubStub = async (): Promise<{ origin: string; webhookSecre
   };
   const bearer = (incoming: IncomingMessage, token: string): boolean =>
     incoming.headers.authorization === `Bearer ${token}`;
+  const byInstallation = (incoming: IncomingMessage): boolean =>
+    [...installationTokens].some((token) => bearer(incoming, token));
 
   const answer = async (incoming: IncomingMessage, outgoing: ServerResponse): Promise<void> => {
     const asked = `${incoming.method} ${new URL(incoming.url ?? "/", origin).pathname}`;
@@ -71,31 +79,31 @@ export const listenGitHubStub = async (): Promise<{ origin: string; webhookSecre
     if (route === "GET /user" && incoming.headers.authorization?.startsWith("Bearer "))
       return reply(outgoing, 200, USER);
     if (route === "GET /user/installations" && bearer(incoming, userToken)) {
-      return reply(outgoing, 200, { installations: [INSTALLATION] });
+      return reply(outgoing, 200, { installations: INSTALLATIONS });
     }
-    if (route === `GET /app/installations/${INSTALLATION.id}` && signedByApp(incoming)) {
-      return reply(outgoing, 200, INSTALLATION);
+    const installation = INSTALLATIONS.find(({ id }) => route.includes(` /app/installations/${id}`));
+    if (installation !== undefined && signedByApp(incoming)) {
+      if (route === `GET /app/installations/${installation.id}`) return reply(outgoing, 200, installation);
+      if (route === `POST /app/installations/${installation.id}/access_tokens`) {
+        if (installation.id === REFUSING_INSTALLATION) return reply(outgoing, 503, { message: "GitHub mints nothing" });
+        const token = `installation-${installation.id}-token-${installationTokens.size + 1}`;
+        installationTokens.add(token);
+        const expiresAt = new Date(Date.now() + 3_600_000).toISOString();
+        return reply(outgoing, 201, { token, expires_at: expiresAt, permissions: installation.permissions });
+      }
     }
-    if (route === `POST /app/installations/${INSTALLATION.id}/access_tokens` && signedByApp(incoming)) {
-      const expiresAt = new Date(Date.now() + 3_600_000).toISOString();
-      return reply(outgoing, 201, {
-        token: installationToken,
-        expires_at: expiresAt,
-        permissions: INSTALLATION.permissions,
-      });
-    }
-    if (route === "GET /installation/repositories" && bearer(incoming, installationToken)) {
+    if (route === "GET /installation/repositories" && byInstallation(incoming)) {
       const html_url = `https://github.com/${USER.login}/${REPOSITORY.name}`;
       return reply(outgoing, 200, { total_count: 1, repositories: [{ ...REPOSITORY, html_url }] });
     }
-    if (route === `${REPOSITORY_ROUTE}/commits/${REPOSITORY.default_branch}` && bearer(incoming, installationToken)) {
+    if (route === `${REPOSITORY_ROUTE}/commits/${REPOSITORY.default_branch}` && byInstallation(incoming)) {
       return reply(outgoing, 200, { sha: sha("commit"), commit: { tree: { sha: sha("tree") } } });
     }
-    if (route === `${REPOSITORY_ROUTE}/git/trees/${sha("tree")}` && bearer(incoming, installationToken)) {
+    if (route === `${REPOSITORY_ROUTE}/git/trees/${sha("tree")}` && byInstallation(incoming)) {
       return reply(outgoing, 200, { tree: TREE, truncated: false });
     }
     const blob = BLOBS[route.replace(`${REPOSITORY_ROUTE}/git/blobs/`, "")];
-    if (blob !== undefined && bearer(incoming, installationToken)) {
+    if (blob !== undefined && byInstallation(incoming)) {
       return reply(outgoing, 200, { content: Buffer.from(blob).toString("base64"), encoding: "base64" });
     }
     reply(outgoing, 404, { message: `the GitHub stub does not answer ${route}` });

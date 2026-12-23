@@ -120,6 +120,7 @@ import type { EventChannel } from "./event-channel.ts";
 import { handleEvents } from "./events.ts";
 import { WEBHOOK_PATH as GITHUB_WEBHOOK_PATH, REPOSITORY_TOKEN } from "./github.ts";
 import { handleGitHubConnection, handleGitHubPage, handleGitHubWebhook } from "./github-handlers.ts";
+import { handleGitHubTokens } from "./github-tokens.ts";
 import { HARNESS_CATALOG } from "./harness-catalog";
 import type { HostChannel } from "./host-channel";
 import {
@@ -2390,6 +2391,7 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
   if (claudeSetups) return claudeSetups;
   const connections =
     (await handleConnectors(request, url, env, deviceCaller)) ??
+    (await handleGitHubTokens(request, url, env)) ??
     (await handleConnections(request, url, env, deviceCaller)) ??
     (await handleOpenRouterAuthorizations(request, url, env, deviceCaller)) ??
     (await handleOpenRouterCallback(request, url, env)) ??

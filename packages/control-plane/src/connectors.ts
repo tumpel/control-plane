@@ -16,14 +16,15 @@ import {
   STATE_PURPOSE,
   StateClaimsSchema,
   TURN_TOKEN_PURPOSE,
-  tenantOfTurnToken,
-  turnTokenMatches,
+  type TurnBearer,
+  turnBearer,
+  turnTokenRefused,
 } from "./connector-oauth.ts";
 import { sha256Hex } from "./crypto.ts";
 import { centralDb } from "./db/client.ts";
 import { readSignedState } from "./github.ts";
 import { json, type Problem, parseBody, problem } from "./http";
-import { type Caller, membershipRole } from "./identity";
+import { bearerOf, type Caller, membershipRole } from "./identity";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
 import { ownerRequired } from "./members";
@@ -92,18 +93,6 @@ const answered = (written: ConnectorWritten, connectorId: string, name: string):
   }
   return notFound(connectorId);
 };
-
-const turnTokenRefused = (detail: string): Response =>
-  problem(
-    401,
-    {
-      code: "ConnectorTurnTokenRefused",
-      title: "Connector token refused",
-      detail,
-      fix: "Only the box of a running turn fetches a connector's token, with the tokenCredential its offer carried",
-    },
-    { "www-authenticate": "Bearer" },
-  );
 
 const create = async (request: Request, env: Env, caller: Caller, auth: "Static" | "OAuth"): Promise<Response> => {
   const operation = auth === "Static" ? "staticConnectors.create" : "oauthConnectors.create";
@@ -257,28 +246,24 @@ const setToken = async (
   return answered(written, connectorId, "");
 };
 
-type TurnBearer = { tenantId: string; token: string; turnId: string; connectorId: string };
+type ConnectorBearer = TurnBearer & { turnId: string; connectorId: string };
 
-const turnBearer = async (
+const connectorBearer = async (
   request: Request,
   env: Env,
   rawTurn: string,
   rawConnector: string,
-): Promise<TurnBearer | Response> => {
+): Promise<ConnectorBearer | Response> => {
   const path = ConnectorTokenPathSchema.safeParse({
     turnId: decodeURIComponent(rawTurn),
     connectorId: decodeURIComponent(rawConnector),
   });
-  const authorization = request.headers.get("authorization") ?? "";
-  const token = authorization.startsWith("Bearer ") ? authorization.slice("Bearer ".length).trim() : "";
-  const tenantId = tenantOfTurnToken(token);
-  if (!path.success || tenantId === null) return turnTokenRefused("the request carries no connector turn token");
+  if (!path.success) return turnTokenRefused("the request names no turn and connector");
   const { turnId, connectorId } = path.data;
   const key = await keyStoreOf(env).signingKey(TURN_TOKEN_PURPOSE);
-  if (!(await turnTokenMatches(key, token, turnId, connectorId))) {
-    return turnTokenRefused(`the token is not the one turn ${turnId} holds for connector ${connectorId}`);
-  }
-  return { tenantId, token, turnId, connectorId };
+  const bearer = await turnBearer(bearerOf(request).trim(), key, turnId, connectorId, `connector ${connectorId}`);
+  if (bearer instanceof Response) return bearer;
+  return { ...bearer, turnId, connectorId };
 };
 
 const steerInboxClosed = (turnId: string): Response =>
@@ -318,7 +303,7 @@ const steerMcp = async (request: Request): Promise<Response> => {
 };
 
 const steerInbox = async (request: Request, env: Env, rawTurn: string): Promise<Response> => {
-  const bearer = await turnBearer(request, env, rawTurn, STEER_CONNECTOR_ID);
+  const bearer = await connectorBearer(request, env, rawTurn, STEER_CONNECTOR_ID);
   if (bearer instanceof Response) return bearer;
   const event = request.headers.get(STEER_EVENT_HEADER);
   if (event === null) return steerMcp(request);
@@ -339,7 +324,7 @@ const steerInbox = async (request: Request, env: Env, rawTurn: string): Promise<
 };
 
 const fetchToken = async (request: Request, env: Env, rawTurn: string, rawConnector: string): Promise<Response> => {
-  const bearer = await turnBearer(request, env, rawTurn, rawConnector);
+  const bearer = await connectorBearer(request, env, rawTurn, rawConnector);
   if (bearer instanceof Response) return bearer;
   const { tenantId, token, turnId, connectorId } = bearer;
   if (connectorId === STEER_CONNECTOR_ID) return json({ accessToken: token });

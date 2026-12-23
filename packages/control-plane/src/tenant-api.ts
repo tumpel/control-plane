@@ -384,6 +384,10 @@ const RevokeHostInputSchema = ForgetHostUsageInputSchema.extend({
   alreadyRevoked: z.boolean(),
 });
 const TenantOnlySchema = GetPersonaInputSchema.pick({ tenantId: true });
+const TurnInBoxInputSchema = ServeConnectorTokenInputSchema.pick({ turnId: true }).extend({
+  boxId: StoredTurnOfferSchema.shape.boxId,
+});
+const TurnInBoxResultSchema = z.object({ admission: z.enum(["Running", "NotRunning", "Refused"]) });
 const ReadHostUsageInputSchema = TenantOnlySchema.extend({
   hostIds: z.array(z.string().min(1).max(64)).max(10000),
 });
@@ -630,6 +634,7 @@ export const TENANT_OPERATIONS = {
   },
   connectorCallback: { input: ConnectorCallbackInputSchema, result: ConnectorCallbackResultSchema },
   serveConnectorToken: { input: ServeConnectorTokenInputSchema, result: ServeConnectorTokenResultSchema },
+  turnInBox: { input: TurnInBoxInputSchema, result: TurnInBoxResultSchema },
   unknownConnectors: { input: UnknownConnectorsInputSchema, result: UnknownConnectorsResultSchema },
   startOpenRouterAuthorization: {
     input: StartOpenRouterAuthorizationInputSchema,

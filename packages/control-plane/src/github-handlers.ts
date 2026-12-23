@@ -346,7 +346,7 @@ const repositoriesOf = async (
     { kind: "Exact", permissions: { metadata: "read" } },
   );
   if (!token.ok) return { ...token, detail: `${token.detail}, for the installation on ${installation.accountLogin}` };
-  return listInstallationRepositories(fetcher, env.GITHUB_API_ORIGIN, token.value);
+  return listInstallationRepositories(fetcher, env.GITHUB_API_ORIGIN, token.value.token);
 };
 
 const handleRepositories = async (caller: Caller, url: URL, env: Env): Promise<Response> => {
