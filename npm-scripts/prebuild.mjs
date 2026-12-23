@@ -25,14 +25,18 @@ const USAGE = `usage:
     Runs in a box booted from a prebuild layer, right after tumpel-guest pulls the session's
     branch and restores its work. Computes the input digest of the cache key files in the worktree
     the way the control plane does at a commit; with no devcontainer.json, fails
-    DevcontainerMissing. When it differs from the digest the layer recorded, runs the setup commands again with
-    the session's environment, so the install matches the checkout. Then runs postStartCommand
-    and writes the checkout digest to .git/tumpel-prebuild-digest, where tumpel-guest reads it.
+    DevcontainerMissing. Writes that checkout digest to .git/tumpel-prebuild-digest. When it differs
+    from the digest the layer recorded, also writes a notice for the agent to
+    .git/tumpel-prebuild-notice. Then runs postStartCommand. tumpel-guest reads and deletes both
+    files after the script exits, with any exit code.
   The guest bounds each step and stops it with the commands it started.`;
 
 const WORKSPACE = "root/workspace";
 const RECORDED_DIGEST = ".git/tumpel-prebuild-input";
 const CHECKOUT_DIGEST = ".git/tumpel-prebuild-digest";
+const NOTICE = ".git/tumpel-prebuild-notice";
+const MISS_NOTICE =
+  "This checkout's dependencies differ from the ones installed in this box. Run the setup commands in the repository's devcontainer.json before you build or test.";
 
 const die = (message) => {
   console.error(`prebuild: ${message}`);
@@ -180,14 +184,10 @@ const start = async () => {
   const recorded = readFileSync(recordedPath, "utf8").trim();
   const devcontainer = requiredDevcontainer(workspace);
   const digest = await checkoutDigest(workspace, devcontainer);
-  const env = resolveContainerEnv(process.env, devcontainer.containerEnv);
-  if (digest === recorded) console.log(`prebuild: the key files match the prebuild (${digest}), so no install runs`);
-  else {
-    console.log(`prebuild: the key files changed from ${recorded} to ${digest}, so the setup commands run again`);
-    await runLifecycle(workspace, env, devcontainer, SETUP_COMMANDS, "InstallFailed");
-  }
-  await runLifecycle(workspace, env, devcontainer, START_COMMANDS, "PostStartFailed");
   writeFileSync(join(workspace, CHECKOUT_DIGEST), `${digest}\n`);
+  if (digest !== recorded) writeFileSync(join(workspace, NOTICE), `${MISS_NOTICE}\n`);
+  const env = resolveContainerEnv(process.env, devcontainer.containerEnv);
+  await runLifecycle(workspace, env, devcontainer, START_COMMANDS, "PostStartFailed");
 };
 
 const [command, ...args] = process.argv.slice(2);

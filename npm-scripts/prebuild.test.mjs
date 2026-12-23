@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -14,12 +14,12 @@ const git = (cwd, ...args) => {
   assert.equal(result.status, 0, result.stderr);
 };
 
-const prebuild = (root, step) => {
+const prebuild = (root, step, status = 0) => {
   const result = spawnSync(process.execPath, [SCRIPT, step], {
     env: { ...process.env, TUMPEL_PREBUILD_ROOT: root },
     encoding: "utf8",
   });
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, status, result.stderr);
 };
 
 const read = (workspace, file) => readFileSync(join(workspace, file), "utf8").trim();
@@ -27,7 +27,7 @@ const read = (workspace, file) => readFileSync(join(workspace, file), "utf8").tr
 const blob = (workspace, file) =>
   spawnSync("git", ["rev-parse", `HEAD:${file}`], { cwd: workspace, encoding: "utf8" }).stdout.trim();
 
-test("start skips the install on the recorded digest and installs again once the lockfile changes", async () => {
+test("start writes a notice and installs nothing once the lockfile changes, also when postStartCommand then fails", async () => {
   const root = mkdtempSync(join(tmpdir(), "prebuild-"));
   const workspace = join(root, "root/workspace");
   mkdirSync(join(workspace, ".devcontainer"), { recursive: true });
@@ -36,7 +36,7 @@ test("start skips the install on the recorded digest and installs again once the
     join(workspace, ".devcontainer/devcontainer.json"),
     JSON.stringify({
       onCreateCommand: "echo install >> installs.log",
-      postStartCommand: "echo start >> starts.log",
+      postStartCommand: "echo start >> starts.log && ! grep lockfileVersion package-lock.json",
       customizations: { tumpel: { prebuild: { cacheKey: { files: ["package-lock.json", "app.lock"] } } } },
     }),
   );
@@ -68,10 +68,12 @@ test("start skips the install on the recorded digest and installs again once the
   assert.equal(read(workspace, "installs.log"), "install");
   assert.equal(read(workspace, "starts.log"), "start");
   assert.equal(read(workspace, ".git/tumpel-prebuild-digest"), recorded);
+  assert.equal(existsSync(join(workspace, ".git/tumpel-prebuild-notice")), false);
 
   writeFileSync(join(workspace, "package-lock.json"), '{"lockfileVersion":3}');
-  prebuild(root, "start");
-  assert.equal(read(workspace, "installs.log"), "install\ninstall");
+  prebuild(root, "start", 1);
+  assert.match(read(workspace, ".git/tumpel-prebuild-notice"), /^This checkout's dependencies differ/);
+  assert.equal(read(workspace, "installs.log"), "install");
   assert.equal(read(workspace, "starts.log"), "start\nstart");
   const changed = read(workspace, ".git/tumpel-prebuild-digest");
   assert.match(changed, /^[0-9a-f]{64}$/);
@@ -103,7 +105,7 @@ test("start treats a key whose parent directory a restored edit replaced with a 
   rmSync(join(workspace, "config"), { recursive: true });
   writeFileSync(join(workspace, "config"), "restored edit");
   prebuild(root, "start");
-  assert.equal(read(workspace, "installs.log"), "install\ninstall");
+  assert.equal(read(workspace, "installs.log"), "install");
   assert.equal(read(workspace, "starts.log"), "start");
   const digest = read(workspace, ".git/tumpel-prebuild-digest");
   assert.equal(digest, await inputDigest([]));
@@ -169,7 +171,7 @@ test("start treats a key file a restored edit replaced with a directory as absen
   mkdirSync(join(workspace, "package-lock.json"));
   writeFileSync(join(workspace, "package-lock.json/part.json"), "{}");
   prebuild(root, "start");
-  assert.equal(read(workspace, "installs.log"), "install\ninstall");
+  assert.equal(read(workspace, "installs.log"), "install");
   const digest = read(workspace, ".git/tumpel-prebuild-digest");
   assert.equal(digest, await inputDigest([]));
   assert.notEqual(digest, recorded);
