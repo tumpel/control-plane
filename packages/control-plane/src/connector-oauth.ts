@@ -406,14 +406,12 @@ export const turnTokenRefused = (detail: string): Response =>
 export type TurnBearer = { tenantId: string; token: string };
 
 export const turnBearer = async (
-  request: Request,
+  token: string,
   key: CryptoKey,
   turnId: string,
   holderId: string,
   holder: string,
 ): Promise<TurnBearer | Response> => {
-  const authorization = request.headers.get("authorization") ?? "";
-  const token = authorization.startsWith("Bearer ") ? authorization.slice("Bearer ".length).trim() : "";
   const tenantId = tenantOfTurnToken(token);
   if (tenantId === null) return turnTokenRefused(`the request carries no turn credential for ${holder}`);
   if (!(await turnTokenMatches(key, token, turnId, holderId))) {
@@ -421,8 +419,6 @@ export const turnBearer = async (
   }
   return { tenantId, token };
 };
-
-export const gitHubAccountHolder = (owner: string): string => `github/${owner.toLowerCase()}`;
 
 export const singleFlight = <T>(inFlight: Map<string, Promise<T>>, key: string, run: () => Promise<T>): Promise<T> => {
   const running = inFlight.get(key);

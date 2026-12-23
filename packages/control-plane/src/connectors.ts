@@ -24,7 +24,7 @@ import { sha256Hex } from "./crypto.ts";
 import { centralDb } from "./db/client.ts";
 import { readSignedState } from "./github.ts";
 import { json, type Problem, parseBody, problem } from "./http";
-import { type Caller, membershipRole } from "./identity";
+import { bearerOf, type Caller, membershipRole } from "./identity";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
 import { ownerRequired } from "./members";
@@ -261,7 +261,7 @@ const connectorBearer = async (
   if (!path.success) return turnTokenRefused("the request names no turn and connector");
   const { turnId, connectorId } = path.data;
   const key = await keyStoreOf(env).signingKey(TURN_TOKEN_PURPOSE);
-  const bearer = await turnBearer(request, key, turnId, connectorId, `connector ${connectorId}`);
+  const bearer = await turnBearer(bearerOf(request), key, turnId, connectorId, `connector ${connectorId}`);
   if (bearer instanceof Response) return bearer;
   return { ...bearer, turnId, connectorId };
 };

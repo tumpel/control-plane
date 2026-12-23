@@ -6301,6 +6301,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
                 session.endpoint,
                 tenantId,
                 turnId,
+                turn.box_id,
                 installations,
                 target.owner,
               ),

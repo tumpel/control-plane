@@ -930,6 +930,7 @@ export class Tenant extends TenantArbiters {
     serveConnectorToken: async ({ turnId, connectorId, now }) => ({
       served: await this.serveConnectorToken(turnId, connectorId, now),
     }),
+    turnInBox: ({ turnId, boxId }) => ({ admission: this.turnInBox(turnId, boxId) }),
     unknownConnectors: ({ connectorIds }) => ({ unknownConnectorIds: this.unknownConnectors(connectorIds) }),
     startOpenRouterAuthorization: async ({ tenantId, principalId, input, now }) => ({
       started: await this.startOpenRouterAuthorization(tenantId, principalId, input, now),

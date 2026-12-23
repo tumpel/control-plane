@@ -30,16 +30,13 @@ import {
   GitHubRepositoryListQuerySchema,
   GitHubRepositoryPageSchema,
   GitHubRepositorySchema,
-  GitHubTokenPathSchema,
   GitHubTriggerEventSchema,
   ProblemSchema,
   type WhoamiSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
-import { TURN_TOKEN_PURPOSE, turnTokenRefused } from "./connector-oauth.ts";
 import {
-  AGENT_SCOPE,
   APP_CREATED_PATH,
   APP_INSTALLED_PATH,
   APP_SETUP_PATH,
@@ -113,7 +110,6 @@ import {
   unlinkTenantInstallation,
   webhookSecret,
 } from "./github-store.ts";
-import { fetchGitHubToken } from "./github-tokens.ts";
 import { json, problem, seeOther } from "./http";
 import { type Caller, membershipsOfEmail, whoamiOf } from "./identity";
 import type { Env } from "./index";
@@ -140,7 +136,6 @@ export type PersonCheck = { ok: true; email: string } | { ok: false; reason: str
 export type SignedInPerson = (request: Request, env: Env) => Promise<PersonCheck>;
 export type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 
-const TURN_TOKEN_PATH = /^\/v1\/turns\/([^/]+)\/github-tokens\/([^/]+)$/;
 const START_PATH = "/v1/github-connection/start";
 const CONNECTION_PATH = "/v1/github-connection";
 const INSTALLATIONS_PATH = "/v1/github-connection/installations";
@@ -1148,30 +1143,4 @@ export const handleGitHubWebhook = async (request: Request, url: URL, env: Env):
   if (action === "suspend") await setInstallationStatus(env.DB, installation.id, "Suspended", now);
   if (action === "unsuspend") await setInstallationStatus(env.DB, installation.id, "Active", now);
   return noContent;
-};
-
-export const handleGitHubTokens = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
-  const match = request.method === "POST" ? TURN_TOKEN_PATH.exec(url.pathname) : null;
-  if (match === null) return null;
-  const path = GitHubTokenPathSchema.safeParse({
-    turnId: decodeURIComponent(match[1] ?? ""),
-    owner: decodeURIComponent(match[2] ?? ""),
-  });
-  if (!path.success) return turnTokenRefused("the request names no turn and GitHub account");
-  const keyStore = keyStoreOf(env);
-  return fetchGitHubToken(request, path.data.turnId, path.data.owner, {
-    key: await keyStore.signingKey(TURN_TOKEN_PURPOSE),
-    turnState: async (tenantId, turnId) =>
-      (await tenantApi(env.TENANT, tenantId).call("getTurn", { tenantId, turnId })).turn?.state ?? null,
-    installationOn: (tenantId, owner) => installationOn(env.DB, tenantId, owner),
-    mint: async (installationId) => {
-      const app = await appKey(env.DB, keyStore);
-      if (app === null) {
-        throw new Error(
-          `GitHub installation ${installationId} is linked, and the stage holds no GitHub App; create it again and connect GitHub`,
-        );
-      }
-      return mintInstallationWideToken(fetcher, env.GITHUB_API_ORIGIN, app, installationId, Date.now(), AGENT_SCOPE);
-    },
-  });
 };
