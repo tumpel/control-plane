@@ -17,13 +17,14 @@ import type { Caller } from "./identity";
 import type { Env } from "./index";
 import { listQuery, pagedQuery } from "./paging.ts";
 import { degradedOnly, placementRefusals } from "./placement";
+import { nameCall } from "./rate-limit.ts";
 import { releaseUnreadable } from "./releases";
 import { placeableFix, why } from "./sessions.ts";
 import { tenantApi } from "./tenant-api.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 
-const SETUP_PATH = /^\/v1\/claude-setups\/([^/]+)(\/code|\/token)?$/;
+const SETUP_PATH = /^\/v1\/claude-setups\/(?<claudeSetupId>[^/]+)(\/code|\/token)?$/d;
 const START_AGAIN = "start the Claude setup again";
 
 const setupNotFound = (claudeSetupId: string): Response =>
@@ -180,6 +181,7 @@ export const handleClaudeSetups = async (
   const posting = request.method === "POST";
   if (url.pathname === "/v1/claude-setups") {
     if (!posting && request.method !== "GET") return null;
+    nameCall(env, request);
     const caller = await authenticate(request, env);
     if (caller instanceof Response) return caller;
     return posting ? start(request, url, env, caller) : list(url, env, caller);
@@ -188,6 +190,7 @@ export const handleClaudeSetups = async (
   if (matched === null) return null;
   const [, rawId, tail] = matched;
   if (tail === undefined ? request.method !== "GET" : !posting) return null;
+  nameCall(env, request, matched);
   const raw = decodeURIComponent(rawId ?? "");
   const path = ClaudeSetupPathSchema.safeParse({ claudeSetupId: raw });
   if (tail === "/token") {

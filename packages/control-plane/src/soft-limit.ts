@@ -31,7 +31,7 @@ export class WriteCount {
       this.clients = new Map();
     }
     this.used += writes;
-    if (by === null || writes === 0) return;
+    if (by === null) return;
     const { client, call } = by;
     const key = `${client.kind} ${idOf(client)}`;
     const { used, calls } = this.clients.get(key) ?? { used: 0, calls: new Map<string, number>() };

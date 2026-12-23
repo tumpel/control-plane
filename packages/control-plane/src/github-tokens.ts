@@ -7,10 +7,10 @@ import { decodedSegment, json, problem } from "./http.ts";
 import { bearerOf } from "./identity";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
-import { nameSender } from "./rate-limit.ts";
+import { nameCall, nameSender } from "./rate-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
 
-const TOKEN_PATH = /^\/v1\/turns\/([^/]+)\/github-tokens\/([^/]+)$/;
+const TOKEN_PATH = /^\/v1\/turns\/(?<turnId>[^/]+)\/github-tokens\/(?<owner>[^/]+)$/d;
 
 const holderOf = (boxId: string, owner: string): string => `github/${boxId}/${owner.toLowerCase()}`;
 
@@ -37,6 +37,7 @@ export const gitHubAccounts = async (
 export const handleGitHubTokens = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
   const match = request.method === "POST" ? TOKEN_PATH.exec(url.pathname) : null;
   if (match === null) return null;
+  nameCall(env, request, match);
   const path = GitHubTokenPathSchema.safeParse({
     turnId: decodedSegment(match[1] ?? ""),
     owner: decodedSegment(match[2] ?? ""),

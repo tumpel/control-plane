@@ -174,4 +174,6 @@ export const writes = (operation: string): boolean => !READ_OPERATION.test(opera
 
 const BOX_POLL = /^(serveConnectorToken|takeSteers)$/;
 
+export const countsOnceVerified = (operation: string): boolean => operation === "connectorDelivered";
+
 export const spendsWriteRate = (operation: string): boolean => writes(operation) && !BOX_POLL.test(operation);

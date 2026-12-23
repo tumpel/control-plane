@@ -30,18 +30,18 @@ import { keyStoreOf } from "./key-store.ts";
 import { ownerRequired } from "./members";
 import { htmlPage } from "./pages";
 import { listQuery, pagedQuery } from "./paging.ts";
-import { nameSender } from "./rate-limit.ts";
+import { nameCall, nameSender } from "./rate-limit.ts";
 import { isSteerEvent, STEER_CONNECTOR_ID, STEER_EVENT_HEADER, steerHookOutput } from "./steer.ts";
 import { tenantApi } from "./tenant-api.ts";
 import type { ConnectorCallback, ConnectorWritten } from "./tenant-connectors.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 
-const CONNECTOR_PATH = /^\/v1\/connectors\/([^/]+)(\/credential)?$/;
-const AUTHORIZE_PATH = /^\/v1\/oauth-connectors\/([^/]+)\/authorize$/;
-const TOKEN_PATH = /^\/v1\/static-connectors\/([^/]+)\/token$/;
-const TURN_TOKEN_PATH = /^\/v1\/turns\/([^/]+)\/connectors\/([^/]+)\/token$/;
-const STEER_INBOX_PATH = /^\/v1\/turns\/([^/]+)\/steer-inbox$/;
+const CONNECTOR_PATH = /^\/v1\/connectors\/(?<connectorId>[^/]+)(\/credential)?$/d;
+const AUTHORIZE_PATH = /^\/v1\/oauth-connectors\/(?<connectorId>[^/]+)\/authorize$/d;
+const TOKEN_PATH = /^\/v1\/static-connectors\/(?<connectorId>[^/]+)\/token$/d;
+const TURN_TOKEN_PATH = /^\/v1\/turns\/(?<turnId>[^/]+)\/connectors\/(?<connectorId>[^/]+)\/token$/d;
+const STEER_INBOX_PATH = /^\/v1\/turns\/(?<turnId>[^/]+)\/steer-inbox$/d;
 
 const notFound = (connectorId: string): Response =>
   problem(404, {
@@ -420,20 +420,31 @@ export const handleConnectors = async (
 ): Promise<Response | null> => {
   const { method } = request;
   const { pathname } = url;
-  if (method === "GET" && pathname === CALLBACK_PATH) return handleCallback(url, env);
+  if (method === "GET" && pathname === CALLBACK_PATH) {
+    nameCall(env, request);
+    return handleCallback(url, env);
+  }
   const turnToken = method === "POST" ? TURN_TOKEN_PATH.exec(pathname) : null;
-  if (turnToken?.[1] !== undefined && turnToken[2] !== undefined)
+  if (turnToken?.[1] !== undefined && turnToken[2] !== undefined) {
+    nameCall(env, request, turnToken);
     return fetchToken(request, env, turnToken[1], turnToken[2]);
-  const inbox = STEER_INBOX_PATH.exec(pathname)?.[1];
-  if (inbox !== undefined) return steerInbox(request, env, inbox);
+  }
+  const inbox = STEER_INBOX_PATH.exec(pathname);
+  if (inbox?.[1] !== undefined) {
+    nameCall(env, request, inbox);
+    return steerInbox(request, env, inbox[1]);
+  }
   const listing = method === "GET" && pathname === "/v1/connectors";
   const creating = method === "POST" && (pathname === "/v1/static-connectors" || pathname === "/v1/oauth-connectors");
   const one = CONNECTOR_PATH.exec(pathname);
   const oneMethod =
     one !== null && (one[2] === undefined ? ["GET", "PUT", "DELETE"].includes(method) : method === "DELETE");
-  const authorizing = method === "POST" ? AUTHORIZE_PATH.exec(pathname)?.[1] : undefined;
-  const tokenFor = method === "PUT" ? TOKEN_PATH.exec(pathname)?.[1] : undefined;
+  const authorizeMatch = method === "POST" ? AUTHORIZE_PATH.exec(pathname) : null;
+  const authorizing = authorizeMatch?.[1];
+  const tokenMatch = method === "PUT" ? TOKEN_PATH.exec(pathname) : null;
+  const tokenFor = tokenMatch?.[1];
   if (!listing && !creating && !oneMethod && authorizing === undefined && tokenFor === undefined) return null;
+  nameCall(env, request, one ?? authorizeMatch ?? tokenMatch);
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
   if (listing) {

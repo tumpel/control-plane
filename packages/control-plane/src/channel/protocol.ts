@@ -15,7 +15,7 @@ import {
 import { z } from "zod";
 import type { SnapshotRequest } from "../tenant-records.ts";
 
-export const CHANNEL_PATH = /^\/v1\/hosts\/([^/]+)\/channel$/;
+export const CHANNEL_PATH = /^\/v1\/hosts\/(?<hostId>[^/]+)\/channel$/d;
 
 export const HelloVersionSchema = HelloSchema.pick({ type: true, protocolVersion: true, channelProtocolOldest: true });
 export { ControlEnvelopeSchema, HostEnvelopeSchema };

@@ -27,11 +27,7 @@ export type StateClaims = z.infer<typeof StateClaimsSchema>;
 export const callbackUrl = (controlPlaneOrigin: string, state: string): string =>
   new URL(`${CALLBACK_PATH}${state}`, controlPlaneOrigin).toString();
 
-export const stateOfPath = (pathname: string): string | null => {
-  if (!pathname.startsWith(CALLBACK_PATH)) return null;
-  const state = pathname.slice(CALLBACK_PATH.length);
-  return state === "" || state.includes("/") ? null : state;
-};
+export const CALLBACK_ROUTE = new RegExp(`^${CALLBACK_PATH}(?<state>[^/]+)$`, "d");
 
 export const authorizeUrl = (
   openRouterOrigin: string,

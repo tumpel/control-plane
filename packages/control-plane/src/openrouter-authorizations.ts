@@ -6,14 +6,15 @@ import type { Caller } from "./identity";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
 import { ownerRequired } from "./members";
-import { parseCallback, returnTo, STATE_PURPOSE, StateClaimsSchema, stateOfPath } from "./openrouter-oauth.ts";
+import { CALLBACK_ROUTE, parseCallback, returnTo, STATE_PURPOSE, StateClaimsSchema } from "./openrouter-oauth.ts";
 import { dashboardOrigin, htmlPage } from "./pages";
+import { nameCall } from "./rate-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 
 const AUTHORIZE_PATH = "/v1/openrouter-connection/authorize";
-const AUTHORIZATION_PATH = /^\/v1\/openrouter-connection\/authorizations\/([^/]+)$/;
+const AUTHORIZATION_PATH = /^\/v1\/openrouter-connection\/authorizations\/(?<openRouterAuthorizationId>[^/]+)$/d;
 
 const secretSetPage = (env: Env, tenantId: string, secretSetId: string): string =>
   `${dashboardOrigin(env)}/t/${encodeURIComponent(tenantId)}/secrets/${encodeURIComponent(secretSetId)}`;
@@ -69,8 +70,10 @@ export const handleOpenRouterAuthorizations = async (
   authenticate: Authenticate,
 ): Promise<Response | null> => {
   const authorizing = request.method === "POST" && url.pathname === AUTHORIZE_PATH;
-  const reading = request.method === "GET" ? AUTHORIZATION_PATH.exec(url.pathname)?.[1] : undefined;
+  const matched = request.method === "GET" ? AUTHORIZATION_PATH.exec(url.pathname) : null;
+  const reading = matched?.[1];
   if (!authorizing && reading === undefined) return null;
+  nameCall(env, request, matched);
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
   if (reading !== undefined) return readAuthorization(env, caller, decodeURIComponent(reading));
@@ -79,11 +82,12 @@ export const handleOpenRouterAuthorizations = async (
 
 export const handleOpenRouterCallback = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
   if (request.method !== "GET") return null;
-  const state = stateOfPath(url.pathname);
-  if (state === null) return null;
+  const matched = CALLBACK_ROUTE.exec(url.pathname);
+  if (matched?.[1] === undefined) return null;
+  nameCall(env, request, matched);
   const refuse = (detail: string) =>
     htmlPage(env, new URL(url.origin), 400, (links) => openRouterNotConnectedPage(links, detail));
-  const checked = await readSignedState(await keyStoreOf(env).signingKey(STATE_PURPOSE), state, StateClaimsSchema);
+  const checked = await readSignedState(await keyStoreOf(env).signingKey(STATE_PURPOSE), matched[1], StateClaimsSchema);
   if (!checked.ok) {
     return refuse(`${checked.reason}, so no OpenRouter authorization of this control plane sent this callback`);
   }

@@ -11,6 +11,7 @@ import type { Env } from "./index.ts";
 import { keyStoreOf } from "./key-store.ts";
 import { ownerRequired } from "./members.ts";
 import { listQuery, pagedQuery } from "./paging.ts";
+import { nameCall } from "./rate-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
 import { webhookPublicKey } from "./webhook-signing.ts";
@@ -18,7 +19,7 @@ import { webhookPublicKey } from "./webhook-signing.ts";
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 
 const ENDPOINTS_PATH = "/v1/webhook-endpoints";
-const ENDPOINT_PATH = /^\/v1\/webhook-endpoints\/([^/]+)$/;
+const ENDPOINT_PATH = /^\/v1\/webhook-endpoints\/(?<webhookEndpointId>[^/]+)$/d;
 const SIGNING_KEY_PATH = "/v1/webhook-signing-key";
 
 const writeRefused = (caller: Caller, operation: string): Response | null => {
@@ -53,6 +54,7 @@ export const handleWebhooks = async (
     (endpointMatch !== null && (request.method === "GET" || request.method === "DELETE")) ||
     (url.pathname === SIGNING_KEY_PATH && request.method === "GET");
   if (!routed) return null;
+  nameCall(env, request, endpointMatch);
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
   const tenant = tenantApi(env.TENANT, caller.tenantId);

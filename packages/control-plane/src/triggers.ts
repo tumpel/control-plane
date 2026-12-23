@@ -17,6 +17,7 @@ import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
 import { ownerRequired } from "./members.ts";
 import { listQuery, pagedQuery } from "./paging.ts";
+import { nameCall } from "./rate-limit.ts";
 import { referencedSession, startable, startTarget } from "./sessions.ts";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
 import { scheduleIssue } from "./tenant-schedules.ts";
@@ -30,10 +31,10 @@ type Fired = z.infer<typeof TriggerFiredInputSchema>["fired"];
 
 const TRIGGERS_PATH = "/v1/triggers";
 const TEST_PATH = "/v1/triggers/test";
-const WAKES_PATH = /^\/v1\/sessions\/([^/]+)\/wake-triggers\/([^/]+)$/;
+const WAKES_PATH = /^\/v1\/sessions\/(?<sessionId>[^/]+)\/wake-triggers\/(?<wakeName>[^/]+)$/d;
 const WAKE_TRIGGER_NAMESPACE = v5("tumpel:wake-trigger", v5.URL);
 const ROUTE_LEAD_MS = 60_000;
-const TRIGGER_PATH = /^\/v1\/triggers\/([^/]+)(\/pause|\/resume)?$/;
+const TRIGGER_PATH = /^\/v1\/triggers\/(?<triggerId>[^/]+)(\/pause|\/resume)?$/d;
 
 type GitHubSource = Extract<Trigger["source"], { kind: "GitHub" }>;
 
@@ -539,9 +540,11 @@ export const handleTriggers = async (
   const action = match?.[2];
   const single =
     match !== null && (action === undefined ? ["GET", "PATCH", "DELETE"].includes(method) : method === "POST");
-  const [, session, wakeName] = (method === "PUT" && WAKES_PATH.exec(pathname)) || [];
+  const wakes = method === "PUT" ? WAKES_PATH.exec(pathname) : null;
+  const [, session, wakeName] = wakes ?? [];
   const setting = session !== undefined && wakeName !== undefined;
   if (!listing && !testing && !single && !setting) return null;
+  nameCall(env, request, match ?? wakes);
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
   if (setting) return setWakes(request, env, caller, session, wakeName);

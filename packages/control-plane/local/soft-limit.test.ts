@@ -1,25 +1,30 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { TenantApiProtocol } from "@tumpel/schemas";
+import { Webhook } from "standardwebhooks";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { sha256Hex } from "../src/crypto.ts";
-import type { ClientCall, SignedInClient } from "../src/soft-limit.ts";
-import { tenantApi } from "../src/tenant-api.ts";
+import { seal } from "../src/envelope.ts";
+import { keyStoreOf } from "../src/key-store.ts";
+import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
+import { mintTurnToken, TURN_TOKEN_SIGNING_PURPOSE } from "../src/turn-token.ts";
 
 type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown> } };
   HOST: { getByName(name: string): { pass(ms: number, hostId: string): Promise<number> } };
-  TENANT: {
-    getByName(name: string): ReturnType<Parameters<typeof tenantApi>[0]["getByName"]> & {
-      handleForTenant(request: object, writes: number, waker: null, by?: ClientCall): Promise<object>;
-    };
-  };
 };
 
 const MINUTE = 60_000;
+const DAY = 86_400_000;
+const NEVER = 99_999_999_999_999;
 const SOFT = 120;
+const HARD = 200;
+const NONE = "00000000-0000-4000-8000-000000000000";
+const SECRETS_KEK = randomBytes(32).toString("base64");
 const root = fileURLToPath(new URL("..", import.meta.url));
 const config = unstable_readConfig({ config: `${root}/wrangler.jsonc` });
 const harness = createTestHarness({
@@ -30,11 +35,16 @@ const harness = createTestHarness({
         ...config,
         main: "local/clocked-worker.ts",
         triggers: { crons: [] },
+        ratelimits: config.ratelimits.map((edge: { simple: object }) => ({
+          ...edge,
+          simple: { ...edge.simple, limit: 1_000_000 },
+        })),
         vars: {
           ...config.vars,
           DASHBOARD_ORIGIN: "http://dashboard.localhost",
-          SECRETS_KEK: randomBytes(32).toString("base64"),
-          TUMPEL_LIMITS: { ...(config.vars.TUMPEL_LIMITS as object), writesPerMinute: 200, softWritesPerMinute: SOFT },
+          ISSUER_HOSTNAME: "issuer.localhost",
+          SECRETS_KEK,
+          TUMPEL_LIMITS: { ...(config.vars.TUMPEL_LIMITS as object), writesPerMinute: HARD, softWritesPerMinute: SOFT },
         },
       },
     },
@@ -46,14 +56,65 @@ let origin: string;
 
 const pass = (ms: number): Promise<number> => env.HOST.getByName("clock").pass(ms, "clock");
 
-const write = (tenantId: string, writes: number, by?: ClientCall): Promise<object> => {
-  const input = { tenantId, turnId: "none" };
-  const read = { tenantApiVersion: TenantApiProtocol.Version, operation: "getTurn", input };
-  return env.TENANT.getByName(tenantId).handleForTenant(read, writes, null, by);
+const inTenant = async (tenantId: string, statement: string): Promise<unknown> =>
+  (await worker.getDurableObjectStorage("TENANT", { name: tenantId })).exec(statement);
+
+const signIn = async (tenantId: string): Promise<{ device: string; session: string; access: string }> => {
+  const [device, access] = [randomBytes(32).toString("base64url"), randomBytes(32).toString("base64url")];
+  const person = `person-${tenantId}`;
+  for (const statement of [
+    `INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('${tenantId}', 'named', 1, 1)`,
+    `INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES ('${person}', '${person}@localhost', 1, 1)`,
+    `INSERT INTO memberships (tenant_id, principal_id, role, created_at) VALUES ('${tenantId}', '${person}', 'Owner', 1)`,
+    `INSERT INTO devices (device_id, token_sha256, tenant_id, principal_id, name, created_at, last_used_at)
+     VALUES ('device-${tenantId}', '${await sha256Hex(device)}', '${tenantId}', '${person}', 'laptop', 1, 1)`,
+    `INSERT INTO oauth_clients (client_id, client_name, redirect_uris, created_at) VALUES ('${tenantId}', 'Claude', '[]', 1)`,
+    `INSERT INTO oauth_tokens (token_sha256, grant_id, client_id, tenant_id, principal_id, kind, created_at, expires_at)
+     VALUES ('${await sha256Hex(access)}', 'grant-${tenantId}', '${tenantId}', '${tenantId}', '${person}', 'access', 1, ${NEVER})`,
+  ])
+    await env.DB.prepare(statement).run();
+  const running = { ...emptySessionDetails, endpoint: origin, modelSource: "Call", boxRetention: "Off" };
+  const details = JSON.stringify({ ...running, newestTurnId: "a", openTurnIds: ["a"] });
+  await inTenant(
+    tenantId,
+    `INSERT INTO session_records (session_id, is_open, state, entered_at, principal_id, persona_id, repository, harness, harness_version,
+       model, host_id, box_id, box_memory_mib, box_disk_mib, last_turn_id, last_turn_state, last_turn_at, created_at, updated_at, details)
+     VALUES ('a', 1, 'Running', 1, '${person}', 'persona', 'https://github.com/a/b', 'ClaudeCode', '1',
+       'model', 'host', 'box', 64, 1024, 'a', 'Open', 1, 1, 1, '${details}')`,
+  );
+  await inTenant(
+    tenantId,
+    `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
+     VALUES ('a', 'a', 1, 'Running', 'Working', 1, 'host', 'box', 1, 1, 'prompt',
+       '${JSON.stringify({ ...emptyTurnDetails, model: "model", modelSource: "Call" })}')`,
+  );
+  const key = await keyStoreOf({ SECRETS_KEK }).signingKey(TURN_TOKEN_SIGNING_PURPOSE);
+  const claims = { tenantId, principalId: person, sessionId: "a", turnId: "a", expiresAt: NEVER };
+  return { device, access, session: await mintTurnToken(key, claims) };
 };
 
-const signalsOf = async (tenantId: string): Promise<unknown[]> =>
-  (await tenantApi(env.TENANT, tenantId).call("readLimits", { tenantId })).limits.signals ?? [];
+const request = (method: string, path: string, token: string, body?: object): Promise<Response> =>
+  fetch(new URL(path, origin), {
+    method,
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+
+const statusesOf = async (count: number, send: () => Promise<Response>): Promise<Record<number, number>> => {
+  const statuses: Record<number, number> = {};
+  for (const { status } of await Promise.all(Array.from({ length: count }, send)))
+    statuses[status] = (statuses[status] ?? 0) + 1;
+  return statuses;
+};
+
+const limitsOf = async (token: string): Promise<{ profile: object; signals: unknown[] }> =>
+  (await (await request("GET", "/v1/limits", token)).json()) as { profile: object; signals: unknown[] };
+
+const answered = (): { call: string; status: number }[] =>
+  harness.getLogs().flatMap(({ message }) => {
+    const { message: kind, ...line } = message.startsWith("{") ? JSON.parse(message) : { message };
+    return kind === "RequestAnswered" ? [line] : [];
+  });
 
 before(async () => {
   origin = (await harness.listen()).url.href;
@@ -64,111 +125,111 @@ before(async () => {
 after(() => harness.close());
 
 test("a tenant over its soft limit leaves one signal, and the next one only after a quiet minute", async () => {
-  const session: SignedInClient = { kind: "Session", sessionId: "a" };
-  const device: SignedInClient = { kind: "Device", deviceId: "b", name: "laptop" };
-  const send = async (writes: number, client: SignedInClient, call: string): Promise<boolean> =>
-    !("writeRateLimited" in (await write("table", writes, { client, call })));
+  const tenantId = "table";
+  const { device, session } = await signIn(tenantId);
+  const crews = "DELETE /v1/crews/{crewId}";
+  const deleteCrew = (count: number, token: string) =>
+    statusesOf(count, () => request("DELETE", `/v1/crews/${NONE}`, token));
+  const signals = async () => (await limitsOf(device)).signals;
   const start = await pass(0);
 
-  await send(29, session, "POST /v1/sessions/{sessionId}/turns");
-  await send(51, session, "POST /v1/sessions/{sessionId}/stop");
-  await send(40, device, "POST /v1/crews");
-  assert.deepEqual(await signalsOf("table"), []);
-  assert.equal(await send(1, device, "POST /v1/crews"), true);
-  assert.equal(await send(79, device, "POST /v1/crews"), true);
-  assert.equal(await send(1, device, "POST /v1/crews"), false);
+  await statusesOf(29, () => request("DELETE", `/v1/arbiters/${NONE}`, session));
+  await deleteCrew(51, session);
+  await deleteCrew(40, device);
+  assert.deepEqual(await signals(), []);
+  assert.deepEqual(await deleteCrew(1, device), { 404: 1 });
+  assert.deepEqual(await deleteCrew(89, device), { 404: 79, 429: 10 });
+  const passed = { event: "SoftLimitPassed", tenantId, limit: "Writes", scope: "Tenant", softPerMinute: SOFT };
   const first = {
-    event: "SoftLimitPassed",
+    ...passed,
     eventId: 1,
-    tenantId: "table",
     createdAt: start,
     sessionId: "a",
-    limit: "Writes",
-    scope: "Tenant",
-    softPerMinute: SOFT,
     used: 121,
     since: start,
     most: {
-      client: session,
+      client: { kind: "Session", sessionId: "a" },
       used: 80,
       calls: [
-        { call: "POST /v1/sessions/{sessionId}/stop", used: 51 },
-        { call: "POST /v1/sessions/{sessionId}/turns", used: 29 },
+        { call: crews, used: 51 },
+        { call: "DELETE /v1/arbiters/{arbiterId}", used: 29 },
       ],
     },
   };
-  assert.deepEqual(await signalsOf("table"), [first]);
+  assert.deepEqual(await signals(), [first]);
 
   await pass(MINUTE);
-  await send(130, device, "POST /v1/crews");
+  await deleteCrew(130, device);
   await pass(MINUTE);
-  await send(90, device, "POST /v1/crews");
-  assert.deepEqual(await signalsOf("table"), [first]);
+  await deleteCrew(90, device);
+  assert.deepEqual(await signals(), [first]);
 
   const again = await pass(MINUTE);
-  await send(21, session, "POST /v1/sessions");
-  await send(100, device, "POST /v1/crews");
+  await deleteCrew(21, session);
+  await deleteCrew(100, device);
+  const byDevice = { client: { kind: "Device", deviceId: `device-${tenantId}`, name: "laptop" } };
   const second = {
-    event: "SoftLimitPassed",
+    ...passed,
     eventId: 2,
-    tenantId: "table",
     createdAt: again,
-    limit: "Writes",
-    scope: "Tenant",
-    softPerMinute: SOFT,
     used: 121,
     since: again,
-    most: { client: device, used: 100, calls: [{ call: "POST /v1/crews", used: 100 }] },
+    most: { ...byDevice, used: 100, calls: [{ call: crews, used: 100 }] },
   };
-  assert.deepEqual(await signalsOf("table"), [second, first]);
+  assert.deepEqual(await signals(), [second, first]);
 
-  await pass(2 * MINUTE);
-  await send(121, session, "POST /v1/sessions");
-  assert.equal((await signalsOf("table")).length, 3);
+  const later = await pass(8 * DAY);
+  await deleteCrew(121, device);
+  const most = { ...byDevice, used: 121, calls: [{ call: crews, used: 121 }] };
+  assert.deepEqual(await signals(), [{ ...second, eventId: 3, createdAt: later, since: later, most }]);
 });
 
-test("a signal and the request log name a device and an MCP sign-in by the call they made, and never a webhook delivery", async () => {
+test("a signal and the request log name a device and an MCP sign-in, and only a verified webhook delivery counts", async (t) => {
   const tenantId = "00000000-0000-4000-8000-000000000001";
-  const [device, access] = [randomBytes(32).toString("base64url"), randomBytes(32).toString("base64url")];
+  const { device, access } = await signIn(tenantId);
+  const secret = `whsec_${randomBytes(24).toString("base64")}`;
+  const source = createServer((_, outgoing) => outgoing.end(JSON.stringify({ events: [] })));
+  t.after(() => source.close());
+  await new Promise<void>((resolve) => source.listen(0, "127.0.0.1", resolve));
+  const { port } = source.address() as AddressInfo;
+  const [key] = (await inTenant(tenantId, "SELECT wrapped FROM data_keys")) as { wrapped: string }[];
+  assert.ok(key);
+  const dataKey = await keyStoreOf({ SECRETS_KEK }).unwrap(key.wrapped);
+  const token = await seal(dataKey, "token", `connector/${NONE}/credential`);
   for (const statement of [
-    `INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('${tenantId}', 'named', 1, 1)`,
-    "INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES ('person', 'person@localhost', 1, 1)",
-    `INSERT INTO memberships (tenant_id, principal_id, role, created_at) VALUES ('${tenantId}', 'person', 'Owner', 1)`,
-    `INSERT INTO devices (device_id, token_sha256, tenant_id, principal_id, name, created_at, last_used_at)
-     VALUES ('device', '${await sha256Hex(device)}', '${tenantId}', 'person', 'laptop', 1, 1)`,
-    "INSERT INTO oauth_clients (client_id, client_name, redirect_uris, created_at) VALUES ('client', 'Claude', '[]', 1)",
-    `INSERT INTO oauth_tokens (token_sha256, grant_id, client_id, tenant_id, principal_id, kind, created_at, expires_at)
-     VALUES ('${await sha256Hex(access)}', 'grant', 'client', '${tenantId}', 'person', 'access', 1, 99999999999999)`,
+    `INSERT INTO connector_names VALUES ('${NONE}', 'recall', 1, 1)`,
+    `INSERT INTO static_connectors VALUES ('${NONE}', 'http://127.0.0.1:${port}/mcp')`,
+    `INSERT INTO static_connector_tokens VALUES ('${NONE}', '${token}', 1)`,
+    `INSERT INTO recall_webhooks VALUES ('${NONE}', 'http://127.0.0.1:${port}', 'account', 'hook', '${secret}', 0)`,
   ])
-    await env.DB.prepare(statement).run();
-  const crewId = "00000000-0000-4000-8000-000000000000";
-  const request = (method: string, path: string, token: string, body?: object): Promise<Response> =>
-    fetch(new URL(path, origin), {
-      method,
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    });
-  const deleteOverMcp = async (): Promise<void> => {
-    const params = { name: "tumpel_crew_delete", arguments: { crewId } };
-    await request("POST", "/mcp", access, { jsonrpc: "2.0", id: 1, method: "tools/call", params });
-  };
-  const deliver = (): Promise<Response> =>
-    fetch(new URL(`/v1/recall/webhook/${tenantId}/${crewId}`, origin), {
+    await inTenant(tenantId, statement);
+  const since = await pass(MINUTE);
+  const deliver = (signature: string): Promise<Response> =>
+    fetch(new URL(`/v1/recall/webhook/${tenantId}/${NONE}`, origin), {
       method: "POST",
-      headers: { "webhook-id": "delivery", "webhook-timestamp": "1", "webhook-signature": "v1,none" },
+      headers: {
+        "webhook-id": "delivery",
+        "webhook-timestamp": String(Math.floor(since / 1000)),
+        "webhook-signature": signature,
+      },
       body: "{}",
     });
-  const since = await pass(MINUTE);
-  harness.clearLogs();
+  const deleteOverMcp = async (): Promise<void> => {
+    const params = { name: "tumpel_crew_delete", arguments: { crewId: NONE } };
+    await request("POST", "/mcp", access, { jsonrpc: "2.0", id: 1, method: "tools/call", params });
+  };
+  const signature = new Webhook(secret).sign("delivery", new Date(since), "{}");
+  assert.deepEqual(await statusesOf(SOFT - 2, () => deliver(signature)), { 204: SOFT - 2 });
+  assert.deepEqual(await statusesOf(5, () => deliver("v1,none")), { 401: 5 });
 
-  await write(tenantId, SOFT - 3);
-  await deliver();
-  await request("DELETE", `/v1/crews/${crewId}`, device);
+  harness.clearLogs();
+  await deliver("v1,none");
+  await request("DELETE", `/v1/crews/${NONE}`, device);
   await deleteOverMcp();
-  assert.deepEqual(await signalsOf(tenantId), []);
+  assert.deepEqual((await limitsOf(device)).signals, []);
   await deleteOverMcp();
-  const limits = (await (await request("GET", "/v1/limits", device)).json()) as { signals: unknown[] };
-  assert.deepEqual(limits.signals, [
+  const { profile, signals } = await limitsOf(device);
+  assert.deepEqual(signals, [
     {
       event: "SoftLimitPassed",
       eventId: 1,
@@ -180,32 +241,53 @@ test("a signal and the request log name a device and an MCP sign-in by the call 
       used: SOFT + 1,
       since,
       most: {
-        client: { kind: "SignIn", grantId: "grant", name: "Claude" },
+        client: { kind: "SignIn", grantId: `grant-${tenantId}`, name: "Claude" },
         used: 2,
         calls: [{ call: "DELETE /v1/crews/{crewId}", used: 2 }],
       },
     },
   ]);
 
-  await write(tenantId, 80);
-  await request("DELETE", `/v1/crews/${crewId}`, device);
+  await request("PUT", "/v1/limits", device, { ...profile, writesPerMinute: 4 });
+  await request("DELETE", `/v1/crews/${NONE}`, device);
   await deleteOverMcp();
+  await fetch(new URL("/v1/crews", origin), { method: "OPTIONS" });
+  await fetch(new URL("/v1/crews/quiet/river", origin));
+  await worker.fetch("http://issuer.localhost/.well-known/openid-configuration");
   const deletion = "DELETE /v1/crews/{crewId}";
-  const byDevice = { tenantId, clientKind: "Device", clientId: "device" };
-  const bySignIn = { tenantId, clientKind: "SignIn", clientId: "grant" };
-  assert.deepEqual(
-    harness.getLogs().map(({ message }) => JSON.parse(message)),
-    [
-      { call: "POST /v1/recall/webhook/{tenantId}/{connectorId}", status: 401 },
-      { call: deletion, status: 404, ...byDevice },
-      { call: deletion, status: 404, ...bySignIn },
-      { call: "POST /mcp", status: 200, ...bySignIn },
-      { call: deletion, status: 404, ...bySignIn },
-      { call: "POST /mcp", status: 200, ...bySignIn },
-      { call: "GET /v1/limits", status: 200, ...byDevice },
-      { call: deletion, status: 429, ...byDevice },
-      { call: deletion, status: 429, ...bySignIn },
-      { call: "POST /mcp", status: 200, ...bySignIn },
-    ].map((answered) => ({ message: "RequestAnswered", ...answered })),
-  );
+  const byDevice = { tenantId, clientKind: "Device", clientId: `device-${tenantId}` };
+  const bySignIn = { tenantId, clientKind: "SignIn", clientId: `grant-${tenantId}` };
+  assert.deepEqual(answered(), [
+    { call: "POST /v1/recall/webhook/{tenantId}/{connectorId}", status: 401 },
+    { call: deletion, status: 404, ...byDevice },
+    { call: deletion, status: 404, ...bySignIn },
+    { call: "POST /mcp", status: 200, ...bySignIn },
+    { call: "GET /v1/limits", status: 200, ...byDevice },
+    { call: deletion, status: 404, ...bySignIn },
+    { call: "POST /mcp", status: 200, ...bySignIn },
+    { call: "GET /v1/limits", status: 200, ...byDevice },
+    { call: "PUT /v1/limits", status: 200, ...byDevice },
+    { call: deletion, status: 429, ...byDevice },
+    { call: deletion, status: 429, ...bySignIn },
+    { call: "POST /mcp", status: 200, ...bySignIn },
+    { call: "Unrouted", status: 204 },
+    { call: "Unrouted", status: 404 },
+    { call: "GET /.well-known/openid-configuration", status: 200 },
+  ]);
+});
+
+test("the request log names every published operation it serves by its path template", async () => {
+  const document = readFileSync(fileURLToPath(import.meta.resolve("@tumpel/openapi/openapi.json")), "utf8");
+  const { paths } = JSON.parse(document) as { paths: Record<string, object> };
+  const wrong: string[] = [];
+  for (const [path, operations] of Object.entries(paths)) {
+    for (const method of Object.keys(operations).map((name) => name.toUpperCase())) {
+      harness.clearLogs();
+      await fetch(new URL(path.replace(/\{\w+\}/g, "Quiet%20River"), origin), { method, redirect: "manual" });
+      const [line] = answered();
+      const unserved = line?.call === "Unrouted" && line.status === 404;
+      if (!unserved && line?.call !== `${method} ${path}`) wrong.push(`${method} ${path}: ${line?.call}`);
+    }
+  }
+  assert.deepEqual(wrong, []);
 });

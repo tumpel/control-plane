@@ -12,12 +12,13 @@ import { json, type Problem, type ProblemStatus, parseBody, problem } from "./ht
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
 import { listQuery, pagedQuery } from "./paging.ts";
+import { nameCall } from "./rate-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
 import type { Subscription } from "./tenant-subscriptions.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 
-const SUBSCRIPTION_PATH = /^\/v1\/subscriptions\/([^/]+)(\/pause|\/resume|\/complete)?$/;
+const SUBSCRIPTION_PATH = /^\/v1\/subscriptions\/(?<subscriptionId>[^/]+)(\/pause|\/resume|\/complete)?$/d;
 
 const refused = (status: ProblemStatus, body: Problem): Response => problem(status, body);
 
@@ -209,6 +210,7 @@ export const handleSubscriptions = async (
   const routed =
     listing || (match !== null && (action === undefined ? method === "GET" || method === "DELETE" : method === "POST"));
   if (!routed) return null;
+  nameCall(env, request, match);
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
   if (listing) return method === "POST" ? create(request, env, caller) : list(url, env, caller);

@@ -6,10 +6,11 @@ import { CloseCode, TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { type Channel, dial, type HostMessage } from "../../control-plane-test/test/channel.ts";
 import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
+import { keyStoreOf } from "../src/key-store.ts";
 import { personaFileKey } from "../src/persona-files.ts";
 import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
-import type { ClientCall } from "../src/soft-limit.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
+import { mintTurnToken, TURN_TOKEN_SIGNING_PURPOSE } from "../src/turn-token.ts";
 import { localRelease } from "./release.ts";
 
 type LocalEnv = {
@@ -17,7 +18,6 @@ type LocalEnv = {
   TENANT: {
     getByName(name: string): {
       handle(request: object): Promise<object>;
-      handleForTenant(request: object, writes: number, waker: null, by: ClientCall): Promise<object>;
       failNext(failure: "Depth" | "Read" | "Lookup", failures?: number): Promise<void>;
       resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
       holdLookup(): Promise<void>;
@@ -40,7 +40,9 @@ type Created = { kind: string; subscription?: { subscriptionId: string } };
 const RESULT = JSON.stringify({ type: "result", subtype: "success", is_error: false });
 const QUEUED = 16;
 const LINES = 20;
-const SOFT_WRITES = 120;
+const SOFT_WRITES = 2;
+const MINUTE = 60_000;
+const SECRETS_KEK = randomBytes(32).toString("base64");
 const root = fileURLToPath(new URL("..", import.meta.url));
 const config = unstable_readConfig({ config: `${root}/wrangler.jsonc` });
 const harness = createTestHarness({
@@ -62,7 +64,7 @@ const harness = createTestHarness({
         R2_SECRET_ACCESS_KEY: "secret",
         RELEASES_ACCESS_KEY_ID: "key",
         RELEASES_SECRET_ACCESS_KEY: "secret",
-        SECRETS_KEK: randomBytes(32).toString("base64"),
+        SECRETS_KEK,
       },
     },
   ],
@@ -466,19 +468,32 @@ test("a crew session that passes the soft limit shows in its foreman's next turn
   const created = await planFor(call, queued.sessionId, { events: ["SoftLimitPassed"], crewTags: ["crew:x"] });
   assert.equal(created.kind, "Created");
 
-  const input = { tenantId: "noisy", turnId: "crew" };
-  const read = { tenantApiVersion: TenantApiProtocol.Version, operation: "getTurn", input };
-  const by: ClientCall = { client: { kind: "Session", sessionId: "crew" }, call: "POST /v1/sessions" };
-  await tenant().handleForTenant(read, SOFT_WRITES + 1, null, by);
+  for (const statement of [
+    "INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES ('principal', 'crew@localhost', 1, 1)",
+    "INSERT INTO memberships (tenant_id, principal_id, role, created_at) VALUES ('noisy', 'principal', 'Member', 1)",
+  ])
+    await env.DB.prepare(statement).run();
+  const now = await tenant().pass(0);
+  const minute = await tenant().pass(MINUTE - (now % MINUTE));
+  const claims = { tenantId: "noisy", principalId: "principal", sessionId: "crew", turnId: "crew" };
+  const key = await keyStoreOf({ SECRETS_KEK }).signingKey(TURN_TOKEN_SIGNING_PURPOSE);
+  const token = await mintTurnToken(key, { ...claims, expiresAt: minute + HOUR });
+  for (let sent = 0; sent <= SOFT_WRITES; sent += 1) {
+    const response = await fetch(new URL("/v1/crews/none", origin), {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(response.status, 404);
+  }
 
   const filter = { events: [], sessionId: "crew", triggerId: null, afterEventId: 0 };
   const { listed } = (await call("listEvents", filter)) as { listed: { page: { events: object[] } } };
   const signal = listed.page.events.find((event) => "event" in event && event.event === "SoftLimitPassed");
   assert.ok(signal);
   assert.deepEqual("most" in signal && signal.most, {
-    client: by.client,
+    client: { kind: "Session", sessionId: "crew" },
     used: SOFT_WRITES + 1,
-    calls: [{ call: by.call, used: SOFT_WRITES + 1 }],
+    calls: [{ call: "DELETE /v1/crews/{crewId}", used: SOFT_WRITES + 1 }],
   });
 
   await stopSession("full");

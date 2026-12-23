@@ -16,15 +16,17 @@ import * as tenantSchema from "./db/tenant-schema.ts";
 import { fromBase64, toBase64 } from "./envelope.ts";
 import { noContent, problem } from "./http.ts";
 import type { Env } from "./index.ts";
+import { nameCall } from "./rate-limit.ts";
 import { sendFailure } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
+import type { ClientCall } from "./soft-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
 import type { RecallAccount } from "./tenant-connectors.ts";
 import type { SessionDetails, SessionRecord } from "./tenant-records.ts";
 import type { Claim } from "./tenant-sessions.ts";
 
 const RECALL_WEBHOOK_ROOT = "/v1/recall/webhook";
-const RECALL_WEBHOOK_ROUTE = new RegExp(`^${RECALL_WEBHOOK_ROOT}/([^/]+)/([^/]+)$`);
+const RECALL_WEBHOOK_ROUTE = new RegExp(`^${RECALL_WEBHOOK_ROOT}/(?<tenantId>[^/]+)/(?<connectorId>[^/]+)$`, "d");
 const RecallWebhookPathSchema = TenantSchema.pick({ tenantId: true }).extend(ConnectorPathSchema.shape);
 
 const recallWebhookPath = (tenantId: string, connectorId: string): string =>
@@ -42,6 +44,7 @@ export const handleRecallWebhook = async (request: Request, url: URL, env: Env):
   if (request.method !== "POST") return null;
   const route = RECALL_WEBHOOK_ROUTE.exec(url.pathname);
   if (route === null) return null;
+  nameCall(env, request, route);
   const path = RecallWebhookPathSchema.safeParse({ tenantId: route[1], connectorId: route[2] });
   if (!path.success) return signatureRefused();
   const { tenantId, connectorId } = path.data;
@@ -156,6 +159,8 @@ const wokenBy = ({ recallWakes }: SessionDetails, connectorId: string, seq: numb
   recallWakes.some((wake) => wake.connectorId === connectorId && wake.seq === seq);
 
 export abstract class TenantRecallWebhooks extends TenantConnectorWebhooks {
+  protected abstract countWrites(writes: number, by: ClientCall | null, now: number): void;
+
   protected async readRecallAccount(origin: string, accessToken: string): Promise<RecallAccount> {
     const response = await recallRequest(new URL("/v2/me", origin), accessToken, "GET");
     const account = RecallAccountSchema.safeParse(await response.json());
@@ -187,6 +192,7 @@ export abstract class TenantRecallWebhooks extends TenantConnectorWebhooks {
       if (error instanceof WebhookVerificationError) return false;
       throw error;
     }
+    this.countWrites(1, null, Date.now());
     await this.catchUpRecall(tenantId, connectorId);
     return true;
   }
