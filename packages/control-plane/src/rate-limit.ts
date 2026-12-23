@@ -1,3 +1,4 @@
+import { BodyRefused } from "./http.ts";
 import type { SignedInCaller } from "./identity.ts";
 import { countsOnceVerified, limitsOf, spendsWriteRate, WEBHOOK_DELIVERIES_PER_MINUTE } from "./limits.ts";
 import type { RateLimitWaker } from "./rate-limit-wake.ts";
@@ -45,6 +46,7 @@ type Sender = { tenantId?: string; client?: SignedInClient; turnId?: string };
 
 type Meter = {
   call: string;
+  refusedBody: Response | null;
   sender: Sender;
   admit(caller: SignedInCaller, request: Request, call: string): Promise<void>;
 };
@@ -124,6 +126,7 @@ export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<
   const limited = { ...env, TENANT: tenants };
   meters.set(limited, {
     call: UNROUTED,
+    refusedBody: null,
     sender: {},
     admit: ({ origin, tenantId, client }, request, call) => {
       const { pathname } = new URL(request.url);
@@ -163,7 +166,13 @@ const templateOf = ({ 0: path, indices }: RegExpExecArray): string => {
 
 export const nameCall = (env: object, request: Request, matched: RegExpExecArray | null = null): void => {
   const path = matched === null ? new URL(request.url).pathname : templateOf(matched);
-  meterOf(env).call = `${request.method} ${path}`;
+  const meter = meterOf(env);
+  meter.call = `${request.method} ${path}`;
+  if (meter.refusedBody !== null) throw new BodyRefused(meter.refusedBody);
+};
+
+export const refuseBody = (env: object, refused: Response): void => {
+  meterOf(env).refusedBody = refused;
 };
 
 export const nameSender = (env: object, sender: Sender): void => {

@@ -253,7 +253,9 @@ test("a signal and the request log name a device and an MCP sign-in, and only a 
   await deleteOverMcp();
   await fetch(new URL("/v1/crews", origin), { method: "OPTIONS" });
   await fetch(new URL("/v1/crews/quiet/river", origin));
-  await worker.fetch("http://issuer.localhost/.well-known/openid-configuration");
+  const tooLarge = "x".repeat(4_000_001);
+  await fetch(new URL(`/v1/crews/${NONE}`, origin), { method: "PUT", body: tooLarge });
+  await fetch(new URL("/v1/crews/quiet/river", origin), { method: "PUT", body: tooLarge });
   const deletion = "DELETE /v1/crews/{crewId}";
   const byDevice = { tenantId, clientKind: "Device", clientId: `device-${tenantId}` };
   const bySignIn = { tenantId, clientKind: "SignIn", clientId: `grant-${tenantId}` };
@@ -272,22 +274,53 @@ test("a signal and the request log name a device and an MCP sign-in, and only a 
     { call: "POST /mcp", status: 200, ...bySignIn },
     { call: "Unrouted", status: 204 },
     { call: "Unrouted", status: 404 },
-    { call: "GET /.well-known/openid-configuration", status: 200 },
+    { call: "PUT /v1/crews/{crewId}", status: 413 },
+    { call: "Unrouted", status: 413 },
   ]);
 });
 
-test("the request log names every published operation it serves by its path template", async () => {
+test("the limits show a usage warning that the event log already holds, until the log drops it", async () => {
+  const tenantId = "warned";
+  const { device } = await signIn(tenantId);
+  const createdAt = await pass(MINUTE);
+  const resetsAt = new Date(createdAt + DAY).toISOString();
+  const use = { tier: "Configured", measure: "RowsRead", window: "Day", used: 80, limit: 100, resetsAt };
+  const warning = { event: "UsageNearLimit", ...use };
+  const store = async (eventId: number, at: number, payload: object): Promise<unknown> =>
+    inTenant(
+      tenantId,
+      `INSERT INTO event_pages VALUES (${eventId}, ${eventId}, ${at}, '${JSON.stringify([{ eventId, createdAt: at, payload }])}')`,
+    );
+
+  await store(1, createdAt, warning);
+  await store(2, createdAt, { event: "HostOnline", hostId: "host" });
+  assert.deepEqual((await limitsOf(device)).signals, [{ ...warning, eventId: 1, tenantId, createdAt }]);
+  await store(3, createdAt + 8 * DAY, { event: "HostOnline", hostId: "host" });
+  assert.deepEqual((await limitsOf(device)).signals, []);
+});
+
+test("the request log names every operation the Worker serves by its published path", async () => {
   const document = readFileSync(fileURLToPath(import.meta.resolve("@tumpel/openapi/openapi.json")), "utf8");
   const { paths } = JSON.parse(document) as { paths: Record<string, object> };
+  const issuerPaths = ["/.well-known/jwks.json", "/.well-known/openid-configuration"];
   const wrong: string[] = [];
   for (const [path, operations] of Object.entries(paths)) {
+    const url = path.replace(/\{\w+\}/g, "Quiet%20River");
     for (const method of Object.keys(operations).map((name) => name.toUpperCase())) {
       harness.clearLogs();
-      await fetch(new URL(path.replace(/\{\w+\}/g, "Quiet%20River"), origin), { method, redirect: "manual" });
+      if (issuerPaths.includes(path)) await worker.fetch(`http://issuer.localhost${url}`);
+      else await fetch(new URL(url, origin), { method, redirect: "manual" });
       const [line] = answered();
-      const unserved = line?.call === "Unrouted" && line.status === 404;
-      if (!unserved && line?.call !== `${method} ${path}`) wrong.push(`${method} ${path}: ${line?.call}`);
+      if (line?.call !== `${method} ${path}`) wrong.push(`${method} ${path}: ${line?.call} ${line?.status}`);
     }
   }
-  assert.deepEqual(wrong, []);
+  assert.deepEqual(wrong, [
+    "POST /v1/connector-webhooks/{tenantId}/{connectorId}: Unrouted 404",
+    "POST /v1/tools: Unrouted 404",
+    "GET /v1/tools: Unrouted 404",
+    "GET /v1/tools/{toolId}: Unrouted 404",
+    "PATCH /v1/tools/{toolId}: Unrouted 404",
+    "POST /v1/tools/{toolId}/versions: Unrouted 404",
+    "GET /v1/tools/{toolId}/versions: Unrouted 404",
+  ]);
 });

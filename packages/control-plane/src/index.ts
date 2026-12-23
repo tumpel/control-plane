@@ -249,7 +249,16 @@ import { handlePrebuilds } from "./prebuilds";
 import { type SignerEnv, signerOf } from "./presign";
 import { requestFailed } from "./problems.ts";
 import { handlePushSubscriptions } from "./push-subscriptions.ts";
-import { admitCaller, nameCall, nameCaller, nestedCall, type RateLimit, rateLimited, senderOf } from "./rate-limit.ts";
+import {
+  admitCaller,
+  nameCall,
+  nameCaller,
+  nestedCall,
+  type RateLimit,
+  rateLimited,
+  refuseBody,
+  senderOf,
+} from "./rate-limit.ts";
 import { handleRecallWebhook, isRecallWebhook } from "./recall-webhooks.ts";
 import { RecoveryRequestSchema } from "./recovery.ts";
 import { noticeRelease } from "./release-notices.ts";
@@ -2477,7 +2486,10 @@ const answer = async (request: Request, url: URL, env: Env): Promise<Response> =
   if (url.hostname === env.ISSUER_HOSTNAME) return handleIssuerHost(request, url, env);
   if (request.method === "OPTIONS") return noContent();
   const bounded = await withinBodyBound(request, bodyBoundOf(request.method, url.pathname));
-  return bounded instanceof Response ? bounded : routeRequest(bounded, url, env);
+  if (!(bounded instanceof Response)) return routeRequest(bounded, url, env);
+  refuseBody(env, bounded);
+  await routeRequest(request, url, env);
+  return bounded;
 };
 
 const statusClass = (status: number): "1xx" | "2xx" | "3xx" | "4xx" | "5xx" => {

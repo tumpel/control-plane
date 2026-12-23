@@ -242,12 +242,20 @@ export const dataKeys = sqliteTable("data_keys", {
   createdAt: integer("created_at").notNull(),
 });
 
-export const eventPages = sqliteTable("event_pages", {
-  firstEventId: integer("first_event_id").primaryKey(),
-  lastEventId: integer("last_event_id").notNull(),
-  createdAt: integer("created_at").notNull(),
-  events: text("events").notNull(),
-});
+export const eventPages = sqliteTable(
+  "event_pages",
+  {
+    firstEventId: integer("first_event_id").primaryKey(),
+    lastEventId: integer("last_event_id").notNull(),
+    createdAt: integer("created_at").notNull(),
+    events: text("events").notNull(),
+  },
+  (table) => [
+    index("event_pages_signals")
+      .on(table.firstEventId)
+      .where(sql`instr(events, '"event":"SoftLimitPassed"') > 0 OR instr(events, '"event":"UsageNearLimit"') > 0`),
+  ],
+);
 
 export const harnessPins = sqliteTable("harness_pins", {
   harness: text("harness").primaryKey(),

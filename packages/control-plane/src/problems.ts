@@ -1,9 +1,10 @@
-import { problem } from "./http";
+import { BodyRefused, problem } from "./http";
 import { RateLimited, secondsUntil } from "./rate-limit.ts";
 import { storageFailed } from "./storage.ts";
 import { TenantLimited, TenantSkew, tenantSkewed } from "./tenant-api.ts";
 
 export const requestFailed = (error: unknown): Response => {
+  if (error instanceof BodyRefused) return error.response;
   if (error instanceof RateLimited) {
     return problem(
       429,

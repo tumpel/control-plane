@@ -119,7 +119,7 @@ import {
   type TenantResult,
 } from "./tenant-api.ts";
 import { TenantArbiters } from "./tenant-arbiters.ts";
-import { eventCursor, type ListEventsInput, type Listed, listEvents, type NewTenantEvent } from "./tenant-events.ts";
+import { eventCursor, type ListEventsInput, type Listed, latestSignals, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import {
   memberRows,
@@ -229,11 +229,6 @@ const toPersona = (
 type SecretSetRow = typeof tenantSchema.secretSets.$inferSelect;
 
 const USAGE_KEY = "usage";
-const SIGNALS_KEY = "signals";
-const LATEST_SIGNALS = 20;
-
-type LimitSignal = NonNullable<TenantLimitsView["signals"]>[number];
-type NewLimitSignal = NewTenantEvent & { event: LimitSignal["event"] };
 
 type StoredLimits = { tier: TenantTier; custom: TenantLimitsProfile | null };
 
@@ -565,23 +560,12 @@ export class Tenant extends TenantArbiters {
     if (pass === null) return;
     const client = pass.most?.client;
     const session = client?.kind === "Session" ? { sessionId: client.sessionId } : {};
-    const signal = { event: "SoftLimitPassed" as const, ...session, ...pass };
-    this.records.transaction(() => this.keepSignal(signal, this.appendEvent(signal, now), now));
+    this.records.transaction(() => this.appendEvent({ event: "SoftLimitPassed", ...session, ...pass }, now));
     this.writeCount.signalled();
   }
 
-  private signals(): LimitSignal[] {
-    return this.ctx.storage.kv.get<LimitSignal[]>(SIGNALS_KEY) ?? [];
-  }
-
-  private keepSignal(signal: NewLimitSignal, eventId: number, now: number): void {
-    const latest = { ...signal, eventId, tenantId: this.tenantName(), createdAt: now };
-    this.ctx.storage.kv.put(SIGNALS_KEY, [latest, ...this.signals()].slice(0, LATEST_SIGNALS));
-  }
-
   private limitsRead(): TenantLimitsView {
-    const keptSince = this.records.eventsKeptSince();
-    return { ...this.limits, signals: this.signals().filter(({ createdAt }) => createdAt >= keptSince) };
+    return { ...this.limits, signals: latestSignals(this.records, this.tenantName()) };
   }
 
   private async setLimits({ tenantId }: TenantInput<"setLimits">): Promise<TenantLimitsView> {
@@ -603,11 +587,7 @@ export class Tenant extends TenantArbiters {
           `UsageLimitReached: tenant ${this.tenantName()} on the ${signal.tier} tier spent its limit of ${signal.limit} ${signal.measure} per ${signal.window.toLowerCase()}; it is refused until ${signal.resetsAt}`,
         );
       }
-      this.records.transaction(() => {
-        const eventId = this.recordEvent(signal, now);
-        const { event, ...use } = signal;
-        if (event === "UsageNearLimit") this.keepSignal({ event, ...use }, eventId, now);
-      });
+      this.recordEvent(signal, now);
     }
     const saved = meter.saveDue(now);
     if (saved !== null) await this.ctx.storage.put(USAGE_KEY, saved);
