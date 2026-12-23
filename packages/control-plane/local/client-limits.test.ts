@@ -92,10 +92,7 @@ const boxCall = async (tenantId: string, path: string, holder: string): Promise<
   const key = await keyStoreOf({ SECRETS_KEK }).signingKey(TURN_TOKEN_PURPOSE);
   return fetch(new URL(`/v1/turns/a/${path}`, origin), {
     method: "POST",
-    headers: {
-      authorization: `Bearer ${await turnToken(key, tenantId, "a", holder)}`,
-      "x-tumpel-steer": "PostToolUse",
-    },
+    headers: { authorization: `Bearer ${await turnToken(key, tenantId, "a", holder)}` },
   });
 };
 
@@ -319,7 +316,7 @@ test("a refused limits change stores nothing", async () => {
   assert.deepEqual((await readLimits(device)).own, own);
 });
 
-test("the calls of a box count as reads of its session, and a refused steer read leaves its steer waiting", async () => {
+test("the calls of a box count as reads of its session", async () => {
   const tenantId = "box";
   const { device } = await signIn(tenantId);
   await setLimits(device, { reads: limit(1, 2), writes: limit(1, 1) });
@@ -328,24 +325,16 @@ test("the calls of a box count as reads of its session, and a refused steer read
     `INSERT INTO personas (persona_id, tenant_id, name, harness, tumpel_mcp, box_memory_mib, box_disk_mib, created_at, updated_at)
      VALUES ('persona', '${tenantId}', 'persona', 'ClaudeCode', 1, 4096, 20480, 1, 1)`,
   );
-  await inTenant(
-    tenantId,
-    "INSERT INTO turn_steers (steer_id, turn_id, prompt, created_at, delivered) VALUES ('s', 'a', 'use pnpm', 1, 0)",
-  );
   const tokenCall = await boxCall(tenantId, "connectors/tumpel/token", "tumpel");
   assert.equal(tokenCall.status, 200, await tokenCall.text());
   assert.equal((await boxCall(tenantId, "connectors/tumpel/token", "tumpel")).status, 200);
-  assert.equal((await boxCall(tenantId, "steer-inbox", "steer")).status, 429);
+  assert.equal((await boxCall(tenantId, "connectors/tumpel/token", "tumpel")).status, 429);
   const [signal] = (await readLimits(device)).signals ?? [];
   assert.ok(signal?.event === "SoftLimitPassed");
   assert.deepEqual(
     [signal.sessionId, signal.limit, signal.most?.calls],
     ["a", "Reads", [{ call: "POST /v1/turns/{turnId}/connectors/{connectorId}/token", used: 2 }]],
   );
-
-  await pass(MINUTE);
-  const steer = await boxCall(tenantId, "steer-inbox", "steer");
-  assert.match(await steer.text(), /use pnpm/);
 });
 
 test("ten refused writes of a turn store one wake, and counting a request writes no row", async () => {

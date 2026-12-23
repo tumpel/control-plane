@@ -403,7 +403,7 @@ export const turnTokenRefused = (detail: string): Response =>
     { "www-authenticate": "Bearer" },
   );
 
-export type TurnBearer = { tenantId: string; token: string };
+export type TurnBearer = { tenantId: string };
 
 export const turnBearer = async (
   token: string,
@@ -417,7 +417,7 @@ export const turnBearer = async (
   if (!(await turnTokenMatches(key, token, turnId, holderId))) {
     return turnTokenRefused(`the token is not the one turn ${turnId} holds for ${holder}`);
   }
-  return { tenantId, token };
+  return { tenantId };
 };
 
 export const singleFlight = <T>(inFlight: Map<string, Promise<T>>, key: string, run: () => Promise<T>): Promise<T> => {
