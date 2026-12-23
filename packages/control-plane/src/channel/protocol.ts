@@ -34,7 +34,7 @@ export const ANTIGRAVITY_GUEST_PROTOCOL = 17;
 export const PREBUILD_GUEST_PROTOCOL = 22;
 export const UNNAMED_MODEL_GUEST_PROTOCOL = 23;
 export const CHANNEL_PROTOCOL_OLDEST = WORK_SNAPSHOT_CHANNEL_PROTOCOL;
-export const CHANNEL_PROTOCOL_NEWEST = RETAINED_DISK_CHANNEL_PROTOCOL;
+export const CHANNEL_PROTOCOL_NEWEST = 62;
 const DISK_FREE = { diskAvailableMib: true, diskFloorMib: true } as const;
 export const HostEnvelopeBeforeDiskFreeSchema = z.discriminatedUnion("type", [
   HelloSchema.omit(DISK_FREE),

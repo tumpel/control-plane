@@ -296,7 +296,7 @@ import {
   transcriptBatchFrame,
   transcriptPrefix,
 } from "./transcript";
-import { advancesStreak as reasonAdvancesStreak } from "./turn-failures.ts";
+import { cloneFailureOf, advancesStreak as reasonAdvancesStreak } from "./turn-failures.ts";
 import { costBasisOf } from "./turn-metrics.ts";
 import { mintTurnToken, TUMPEL_CONNECTOR_ID, TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
 
@@ -6584,10 +6584,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (offered.type === "Refused") return offered;
     const { turn, session } = offered;
     const discard: HostReply = { type: "BoxDiscard", sessionId: session.session_id, boxId: turn.box_id };
-    if (turn.state === "Failed" && turn.reason === "RepositoryCloneFailed") return discard;
+    const { reason, sessionState } = cloneFailureOf(message.cause, message.detail);
+    if (turn.state === "Failed" && turn.reason === reason) return discard;
     if (!IN_FLIGHT.includes(turn.state)) return null;
-    const detail = this.cloneFailureDetail(session, message.detail);
-    await this.failTurn(tenantId, turn.turn_id, "RepositoryCloneFailed", detail, message.failedAt, "Failed");
+    const detail = sessionState === "Failed" ? this.cloneFailureDetail(session, message.detail) : message.detail;
+    this.storeDiscard(session.session_id, hostId, turn.box_id);
+    await this.failTurn(tenantId, turn.turn_id, reason, detail, message.failedAt, sessionState);
     return discard;
   }
 

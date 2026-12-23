@@ -69,7 +69,10 @@ export const FAILURE_ROUTES: Record<TurnFailureReason, FailureRoute> = {
   ),
   RepositoryCloneFailed: route(
     "Configuration",
-    "The box could not clone the repository. Read the detail; resending the same turn fails the same way.",
+    "The box could not clone or pull the repository. Read the detail and fix what it names before you send the turn again. A Failed session takes no more turns, so start a new one.",
+  ),
+  RepositoryUnreachable: platform(
+    "The box could not reach the repository host. The session takes the next turn, so send the turn again. If it keeps failing, tell a person to check the network of the host.",
   ),
   PersonaFileUnreadable: route(
     "Configuration",
@@ -132,6 +135,20 @@ export const FAILURE_ROUTES: Record<TurnFailureReason, FailureRoute> = {
 
 export const routedEvent = (event: TenantEvent) =>
   event.event === "TurnFailed" ? { ...event, ...FAILURE_ROUTES[event.reason] } : event;
+
+const REPOSITORY_REFUSED =
+  /repository '[^']*' not found|Authentication failed for|could not read (?:Username|Password) for|returned error: 403/;
+const REPOSITORY_UNREACHABLE =
+  /unable to access 'https?:|RPC failed|remote end hung up|early EOF|unexpected disconnect|told us to quit/;
+
+export const cloneFailureOf = (
+  cause: string,
+  detail: string,
+): { reason: "RepositoryCloneFailed" | "RepositoryUnreachable"; sessionState: "Failed" | "Stopped" } => {
+  if (REPOSITORY_REFUSED.test(detail)) return { reason: "RepositoryCloneFailed", sessionState: "Failed" };
+  const unreachable = cause === "TimedOut" || REPOSITORY_UNREACHABLE.test(detail);
+  return { reason: unreachable ? "RepositoryUnreachable" : "RepositoryCloneFailed", sessionState: "Stopped" };
+};
 
 const NON_TRANSIENT_FAILURE_CODES: Partial<Record<TurnFailureReason, ProblemCode>> = {
   RepositoryCloneFailed: "RepositoryUnreadable",

@@ -1022,7 +1022,7 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/sessions/{sessionId}",
     SessionPathSchema,
-    "Read one session; state is Starting, Idle, Running, Stopping, Stopped, Failed or Archived. A Failed session could not clone its repository and takes no more turns.",
+    "Read one session; state is Starting, Idle, Running, Stopping, Stopped, Failed or Archived. A Failed session takes no more turns, for example because its repository is missing or refused access.",
   ),
   rest(
     "tumpel_session_view",
