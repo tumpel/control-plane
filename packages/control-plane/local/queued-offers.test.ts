@@ -22,6 +22,8 @@ type LocalEnv = {
       lookupStarted(): Promise<void>;
       finishLookup(): Promise<void>;
       reset(): Promise<void>;
+      pass(ms: number): Promise<number>;
+      ring(): Promise<void>;
     };
   };
   HOST: { getByName(name: string): { untilClosed(): Promise<void> } };
@@ -30,6 +32,8 @@ type LocalEnv = {
 };
 
 type Turn = { state: string; reason?: string; detail?: string; lineCount: number };
+
+type Created = { kind: string; subscription?: { subscriptionId: string } };
 
 const RESULT = JSON.stringify({ type: "result", subtype: "success", is_error: false });
 const QUEUED = 16;
@@ -168,7 +172,7 @@ const openTenant = async (tenantId: string, hostIds: string[]) => {
     const host = await worker.getDurableObjectStorage("HOST", { name: hostId });
     await host.exec(`INSERT INTO host (host_id, public_key, revoked) VALUES ('${hostId}', '${publicKey}', 0)`);
   }
-  return { tenant, store, runTurn, stopSession, queueSessions, connect, turnOf, linesOf };
+  return { tenant, call, store, runTurn, stopSession, queueSessions, connect, turnOf, linesOf };
 };
 
 before(async () => {
@@ -251,7 +255,7 @@ for (const messageType of ["TurnLines", "TurnComplete", "SnapshotDone"] as const
   for (const when of ["Before", "After"] as const) {
     test(`a turn completes with every line when a release resets the tenant ${when.toLowerCase()} it handles ${messageType}`, async (t) => {
       const id = `ends-${messageType}-${when}`;
-      const { tenant, store, runTurn, connect, turnOf } = await openTenant(id, [id]);
+      const { tenant, runTurn, connect, turnOf } = await openTenant(id, [id]);
       await runTurn("ending", id, 64);
       let channel = await connect(id, ["ending"]);
       t.after(() => channel.close());
@@ -267,11 +271,8 @@ for (const messageType of ["TurnLines", "TurnComplete", "SnapshotDone"] as const
 
       await deliver({ type: "TurnLines", turnId: "ending", firstLineSeq: 1, lines: ["{}", RESULT] });
       await deliver({ type: "TurnComplete", turnId: "ending", lastLineSeq: 2, completedAt: new Date().toISOString() });
-      const { snapshotId } = await channel.next("SnapshotRequest");
-      const [asked] = await store(
-        "SELECT json_extract(details, '$.snapshotRequests[0].storageKey') AS key FROM turn_records WHERE turn_id = 'ending'",
-      );
-      await env.STORE.put((asked as { key: string }).key, "snapshot");
+      const { snapshotId, storageKey } = await channel.next("SnapshotRequest");
+      await env.STORE.put(storageKey, "snapshot");
       await deliver({ type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
 
       const { state, lineCount } = await turnOf("ending");
@@ -297,19 +298,25 @@ for (const failure of ["Read", "Lookup"] as const) {
   });
 }
 
-for (const { failure, reason } of [
-  { failure: "Read", reason: "StorageFailed" },
-  { failure: "Lookup", reason: "Undelivered" },
+for (const { failure, reason, subscribed, refused } of [
+  { failure: "Read", reason: "StorageFailed", subscribed: "Ended", refused: "Failed" },
+  { failure: "Lookup", reason: "Undelivered", subscribed: "Active", refused: "Created" },
 ] as const) {
   test(`a queued turn whose preparation always fails at a ${failure} ends ${reason} after ten tries`, async (t) => {
     const hostId = `never-${failure}`;
-    const { tenant, store, runTurn, stopSession, queueSessions, connect, turnOf } = await openTenant(hostId, [hostId]);
+    const opened = await openTenant(hostId, [hostId]);
+    const { tenant, call, store, runTurn, stopSession, queueSessions, connect, turnOf } = opened;
     await runTurn("full", hostId, 16_000);
     const channel = await connect(hostId, ["full"]);
     t.after(channel.close);
     await queueSessions(1);
-    const [queued] = (await store("SELECT turn_id AS turnId FROM queued_starts")) as { turnId: string }[];
+    const [queued] = (await store("SELECT session_id AS sessionId, turn_id AS turnId FROM queued_starts")) as {
+      sessionId: string;
+      turnId: string;
+    }[];
     assert.ok(queued);
+    const { subscription } = await planFor(call, queued.sessionId);
+    assert.ok(subscription);
     await stopSession("full");
     await tenant().failNext(failure, Number.POSITIVE_INFINITY);
     await channel.send(boxGone("full"));
@@ -325,6 +332,10 @@ for (const { failure, reason } of [
     const turn = await turnOf(queued.turnId);
     assert.deepEqual({ state: turn.state, reason: turn.reason }, { state: "Failed", reason });
     assert.deepEqual(await store("SELECT * FROM offer_tries"), []);
+    const { subscriptionId } = subscription;
+    const read = (await call("getSubscription", { subscriptionId })) as { subscription: { state: string } };
+    assert.equal(read.subscription.state, subscribed);
+    assert.equal((await planFor(call, queued.sessionId)).kind, refused);
   });
 }
 
@@ -383,4 +394,156 @@ test("a turn that its updating host hands over waits for a host when the next on
   await updates.send({ type: "TurnFailed", turnId, reason: "HostUpdating", detail: "updating", failedAt });
   const { sessionId, boxId } = await updates.next("BoxDiscard");
   await Promise.all([claimOffer(updates), updates.send({ type: "BoxGone", sessionId, boxId })]);
+});
+
+const HOUR = 3_600_000;
+
+const planFor = async (
+  call: (operation: string, input: object) => Promise<object>,
+  sessionId: string,
+  { now = Date.now(), lifetimeMs = HOUR } = {},
+) => {
+  const expiresAt = new Date(now + lifetimeMs).toISOString();
+  const subscription = { sessionId, prompt: "The plan", goal: "goal", events: ["TurnFailed"], crewTags: [], expiresAt };
+  return ((await call("createSubscription", { subscription, now })) as { created: Created }).created;
+};
+
+test("a queued session takes a subscription, and its first delivery holds the crew event that came before it ran", async (t) => {
+  const { call, store, runTurn, stopSession, queueSessions, connect } = await openTenant("planned", ["planned"]);
+  await runTurn("full", "planned", 16_000);
+  await runTurn("crew", "planned", 64);
+  const channel = await connect("planned", ["full", "crew"]);
+  t.after(channel.close);
+  await queueSessions(1);
+  const [queued] = (await store("SELECT session_id AS sessionId FROM queued_starts")) as { sessionId: string }[];
+  assert.ok(queued);
+
+  const created = await planFor(call, queued.sessionId);
+  assert.equal(created.kind, "Created");
+  const subscriptionId = created.subscription?.subscriptionId;
+  const failedAt = new Date().toISOString();
+  await channel.send({ type: "TurnFailed", turnId: "crew", reason: "HarnessExited", detail: "crew broke", failedAt });
+  await call("pauseSubscription", { subscriptionId, message: "wait", now: Date.now() });
+  await call("resumeSubscription", { subscriptionId, now: Date.now() });
+  const { subscriptions } = (await call("listSubscriptions", { filter: { sessionId: queued.sessionId } })) as {
+    subscriptions: { subscriptionId: string; state: string }[];
+  };
+  assert.deepEqual(
+    subscriptions.map(({ subscriptionId, state }) => ({ subscriptionId, state })),
+    [{ subscriptionId, state: "Active" }],
+  );
+
+  await stopSession("full");
+  void channel.send(boxGone("full"));
+  const { turnId, boxId } = await channel.next("TurnOffer");
+  await channel.send({ type: "TurnClaim", turnId, boxId });
+  await channel.send({ type: "TurnFailed", turnId, reason: "HarnessExited", detail: "first turn ended", failedAt });
+  const delivery = await channel.next("TurnOffer");
+  assert.equal(delivery.sessionId, queued.sessionId);
+  assert.match(delivery.prompt, /The plan[\s\S]*crew broke/);
+});
+
+for (const ending of ["stopSession", "archiveSession", "cancelTurn", "deleteSession"]) {
+  test(`${ending} on a queued start ends its subscription and leaves none of it behind`, async (t) => {
+    const hostId = `ends-${ending}`;
+    const { call, store, runTurn, queueSessions, connect } = await openTenant(hostId, [hostId]);
+    await runTurn("full", hostId, 16_000);
+    const channel = await connect(hostId, ["full"]);
+    t.after(channel.close);
+    await queueSessions(1);
+    const [queued] = await store("SELECT session_id AS sessionId, turn_id AS turnId FROM queued_starts");
+    const { sessionId, turnId } = queued as { sessionId: string; turnId: string };
+    const { subscription } = await planFor(call, sessionId);
+    assert.ok(subscription);
+    const { subscriptionId } = subscription;
+
+    const cancelledBy = "a person";
+    await call(ending, { ...(ending === "cancelTurn" ? { turnId } : { sessionId }), cancelledBy, now: Date.now() });
+
+    const filter = { events: ["SubscriptionEnded"], sessionId, triggerId: null, afterEventId: 0 };
+    const { listed } = (await call("listEvents", filter)) as { listed: { page: { events: { reason: string }[] } } };
+    assert.deepEqual(
+      listed.page.events.map(({ reason }) => reason),
+      ["SessionArchived"],
+    );
+    assert.deepEqual(await call("getSubscription", { subscriptionId }), { subscription: null });
+  });
+}
+
+const waitingWithPlan = async (tenantId: string, lifetimeMs: number) => {
+  const opened = await openTenant(tenantId, [tenantId]);
+  const { tenant, call, store, runTurn, stopSession, queueSessions, connect } = opened;
+  for (const [id, memoryMib] of [
+    ["full", 16_000],
+    ["crew", 64],
+    ["other", 64],
+  ] as const)
+    await runTurn(id, tenantId, memoryMib);
+  const channel = await connect(tenantId, ["full", "crew", "other"]);
+  await queueSessions(1);
+  const [queued] = (await store("SELECT session_id AS sessionId FROM queued_starts")) as { sessionId: string }[];
+  assert.ok(queued);
+  const { sessionId } = queued;
+  const { subscription } = await planFor(call, sessionId, { now: await tenant().pass(0), lifetimeMs });
+  assert.ok(subscription);
+  const { subscriptionId } = subscription;
+  return {
+    tenant,
+    channel,
+    failCrew: () =>
+      channel.send({
+        type: "TurnFailed",
+        turnId: "crew",
+        reason: "HarnessExited",
+        detail: "crew broke",
+        failedAt: new Date().toISOString(),
+      }),
+    stopOther: async () => {
+      await stopSession("other");
+      await channel.send(boxGone("other"));
+    },
+    place: async () => {
+      await channel.beat({ sessionIds: ["full"], turnIds: ["full"] });
+      await stopSession("full");
+      await Promise.all([claimOffer(channel), channel.send(boxGone("full"))]);
+    },
+    read: async () =>
+      ((await call("getSubscription", { subscriptionId })) as { subscription: Record<string, unknown> }).subscription,
+    turns: async () => ((await call("listTurns", { sessionId, limit: 10 })) as { turns: unknown[] }).turns.length,
+  };
+};
+
+for (const lost of ["a crew event", "only unrelated events"]) {
+  test(`a session placed after the event log lost ${lost} pauses its subscription and gets no turn for it`, async (t) => {
+    const id = lost === "a crew event" ? "lost-crew" : "lost-other";
+    const { tenant, channel, failCrew, stopOther, place, read, turns } = await waitingWithPlan(id, 30 * 24 * HOUR);
+    t.after(channel.close);
+    await (lost === "a crew event" ? failCrew() : stopOther());
+    await tenant().pass(8 * 24 * HOUR);
+    await place();
+    const { state, reason } = await read();
+    assert.equal(state, "Paused");
+    assert.match((reason as { message: string }).message, /crew events may have left the event log unread/);
+    assert.equal(await turns(), 1);
+  });
+}
+
+test("the alarm ends the subscription of a session that is still queued when it expires", async (t) => {
+  const { tenant, channel, read } = await waitingWithPlan("expires", HOUR);
+  t.after(channel.close);
+  await tenant().pass(HOUR);
+  await tenant().ring();
+  const { state, reason } = await read();
+  assert.deepEqual({ state, reason }, { state: "Ended", reason: "Expired" });
+});
+
+test("a session placed after its subscription expired but before the alarm gets no turn for it", async (t) => {
+  const { tenant, channel, failCrew, place, read, turns } = await waitingWithPlan("expired", HOUR);
+  t.after(channel.close);
+  await failCrew();
+  await tenant().pass(HOUR);
+  await place();
+  assert.equal(await turns(), 1);
+  const { state, reason } = await read();
+  assert.deepEqual({ state, reason }, { state: "Ended", reason: "Expired" });
 });

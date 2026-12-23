@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CloseCode } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
-import { type Channel, dial as dialHost } from "../../control-plane-test/test/channel.ts";
+import { type Channel, dial as dialHost, type HostMessage } from "../../control-plane-test/test/channel.ts";
 import { turnSnapshotIdOf } from "../src/id.ts";
 import { tenantApi } from "../src/tenant-api.ts";
 import { emptySessionDetails, emptyTurnDetails, type SnapshotRequest } from "../src/tenant-records.ts";
@@ -79,6 +80,18 @@ const rowsWritten = async (
   return (await total()) - start;
 };
 
+const rowsAt = async (hostId: string, step: () => Promise<unknown>): Promise<{ tenant: number; host: number }> => {
+  let host = 0;
+  const tenant = await rowsWritten(
+    "tenant",
+    async () => {
+      host = await rowsWritten(hostId, step);
+    },
+    "TENANT",
+  );
+  return { tenant, host };
+};
+
 const store = (statement: string): Promise<unknown> => rowsIn("TENANT", "tenant", statement);
 
 const SESSION_DETAILS = JSON.stringify({
@@ -110,6 +123,7 @@ const runTurn = async (turnId: string, hostId: string, details: object = {}): Pr
 };
 
 const SNAPSHOT_DEADLINE_MS = 900_000;
+const failedAt = "2100-01-01T00:00:00Z";
 
 const askSnapshot = async (id: string, channel: Channel): Promise<SnapshotRequest> => {
   const snapshotId = turnSnapshotIdOf(id);
@@ -128,6 +142,29 @@ const askSnapshot = async (id: string, channel: Channel): Promise<SnapshotReques
   assert.equal(await env.HOST.getByName(id).askSnapshot(order, request), "Sent");
   assert.equal((await channel.next("SnapshotRequest")).snapshotId, snapshotId);
   return request;
+};
+
+const complete = (turnId: string): Extract<HostMessage, { type: "TurnComplete" }> => ({
+  type: "TurnComplete",
+  turnId,
+  lastLineSeq: 0,
+  completedAt: new Date().toISOString(),
+});
+
+const runFinished = async (id: string): Promise<Channel> => {
+  await enrol(id);
+  await runTurn(id, id, { result: "Success" });
+  const channel = await dial(id);
+  await channel.beat({ sessionIds: [id], turnIds: [id] });
+  return channel;
+};
+
+const resent = async (id: string, first: Channel): Promise<Channel> => {
+  assert.equal((await first.closed).code, CloseCode.StoreFailed);
+  assert.equal((await turnRow(id)).state, "Running");
+  const second = await dial(id, first.received());
+  await Promise.all(first.unacked().map(second.send));
+  return second;
 };
 
 const answerSnapshot = async (
@@ -281,7 +318,8 @@ test("a turn whose harness printed its result before a restart completes after i
     await runTurn(turnId, "results", details);
   }
   await env.STORE.put(chunkKey("tenant", "crossed", "crossed", 1, 1), "stored without a cost");
-  const { send, next, close } = await dial("results");
+  const channel = await dial("results");
+  const { send, next, close } = channel;
   const result = (costUSD: number): string =>
     JSON.stringify({
       type: "result",
@@ -301,13 +339,7 @@ test("a turn whose harness printed its result before a restart completes after i
     await send({ type: "TurnComplete", turnId, lastLineSeq, completedAt: new Date().toISOString() });
     const request = await next("SnapshotRequest");
     assert.equal(request.turnId, turnId);
-    const { key } = await rowsIn(
-      "TENANT",
-      "tenant",
-      `SELECT json_extract(details, '$.snapshotRequests[0].storageKey') AS key FROM turn_records WHERE turn_id = '${turnId}'`,
-    );
-    await env.STORE.put(String(key), "snapshot");
-    await send({ type: "SnapshotDone", snapshotId: request.snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
+    await answerSnapshot(request, channel);
     const { turn } = await tenantApi(env.TENANT, "tenant").call("getTurn", { tenantId: "tenant", turnId });
     ended[turnId] = { state: turn?.state, cost: turn?.cost };
   }
@@ -467,25 +499,162 @@ test("a host that reconnects during a snapshot it acknowledged gets the same ord
   assert.deepEqual(await ended("again"), { state: "Completed", reason: undefined, stored: 1, failed: 0 });
 });
 
-test("a repeated TurnComplete asks for the snapshot the host object already ordered", async (t) => {
-  await enrol("repeated");
-  await runTurn("repeated", "repeated", { result: "Success" });
-  const channel = await dial("repeated");
+test("a finished turn writes one host row for its snapshot order and no tenant row until the snapshot is stored", async (t) => {
+  const channel = await runFinished("ordered");
   t.after(channel.close);
-  const request = await askSnapshot("repeated", channel);
-  await channel.send({
-    type: "TurnComplete",
-    turnId: "repeated",
-    lastLineSeq: 0,
-    completedAt: new Date().toISOString(),
-  });
-  const { snapshotId, storageKey } = await channel.next("SnapshotRequest");
-  assert.deepEqual({ snapshotId, storageKey }, { snapshotId: request.snapshotId, storageKey: request.storageKey });
-  await answerSnapshot(request, channel);
+  assert.deepEqual(await rowsAt("ordered", () => channel.send(complete("ordered"))), { tenant: 0, host: 1 });
+  const order = await channel.next("SnapshotRequest");
+  assert.deepEqual(await rowsAt("ordered", () => answerSnapshot(order, channel)), { tenant: 3, host: 0 });
+  assert.deepEqual(await ended("ordered"), { state: "Completed", reason: undefined, stored: 1, failed: 0 });
+});
+
+test("a repeated TurnComplete changes nothing about the snapshot order that is out", async (t) => {
+  const channel = await runFinished("repeated");
+  t.after(channel.close);
+  const host = env.HOST.getByName("repeated");
+  await channel.send(complete("repeated"));
+  const order = await channel.next("SnapshotRequest");
+  const asked = await host.askedSnapshots();
+  const received = channel.received();
+  await pass("repeated", 60_000);
+  await channel.beat({ sessionIds: ["repeated"], turnIds: ["repeated"] });
+  assert.deepEqual(await rowsAt("repeated", () => channel.send(complete("repeated"))), { tenant: 0, host: 0 });
+  assert.equal(channel.received(), received);
+  assert.deepEqual(await host.askedSnapshots(), asked);
+  await answerSnapshot(order, channel);
   assert.deepEqual(await ended("repeated"), { state: "Completed", reason: undefined, stored: 1, failed: 0 });
 });
 
-const failedAt = "2100-01-01T00:00:00Z";
+test("a snapshot order that the host object refused stays on the turn, and the next Hello sends it", async (t) => {
+  const first = await runFinished("unsent");
+  await env.HOST.getByName("unsent").refuseAsk();
+  await assert.rejects(first.send(complete("unsent")));
+  const [held] = JSON.parse(String((await turnRow("unsent")).details)).snapshotRequests;
+  assert.equal(held.snapshotId, turnSnapshotIdOf("unsent"));
+
+  const second = await dial("unsent", first.received());
+  t.after(second.close);
+  const order = await second.next("SnapshotRequest");
+  assert.equal(order.snapshotId, held.snapshotId);
+  await answerSnapshot(order, second);
+  assert.deepEqual(await ended("unsent"), { state: "Completed", reason: undefined, stored: 1, failed: 0 });
+});
+
+test("a TurnComplete that the host object never acknowledged before its restart gives the same order with the first deadline", async (t) => {
+  const first = await runFinished("unacknowledged");
+  const host = env.HOST.getByName("unacknowledged");
+  await host.holdAsk();
+  void first.send(complete("unacknowledged"));
+  await host.askStarted();
+  const order = await first.next("SnapshotRequest");
+  await restart("HOST", "unacknowledged");
+
+  await pass("unacknowledged", 60_000);
+  const second = await dial("unacknowledged", first.received());
+  t.after(second.close);
+  await Promise.all(first.unacked().map(second.send));
+  const { snapshotId, storageKey, uploadExpiresAt } = await second.next("SnapshotRequest");
+  assert.deepEqual(
+    { snapshotId, storageKey, uploadExpiresAt },
+    { snapshotId: order.snapshotId, storageKey: order.storageKey, uploadExpiresAt: order.uploadExpiresAt },
+  );
+  await answerSnapshot(order, second);
+  assert.deepEqual(await ended("unacknowledged"), { state: "Completed", reason: undefined, stored: 1, failed: 0 });
+});
+
+test("a turn that completes while a person stops its session gives the host one snapshot id, and the snapshot is stored", async (t) => {
+  const channel = await runFinished("crossed-end");
+  t.after(channel.close);
+  const host = env.HOST.getByName("crossed-end");
+  await host.holdAsk();
+  const stopped = stopSession("crossed-end");
+  await host.askStarted();
+  await channel.send(complete("crossed-end"));
+  const order = await channel.next("SnapshotRequest");
+  await channel.beat({ sessionIds: ["crossed-end"], turnIds: ["crossed-end"] });
+  await host.finishAsk();
+  await stopped;
+  assert.equal((await channel.next("SnapshotRequest")).snapshotId, order.snapshotId);
+  await answerSnapshot(order, channel);
+  assert.equal((await channel.next("BoxTeardown")).sessionId, "crossed-end");
+  assert.deepEqual(await ended("crossed-end"), { state: "Failed", reason: "Cancelled", stored: 1, failed: 0 });
+});
+
+test("a completed turn that its host then reports failed ends SnapshotNotStored when the host object restarts in between", async (t) => {
+  const first = await runFinished("crashed");
+  await first.send(complete("crashed"));
+  const order = await first.next("SnapshotRequest");
+  const host = env.HOST.getByName("crashed");
+  await host.holdAsk();
+  void first.send({ type: "TurnFailed", turnId: "crashed", reason: "HarnessExited", detail: "crashed", failedAt });
+  await host.askStarted();
+  await restart("HOST", "crashed");
+
+  const second = await dial("crashed", first.received());
+  t.after(second.close);
+  await Promise.all(first.unacked().map(second.send));
+  assert.deepEqual(await ended("crashed"), { state: "Failed", reason: "SnapshotNotStored", stored: 0, failed: 0 });
+  await answerSnapshot(order, second);
+  assert.equal((await ended("crashed")).stored, 1);
+});
+
+test("a completed turn that its host then reports failed keeps its snapshot when the host object cannot be asked", async (t) => {
+  const first = await runFinished("unread");
+  await first.send(complete("unread"));
+  const order = await first.next("SnapshotRequest");
+  await env.HOST.getByName("unread").refuseAsk();
+  void first.send({ type: "TurnFailed", turnId: "unread", reason: "HarnessExited", detail: "crashed", failedAt });
+  const second = await resent("unread", first);
+  t.after(second.close);
+  assert.deepEqual(await ended("unread"), { state: "Failed", reason: "SnapshotNotStored", stored: 0, failed: 0 });
+  await answerSnapshot(order, second);
+  assert.equal((await ended("unread")).stored, 1);
+});
+
+test("a stored snapshot completes its turn when the host object cannot be asked at first", async (t) => {
+  const first = await runFinished("unmatched");
+  await first.send(complete("unmatched"));
+  const order = await first.next("SnapshotRequest");
+  await env.HOST.getByName("unmatched").refuseAsk();
+  void answerSnapshot(order, first);
+  const second = await resent("unmatched", first);
+  t.after(second.close);
+  assert.deepEqual(await ended("unmatched"), { state: "Completed", reason: undefined, stored: 1, failed: 0 });
+});
+
+test("a repeated TurnFailed of an ended turn leaves the order of the running turn with the host object", async (t) => {
+  const channel = await runFinished("current");
+  t.after(channel.close);
+  await store(
+    `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
+     VALUES ('earlier', 'current', 0, 'Failed', 'Ended', 1, 'current', 'box', 0, 0, 'prompt', '${TURN_DETAILS}')`,
+  );
+  await channel.send(complete("current"));
+  const order = await channel.next("SnapshotRequest");
+  const failed = {
+    type: "TurnFailed",
+    turnId: "earlier",
+    reason: "HarnessExited",
+    detail: "crashed",
+    failedAt,
+  } as const;
+  assert.deepEqual(await rowsAt("current", () => channel.send(failed)), { tenant: 0, host: 0 });
+  await answerSnapshot(order, channel);
+  assert.deepEqual(await ended("current"), { state: "Completed", reason: undefined, stored: 1, failed: 0 });
+});
+
+test("a turn that completes with a warning still shows it", async (t) => {
+  const channel = await runFinished("warned");
+  t.after(channel.close);
+  await channel.send({ ...complete("warned"), warning: "the connector is not connected" });
+  await answerSnapshot(await channel.next("SnapshotRequest"), channel);
+  const { turn } = await tenantApi(env.TENANT, "tenant").call("getTurn", { tenantId: "tenant", turnId: "warned" });
+  assert.deepEqual(
+    [turn?.state, turn?.state === "Completed" ? turn.warning : undefined],
+    ["Completed", "the connector is not connected"],
+  );
+});
+
 for (const [ending, end] of Object.entries<(channel: Channel, request: SnapshotRequest) => Promise<void>>({
   "a heartbeat without its box": (channel) => channel.beat(IDLE),
   "a BoxGone": (channel, { sessionId, boxId }) => channel.send({ type: "BoxGone", sessionId, boxId }),
@@ -621,14 +790,13 @@ test("a snapshot that arrives while a stop takes over its order is stored", asyn
   assert.deepEqual(await ended("crossed-stop"), { state: "Failed", reason: "SnapshotNotStored", stored: 1, failed: 0 });
 });
 
-test("a turn that hits its plan limit keeps its reason and is sent again at the reset while its host object cannot be asked", async (t) => {
+test("a turn that hits its plan limit keeps its reason and is sent again at the reset when its host object cannot be asked at first", async (t) => {
   await enrol("limited");
   await runTurn("limited", "limited");
   const channel = await dial("limited");
-  t.after(channel.close);
   await env.HOST.getByName("limited").refuseAsk();
   const resetsAt = new Date((await pass("limited", 0)) + 3_600_000).toISOString();
-  await channel.send({
+  void channel.send({
     type: "TurnFailed",
     turnId: "limited",
     reason: "PlanLimitReached",
@@ -636,6 +804,8 @@ test("a turn that hits its plan limit keeps its reason and is sent again at the 
     failedAt,
     resetsAt,
   });
+  const second = await resent("limited", channel);
+  t.after(second.close);
   assert.deepEqual(await ended("limited"), { state: "Failed", reason: "PlanLimitReached", stored: 0, failed: 0 });
   const { resendAt } = await rowsIn(
     "TENANT",

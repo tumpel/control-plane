@@ -294,6 +294,7 @@ export class Tenant extends TenantArbiters {
     await this.resendDue(tenantId, now);
     await this.wakeDue(tenantId, now);
     this.expireSubscriptions(now);
+    this.expireQueuedSubscriptions(now);
     await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
     await this.takeDueKeyReads(tenantId, now);
     this.takeLifecycleAlarmDirty();
@@ -1158,7 +1159,8 @@ export class Tenant extends TenantArbiters {
     }),
     hostMessage: async ({ tenantId, hostId, message }) => {
       labelRows({ message: message.type });
-      return { reply: await this.hostMessage(tenantId, hostId, message) };
+      const answer = await this.hostMessage(tenantId, hostId, message);
+      return answer !== null && "unprocessed" in answer ? answer : { reply: answer };
     },
   };
 

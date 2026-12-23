@@ -293,6 +293,8 @@ import { problem } from "./http.ts";
 import { pagedQuery } from "./paging.ts";
 import { ListSecretSetsInput } from "./secret-set-list.ts";
 
+const UnprocessedSchema = z.object({ unprocessed: z.string() });
+export type Unprocessed = z.infer<typeof UnprocessedSchema>;
 const PrepareOfferInputSchema = PrepareTurnOfferInputSchema.extend({ boxId: StoredTurnOfferSchema.shape.boxId });
 export const PrepareOfferResultSchema = z.object({
   prepared: z.union([
@@ -784,7 +786,7 @@ export const TENANT_OPERATIONS = {
   readSessionLifecycle: { input: ReadSessionLifecycleInputSchema, result: ReadSessionLifecycleResultSchema },
   setSessionLifecycle: { input: SetSessionLifecycleInputSchema, result: SetSessionLifecycleResultSchema },
   prepareOffer: { input: PrepareOfferInputSchema, result: PrepareOfferResultSchema },
-  hostMessage: { input: HostMessageInputSchema, result: HostMessageResultSchema },
+  hostMessage: { input: HostMessageInputSchema, result: z.union([HostMessageResultSchema, UnprocessedSchema]) },
 } as const;
 
 type Operations = typeof TENANT_OPERATIONS;
