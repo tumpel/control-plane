@@ -99,9 +99,9 @@ const enrol = async (hostId: string, architecture: "Amd64" | "Arm64"): Promise<v
   );
 };
 
-const connect = (hostId: string): Channel => {
+const connect = (hostId: string, received = 0): Channel => {
   const guestProtocol = { guestProtocolOldest: GuestProtocol.Oldest, guestProtocolVersion: GuestProtocol.Version };
-  return dial({ origin, hostId, key: keys.privateKey, guestProtocol });
+  return dial({ origin, hostId, key: keys.privateKey, guestProtocol, received });
 };
 
 const tenant = () => env.TENANT.getByName("tenant");
@@ -158,11 +158,11 @@ const finishBuild = async (claimed?: TurnOffer, layer?: string): Promise<string>
 
 const caller = { kind: "Person", principalId: "principal" };
 
-const start = async (
+const askStart = async (
   noPrebuild: boolean,
   harness: "ClaudeCode" | "Antigravity" = "ClaudeCode",
   now = NOW,
-): Promise<string> => {
+): Promise<{ kind: string; started: { session: { sessionId: string } } }> => {
   const { started } = (await call("startSession", {
     now,
     input: {
@@ -180,9 +180,12 @@ const start = async (
         noPrebuild,
       },
     },
-  })) as { started: { started: { session: { sessionId: string } } } };
-  return started.started.session.sessionId;
+  })) as { started: { kind: string; started: { session: { sessionId: string } } } };
+  return started;
 };
+
+const start = async (...input: Parameters<typeof askStart>): Promise<string> =>
+  (await askStart(...input)).started.session.sessionId;
 
 const suspend = async (offer: TurnOffer): Promise<void> => {
   await finishTurn(offer, host);
@@ -539,6 +542,156 @@ test("a later turn that is cancelled while the build runs leaves the build to fi
   assert.deepEqual(await store(`SELECT state FROM prebuild_records WHERE session_id = '${sessionId}'`), [
     { state: "Done" },
   ]);
+});
+
+const MINUTE_MS = 60_000;
+const LOW_MEMORY_MIB = 4018;
+
+const stateOf = async (repository: string): Promise<unknown> =>
+  (
+    await store(
+      `SELECT state, host_faults AS hostFaults FROM prebuild_configurations WHERE repository = '${repository}'`,
+    )
+  )[0];
+
+const dueRead = async (): Promise<unknown> =>
+  (await store("SELECT json_extract(started_by, '$.kind') AS startedBy, due_at AS dueAt FROM prebuild_key_reads"))[0];
+
+const failureOf = async ({ sessionId }: TurnOffer): Promise<{ detail: string; fix: string }> => {
+  const [build] = await store(
+    `SELECT prebuild_id AS prebuildId FROM prebuild_records WHERE session_id = '${sessionId}'`,
+  );
+  const { failure } = (await call("getPrebuildFailure", build as object)) as {
+    failure: { detail: string; fix: string };
+  };
+  return failure;
+};
+
+const failBuild = async ({ turnId }: TurnOffer, reason: "HarnessExited" | "NoFirstOutput"): Promise<void> => {
+  await host.send({ type: "TurnFailed", turnId, reason, detail: reason, failedAt: new Date(NOW).toISOString() });
+  await storeSnapshot(host, "half a layer");
+};
+
+const evict = async (offer: TurnOffer): Promise<void> => {
+  const { sessionId, boxId, turnId } = offer;
+  await host.beat({ sessionIds: [sessionId], turnIds: [turnId] }, LOW_MEMORY_MIB);
+  assert.equal((await host.next("TurnCancel")).turnId, turnId);
+  const failedAt = new Date(NOW).toISOString();
+  await host.send({ type: "TurnFailed", turnId, reason: "Cancelled", detail: "cancelled", failedAt });
+  await storeSnapshot(host, "half a layer");
+  await host.next("BoxSuspend");
+  await host.send({ type: "BoxSuspended", sessionId, boxId, diskBytes: 1 });
+  await archive(offer);
+  await host.beat({ sessionIds: [], turnIds: [] });
+};
+
+const passToRebuild = async (ms: number): Promise<void> => {
+  await env.HOST.getByName("host").pass(ms, "host");
+  await host.beat({ sessionIds: [], turnIds: [] });
+  await tenant().ring();
+};
+
+test("an evicted build leaves its repository open and is built again by itself, later after each eviction", async () => {
+  const headSha = await merge("evicted");
+  const now = await env.HOST.getByName("host").pass(0, "host");
+  const first = await claimTurn(host);
+  await evict(first);
+  assert.deepEqual(await stateOf(SANDBOX.repository), { state: "Active", hostFaults: 1 });
+  assert.deepEqual(await dueRead(), { startedBy: "Merge", dueAt: now + MINUTE_MS });
+  assert.deepEqual(await unfinished(), []);
+  const { detail, fix } = await failureOf(first);
+  assert.match(detail, /failed Evicted: .* evicted the session's box while the turn ran$/);
+  assert.match(fix, new RegExp(`Tumpel builds it again after ${new Date(now + MINUTE_MS).toISOString()}`));
+
+  const sessionId = await start(false);
+  const started = await claimTurn(host);
+  assert.deepEqual([started.sessionId, started.prebuildLayers.length], [sessionId, 1]);
+  await finishTurn(started, host);
+  await archive(started);
+
+  await passToRebuild(MINUTE_MS);
+  const second = await claimTurn(host);
+  assert.equal(second.prebuildCommitSha, headSha);
+  await evict(second);
+  assert.deepEqual(await dueRead(), { startedBy: "Merge", dueAt: now + 3 * MINUTE_MS });
+
+  await passToRebuild(2 * MINUTE_MS);
+  await finishBuild();
+  assert.deepEqual(await stateOf(SANDBOX.repository), { state: "Active", hostFaults: 0 });
+});
+
+test("a build that keeps losing its host stops for a person to see, and its repository stays open", async () => {
+  await merge("unlucky");
+  await store("UPDATE prebuild_configurations SET host_faults = 10 WHERE repository = 'local-user/sandbox'");
+  const build = await claimTurn(host);
+  await evict(build);
+  assert.deepEqual([await dueRead(), await unfinished()], [undefined, []]);
+  assert.deepEqual(await stateOf(SANDBOX.repository), { state: "Active", hostFaults: 11 });
+  assert.match((await failureOf(build)).fix, /11 times in a row, so Tumpel stopped trying/);
+});
+
+test("an Owner's rebuild that loses its host stays asked for when a merge with the same inputs landed meanwhile", async () => {
+  const sandbox = await configurationOf(SANDBOX.repository);
+  await call("setPrebuildConfigurationStatus", { ...sandbox, status: "Active", principalId: "principal" });
+  await tenant().ring();
+  await finishBuild();
+  await call("setPrebuildConfigurationStatus", { ...sandbox, status: "Active", principalId: "principal" });
+  await tenant().ring();
+  const build = await claimTurn(host);
+  await merge("unlucky");
+  await evict(build);
+  assert.deepEqual(await dueRead(), { startedBy: "Person", dueAt: NOW });
+  await passToRebuild(0);
+  await finishBuild();
+});
+
+test("a build whose host was away, whose box never answered or whose layer was not stored is built again too", async () => {
+  await merge("away");
+  const lost = await claimTurn(host);
+  host.close();
+  host = connect("host", host.received());
+  await host.welcome;
+  await host.beat({ sessionIds: [], turnIds: [] });
+  assert.match((await failureOf(lost)).detail, /failed BoxLost/);
+  assert.deepEqual(await stateOf(SANDBOX.repository), { state: "Active", hostFaults: 1 });
+
+  await passToRebuild(MINUTE_MS);
+  const silent = await claimTurn(host);
+  await failBuild(silent, "NoFirstOutput");
+  assert.deepEqual(await stateOf(SANDBOX.repository), { state: "Active", hostFaults: 2 });
+  await archive(silent);
+
+  await passToRebuild(2 * MINUTE_MS);
+  const unstored = await claimTurn(host);
+  await completeTurn(unstored, host);
+  const { snapshotId } = await host.next("SnapshotRequest");
+  const failedAt = new Date(NOW).toISOString();
+  const detail = "the upload URLs expired";
+  await host.send({ type: "SnapshotFailed", snapshotId, reason: "UploadExpired", detail, failedAt });
+  assert.deepEqual(await stateOf(SANDBOX.repository), { state: "Active", hostFaults: 3 });
+  await storeSnapshot(host, "half a layer");
+  await archive(unstored);
+
+  await passToRebuild(4 * MINUTE_MS);
+  await finishBuild();
+});
+
+test("a build that fails by itself still closes its repository until an Owner sets it Active", async () => {
+  await merge("broken");
+  const build = await claimTurn(host);
+  await failBuild(build, "HarnessExited");
+  assert.deepEqual(
+    [await stateOf(SANDBOX.repository), await dueRead()],
+    [{ state: "Failing", hostFaults: 0 }, undefined],
+  );
+  assert.match((await failureOf(build)).fix, /Read the build log/);
+  assert.equal((await askStart(false)).kind, "PrebuildFailing");
+  await archive(build);
+
+  const sandbox = await configurationOf(SANDBOX.repository);
+  await call("setPrebuildConfigurationStatus", { ...sandbox, status: "Active", principalId: "principal" });
+  await tenant().ring();
+  await finishBuild();
 });
 
 const wake = async (offer: TurnOffer): Promise<TurnOffer> => {
