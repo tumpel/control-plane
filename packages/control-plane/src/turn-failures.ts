@@ -1,5 +1,6 @@
 import {
   type ProblemCodeSchema,
+  type SnapshotFailureReasonSchema,
   SubscriptionPausedByRequestSchema,
   type TenantEventSchema,
   TriggerStartRefusalSchema,
@@ -7,9 +8,11 @@ import {
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
+import type { BuildFault } from "./prebuild-rules.ts";
 
 export type TurnFailureReason = z.infer<typeof TurnFailureReasonSchema>;
 type ProblemCode = z.infer<typeof ProblemCodeSchema>;
+type SnapshotFailureReason = z.infer<typeof SnapshotFailureReasonSchema>;
 type TriggerStartRefusal = z.infer<typeof TriggerStartRefusalSchema>;
 type TenantEvent = z.infer<typeof TenantEventSchema>;
 
@@ -145,6 +148,25 @@ export const cloneFailureOf = (cause: string, detail: string): "RepositoryCloneF
   const unreachable = cause === "TimedOut" || (CONNECTION_FAILED.test(detail) && !ACCESS_REFUSED.test(detail));
   return GIT_FAILED.test(detail) && unreachable ? "RepositoryUnreachable" : "RepositoryCloneFailed";
 };
+
+const HOST_FAULTS: readonly TurnFailureReason[] = [
+  "Evicted",
+  "PoolExhausted",
+  "DispatchCredentialExpired",
+  "NoFirstOutput",
+];
+const BOX_DROPPED = /^the guest connection dropped mid-turn/;
+const LAYER_UNWRITTEN = /^mksquashfs .* failed/;
+
+export const setupTurnFault = (reason: TurnFailureReason, detail: string): BuildFault =>
+  FAILURE_ROUTES[reason].class === "Platform" ||
+  HOST_FAULTS.includes(reason) ||
+  (reason === "HarnessExited" && BOX_DROPPED.test(detail))
+    ? "Host"
+    : "Build";
+
+export const layerFault = (reason: SnapshotFailureReason, detail: string): BuildFault =>
+  reason === "LayerTooLarge" || LAYER_UNWRITTEN.test(detail) ? "Build" : "Host";
 
 const NON_TRANSIENT_FAILURE_CODES: Partial<Record<TurnFailureReason, ProblemCode>> = {
   RepositoryCloneFailed: "RepositoryUnreadable",

@@ -50,6 +50,14 @@ export const failedRun = (failedBuilds: number, failureLimit: number): { state: 
   return { state: run >= failureLimit ? "Failed" : "Failing", run };
 };
 
+export type BuildFault = "Host" | "Build";
+
+const HOST_FAULT_REBUILDS = 10;
+const REBUILD_BASE_MS = 60_000;
+
+export const rebuildDelayMs = (hostFaults: number): number | null =>
+  hostFaults > HOST_FAULT_REBUILDS ? null : REBUILD_BASE_MS * 2 ** (hostFaults - 1);
+
 export const droppedBases = <T extends { imageDigest: string; releasedAt: number }>(
   bases: readonly T[],
   kept: number,

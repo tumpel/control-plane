@@ -569,6 +569,7 @@ export const prebuildConfigurations = sqliteTable(
     onboardedAt: text("onboarded_at").notNull(),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
+    hostFaults: integer("host_faults").notNull().default(sql`0`),
   },
   (table) => [unique().on(table.repository)],
 );
