@@ -272,6 +272,49 @@ test("a turn sent while its host restarts waits, can be cancelled, and is offere
   assert.equal((await back.next("TurnOffer")).turnId, next.turnId);
 });
 
+for (const { work, takes } of [
+  { work: "stored", takes: "other" },
+  { work: "unstored", takes: "home" },
+] as const) {
+  test(`a turn that waits for a host that is gone runs on its ${takes} host when its work is ${work}`, async (t) => {
+    const [home, other] = [`home-${work}`, `other-${work}`];
+    const { call, runTurn, start, sessionOf, connect, turnOf } = await openTenant(work, [home, other]);
+    const before = await connect(home, []);
+    const { sessionId } = await start();
+    const ran = await before.next("TurnOffer");
+    await before.send({ type: "TurnClaim", turnId: ran.turnId, boxId: ran.boxId });
+    await before.next("TurnClaimed");
+    await before.send({ type: "TurnRepositoryReady", turnId: ran.turnId });
+    await before.send({ type: "TurnLines", turnId: ran.turnId, firstLineSeq: 1, lines: [RESULT] });
+    await before.send({ type: "TurnComplete", turnId: ran.turnId, lastLineSeq: 1, completedAt: iso() });
+    const { snapshotId, storageKey } = await before.next("SnapshotRequest");
+    if (work === "stored") {
+      await env.STORE.put(storageKey, "snapshot");
+      await before.send({ type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
+    } else {
+      const reason = "UploadRejected";
+      await before.send({ type: "SnapshotFailed", snapshotId, reason, detail: "refused", failedAt: iso() });
+    }
+    assert.equal((await sessionOf(sessionId)).state, "Idle");
+    await runTurn("caller", other, 64);
+    const away = await connect(other, ["caller"]);
+    t.after(away.close);
+    before.close();
+    await env.HOST.getByName(home).untilClosed();
+
+    const waiting = await sendAs(await turnRequests(work, "caller", Date.now()), sessionId);
+    await call("hostGone", { hostId: home, heardAt: iso() });
+    assert.equal((await turnOf(waiting.turnId)).state, takes === "other" ? "Offered" : "Unknown");
+
+    const back = await connect(home, [], before.received());
+    t.after(back.close);
+    const offer = await (takes === "other" ? away : back).next("TurnOffer");
+    assert.equal(offer.turnId, waiting.turnId);
+    assert.equal(offer.boxId === ran.boxId, takes === "home");
+    if (takes === "other") assert.equal((await back.next("BoxDiscard")).boxId, ran.boxId);
+  });
+}
+
 test("a turn that waits for its restarting host ends HostRevoked when that host is revoked", async () => {
   const { call, runTurn, start, sessionOf, connect, turnOf } = await openTenant("revoked", ["revoked"]);
   await runTurn("caller", "revoked", 64);
