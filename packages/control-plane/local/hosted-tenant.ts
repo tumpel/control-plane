@@ -42,8 +42,11 @@ type Turn = {
 
 type Session = { sessionId: string; state: string; boxMemoryMib: number };
 
+export type Created = { kind: string; subscription?: { subscriptionId: string } };
+
 export const HOUR = 3_600_000;
 export const QUEUED = 16;
+export const RESULT = JSON.stringify({ type: "result", subtype: "success", is_error: false });
 const SECRETS_KEK = randomBytes(32).toString("base64");
 const root = fileURLToPath(new URL("..", import.meta.url));
 const config = unstable_readConfig({ config: `${root}/wrangler.jsonc` });
@@ -239,3 +242,26 @@ export const turnRequests = async (tenantId: string, id: string, now: number) =>
 };
 
 export const boxGone = (id: string): HostMessage => ({ type: "BoxGone", sessionId: id, boxId: id });
+
+export const claimOffer = async (channel: Channel): Promise<void> => {
+  const { turnId, boxId } = await channel.next("TurnOffer");
+  await channel.send({ type: "TurnClaim", turnId, boxId });
+  await channel.next("TurnClaimed");
+};
+
+export const line = (turnId: string, firstLineSeq: number): HostMessage => ({
+  type: "TurnLines",
+  turnId,
+  firstLineSeq,
+  lines: ["{}"],
+});
+
+export const planFor = async (
+  call: (operation: string, input: object) => Promise<object>,
+  sessionId: string,
+  { now = Date.now(), lifetimeMs = HOUR, events = ["TurnFailed"], crewTags = [] as string[] } = {},
+) => {
+  const expiresAt = new Date(now + lifetimeMs).toISOString();
+  const subscription = { sessionId, prompt: "The plan", goal: "goal", events, crewTags, expiresAt };
+  return ((await call("createSubscription", { subscription, now })) as { created: Created }).created;
+};
