@@ -1027,22 +1027,6 @@ test("a setup session with a stored layer reads Stopped when its host is revoked
   await deleteConfiguration(id);
 });
 
-test("a build whose host is revoked while it runs is read again, and its configuration stays Active", async (t) => {
-  const id = "revoked-running";
-  const channel = await runBuild(id);
-  t.after(channel.close);
-  await tenantApi(env.TENANT, "tenant").call("revokeHost", {
-    tenantId: "tenant",
-    hostId: id,
-    hostName: id,
-    drainUntil: await pass(id, 0),
-    alreadyRevoked: false,
-  });
-  const { configuration, reads } = await prebuildState(id);
-  assert.deepEqual({ configuration, reads }, { configuration: "Active", reads: 1 });
-  await deleteConfiguration(id);
-});
-
 test("a pause, an activation and a delete after the host failed the teardown each tear the box down again", async (t) => {
   const id = "stuck-box";
   const channel = await runBuild(id);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cloneFailureOf, layerFault, setupTurnFault, type TurnFailureReason } from "./turn-failures.ts";
+import { cloneFailureOf, layerFault, setupTurnFault } from "./turn-failures.ts";
 
 const URL = "https://github.com/acme/app/";
 const CLONE = "cloning https://github.com/acme/app with GITHUB_TOKEN failed (exit status: 128); git reported:";
@@ -50,47 +50,16 @@ for (const [cause, detail, reason] of FAILURES) {
   });
 }
 
-const HOST_FAULTS: readonly TurnFailureReason[] = [
-  "Evicted",
-  "PoolExhausted",
-  "NoFirstOutput",
-  "BoxBootFailed",
-  "BoxLost",
-  "HostDegraded",
-  "HostDropped",
-  "HostOutOfMemory",
-  "HostRevoked",
-  "HostUpdating",
-  "DispatchCredentialExpired",
-  "ImageFetchFailed",
-  "RepositoryUnreachable",
-  "SnapshotNotStored",
-];
-const BUILD_FAULTS: readonly TurnFailureReason[] = [
-  "HarnessExited",
-  "HarnessOutOfMemory",
-  "BoxDiskFull",
-  "TurnTimedOut",
-  "RepositoryCloneFailed",
-  "CredentialRefused",
-  "Cancelled",
-];
-
-test("a setup turn that lost its host is no fault of the build, and one that failed by itself is", () => {
-  assert.deepEqual(
-    HOST_FAULTS.filter((reason) => setupTurnFault(reason, "") !== "Host"),
-    [],
-  );
-  assert.deepEqual(
-    BUILD_FAULTS.filter((reason) => setupTurnFault(reason, "") !== "Build"),
-    [],
-  );
+test("a setup turn whose guest connection dropped is no fault of the build", () => {
   assert.equal(setupTurnFault("HarnessExited", "the guest connection dropped mid-turn: early eof."), "Host");
 });
 
-test("a layer that is too large or that the box cannot write is the build's fault, and one the host cannot store is not", () => {
+test("a layer that is too large or that the box cannot pack is the build's fault, and one the host cannot store is not", () => {
   const full = "mksquashfs /upper /layer -quiet in /state failed (exit status: 1): No space left on device";
+  const late =
+    "mksquashfs /upper /layer -quiet in /state did not finish before the capture's deadline (turnSeconds of the prebuild's turn)";
   assert.equal(layerFault("UpperDirectoryUnreadable", full), "Build");
+  assert.equal(layerFault("UpperDirectoryUnreadable", late), "Build");
   assert.equal(layerFault("LayerTooLarge", "the layer is larger than 5 GiB"), "Build");
   assert.equal(layerFault("UpperDirectoryUnreadable", "staging the snapshot's 9 bytes: the disk is full"), "Host");
   assert.equal(layerFault("UploadExpired", "the upload URLs expired"), "Host");

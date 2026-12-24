@@ -546,6 +546,7 @@ test("a later turn that is cancelled while the build runs leaves the build to fi
 
 const MINUTE_MS = 60_000;
 const LOW_MEMORY_MIB = 4018;
+const DEPLOY_DRAIN_KEY = "deploy-drain.json";
 
 const stateOf = async (repository: string): Promise<unknown> =>
   (
@@ -626,8 +627,55 @@ test("a build that keeps losing its host stops for a person to see, and its repo
   const build = await claimTurn(host);
   await evict(build);
   assert.deepEqual([await dueRead(), await unfinished()], [undefined, []]);
-  assert.deepEqual(await stateOf(SANDBOX.repository), { state: "Active", hostFaults: 11 });
-  assert.match((await failureOf(build)).fix, /11 times in a row, so Tumpel stopped trying/);
+  assert.deepEqual(await stateOf(SANDBOX.repository), { state: "Active", hostFaults: 0 });
+  assert.match((await failureOf(build)).fix, /used up its 10 tries .* Repair the host/);
+});
+
+test("a rebuild that a draining deploy refuses is tried again later, and an ordinary merge is not", async () => {
+  await env.RELEASES.put(DEPLOY_DRAIN_KEY, new Uint8Array());
+  await merge("ordinary");
+  assert.deepEqual([await dueRead(), await unfinished()], [undefined, []]);
+  await env.RELEASES.delete(DEPLOY_DRAIN_KEY);
+  await env.HOST.getByName("host").pass(1, "host");
+  await merge("drained");
+  const build = await claimTurn(host);
+  await evict(build);
+
+  await env.RELEASES.put(DEPLOY_DRAIN_KEY, new Uint8Array());
+  const headSha = await merge("newer");
+  const now = await env.HOST.getByName("host").pass(0, "host");
+  assert.deepEqual(await dueRead(), { startedBy: "Merge", dueAt: now + 2 * MINUTE_MS });
+  await passToRebuild(2 * MINUTE_MS);
+  assert.deepEqual(await stateOf(SANDBOX.repository), { state: "Active", hostFaults: 3 });
+  assert.deepEqual(await dueRead(), { startedBy: "Merge", dueAt: now + 6 * MINUTE_MS });
+  const dueAt = new Date(now + 6 * MINUTE_MS).toISOString();
+  assert.match(
+    (await failureOf(build)).fix,
+    new RegExp(`build it again after ${dueAt}\\. .* did not start: .*Draining`),
+  );
+  await env.RELEASES.delete(DEPLOY_DRAIN_KEY);
+
+  const sandbox = await configurationOf(SANDBOX.repository);
+  await call("updatePrebuildConfiguration", { ...sandbox, patch: { automaticBuilds: false } });
+  await passToRebuild(4 * MINUTE_MS);
+  await call("updatePrebuildConfiguration", { ...sandbox, patch: { automaticBuilds: true } });
+  const rebuilt = await claimTurn(host);
+  assert.equal(rebuilt.prebuildCommitSha, headSha);
+  await finishBuild(rebuilt);
+  assert.deepEqual(await stateOf(SANDBOX.repository), { state: "Active", hostFaults: 0 });
+});
+
+test("a rebuild that keeps being refused stops at the same limit and says why", async () => {
+  await merge("refused");
+  const build = await claimTurn(host);
+  await evict(build);
+  await store("UPDATE prebuild_configurations SET host_faults = 10 WHERE repository = 'local-user/sandbox'");
+  await env.RELEASES.put(DEPLOY_DRAIN_KEY, new Uint8Array());
+  await merge("refused again");
+  await env.RELEASES.delete(DEPLOY_DRAIN_KEY);
+  assert.equal(await dueRead(), undefined);
+  assert.deepEqual(await stateOf(SANDBOX.repository), { state: "Active", hostFaults: 0 });
+  assert.match((await failureOf(build)).fix, /used up its 10 tries .* set the configuration Active: .*Draining/);
 });
 
 test("an Owner's rebuild that loses its host stays asked for when a merge with the same inputs landed meanwhile", async () => {
@@ -878,6 +926,31 @@ test("under Failing a trigger that starts a session is refused, and one that tar
     { on: bootedOn(offer), prompt: offer.prompt, layers: offer.prebuildLayers },
     { on: "f".repeat(64), prompt: "targeting", layers: [] },
   );
+});
+
+test("a build whose only host is revoked is tried again until another host builds it", async () => {
+  const sandbox = await configurationOf(SANDBOX.repository);
+  await call("setPrebuildConfigurationStatus", { ...sandbox, status: "Active", principalId: "principal" });
+  await tenant().ring();
+  const build = await claimTurn(host);
+  const now = await env.HOST.getByName("host").pass(0, "host");
+  await env.DB.prepare("UPDATE hosts SET state = 'Revoked' WHERE host_id = 'host'").run();
+  await call("revokeHost", { hostId: "host", hostName: "host", drainUntil: now, alreadyRevoked: false });
+  host.close();
+  assert.match((await failureOf(build)).detail, /failed HostRevoked/);
+  assert.deepEqual(await stateOf(SANDBOX.repository), { state: "Active", hostFaults: 1 });
+
+  await env.HOST.getByName("host").pass(MINUTE_MS, "host");
+  await tenant().ring();
+  assert.deepEqual(await stateOf(SANDBOX.repository), { state: "Active", hostFaults: 2 });
+  assert.match((await failureOf(build)).fix, /did not start: no Amd64 host/);
+
+  await enrol("second", "Amd64");
+  host = connect("second");
+  await host.welcome;
+  await passToRebuild(2 * MINUTE_MS);
+  await finishBuild();
+  assert.deepEqual(await stateOf(SANDBOX.repository), { state: "Active", hostFaults: 0 });
 });
 
 test("a release published right after another is the one its host and its supervisor download get", async () => {

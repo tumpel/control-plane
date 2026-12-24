@@ -149,24 +149,20 @@ export const cloneFailureOf = (cause: string, detail: string): "RepositoryCloneF
   return GIT_FAILED.test(detail) && unreachable ? "RepositoryUnreachable" : "RepositoryCloneFailed";
 };
 
-const HOST_FAULTS: readonly TurnFailureReason[] = [
-  "Evicted",
-  "PoolExhausted",
-  "DispatchCredentialExpired",
-  "NoFirstOutput",
-];
 const BOX_DROPPED = /^the guest connection dropped mid-turn/;
-const LAYER_UNWRITTEN = /^mksquashfs .* failed/;
+const LAYER_UNPACKED = /^mksquashfs /;
 
 export const setupTurnFault = (reason: TurnFailureReason, detail: string): BuildFault =>
   FAILURE_ROUTES[reason].class === "Platform" ||
-  HOST_FAULTS.includes(reason) ||
+  FAILURE_ROUTES[reason].class === "Capacity" ||
+  reason === "DispatchCredentialExpired" ||
+  reason === "NoFirstOutput" ||
   (reason === "HarnessExited" && BOX_DROPPED.test(detail))
     ? "Host"
     : "Build";
 
 export const layerFault = (reason: SnapshotFailureReason, detail: string): BuildFault =>
-  reason === "LayerTooLarge" || LAYER_UNWRITTEN.test(detail) ? "Build" : "Host";
+  reason === "LayerTooLarge" || LAYER_UNPACKED.test(detail) ? "Build" : "Host";
 
 const NON_TRANSIENT_FAILURE_CODES: Partial<Record<TurnFailureReason, ProblemCode>> = {
   RepositoryCloneFailed: "RepositoryUnreadable",

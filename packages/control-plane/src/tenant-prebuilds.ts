@@ -36,6 +36,7 @@ import {
   REBUILT_STATES,
   RUNNING_BUILD_STATES,
   rebuildDelayMs,
+  rebuildFix,
   releaseWritesRead,
   restoresActive,
   SETUP_MODEL,
@@ -225,7 +226,12 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     }
   }
 
-  private writeKeyRead(prebuildConfigurationId: string, startedBy: PrebuildStartedBy, dueAt: number): void {
+  private writeKeyRead(
+    prebuildConfigurationId: string,
+    startedBy: PrebuildStartedBy,
+    dueAt: number,
+    marks: { rebuild?: 1 } = {},
+  ): void {
     const db = this.prebuildDb();
     const pending = db
       .select({ startedBy: keyReads.startedBy })
@@ -235,8 +241,8 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     const asked = pending !== undefined && "principalId" in JSON.parse(pending.startedBy);
     const value = asked ? pending.startedBy : JSON.stringify(startedBy);
     db.insert(keyReads)
-      .values({ prebuildConfigurationId, startedBy: value, dueAt })
-      .onConflictDoUpdate({ target: keyReads.prebuildConfigurationId, set: { startedBy: value, dueAt } })
+      .values({ prebuildConfigurationId, startedBy: value, dueAt, ...marks })
+      .onConflictDoUpdate({ target: keyReads.prebuildConfigurationId, set: { startedBy: value, dueAt, ...marks } })
       .run();
   }
 
@@ -710,6 +716,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   }
 
   private refuseKeyRead(read: KeyRead, startedBy: PrebuildStartedBy, code: ProblemCode, detail: string): void {
+    const now = Date.now();
     this.records.transaction(() => {
       if (!this.endKeyRead(read)) return;
       this.appendEvent(
@@ -719,17 +726,52 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
           startedBy,
           refusal: { code, detail: boundedTo(DETAIL_MAX, detail) },
         },
-        Date.now(),
+        now,
       );
+      if (read.rebuild === 1) this.retryRebuild(read.prebuildConfigurationId, startedBy, detail, now);
     });
   }
 
-  private readEligible(startedBy: PrebuildStartedBy, row: ConfigRow): boolean {
+  private retryRebuild(
+    prebuildConfigurationId: string,
+    startedBy: PrebuildStartedBy,
+    refusal: string,
+    now: number,
+  ): void {
+    const failed = this.newestBuild(prebuildConfigurationId, ["Failed"]);
+    const failure = failed === null ? undefined : detailsOf(failed).failure;
+    if (failed === null || failure === undefined)
+      throw new Error(`prebuild configuration ${prebuildConfigurationId} rebuilds with no failed build`);
+    const dueAt = this.countHostFault(prebuildConfigurationId, now);
+    if (dueAt !== null) this.writeKeyRead(prebuildConfigurationId, startedBy, dueAt, { rebuild: 1 });
+    const fix = boundedTo(DETAIL_MAX, rebuildFix(dueAt === null ? null : iso(dueAt), refusal));
+    this.prebuildDb()
+      .update(builds)
+      .set({ updatedAt: now, details: JSON.stringify({ failure: { ...failure, fix } } satisfies PrebuildDetails) })
+      .where(eq(builds.prebuildId, failed.prebuildId))
+      .run();
+  }
+
+  private countHostFault(prebuildConfigurationId: string, now: number): number | null {
+    const row = this.configRow(prebuildConfigurationId);
+    if (row === null) throw new Error(`prebuild configuration ${prebuildConfigurationId} lost its host and is gone`);
+    const hostFaults = row.hostFaults + 1;
+    const delay = rebuildDelayMs(hostFaults);
+    this.prebuildDb()
+      .update(configs)
+      .set({ hostFaults: delay === null ? 0 : hostFaults })
+      .where(eq(configs.prebuildConfigurationId, prebuildConfigurationId))
+      .run();
+    return delay === null ? null : now + delay;
+  }
+
+  private readEligible({ rebuild }: KeyRead, startedBy: PrebuildStartedBy, row: ConfigRow): boolean {
     const trigger = {
       automaticBuilds: row.automaticBuilds === 1,
       rebuildOnBaseImageChange: row.rebuildOnBaseImageChange === 1,
       state: PrebuildConfigurationStateSchema.parse(row.state),
     };
+    if (rebuild === 1) return trigger.state !== "Inactive";
     if (startedBy.kind === "Merge") return pushWritesRead(trigger);
     if (startedBy.kind === "BaseImageRelease") return releaseWritesRead(trigger);
     return trigger.state !== "Inactive";
@@ -763,7 +805,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     const id = read.prebuildConfigurationId;
     const startedBy = PrebuildStartedBySchema.parse(JSON.parse(read.startedBy));
     const row = this.configRow(id);
-    if (row === null || !this.readEligible(startedBy, row)) {
+    if (row === null || !this.readEligible(read, startedBy, row)) {
       this.endKeyRead(read);
       return;
     }
@@ -1031,7 +1073,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     const row = this.configRow(build.prebuildConfigurationId);
     if (row === null) throw new Error(`prebuild ${build.prebuildId} has no configuration`);
     const reason = `prebuild ${build.prebuildId} failed in ${phase}: ${detail}`;
-    const fix = fault === "Host" ? this.buildAgain(build, row, now) : this.failConfiguration(build, row, reason, now);
+    const fix = fault === "Host" ? this.buildAgain(build, now) : this.failConfiguration(build, row, reason, now);
     const failure = { phase, detail: boundedTo(DETAIL_MAX, detail), fix, finishedAt: iso(now) };
     db.update(builds)
       .set({ state: "Failed", updatedAt: now, details: JSON.stringify({ failure } satisfies PrebuildDetails) })
@@ -1049,22 +1091,20 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     return "Read the build log, fix what it names, then set the configuration Active";
   }
 
-  private buildAgain(build: BuildRow, { prebuildConfigurationId, ...row }: ConfigRow, now: number): string {
-    const db = this.prebuildDb();
-    const hostFaults = row.hostFaults + 1;
-    db.update(configs).set({ hostFaults }).where(eq(configs.prebuildConfigurationId, prebuildConfigurationId)).run();
-    const delay = rebuildDelayMs(hostFaults);
-    if (delay === null)
-      return `The host failed, not the build. That happened ${hostFaults} times in a row, so Tumpel stopped trying. Repair the host or add one, then set the configuration Active`;
-    const newer = db
+  private buildAgain({ prebuildConfigurationId, startedBy }: BuildRow, now: number): string {
+    const retryAt = this.countHostFault(prebuildConfigurationId, now);
+    if (retryAt === null) return rebuildFix(null, null);
+    const newer = this.prebuildDb()
       .delete(keyReads)
       .where(eq(keyReads.prebuildConfigurationId, prebuildConfigurationId))
       .returning()
       .get();
-    const dueAt = newer?.dueAt ?? now + delay;
-    for (const { startedBy } of newer === undefined ? [build] : [build, newer])
-      this.writeKeyRead(prebuildConfigurationId, PrebuildStartedBySchema.parse(JSON.parse(startedBy)), dueAt);
-    return `Nothing to fix in the repository: the host failed, not the build. Tumpel builds it again after ${iso(dueAt)}, once a host has room`;
+    const dueAt = newer?.dueAt ?? retryAt;
+    for (const asked of newer === undefined ? [startedBy] : [startedBy, newer.startedBy]) {
+      const by = PrebuildStartedBySchema.parse(JSON.parse(asked));
+      this.writeKeyRead(prebuildConfigurationId, by, dueAt, { rebuild: 1 });
+    }
+    return rebuildFix(iso(dueAt), null);
   }
 
   private presentPrebuild(tenantId: string, build: BuildRow, repository: string): Prebuild {

@@ -58,6 +58,19 @@ const REBUILD_BASE_MS = 60_000;
 export const rebuildDelayMs = (hostFaults: number): number | null =>
   hostFaults > HOST_FAULT_REBUILDS ? null : REBUILD_BASE_MS * 2 ** (hostFaults - 1);
 
+export const rebuildFix = (dueAt: string | null, refusal: string | null): string => {
+  if (dueAt === null) {
+    const next =
+      refusal === null
+        ? "Repair the host or add one, then set the configuration Active"
+        : `Solve why the last one did not start, then set the configuration Active: ${refusal}`;
+    return `The host failed, not the build. Tumpel used up its ${HOST_FAULT_REBUILDS} tries to build it again, so it stopped. ${next}`;
+  }
+  return refusal === null
+    ? `Nothing to fix in the repository: the host failed, not the build. Tumpel builds it again after ${dueAt}, once a host has room`
+    : `The host failed, not the build. Tumpel tries to build it again after ${dueAt}. The last try did not start: ${refusal}`;
+};
+
 export const droppedBases = <T extends { imageDigest: string; releasedAt: number }>(
   bases: readonly T[],
   kept: number,

@@ -582,6 +582,7 @@ export const prebuildKeyReads = sqliteTable(
       .references((): AnySQLiteColumn => prebuildConfigurations.prebuildConfigurationId, { onDelete: "cascade" }),
     startedBy: text("started_by").notNull(),
     dueAt: integer("due_at").notNull(),
+    rebuild: integer("rebuild").notNull().default(sql`0`),
   },
   (table) => [index("prebuild_key_reads_due_at").on(table.dueAt)],
 );
