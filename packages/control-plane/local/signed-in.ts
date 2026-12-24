@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -40,6 +41,14 @@ export const OPERATOR = "operator";
 export const INSTALLATION = 2001;
 export const SECRETS_KEK = randomBytes(32).toString("base64");
 
+export const rate = (perMinute: number, burst = perMinute) => ({ perMinute, burst });
+export const limit = (soft: number, hard: number) => ({ soft: rate(soft), hard: rate(hard) });
+
+export const refusal = async (response: Response): Promise<{ status: number; code: string; detail: string }> => {
+  const { code, detail } = (await response.json()) as { code: string; detail: string };
+  return { status: response.status, code, detail };
+};
+
 const root = fileURLToPath(new URL("..", import.meta.url));
 
 const listenRecorder = async (points: Point[]): Promise<string> => {
@@ -50,6 +59,7 @@ const listenRecorder = async (points: Point[]): Promise<string> => {
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   server.unref();
+  server.on("connection", (socket) => socket.unref());
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 };
 
@@ -148,6 +158,19 @@ export const openWorker = async (edgeLimit: number, vars: Record<string, unknown
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
 
+  const answered = (): { call: string; status: number }[] =>
+    harness.getLogs().flatMap(({ message }) => {
+      const { message: kind, ...line } = message.startsWith("{") ? JSON.parse(message) : { message };
+      return kind === "RequestAnswered" ? [line] : [];
+    });
+
+  const setLimits = async (token: string, change: object): Promise<Limits> => {
+    const response = await request("PUT", "/v1/limits", token, change);
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+    return body as Limits;
+  };
+
   const connectGitHub = async (tenantId: string): Promise<void> => {
     const converted = await convertManifest(fetch, gitHub.origin, "code");
     if (!converted.ok) throw new Error("the GitHub stub converted no manifest");
@@ -173,6 +196,9 @@ export const openWorker = async (edgeLimit: number, vars: Record<string, unknown
     runTurn,
     signIn,
     request,
+    answered,
+    setLimits,
+    deleteCrew: (token: string): Promise<Response> => request("DELETE", `/v1/crews/${NONE}`, token),
     connectGitHub,
     readLimits: async (token: string): Promise<Limits> =>
       (await (await request("GET", "/v1/limits", token)).json()) as Limits,
