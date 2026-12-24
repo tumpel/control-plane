@@ -176,6 +176,29 @@ test("a turn that tells of a refusal counts as a crew's once the crew steers it,
   assert.match((await claimOffer()).prompt, /under pr-2,/);
 });
 
+test("a turn that is sent again without its steer is followed by one turn that tells of what was refused after the steer", async (t) => {
+  const { call, first, by, claimOffer, set, complete, fail, failUntilReset, reset, turns } = await openFull(
+    t,
+    "unsteered",
+  );
+  assert.equal(await set("pr-1", 1), "LimitReached");
+  await fail(first);
+  const { turnId, prompt } = await claimOffer();
+  await call("steerTurn", { turnId, steer: { prompt: "wait for pr-2 too" }, now: Date.now() });
+  assert.equal(await set("pr-2", 1, by(turnId)), "LimitReached");
+  await failUntilReset(turnId);
+  await reset();
+  const resent = await claimOffer();
+  assert.equal(resent.prompt, prompt);
+  await complete(resent.turnId);
+
+  const notice = await claimOffer();
+  assert.match(notice.prompt, /under pr-2,/);
+  assert.equal(await set("pr-3", 1, by(notice.turnId)), "LimitReached");
+  await fail(notice.turnId);
+  assert.equal(await turns(), 4);
+});
+
 test("a turn that sets the refused list again, empties it, or sees a person refused is followed by no turn", async (t) => {
   const { first, set, create, fail, turns, kept } = await openFull(t, "dealt");
   assert.equal(await set("pr-1", 1), "LimitReached");
@@ -201,16 +224,17 @@ test("a cancelled turn is followed by no turn, and the refused names go with the
 test("a session keeps its last ten refused names, and hears of them after its next turn when the turn that lists them never starts", async (t) => {
   const { channel, first, send, claimOffer, set, fail, turns, kept } = await openFull(t, "unstarted");
   const names = Array.from({ length: 12 }, (_, at) => `pr-${at}`);
-  for (const wakeName of names) assert.equal(await set(wakeName, 1), "LimitReached");
-  assert.deepEqual(await kept(), names.slice(2));
+  const lastTen = [...names.slice(3), "pr-2"];
+  for (const wakeName of [...names, "pr-2"]) assert.equal(await set(wakeName, 1), "LimitReached");
+  assert.deepEqual(await kept(), lastTen);
   await fail(first);
   await fail((await channel.next("TurnOffer")).turnId);
   assert.equal(await turns(), 2);
-  assert.deepEqual(await kept(), names.slice(2));
+  assert.deepEqual(await kept(), lastTen);
 
   await send();
   await fail((await claimOffer()).turnId);
-  assert.ok((await claimOffer()).prompt.includes(`under ${names.slice(2).join(", ")},`));
+  assert.ok((await claimOffer()).prompt.includes(`under ${lastTen.join(", ")},`));
 });
 
 test("a crew's turn that also told of ten refusals is followed by a turn that tells of the ones refused in it", async (t) => {
