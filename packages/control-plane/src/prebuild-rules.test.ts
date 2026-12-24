@@ -7,6 +7,7 @@ import {
   failedRun,
   keyReadBuilds,
   pushWritesRead,
+  rebuildDelayMs,
   releaseWritesRead,
   restoresActive,
   startRefusal,
@@ -140,4 +141,11 @@ test("restored key files leave Failing only when the newest prebuild sits on the
   assert.equal(restoresActive("Failing", changed, key), false);
   assert.equal(restoresActive("Active", key, key), false);
   assert.equal(restoresActive("Failing", key, null), false);
+});
+
+test("each fault of the host doubles the wait for the next build, and the eleventh in a row stops them", () => {
+  assert.deepEqual(
+    [1, 2, 10, 11].map((faults) => rebuildDelayMs(faults)),
+    [60_000, 120_000, 30_720_000, null],
+  );
 });

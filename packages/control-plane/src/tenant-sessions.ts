@@ -200,7 +200,14 @@ import {
   shortOf,
   type Unplaceable,
 } from "./placement";
-import { bootChoice, checkoutLayer, type LayerAbsence, PREBUILD_ARCHITECTURE, SETUP_MODEL } from "./prebuild-rules.ts";
+import {
+  type BuildFault,
+  bootChoice,
+  checkoutLayer,
+  type LayerAbsence,
+  PREBUILD_ARCHITECTURE,
+  SETUP_MODEL,
+} from "./prebuild-rules.ts";
 import { signerOf } from "./presign";
 import {
   keepRefusedWake,
@@ -308,7 +315,7 @@ import {
   transcriptBatchFrame,
   transcriptPrefix,
 } from "./transcript";
-import { cloneFailureOf, advancesStreak as reasonAdvancesStreak } from "./turn-failures.ts";
+import { cloneFailureOf, layerFault, advancesStreak as reasonAdvancesStreak, setupTurnFault } from "./turn-failures.ts";
 import { usedMibOf } from "./turn-memory.ts";
 import { costBasisOf } from "./turn-metrics.ts";
 import { mintTurnToken, TUMPEL_CONNECTOR_ID, TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
@@ -1124,6 +1131,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     sessionId: string,
     phase: PrebuildFailurePhase,
     detail: string,
+    fault: BuildFault,
     now: number,
   ): boolean;
 
@@ -2180,7 +2188,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (youngest === undefined) return;
     const host = await this.hostName(tenantId, hostId);
     await this.adoptOrderOf(youngest.session_id);
-    const detail = `host ${host} ran short of memory with ${memoryAvailableMib} MiB free, under the ${HOST_PRESSURE_FLOOR_MIB} MiB floor, so the control plane evicted the session's box while the turn ran; the next turn resumes from the snapshot of its work`;
+    const resumes =
+      this.setupBuild(youngest.session_id) === null ? "; the next turn resumes from the snapshot of its work" : "";
+    const detail = `host ${host} ran short of memory with ${memoryAvailableMib} MiB free, under the ${HOST_PRESSURE_FLOOR_MIB} MiB floor, so the control plane evicted the session's box while the turn ran${resumes}`;
     this.markSuspend(youngest);
     await this.failTurn(
       tenantId,
@@ -2246,8 +2256,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
   ): void {
     this.recordTurnFailure(sessionId, turnId, reason, detail, iso(now), 0, now, reasonAdvancesStreak(reason));
-    if (this.records.presentTurn(turnId).details.previousTurnId === undefined)
-      this.recordBuildFailure(sessionId, "Dispatch", `turn ${turnId} failed ${reason}: ${detail}`, now);
+    if (this.records.presentTurn(turnId).details.previousTurnId !== undefined) return;
+    const fault = setupTurnFault(reason, detail);
+    if (this.recordBuildFailure(sessionId, "Dispatch", `turn ${turnId} failed ${reason}: ${detail}`, fault, now))
+      this.lifecycleAlarmDirty = true;
   }
 
   private recordTurnFailure(
@@ -7132,6 +7144,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         turn.session_id,
         turn.state === "Offered" ? "Dispatch" : "Build",
         `turn ${turnId} failed ${failure.reason}: ${failure.detail}`,
+        setupTurnFault(reason, detail),
         now,
       );
       return {
@@ -7144,9 +7157,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (buildFailed) await this.armAlarm();
   }
 
-  private async failBuild(sessionId: string, detail: string): Promise<void> {
+  private async failBuild(sessionId: string, detail: string, fault: BuildFault): Promise<void> {
     const now = Date.now();
-    if (this.records.transaction(() => this.recordBuildFailure(sessionId, "Upload", detail, now)))
+    if (this.records.transaction(() => this.recordBuildFailure(sessionId, "Upload", detail, fault, now)))
       await this.armAlarm();
   }
 
@@ -7346,7 +7359,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (message.type === "SnapshotFailed") {
       this.recordSnapshotFailure(request, message.reason, message.detail, message.failedAt);
       const detail = `snapshot ${request.snapshotId} failed ${message.reason}: ${message.detail}`;
-      await this.failBuild(session.session_id, detail);
+      await this.failBuild(session.session_id, detail, layerFault(message.reason, message.detail));
       const boxless = session.state === "Stopping" && message.reason === "BoxNotFound";
       await this.snapshotNotStored(tenantId, request, detail, boxless ? "Stopped" : "Idle");
       if (boxless) {
@@ -7362,7 +7375,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (outcome.kind === "Answered") return answered();
     if (outcome.kind === "Rejected") {
       if (!this.recordSnapshotFailure(request, "UploadRejected", outcome.detail, iso(Date.now()))) return answered();
-      await this.failBuild(session.session_id, outcome.detail);
+      await this.failBuild(session.session_id, outcome.detail, "Host");
       await this.snapshotNotStored(tenantId, request, outcome.detail);
       if (session.state === "Stopping") await this.returnToIdle(tenantId, session.session_id);
       return notStored("Rejected");

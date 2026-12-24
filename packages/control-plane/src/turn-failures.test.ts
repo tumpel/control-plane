@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cloneFailureOf } from "./turn-failures.ts";
+import { cloneFailureOf, layerFault, setupTurnFault } from "./turn-failures.ts";
 
 const URL = "https://github.com/acme/app/";
 const CLONE = "cloning https://github.com/acme/app with GITHUB_TOKEN failed (exit status: 128); git reported:";
@@ -49,3 +49,18 @@ for (const [cause, detail, reason] of FAILURES) {
     assert.equal(cloneFailureOf(cause, detail), reason);
   });
 }
+
+test("a setup turn whose guest connection dropped is no fault of the build", () => {
+  assert.equal(setupTurnFault("HarnessExited", "the guest connection dropped mid-turn: early eof."), "Host");
+});
+
+test("a layer that is too large or that the box cannot pack is the build's fault, and one the host cannot store is not", () => {
+  const full = "mksquashfs /upper /layer -quiet in /state failed (exit status: 1): No space left on device";
+  const late =
+    "mksquashfs /upper /layer -quiet in /state did not finish before the capture's deadline (turnSeconds of the prebuild's turn)";
+  assert.equal(layerFault("UpperDirectoryUnreadable", full), "Build");
+  assert.equal(layerFault("UpperDirectoryUnreadable", late), "Build");
+  assert.equal(layerFault("LayerTooLarge", "the layer is larger than 5 GiB"), "Build");
+  assert.equal(layerFault("UpperDirectoryUnreadable", "staging the snapshot's 9 bytes: the disk is full"), "Host");
+  assert.equal(layerFault("UploadExpired", "the upload URLs expired"), "Host");
+});
