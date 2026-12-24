@@ -1008,18 +1008,6 @@ const OFFER_TRIES = 10;
 
 const newDrain = (): Drain => ({ reads: null, refused: new Set(), evicts: true, failsWaiting: true });
 
-const undelivered = (host: string, sent: Exclude<OfferSent, "Sent" | "Offline">): [TurnFailureReason, string] => {
-  if (sent === "Incompatible")
-    return [
-      "HostUpdating",
-      `host ${host} cannot run Antigravity on its current connection; update the supervisor and send the turn again`,
-    ];
-  return [
-    "HostDegraded",
-    `host ${host} missed its heartbeat and counts as Degraded, so the turn never reached it; check that its supervisor runs and reaches the control plane, then send the turn again`,
-  ];
-};
-
 const offerPrompt = (harness: string, turn: TurnRow): string => {
   if (turn.goal === null) return turn.prompt;
   const goalFold = GOAL_FOLDS.get(harness);
@@ -2111,7 +2099,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return "Requeued";
   }
 
-  private reportRefusesOffer(hostId: string): "Refused" | "Degraded" | null {
+  private reportRefusesOffer(hostId: string): "Refused" | null {
     const { hostDrains, hostReports } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const drain = db.select({ hostId: hostDrains.hostId }).from(hostDrains).where(eq(hostDrains.hostId, hostId)).get();
@@ -2122,8 +2110,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .where(eq(hostReports.hostId, hostId))
       .get();
     if (row === undefined) return null;
-    if (row.reportedHealth !== "Healthy") return "Refused";
-    return row.present === 0 ? "Degraded" : null;
+    return row.reportedHealth !== "Healthy" || row.present === 0 ? "Refused" : null;
   }
 
   private async offerAfter(
@@ -2381,7 +2368,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (runs === null) return null;
     const leaves = session.state === "Idle" && this.hostHeadroom(session.host_id)?.reported_health === "Deteriorated";
     if (session.state === "Idle" && !leaves) {
-      if (drain.refused.has(session.host_id) || this.reportRefusesOffer(session.host_id) !== null) return null;
+      if (drain.refused.has(session.host_id) || this.reportRefusesOffer(session.host_id) === "Refused") return null;
       if (session.harness === "Antigravity") {
         const { hosts, usages } = await this.drainReads(tenantId, drain);
         const eligible = this.harnessHosts(session.harness, hosts, usages);
@@ -2774,8 +2761,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const host = (await hostOf(this.env.DB, tenantId, hostId))?.name ?? hostId;
     const turn = this.turnRow(turnId);
     if (turn === null || !IN_FLIGHT.includes(turn.state)) return;
-    const [reason, detail] = undelivered(host, sent);
-    await this.failTurn(tenantId, turnId, reason, detail, iso(Date.now()));
+    const detail = `host ${host} cannot run Antigravity on its current connection; update the supervisor and send the turn again`;
+    await this.failTurn(tenantId, turnId, "HostUpdating", detail, iso(Date.now()));
   }
 
   private async armOffer(tenantId: string, session: SessionRow, turn: TurnRow): Promise<StoredTurnOffer | null> {

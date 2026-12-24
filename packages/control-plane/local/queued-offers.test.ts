@@ -225,56 +225,73 @@ test("a turn that its updating host hands over waits for a host when the next on
   await Promise.all([claimOffer(updates), updates.send({ type: "BoxGone", sessionId, boxId })]);
 });
 
-const idleOnClosedHost = async (hostId: string) => {
-  const opened = await openTenant(hostId, [hostId]);
-  await opened.runTurn("caller", hostId, 64);
-  const before = await opened.connect(hostId, ["caller"]);
-  const { sessionId } = await opened.start();
-  const { turnId, boxId } = await before.next("TurnOffer");
-  await before.send({ type: "TurnClaim", turnId, boxId });
-  await before.next("TurnClaimed");
-  await before.send({ type: "TurnFailed", turnId, reason: "HarnessExited", detail: "ended", failedAt: iso() });
-  before.close();
-  await env.HOST.getByName(hostId).untilClosed();
-  const request = await turnRequests(hostId, "caller", Date.now());
-  const send = async (prompt: string): Promise<{ turnId: string; state: string }> => {
-    const body = JSON.stringify({ prompt });
-    const response = await request(`/v1/sessions/${sessionId}/turns`, { method: "POST", body });
-    assert.equal(response.status, 200);
-    return (await response.json()) as { turnId: string; state: string };
-  };
-  return { ...opened, sessionId, boxId, send, received: before.received() };
+const sendAs = async (
+  request: Awaited<ReturnType<typeof turnRequests>>,
+  sessionId: string,
+): Promise<{ turnId: string; state: string }> => {
+  const response = await request(`/v1/sessions/${sessionId}/turns`, { method: "POST", body: '{"prompt":"next"}' });
+  assert.equal(response.status, 200);
+  return (await response.json()) as { turnId: string; state: string };
 };
 
 test("a turn sent while its host restarts waits, can be cancelled, and is offered once when the host is back", async (t) => {
-  const { call, turnOf, connect, sessionId, boxId, send, received } = await idleOnClosedHost("restarts");
-  const cancelled = await send("cancelled");
-  assert.equal(cancelled.state, "Offered");
-  await call("cancelTurn", { turnId: cancelled.turnId, cancelledBy: "a person", now: Date.now() });
-  assert.equal((await turnOf(cancelled.turnId)).reason, "Cancelled");
-  const waiting = await send("waiting");
-  assert.equal(waiting.state, "Offered");
-
-  const back = await connect("restarts", ["caller", sessionId], received);
-  t.after(back.close);
-  const offer = await back.next("TurnOffer");
-  assert.deepEqual([offer.turnId, offer.boxId], [waiting.turnId, boxId]);
-  await back.send({ type: "TurnClaim", turnId: offer.turnId, boxId });
-  await back.next("TurnClaimed");
-  await back.send({
+  const { call, runTurn, start, sessionOf, connect, turnOf } = await openTenant("restarts", ["restarts"]);
+  await runTurn("caller", "restarts", 64);
+  const before = await connect("restarts", ["caller"]);
+  const { sessionId } = await start();
+  const ran = await before.next("TurnOffer");
+  await before.send({ type: "TurnClaim", turnId: ran.turnId, boxId: ran.boxId });
+  await before.next("TurnClaimed");
+  await before.send({
     type: "TurnFailed",
-    turnId: offer.turnId,
+    turnId: ran.turnId,
     reason: "HarnessExited",
     detail: "ended",
     failedAt: iso(),
   });
-  const next = await send("next");
+  assert.equal((await sessionOf(sessionId)).state, "Idle");
+  before.close();
+  await env.HOST.getByName("restarts").untilClosed();
+
+  const request = await turnRequests("restarts", "caller", Date.now());
+  const cancelled = await sendAs(request, sessionId);
+  assert.equal(cancelled.state, "Offered");
+  await call("cancelTurn", { turnId: cancelled.turnId, cancelledBy: "a person", now: Date.now() });
+  assert.equal((await turnOf(cancelled.turnId)).reason, "Cancelled");
+  const waiting = await sendAs(request, sessionId);
+  assert.equal(waiting.state, "Offered");
+
+  const back = await connect("restarts", ["caller", sessionId], before.received());
+  t.after(back.close);
+  const { turnId, boxId } = await back.next("TurnOffer");
+  assert.deepEqual([turnId, boxId], [waiting.turnId, ran.boxId]);
+  await back.send({ type: "TurnClaim", turnId, boxId });
+  await back.next("TurnClaimed");
+  await back.send({ type: "TurnFailed", turnId, reason: "HarnessExited", detail: "ended", failedAt: iso() });
+  const next = await sendAs(request, sessionId);
   assert.equal((await back.next("TurnOffer")).turnId, next.turnId);
 });
 
 test("a turn that waits for its restarting host ends HostRevoked when that host is revoked", async () => {
-  const { call, turnOf, send } = await idleOnClosedHost("revoked");
-  const { turnId } = await send("waiting");
+  const { call, runTurn, start, sessionOf, connect, turnOf } = await openTenant("revoked", ["revoked"]);
+  await runTurn("caller", "revoked", 64);
+  const before = await connect("revoked", ["caller"]);
+  const { sessionId } = await start();
+  const ran = await before.next("TurnOffer");
+  await before.send({ type: "TurnClaim", turnId: ran.turnId, boxId: ran.boxId });
+  await before.next("TurnClaimed");
+  await before.send({
+    type: "TurnFailed",
+    turnId: ran.turnId,
+    reason: "HarnessExited",
+    detail: "ended",
+    failedAt: iso(),
+  });
+  assert.equal((await sessionOf(sessionId)).state, "Idle");
+  before.close();
+  await env.HOST.getByName("revoked").untilClosed();
+
+  const { turnId } = await sendAs(await turnRequests("revoked", "caller", Date.now()), sessionId);
   const now = Date.now();
   await call("revokeHost", { hostId: "revoked", hostName: "revoked", drainUntil: now, alreadyRevoked: false });
   const { state, reason, detail } = await turnOf(turnId);
