@@ -1195,8 +1195,8 @@ export class Tenant extends TenantArbiters {
       await this.failUnheldClaudeSetups(hostId, input.heldClaudeSetupIds, now);
       return { wakeDiskAvailableMib: this.wakeDisk(tenantId, hostId) };
     },
-    hostGone: ({ hostId, heardAt }) => {
-      this.hostGone(hostId, Date.parse(heardAt));
+    hostGone: async ({ tenantId, hostId, heardAt }) => {
+      await this.hostGone(tenantId, hostId, Date.parse(heardAt));
       return {};
     },
     hostAdmissionRaised: async ({ tenantId, hostId }) => {

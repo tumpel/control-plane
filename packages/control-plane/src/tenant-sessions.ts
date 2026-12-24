@@ -1008,23 +1008,6 @@ const OFFER_TRIES = 10;
 
 const newDrain = (): Drain => ({ reads: null, refused: new Set(), evicts: true, failsWaiting: true });
 
-const undelivered = (host: string, sent: Exclude<OfferSent, "Sent">): [TurnFailureReason, string] => {
-  if (sent === "Incompatible")
-    return [
-      "HostUpdating",
-      `host ${host} cannot run Antigravity on its current connection; update the supervisor and send the turn again`,
-    ];
-  if (sent === "Offline")
-    return [
-      "Undelivered",
-      `host ${host} is offline, so the turn never reached it; check that its supervisor runs, then send the turn again`,
-    ];
-  return [
-    "HostDegraded",
-    `host ${host} missed its heartbeat and counts as Degraded, so the turn never reached it; check that its supervisor runs and reaches the control plane, then send the turn again`,
-  ];
-};
-
 const offerPrompt = (harness: string, turn: TurnRow): string => {
   if (turn.goal === null) return turn.prompt;
   const goalFold = GOAL_FOLDS.get(harness);
@@ -1891,14 +1874,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     from: Placed,
   ): Promise<boolean> {
     const sent = await this.deliver(tenantId, session, turn, prompt);
-    if (sent === "Refused" || sent === "Unsent") {
+    if (sent === "Refused" || sent === "Offline" || sent === "Unsent") {
       const previous: "Idle" | ColdSessionState = this.boxUnborn(turn)
         ? isCold(session.state)
           ? session.state
           : "Stopped"
         : "Idle";
       const requeued = this.requeue(turn.turn_id, session, previous, from);
-      if (sent === "Unsent") await this.wakeHosts(tenantId);
+      if (sent !== "Refused") await this.wakeHosts(tenantId);
       return requeued;
     }
     const offering = this.offeringTurns.has(turn.turn_id) && this.records.turn(turn.turn_id)?.phase === "Waiting";
@@ -2116,7 +2099,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return "Requeued";
   }
 
-  private reportRefusesOffer(hostId: string): "Refused" | "Degraded" | null {
+  private reportRefusesOffer(hostId: string): "Refused" | null {
     const { hostDrains, hostReports } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const drain = db.select({ hostId: hostDrains.hostId }).from(hostDrains).where(eq(hostDrains.hostId, hostId)).get();
@@ -2127,8 +2110,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .where(eq(hostReports.hostId, hostId))
       .get();
     if (row === undefined) return null;
-    if (row.reportedHealth !== "Healthy") return "Refused";
-    return row.present === 0 ? "Degraded" : null;
+    return row.reportedHealth !== "Healthy" || row.present === 0 ? "Refused" : null;
   }
 
   private async offerAfter(
@@ -2381,10 +2363,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const turn = queued === null ? this.turnRow(turnId) : null;
     const session = queued?.session ?? (turn === null ? null : this.sessionRow(turn.session_id));
     if (session === null || (queued === null && turn?.state !== "Offered")) return null;
+    const gone = session.state === "Idle" && !this.hostPresent(session.host_id);
+    if (gone && this.unstoredWork(this.records.presentSession(session.session_id))) return null;
     const now = Date.now();
     const runs = await this.offerModel(tenantId, turnId, session, turn ?? session, drain);
     if (runs === null) return null;
-    const leaves = session.state === "Idle" && this.hostHeadroom(session.host_id)?.reported_health === "Deteriorated";
+    const leaves =
+      gone || (session.state === "Idle" && this.hostHeadroom(session.host_id)?.reported_health === "Deteriorated");
     if (session.state === "Idle" && !leaves) {
       if (drain.refused.has(session.host_id) || this.reportRefusesOffer(session.host_id) === "Refused") return null;
       if (session.harness === "Antigravity") {
@@ -2427,13 +2412,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
         ? null
         : place(open.filter((host) => host.hostId === session.host_id && host.state === "Online"));
     const placement = stays?.kind === "Placed" && stays.evict.length === 0 ? stays : place(open);
-    if (!isCold(session.state)) {
+    if (leaves && !gone) {
       if (placement.kind === "Refused" || placement.evict.length > 0) return null;
       return this.leaveHost(tenantId, session.session_id, runs, drain, now);
     }
-    if (this.holdsTurn(session, turnId, placement, hosts, usages, image.image, now)) return null;
+    if (!gone && this.holdsTurn(session, turnId, placement, hosts, usages, image.image, now)) return null;
     if (placement.kind === "Refused") {
-      if (!drain.failsWaiting) return null;
+      if (!isCold(session.state) || !drain.failsWaiting) return null;
       const detail = `no host of your tenant can ever take this box: ${placement.hosts.map(why).join(", ")}; ${refusedAction(placement.hosts, "send the turn again")}`;
       if (queued !== null) return this.failQueued(turnId, "PoolExhausted", detail, now);
       await this.failTurn(tenantId, turnId, "PoolExhausted", detail, iso(now), session.state);
@@ -2534,6 +2519,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const moved: SessionRow = { ...boxed, state: "Running" };
     const { host_id: hostId, box_id: boxId, box_memory_mib: boxMemoryMib } = moved;
     await this.host(hostId).raiseWake();
+    const leftBox = target.kind === "Placed" && !isCold(session.state);
+    const from = leftBox ? `host ${await this.hostName(tenantId, session.host_id)}` : "";
     const committed = this.records.transaction(() => {
       if (target.kind === "Placed") {
         const [usage] = this.hostUsageWithout(tenantId, session.session_id, hostId);
@@ -2564,6 +2551,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (this.deleting.has(session.session_id) || this.awaitsKeyRead(session.session_id)) return null;
       const current = this.records.session(session.session_id);
       if (current === null || current.updatedAt !== session.updated_at) return null;
+      if (target.kind === "Placed" && leftBox) this.settleSnapshotRequests(session, from, target.host.name, iso(now));
       const name = this.wakeName(current);
       this.records.updateSession(current.sessionId, {
         state: "Running",
@@ -2580,6 +2568,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
     if (committed === null) return null;
     await this.discardLeftDisk(session.session_id, hostId);
+    if (leftBox) await this.discardBox(session.session_id, session.host_id, session.box_id);
     this.drainCommitted(tenantId, drain);
     return this.dispatchAttempt(tenantId, moved, committed.turn, committed.prompt, previous, session, drain);
   }
@@ -2762,20 +2751,25 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     turnId: string,
     { host_id: hostId, box_id: boxId }: Placed,
-    sent: OfferSent,
+    sent: Exclude<OfferSent, "Offline">,
   ): Promise<void> {
     const turn = this.turnRow(turnId);
     if (turn?.offer_sent !== 1 || turn.host_id !== hostId || turn.box_id !== boxId) return;
     await this.sendSettled(tenantId, turnId, hostId, sent);
   }
 
-  private async sendSettled(tenantId: string, turnId: string, hostId: string, sent: OfferSent): Promise<void> {
+  private async sendSettled(
+    tenantId: string,
+    turnId: string,
+    hostId: string,
+    sent: Exclude<OfferSent, "Offline">,
+  ): Promise<void> {
     if (sent === "Sent") return;
     const host = (await hostOf(this.env.DB, tenantId, hostId))?.name ?? hostId;
     const turn = this.turnRow(turnId);
     if (turn === null || !IN_FLIGHT.includes(turn.state)) return;
-    const [reason, detail] = undelivered(host, sent);
-    await this.failTurn(tenantId, turnId, reason, detail, iso(Date.now()));
+    const detail = `host ${host} cannot run Antigravity on its current connection; update the supervisor and send the turn again`;
+    await this.failTurn(tenantId, turnId, "HostUpdating", detail, iso(Date.now()));
   }
 
   private async armOffer(tenantId: string, session: SessionRow, turn: TurnRow): Promise<StoredTurnOffer | null> {
@@ -3376,7 +3370,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     for (const { sessionId, boxId } of unneeded) await this.host(hostId).send({ type: "BoxDiscard", sessionId, boxId });
   }
 
-  protected hostGone(hostId: string, heardAt: number): void {
+  protected async hostGone(tenantId: string, hostId: string, heardAt: number): Promise<void> {
     this.drainsTouched.add(hostId);
     const { hostReports } = tenantSchema;
     durableDb(this.ctx.storage, tenantSchema)
@@ -3384,6 +3378,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .set({ present: 0, heardAt: query`MAX(${hostReports.heardAt}, ${heardAt})` })
       .where(and(eq(hostReports.hostId, hostId), eq(hostReports.present, 1)))
       .run();
+    await this.offerHeld(
+      tenantId,
+      this.records.openSessions(hostId).map(({ sessionId }) => sessionId),
+    );
   }
 
   protected async revokeHost(
@@ -3610,11 +3608,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private unstoredWork(session: SessionRecord): boolean {
-    for (const turn of this.records.newestFirst(session)) {
-      if (snapshotHeld(session, turn)) return false;
-      if (isHead(turn) && turn.state !== "Offered") return true;
-    }
-    return false;
+    const latest = this.lastRanTurn(session.sessionId);
+    return latest !== null && !snapshotHeld(session, latest);
   }
 
   protected runningTurnsByHost(): RunningTurns[] {

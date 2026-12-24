@@ -243,7 +243,7 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
   return { ok: true, value: host };
 };
 
-export type OfferSent = "Sent" | "Offline" | "Degraded" | "Incompatible";
+export type OfferSent = "Sent" | "Offline" | "Incompatible";
 
 type GuestRange = Pick<typeof hostGuestProtocols.$inferSelect, "guestProtocolOldest" | "guestProtocolVersion">;
 
