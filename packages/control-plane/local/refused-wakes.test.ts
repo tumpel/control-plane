@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { after, type TestContext, test } from "node:test";
-import { env, harness, openTenant, turnRequests } from "./hosted-tenant.ts";
+import { env, harness, openTenant, RESULT, turnRequests } from "./hosted-tenant.ts";
 
-const RESULT = JSON.stringify({ type: "result", subtype: "success", is_error: false });
 const MINUTE = 60_000;
 const PERSON = { kind: "Person", principalId: "principal" };
 const source = { kind: "GitHub", event: "status", conditions: [] };
