@@ -1881,7 +1881,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
           : "Stopped"
         : "Idle";
       const requeued = this.requeue(turn.turn_id, session, previous, from);
-      if (sent !== "Refused") await this.wakeHosts(tenantId);
+      await this.wakeHosts(tenantId);
       return requeued;
     }
     const offering = this.offeringTurns.has(turn.turn_id) && this.records.turn(turn.turn_id)?.phase === "Waiting";
