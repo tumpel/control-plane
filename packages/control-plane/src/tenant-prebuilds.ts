@@ -613,7 +613,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
             .map(({ imageDigest }) => imageDigest)
         : [];
     await this.dropHolds(tenantId, dropped);
-    this.records.transaction(() => {
+    const last = this.records.transaction(() => {
       const prebuildIds = db
         .select({ prebuildId: builds.prebuildId })
         .from(builds)
@@ -622,9 +622,17 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         .map(({ prebuildId }) => prebuildId);
       this.queueLayerDeletions(prebuildIds, now);
       db.delete(configs).where(eq(configs.prebuildConfigurationId, prebuildConfigurationId)).run();
-      if (dropped.length > 0) db.delete(baseImages).where(inArray(baseImages.imageDigest, dropped)).run();
+      if (this.hasConfigurations()) {
+        if (dropped.length > 0) db.delete(baseImages).where(inArray(baseImages.imageDigest, dropped)).run();
+        return [];
+      }
+      return db.delete(baseImages).returning({ imageDigest: baseImages.imageDigest }).all();
     });
     await this.armAlarm();
+    await this.dropHolds(
+      tenantId,
+      last.map(({ imageDigest }) => imageDigest),
+    );
     await this.flushSnapshotDeletions(tenantId, now);
     return true;
   }
@@ -634,8 +642,19 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     await this.env.RELEASES.delete(imageDigests.map((imageDigest) => baseHoldKey(imageDigest, tenantId)));
   }
 
-  private async holdBase(tenantId: string, base: BaseImage): Promise<void> {
-    await this.env.RELEASES.put(baseHoldKey(base.imageDigest, tenantId), JSON.stringify(base));
+  private hasConfigurations(): boolean {
+    return this.prebuildDb().select({ id: configs.prebuildConfigurationId }).from(configs).limit(1).get() !== undefined;
+  }
+
+  private async holdBase(tenantId: string, base: BaseImage, now: number): Promise<void> {
+    const { imageDigest, kernelDigest, manifestDigest } = base;
+    await this.env.RELEASES.put(baseHoldKey(imageDigest, tenantId), JSON.stringify(base));
+    if (!this.hasConfigurations()) return this.dropHolds(tenantId, [imageDigest]);
+    this.prebuildDb()
+      .insert(baseImages)
+      .values({ imageDigest, kernelDigest, manifestDigest, releasedAt: now })
+      .onConflictDoNothing()
+      .run();
   }
 
   protected async prebuildPushed({
@@ -667,18 +686,9 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     now,
   }: TenantInput<"baseImageReleased">): Promise<number> {
     const db = this.prebuildDb();
-    if (db.select({ id: configs.prebuildConfigurationId }).from(configs).limit(1).get() === undefined) return 0;
-    await this.holdBase(tenantId, baseImage);
+    if (!this.hasConfigurations()) return 0;
+    await this.holdBase(tenantId, baseImage, now);
     const { dropped, written } = this.records.transaction(() => {
-      db.insert(baseImages)
-        .values({
-          imageDigest: baseImage.imageDigest,
-          kernelDigest: baseImage.kernelDigest,
-          manifestDigest: baseImage.manifestDigest,
-          releasedAt: now,
-        })
-        .onConflictDoNothing()
-        .run();
       const kept = this.prebuildSettingsOf().keptBaseImages;
       const unbuilt = db
         .select({ imageDigest: builds.guestImageDigest })
@@ -941,19 +951,10 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         `no ${PREBUILD_ARCHITECTURE} host of the tenant runs a supervisor that builds prebuilds; update a host's supervisor`,
       );
     }
-    await this.holdBase(tenantId, base);
-    this.prebuildDb()
-      .insert(baseImages)
-      .values({
-        imageDigest: base.imageDigest,
-        kernelDigest: base.kernelDigest,
-        manifestDigest: base.manifestDigest,
-        releasedAt: now,
-      })
-      .onConflictDoNothing()
-      .run();
+    await this.holdBase(tenantId, base, now);
     const commit = { branch: row.branch, headSha, ...key, startedBy: JSON.stringify(startedBy), updatedAt: now };
     const settled = this.records.transaction(() => {
+      if (this.configRow(id) === null) return true;
       const { waiting } = this.unfinishedBuild(id);
       const [turnId] = waiting === null ? [] : this.waitingTurns(waiting.sessionId);
       if (waiting === null || turnId === undefined) return false;

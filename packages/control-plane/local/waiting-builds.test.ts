@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { dial } from "../../control-plane-test/test/channel.ts";
 import { claimTurn, finishTurn, type TurnOffer } from "../../control-plane-test/test/turns.ts";
+import { baseHoldKey } from "../src/release-prune.ts";
 import {
+  addConfiguration,
   archive,
   bootedOn,
   buildEach,
@@ -256,4 +258,33 @@ test("a waiting build starts before a session that queued earlier", async () => 
     await archive(offer);
   }
   await archive(first);
+});
+
+test("no base image stays held when the last configuration goes while its branch is read, or while a release lands during its delete", async () => {
+  const [current, recorded, next] = ["b".repeat(64), newerBase.imageDigest, "7".repeat(64)];
+  const held = async (): Promise<unknown> => ({
+    rows: await store("SELECT image_digest FROM prebuild_base_images"),
+    current: await env.RELEASES.head(baseHoldKey(current, "tenant")),
+    recorded: await env.RELEASES.head(baseHoldKey(recorded, "tenant")),
+    next: await env.RELEASES.head(baseHoldKey(next, "tenant")),
+  });
+  const sandbox = await configurationOf(SANDBOX.repository);
+  const { asked, answer } = holdNextCommit();
+  const merged = merge("eleven");
+  await asked;
+  await call("deletePrebuildConfiguration", sandbox);
+  answer();
+  await merged;
+  assert.deepEqual(await held(), { rows: [], current: null, recorded: null, next: null });
+
+  await addConfiguration(SANDBOX.repository, true);
+  await call("baseImageReleased", { releaseVersion: "0.0.53", baseImage: newerBase });
+  await tenant().holdDrop();
+  const deleted = call("deletePrebuildConfiguration", sandbox);
+  await tenant().dropLanded();
+  await call("baseImageReleased", { releaseVersion: "0.0.54", baseImage: newerBase });
+  await call("baseImageReleased", { releaseVersion: "0.0.55", baseImage: { ...newerBase, imageDigest: next } });
+  await tenant().finishDrop();
+  await deleted;
+  assert.deepEqual(await held(), { rows: [], current: null, recorded: null, next: null });
 });

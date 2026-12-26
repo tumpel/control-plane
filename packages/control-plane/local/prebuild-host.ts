@@ -25,7 +25,7 @@ type LocalEnv = {
   DB: D1Database;
   STORE: Bucket;
   R2_BUCKET_NAME: string;
-  RELEASES: Bucket & { delete(key: string): Promise<void> };
+  RELEASES: Bucket & { delete(key: string): Promise<void>; head(key: string): Promise<object | null> };
   HOST: { getByName(name: string): { pass(ms: number, hostId: string): Promise<number> } };
   TENANT: {
     getByName(name: string): {
@@ -33,6 +33,9 @@ type LocalEnv = {
       ring(): Promise<void>;
       armedAt(): Promise<number | null>;
       restart(): Promise<void>;
+      holdDrop(): Promise<void>;
+      dropLanded(): Promise<void>;
+      finishDrop(): Promise<void>;
     };
   };
 };
