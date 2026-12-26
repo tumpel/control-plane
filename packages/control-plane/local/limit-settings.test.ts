@@ -85,7 +85,7 @@ test("a limit past the ceiling, a soft value past its hard one and a misspelled 
   const { configured, ceiling } = await readDeployment(device);
   const over = { soft: ceiling.reads.soft, hard: { ...ceiling.reads.hard, burst: ceiling.reads.hard.burst + 1 } };
   const wrong: [object, RegExp][] = [
-    [{ reads: over }, /past the ceiling of this deployment: reads\.hard\.burst 1201 is over 1200/],
+    [{ reads: over }, /past the ceiling of this deployment: reads\.hard\.burst 1251 is over 1250/],
     [{ reads: { soft: rate(9), hard: rate(8) } }, /reads\.soft\.perMinute 9 is over its hard value 8/],
     [{ wakeTriggersPerTenant: { soft: 9, hard: 8 } }, /wakeTriggersPerTenant\.soft 9 is over its hard value 8/],
     [{ usage: configured.usage.slice(1) }, /usage needs RowsWritten per hour/],
