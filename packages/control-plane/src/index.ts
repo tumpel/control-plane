@@ -1583,6 +1583,13 @@ const handleEnrol = async (request: Request, _url: URL, env: Env): Promise<Respo
   return enrolled.ok ? json(EnrolledHostSchema.parse(enrolled.value)) : refusal(enrolled);
 };
 
+const REPORTING_NOW = Number.MAX_SAFE_INTEGER - 1;
+
+const lastReport = (host: Host): number | undefined => {
+  if (host.presence === "Online") return REPORTING_NOW;
+  return "heardAt" in host ? Date.parse(host.heardAt) : undefined;
+};
+
 const handleListHosts = async (request: Request, url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
@@ -1607,9 +1614,7 @@ const handleListHosts = async (request: Request, url: URL, env: Env): Promise<Re
   const page = listedPage(reads, query.value, "CreatedDescending", (host, order) => ({
     id: host.hostId,
     key: order.startsWith("LastReport")
-      ? "heardAt" in host
-        ? Date.parse(host.heardAt)
-        : absentKey(order)
+      ? (lastReport(host) ?? absentKey(order))
       : host[orderedBy(order, { ...NAMED_ORDER, State: "state" })],
   }));
   return json(HostPageSchema.parse(page));
