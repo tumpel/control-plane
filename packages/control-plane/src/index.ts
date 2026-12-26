@@ -125,6 +125,7 @@ import type { HostChannel } from "./host-channel";
 import {
   enrolHost,
   HOST_DRAIN_MS,
+  type Host,
   hostNotFound,
   hostOf,
   hostReads,
