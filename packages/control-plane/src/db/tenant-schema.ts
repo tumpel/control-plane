@@ -1133,6 +1133,14 @@ export const triggerCronSchedules = sqliteTable("trigger_cron_schedules", {
   timeZone: text("time_zone").notNull(),
 });
 
+export const triggerEventLastRuns = sqliteTable("trigger_event_last_runs", {
+  triggerId: text("trigger_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+  firedAt: integer("fired_at").notNull(),
+});
+
 export const triggerFirings = sqliteTable(
   "trigger_firings",
   {
@@ -1204,7 +1212,6 @@ export const triggers = sqliteTable(
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
     modelNamed: integer("model_named").notNull().default(sql`1`),
-    lastRunAt: integer("last_run_at").notNull().default(sql`0`),
   },
   (table) => [unique().on(table.name)],
 );
@@ -1282,6 +1289,14 @@ export const wakeSchedules = sqliteTable(
   ],
 );
 
+export const wakeTriggerLastRuns = sqliteTable("wake_trigger_last_runs", {
+  triggerId: text("trigger_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => wakeTriggers.triggerId, { onDelete: "cascade" }),
+  firedAt: integer("fired_at").notNull(),
+});
+
 export const wakeTriggers = sqliteTable(
   "wake_triggers",
   {
@@ -1296,7 +1311,6 @@ export const wakeTriggers = sqliteTable(
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
     details: text("details").notNull(),
-    lastRunAt: integer("last_run_at").notNull().default(sql`0`),
   },
   (table) => [unique().on(table.name)],
 );

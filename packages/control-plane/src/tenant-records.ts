@@ -11,7 +11,7 @@ import {
   TurnFailureSchema,
   TurnImageSchema,
 } from "@tumpel/schemas";
-import { and, asc, desc, eq, getTableColumns, gt, gte, lt, ne, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gt, gte, lt, type SQL, sql } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 import { HarnessResultSchema } from "./compact.ts";
@@ -28,10 +28,12 @@ const {
   sessionRecordTags,
   subscriptionRecords,
   subscriptionRecordTags,
+  triggerEventLastRuns,
   triggerFirings,
   triggers,
   turnRecords,
   wakeSchedules,
+  wakeTriggerLastRuns,
 } = tenantSchema;
 
 export const everySubscription = (db: DurableDb<typeof tenantSchema>) =>
@@ -854,23 +856,28 @@ export class TenantRecords {
   fire({ triggerId, deliveryId }: TriggerFiring, now: number): boolean {
     const db = this.db();
     const held = db
-      .select({ triggerId: triggers.triggerId })
+      .select({ source: triggers.source })
       .from(triggers)
       .where(eq(triggers.triggerId, triggerId))
       .unionAll(
         db
-          .select({ triggerId: wakeSchedules.triggerId })
+          .select({ source: sql<string>`'Schedule'` })
           .from(wakeSchedules)
           .where(eq(wakeSchedules.triggerId, triggerId)),
       )
       .get();
     if (held === undefined) return false;
     db.insert(triggerFirings).values({ triggerId, deliveryId }).run();
-    db.update(triggers)
-      .set({ lastRunAt: now })
-      .where(and(eq(triggers.triggerId, triggerId), ne(triggers.source, "Schedule")))
-      .run();
+    if (held.source !== "Schedule") this.ran(triggerEventLastRuns, triggerId, now);
     return true;
+  }
+
+  ran(lastRuns: typeof triggerEventLastRuns | typeof wakeTriggerLastRuns, triggerId: string, firedAt: number): void {
+    this.db()
+      .insert(lastRuns)
+      .values({ triggerId, firedAt })
+      .onConflictDoUpdate({ target: lastRuns.triggerId, set: { firedAt } })
+      .run();
   }
 
   openSessions(hostId?: string): SessionRecord[] {

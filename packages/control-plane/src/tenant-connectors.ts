@@ -34,7 +34,7 @@ import { seal, unseal } from "./envelope.ts";
 import { type Fetch, signState } from "./github.ts";
 import { newId } from "./id.ts";
 import { keyStoreOf } from "./key-store.ts";
-import { NAMED_ORDER, orderedBy, PAGE_LIMIT, pageItems, searched } from "./paging.ts";
+import { keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, type Page, pageItems, pageOf, searched } from "./paging.ts";
 import { pkcePair } from "./provider-connect.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { TenantMistralSignIns } from "./tenant-mistral-sign-ins";
@@ -268,15 +268,35 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
     limit = PAGE_LIMIT,
     after,
   }: TenantInput<"listConnectors">): TenantResult<"listConnectors"> {
-    const rows = this.selectConnectorNames()
-      .where(searched(search, connectorNames.name, sql`coalesce(${staticConnectors.url}, ${oauthConnectors.url})`))
-      .all();
-    const { items, nextCursor } = pageItems(rows, { order, limit, after }, (row) => ({
-      id: row.connectorId,
-      key: order.startsWith("Status")
-        ? this.connectorStatus(row.connectorId, now).state
-        : row[orderedBy(order, NAMED_ORDER)],
-    }));
+    const matches = searched(
+      search,
+      connectorNames.name,
+      sql`coalesce(${staticConnectors.url}, ${oauthConnectors.url})`,
+    );
+    const page = (): Page<NameJoinRow> => {
+      if (order.startsWith("Status")) {
+        const rows = this.selectConnectorNames().where(matches).all();
+        return pageItems(rows, { order, limit, after }, ({ connectorId }) => ({
+          id: connectorId,
+          key: this.connectorStatus(connectorId, now).state,
+        }));
+      }
+      const field = orderedBy(order, NAMED_ORDER);
+      const { where, orderBy } = keyset(order, connectorNames[field], connectorNames.connectorId, after);
+      const rows = this.selectConnectorNames()
+        .where(and(matches, where))
+        .orderBy(...orderBy)
+        .limit(limit + 1)
+        .all();
+      return pageOf(
+        rows,
+        limit,
+        order,
+        (row) => ({ id: row.connectorId, key: row[field] }),
+        (row) => row,
+      );
+    };
+    const { items, nextCursor } = page();
     return { connectors: items.map((row) => this.presentConnector(tenantId, toNameRow(row), now)), nextCursor };
   }
 

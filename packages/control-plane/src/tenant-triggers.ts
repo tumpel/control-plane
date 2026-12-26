@@ -282,12 +282,14 @@ const toTrigger = (tenantId: string, row: TriggerRow, conditionRows: readonly Co
 const {
   personas,
   triggerConditions,
+  triggerEventLastRuns,
   triggerScheduleDues,
   triggerScheduleFailures,
   triggerScheduleLastRuns,
   triggerSchedulePauses,
   triggers,
   wakeSchedules,
+  wakeTriggerLastRuns,
   wakeTriggers,
 } = tenantSchema;
 
@@ -412,11 +414,14 @@ export abstract class TenantTriggers extends TenantWebhooks {
         nextRunAt: sql<number | null>`${epochMillis(triggerScheduleDues.dueAt)}`.as("next_run_at"),
         lastRunAt: sql<
           number | null
-        >`coalesce(${triggerScheduleLastRuns.firedAt}, nullif(${triggers.lastRunAt}, 0))`.as("last_run_at"),
+        >`iif(${triggers.source} = 'Schedule', ${triggerScheduleLastRuns.firedAt}, ${triggerEventLastRuns.firedAt})`.as(
+          "last_run_at",
+        ),
       })
       .from(triggers)
       .leftJoin(triggerScheduleDues, eq(triggerScheduleDues.triggerId, triggers.triggerId))
-      .leftJoin(triggerScheduleLastRuns, eq(triggerScheduleLastRuns.triggerId, triggers.triggerId));
+      .leftJoin(triggerScheduleLastRuns, eq(triggerScheduleLastRuns.triggerId, triggers.triggerId))
+      .leftJoin(triggerEventLastRuns, eq(triggerEventLastRuns.triggerId, triggers.triggerId));
     return unionAll(starting, ...this.wakeArms()).as("listed");
   }
 
@@ -435,9 +440,10 @@ export abstract class TenantTriggers extends TenantWebhooks {
         createdAt: wakeTriggers.createdAt,
         updatedAt: wakeTriggers.updatedAt,
         nextRunAt: sql<number | null>`NULL`.as("next_run_at"),
-        lastRunAt: sql<number | null>`nullif(${wakeTriggers.lastRunAt}, 0)`.as("last_run_at"),
+        lastRunAt: sql<number | null>`${wakeTriggerLastRuns.firedAt}`.as("last_run_at"),
       })
       .from(wakeTriggers)
+      .leftJoin(wakeTriggerLastRuns, eq(wakeTriggerLastRuns.triggerId, wakeTriggers.triggerId))
       .where(sessionId === undefined ? undefined : eq(wakeTriggers.sessionId, sessionId));
     const scheduled = db
       .select({
@@ -971,7 +977,8 @@ export abstract class TenantTriggers extends TenantWebhooks {
       const { triggerId, tenantId } = trigger;
       if (this.getTrigger(tenantId, triggerId) === null) return false;
       const db = this.db();
-      const armer = (wakeTrigger(db, triggerId) ?? wakeSchedule(db, triggerId))?.details.armedBySessionId;
+      const wake = wakeTrigger(db, triggerId);
+      const armer = (wake ?? wakeSchedule(db, triggerId))?.details.armedBySessionId;
       if (
         trigger.source.kind === "Schedule" &&
         this.scheduleClaim(trigger, origin.deliveryId, now, remove)() !== null
@@ -979,9 +986,8 @@ export abstract class TenantTriggers extends TenantWebhooks {
         return false;
       }
       if (trigger.source.kind !== "Schedule") {
-        if (remove && !this.deleteTrigger(triggerId)) return false;
-        for (const table of [triggers, wakeTriggers])
-          db.update(table).set({ lastRunAt: now }).where(eq(table.triggerId, triggerId)).run();
+        if (!remove) this.records.ran(wake === null ? triggerEventLastRuns : wakeTriggerLastRuns, triggerId, now);
+        else if (!this.deleteTrigger(triggerId)) return false;
       }
       const event = {
         event: "TriggerStartRefused",

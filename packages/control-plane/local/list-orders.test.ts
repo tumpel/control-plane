@@ -189,7 +189,10 @@ test("triggers order by their next and last run, a refused start counts as a run
   assert.deepEqual((await ordered("NextRunAscending")).slice(0, 2), ["armed", "ran"]);
   assert.deepEqual((await ordered("NextRunDescending")).slice(0, 2), ["ran", "armed"]);
   assert.equal((await ordered("NextRunAscending")).length, 6);
-  assert.equal((await store("SELECT * FROM trigger_schedule_pauses")).length, 1);
+
+  const update = { patch: { source: daily }, principalId: "principal", now: noon + 4 };
+  await call("updateTrigger", { triggerId: refused, ...update });
+  assert.deepEqual((await ordered("LastRunDescending")).slice(0, 2), ["ran", "started"]);
 });
 
 test("prebuild configurations order by each column and keep the repositories a search matches", async () => {
