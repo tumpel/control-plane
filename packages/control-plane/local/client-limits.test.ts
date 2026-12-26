@@ -158,7 +158,7 @@ test("ten refused writes of a turn store one wake, and counting a request writes
 test("a turn whose writes are refused while they fit again within a second is woken once a minute", async () => {
   const tenantId = "looping";
   const { device, session } = await signIn(tenantId);
-  await setLimits(device, { writes: { soft: rate(1), hard: rate(200, 1) } });
+  await setLimits(device, { writes: { soft: rate(1), hard: rate(120, 1) } });
   const refuse = async () => assert.deepEqual(await statusesOf(2, () => deleteCrew(session)), { 404: 1, 429: 1 });
   const wakes = async (): Promise<unknown> => {
     await ring(tenantId);
