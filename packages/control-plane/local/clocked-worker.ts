@@ -152,6 +152,8 @@ const olderTenants = new Set<string>();
 export class Tenant extends LiveTenant {
   private readonly tenantId = String(this.ctx.id.name);
   private endsNext: "Reset" | "Fault" | null = null;
+  private readonly dropStarts = Promise.withResolvers<void>();
+  private readonly dropEnds = Promise.withResolvers<void>();
 
   constructor(...[ctx, env]: ConstructorParameters<typeof LiveTenant>) {
     super(ctx, env);
@@ -189,16 +191,40 @@ export class Tenant extends LiveTenant {
     this.ctx.abort("the tenant restarted");
   }
 
-  refuseBucket(name: "STORE" | "RELEASES", operation: "list" | "delete"): void {
+  private onNext(
+    name: "STORE" | "RELEASES",
+    operation: "list" | "delete",
+    answer: (keys: string[]) => Promise<void>,
+  ): void {
     const { env } = this;
-    const refuse = async (): Promise<never> => {
+    const once = (keys: string[]): Promise<void> => {
       this.env = env;
-      throw new Error(`${name} refused the ${operation}`);
+      return answer(keys);
     };
-    const refusing = new Proxy(env[name], {
-      get: (bucket, key) => (key === operation ? refuse : Reflect.get(bucket, key).bind(bucket)),
+    const answering = new Proxy(env[name], {
+      get: (bucket, key) => (key === operation ? once : Reflect.get(bucket, key).bind(bucket)),
     });
-    this.env = { ...env, [name]: refusing };
+    this.env = { ...env, [name]: answering };
+  }
+
+  refuseBucket(name: "STORE" | "RELEASES", operation: "list" | "delete"): void {
+    this.onNext(name, operation, () => Promise.reject(new Error(`${name} refused the ${operation}`)));
+  }
+
+  holdDrop(): void {
+    this.onNext("RELEASES", "delete", async (keys) => {
+      this.dropStarts.resolve();
+      await this.dropEnds.promise;
+      await this.env.RELEASES.delete(keys);
+    });
+  }
+
+  dropStarted(): Promise<void> {
+    return this.dropStarts.promise;
+  }
+
+  finishDrop(): void {
+    this.dropEnds.resolve();
   }
 
   armedAt(): Promise<number | null> {
