@@ -11,7 +11,24 @@ import {
   ProblemSchema,
   type ReleaseBaseImageSchema,
 } from "@tumpel/schemas";
-import { and, asc, count, desc, eq, gt, inArray, lt, lte, max, ne, notInArray, or, type SQL, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  count,
+  desc,
+  eq,
+  getTableColumns,
+  gt,
+  inArray,
+  lt,
+  lte,
+  max,
+  ne,
+  notInArray,
+  or,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
@@ -22,6 +39,7 @@ import { CONTENTS_READ, githubRepository } from "./github.ts";
 import { HARNESS_CATALOG } from "./harness-catalog.ts";
 import type { Outcome } from "./hosts.ts";
 import { newId, prebuildConfigurationIdOf } from "./id.ts";
+import { absentKey, keyset, orderedBy, pageOf, searched, TIMESTAMP_ORDER } from "./paging.ts";
 import { type PrebuildBase, readPrebuildBase } from "./prebuild-base.ts";
 import {
   type BuildFault,
@@ -45,7 +63,7 @@ import {
 } from "./prebuild-rules.ts";
 import { baseHoldKey } from "./release-prune.ts";
 import { apiOriginOf, settingsOf, turnCredentialSeconds } from "./settings.ts";
-import { noBuildRuns } from "./tenant-alarm.ts";
+import { epochMillis, noBuildRuns } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { TenantPushSubscriptions } from "./tenant-push-subscriptions.ts";
 import { type PrebuildDetails, PrebuildDetailsSchema } from "./tenant-records.ts";
@@ -88,6 +106,15 @@ const DETAIL_MAX = ProblemSchema.shape.detail.maxLength;
 const NEWER_READ = "a newer read of the branch";
 const setupPrompt = (repository: string, headSha: string, prebuildId: string): string =>
   `Run the setup step of ${repository} at ${headSha} for prebuild ${prebuildId}`;
+const CONFIGURATION_ORDER = {
+  ...TIMESTAMP_ORDER,
+  Repository: "repository",
+  Status: "state",
+  Branch: "branch",
+  NewestPrebuild: "newestStartedAt",
+  AutomaticBuilds: "automaticBuilds",
+} as const;
+
 const iso = (at: number): string => new Date(at).toISOString();
 
 const pastCursor = (after: string, column: SQLiteColumn, id: SQLiteColumn, beyond: typeof gt): SQL | undefined => {
@@ -290,33 +317,45 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
 
   protected listPrebuildConfigurations({
     repository,
+    search,
     order = "CreatedDescending",
     limit = 100,
     after,
   }: TenantInput<"listPrebuildConfigurations">): TenantResult<"listPrebuildConfigurations"> {
-    const key = order.startsWith("Created") ? "createdAt" : "updatedAt";
-    const column = configs[key];
-    const ascending = order.endsWith("Ascending");
-    const direction = ascending ? asc : desc;
-    const rows = this.prebuildDb()
-      .select()
+    const db = this.prebuildDb();
+    const newest = db
+      .select({
+        prebuildConfigurationId: builds.prebuildConfigurationId,
+        startedAt: sql<number>`max(${epochMillis(builds.startedAt)})`.as("newest_started_at"),
+      })
+      .from(builds)
+      .groupBy(builds.prebuildConfigurationId)
+      .as("newest");
+    const field = orderedBy(order, CONFIGURATION_ORDER);
+    const key = field === "newestStartedAt" ? sql`coalesce(${newest.startedAt}, ${absentKey(order)})` : configs[field];
+    const page = keyset(order, key, configs.prebuildConfigurationId, after);
+    const rows = db
+      .select({ ...getTableColumns(configs), newestStartedAt: newest.startedAt })
       .from(configs)
+      .leftJoin(newest, eq(newest.prebuildConfigurationId, configs.prebuildConfigurationId))
       .where(
         and(
           repository === null ? undefined : eq(configs.repository, repository),
-          after === undefined
-            ? undefined
-            : pastCursor(after, column, configs.prebuildConfigurationId, ascending ? gt : lt),
+          searched(search, configs.repository),
+          page.where,
         ),
       )
-      .orderBy(direction(column), direction(configs.prebuildConfigurationId))
+      .orderBy(...page.orderBy)
       .limit(limit + 1)
       .all();
-    const last = rows.length > limit ? rows[limit - 1] : undefined;
-    return {
-      prebuildConfigurations: rows.slice(0, limit).map((row) => this.presentConfiguration(row)),
-      nextCursor: last === undefined ? null : `${last[key]}:${last.prebuildConfigurationId}`,
-    };
+    const { items, nextCursor } = pageOf(
+      rows,
+      limit,
+      order,
+      (row) => ({ id: row.prebuildConfigurationId, key: row[field] ?? absentKey(order) }),
+      (row) => this.presentConfiguration(row),
+    );
+    return { prebuildConfigurations: items, nextCursor };
   }
 
   protected getPrebuildConfiguration(prebuildConfigurationId: string): PrebuildConfiguration | null {

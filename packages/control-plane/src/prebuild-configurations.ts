@@ -7,10 +7,11 @@ import {
   SecretSetPathSchema,
 } from "@tumpel/schemas";
 import { githubRepository, repositoryUrl } from "./github.ts";
-import { decodedSegment, issues, json, noContent, parseBody, problem, queryOf } from "./http";
+import { decodedSegment, json, noContent, parseBody, problem } from "./http";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
 import { ownerRequired } from "./members.ts";
+import { listQuery } from "./paging.ts";
 import { readBranchTree } from "./prebuild-inputs.ts";
 import { branchProblem, installationToken } from "./prebuild-templates.ts";
 import { answer, checkOnboarding } from "./prebuilds.ts";
@@ -84,16 +85,9 @@ const create = async (request: Request, url: URL, env: Env, caller: Caller): Pro
 };
 
 const list = async (url: URL, env: Env, caller: Caller): Promise<Response> => {
-  const query = PagedPrebuildConfigurationListQuerySchema.safeParse(queryOf(url, ["limit"]));
-  if (!query.success) {
-    return problem(400, {
-      code: "InvalidRequest",
-      title: "Invalid query",
-      detail: `prebuildConfigurations.list refused the query: ${issues(query.error)}`,
-      fix: "Use CreatedDescending, CreatedAscending, UpdatedDescending or UpdatedAscending for order and 1 to 100 for limit. Pass the previous page's nextCursor as after.",
-    });
-  }
-  const { repository, ...window } = query.data;
+  const query = listQuery(url, PagedPrebuildConfigurationListQuerySchema, "prebuildConfigurations.list");
+  if (!query.ok) return query.response;
+  const { repository, ...window } = query.value;
   const target = repository === undefined ? null : githubRepository(repository);
   if (repository !== undefined && target === null) return json({ items: [], nextCursor: null });
   const { prebuildConfigurations, nextCursor } = await tenantApi(env.TENANT, caller.tenantId).call(

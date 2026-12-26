@@ -1011,6 +1011,7 @@ export const sessionRecords = sqliteTable(
     refusedWakes: text("refused_wakes").notNull().default(sql`'{}'`),
   },
   (table) => [
+    index("session_records_closed_persona").on(table.personaId, table.lastTurnAt).where(sql`is_open = 0`),
     index("session_records_closed_created").on(table.createdAt, table.sessionId).where(sql`is_open = 0`),
     index("session_records_closed").on(table.updatedAt, table.sessionId).where(sql`is_open = 0`),
     index("session_records_open").on(table.hostId, table.sessionId).where(sql`is_open = 1`),
@@ -1203,6 +1204,7 @@ export const triggers = sqliteTable(
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
     modelNamed: integer("model_named").notNull().default(sql`1`),
+    lastRunAt: integer("last_run_at").notNull().default(sql`0`),
   },
   (table) => [unique().on(table.name)],
 );
@@ -1294,6 +1296,7 @@ export const wakeTriggers = sqliteTable(
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
     details: text("details").notNull(),
+    lastRunAt: integer("last_run_at").notNull().default(sql`0`),
   },
   (table) => [unique().on(table.name)],
 );

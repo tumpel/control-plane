@@ -11,7 +11,7 @@ import {
   TurnFailureSchema,
   TurnImageSchema,
 } from "@tumpel/schemas";
-import { and, asc, desc, eq, getTableColumns, gt, gte, lt, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gt, gte, lt, ne, type SQL, sql } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 import { HarnessResultSchema } from "./compact.ts";
@@ -851,7 +851,7 @@ export class TenantRecords {
     return this.db().select().from(triggerFirings).where(key).get() !== undefined;
   }
 
-  fire({ triggerId, deliveryId }: TriggerFiring): boolean {
+  fire({ triggerId, deliveryId }: TriggerFiring, now: number): boolean {
     const db = this.db();
     const held = db
       .select({ triggerId: triggers.triggerId })
@@ -866,6 +866,10 @@ export class TenantRecords {
       .get();
     if (held === undefined) return false;
     db.insert(triggerFirings).values({ triggerId, deliveryId }).run();
+    db.update(triggers)
+      .set({ lastRunAt: now })
+      .where(and(eq(triggers.triggerId, triggerId), ne(triggers.source, "Schedule")))
+      .run();
     return true;
   }
 

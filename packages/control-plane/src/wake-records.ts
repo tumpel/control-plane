@@ -35,7 +35,7 @@ export const WakeScheduleDetailsSchema = z.strictObject({
     .optional(),
 });
 
-export type WakeTrigger = Omit<typeof wakeTriggers.$inferSelect, "details"> & {
+export type WakeTrigger = Omit<typeof wakeTriggers.$inferSelect, "details" | "lastRunAt"> & {
   details: z.infer<typeof WakeTriggerDetailsSchema>;
 };
 export type WakeSchedule = Omit<typeof wakeSchedules.$inferSelect, "details"> & {

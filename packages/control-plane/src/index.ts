@@ -244,6 +244,7 @@ import {
   wantsHtml,
 } from "./pages";
 import {
+  absentKey,
   keysOf,
   listedPage,
   listQuery,
@@ -1605,7 +1606,11 @@ const handleListHosts = async (request: Request, url: URL, env: Env): Promise<Re
   );
   const page = listedPage(reads, query.value, "CreatedDescending", (host, order) => ({
     id: host.hostId,
-    key: host[orderedBy(order, NAMED_ORDER)],
+    key: order.startsWith("LastReport")
+      ? "heardAt" in host
+        ? Date.parse(host.heardAt)
+        : absentKey(order)
+      : host[orderedBy(order, { ...NAMED_ORDER, State: "state" })],
   }));
   return json(HostPageSchema.parse(page));
 };
