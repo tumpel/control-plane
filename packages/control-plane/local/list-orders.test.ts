@@ -292,6 +292,7 @@ test("hosts order by state and by last report, online ones as reporting now and 
 
   await bothWays(requestOrder("/v1/members", "principalId"), "Role", ["member", "owner"], ["owner", "member"]);
 
+  await store("DELETE FROM persona_files");
   const totals: Record<string, number> = {
     "/v1/arbiters": 0,
     "/v1/connectors": 0,
@@ -305,6 +306,7 @@ test("hosts order by state and by last report, online ones as reporting now and 
   };
   for (const [path, total] of Object.entries(totals)) {
     const response = await harness.fetch(`${path}?withTotal=true`, { headers: { authorization: `Bearer ${DEVICE}` } });
-    assert.equal(((await response.json()) as { total?: number }).total, total, path);
+    const page = (await response.json()) as { total?: number };
+    assert.equal(page.total, total, `${path}: ${JSON.stringify(page)}`);
   }
 });
