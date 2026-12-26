@@ -2631,13 +2631,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
-  private waitingHeads(sessionIds: string[] | null): { turnId: string; createdAt: number }[] {
+  private waitingHeads(sessionIds: string[] | null): { turnId: string; createdAt: number; builds: boolean }[] {
     const { queuedStarts } = tenantSchema;
     const placed = this.waitingSessions(sessionIds).flatMap((session) => {
       if (session.state !== "Idle" && !isCold(session.state)) return [];
       const [head] = this.inFlightOf(session);
       return head?.state === "Offered" && head.offer_sent === 0
-        ? [{ turnId: head.turn_id, createdAt: head.created_at }]
+        ? [
+            {
+              turnId: head.turn_id,
+              createdAt: head.created_at,
+              builds: this.setupBuild(session.sessionId) !== null,
+            },
+          ]
         : [];
     });
     const queued = durableDb(this.ctx.storage, tenantSchema)
@@ -2651,7 +2657,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       )
       .orderBy(asc(queuedStarts.createdAt), asc(rowId(queuedStarts)))
       .all();
-    return [...placed, ...queued].sort((a, b) => a.createdAt - b.createdAt);
+    return [...placed, ...queued.map((start) => ({ ...start, builds: false }))].sort(
+      (a, b) => Number(b.builds) - Number(a.builds) || a.createdAt - b.createdAt,
+    );
   }
 
   private waitingSessions(sessionIds: string[] | null): SessionRecord[] {
