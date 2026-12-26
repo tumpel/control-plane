@@ -80,7 +80,7 @@ const openFull = async (t: TestContext, tenantId: string) => {
     return JSON.parse((row as { names: string }).names);
   };
 
-  assert.deepEqual([await set("held-1", 10), await set("held-2", 10)], ["Set", "Set"]);
+  for (const wakeName of ["held-1", "held-2", "held-3"]) assert.equal(await set(wakeName, 10), "Set");
   return {
     call,
     connect,
