@@ -300,7 +300,7 @@ import {
 } from "@tumpel/schemas";
 import { z } from "zod";
 import { problem } from "./http.ts";
-import { pagedQuery } from "./paging.ts";
+import { CURSOR_ISSUE, pagedQuery, readableCursor } from "./paging.ts";
 import { ListSecretSetsInput } from "./secret-set-list.ts";
 
 const UnprocessedSchema = z.object({ unprocessed: z.string() });
@@ -327,11 +327,11 @@ const listAfter = PrebuildListQuerySchema.shape.after
   .regex(/^\d{1,15}:[\s\S]{1,64}$/, "use the nextCursor from the previous page")
   .optional();
 export const PagedPrebuildListQuerySchema = PrebuildListQuerySchema.extend({ after: listAfter });
-export const PagedPrebuildConfigurationListQuerySchema = PrebuildConfigurationListQuerySchema.extend({
-  after: listAfter,
-});
+export const PagedPrebuildConfigurationListQuerySchema = PrebuildConfigurationListQuerySchema.refine(
+  readableCursor("CreatedDescending"),
+  CURSOR_ISSUE,
+);
 const ListPrebuildsInput = ListPrebuildsInputSchema.extend({ after: listAfter });
-const ListPrebuildConfigurationsInput = ListPrebuildConfigurationsInputSchema.extend({ after: listAfter });
 export const PagedSessionStatusQuerySchema = SessionStatusQuerySchema.extend({ after: listAfter });
 const StartSessionInput = StartSessionInputSchema;
 const StartSessionFromIssueInput = StartSessionFromIssueInputSchema;
@@ -672,7 +672,7 @@ export const TENANT_OPERATIONS = {
     result: CreatePrebuildConfigurationResultSchema,
   },
   listPrebuildConfigurations: {
-    input: ListPrebuildConfigurationsInput,
+    input: ListPrebuildConfigurationsInputSchema,
     result: ListPrebuildConfigurationsResultSchema,
   },
   getPrebuildConfiguration: {

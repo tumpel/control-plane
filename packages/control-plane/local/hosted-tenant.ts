@@ -60,6 +60,7 @@ export const harness = createTestHarness({
         triggers: { crons: [] },
       },
       vars: {
+        API_ORIGIN: "http://api.localhost",
         DASHBOARD_ORIGIN: "http://dashboard.localhost",
       },
       secrets: {

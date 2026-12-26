@@ -12,7 +12,22 @@ import {
   TranscriptFollowSchema,
   type TriggerLimitScopeSchema,
 } from "@tumpel/schemas";
-import { and, asc, desc, eq, exists, getTableColumns, getTableName, gt, lt, ne, or, type SQL, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  exists,
+  getTableColumns,
+  getTableName,
+  gt,
+  lt,
+  max,
+  ne,
+  or,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { turnFailureDetail } from "./bounded-detail.ts";
@@ -64,7 +79,7 @@ import {
 import { meteredState } from "./metered-state.ts";
 import { writeRateRefused } from "./metrics-sink.ts";
 import { labelRows, reportingRows } from "./operation-rows.ts";
-import { keyset, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
+import { absentKey, keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import type { AdmissionRefused } from "./rate-limit.ts";
 import { dueWakes, retryWake, storeWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
@@ -120,7 +135,7 @@ import {
   type SupervisorUpdates,
   supervisorUpdatesByHost,
 } from "./supervisor-updates";
-import { armLaterTenantAlarm, PLATFORM_ALARM_RETRY_LIMIT, ringTenantAlarm } from "./tenant-alarm.ts";
+import { armLaterTenantAlarm, epochMillis, PLATFORM_ALARM_RETRY_LIMIT, ringTenantAlarm } from "./tenant-alarm.ts";
 import {
   serveTenantRequest,
   type TenantHandlers,
@@ -206,7 +221,8 @@ type DueSend = {
 
 type PersonaRow = typeof tenantSchema.personas.$inferSelect & { maxIdleSeconds: number | null };
 
-const PERSONA_ORDER = { Created: "createdAt", Updated: "updatedAt", Name: "name", Harness: "harness" } as const;
+const PERSONA_ORDER = { ...NAMED_ORDER, Harness: "harness", LastUsed: "lastUsedAt" } as const;
+const SECRET_SET_ORDER = { ...NAMED_ORDER, Expires: "expiresAt" } as const;
 
 const sameList = (left: readonly string[], right: readonly string[]): boolean =>
   left.length === right.length && left.every((each, index) => each === right[index]);
@@ -1346,17 +1362,15 @@ export class Tenant extends TenantArbiters {
     });
   }
 
-  private selectPersonas() {
+  private personaRows(where: SQL | undefined): PersonaRow[] {
     const { personas, personaMaxIdle } = tenantSchema;
     return this.tenantDb
       .select({ ...getTableColumns(personas), maxIdleSeconds: personaMaxIdle.maxIdleSeconds })
       .from(personas)
-      .leftJoin(personaMaxIdle, eq(personaMaxIdle.personaId, personas.personaId));
-  }
-
-  private personaRows(where: SQL | undefined): PersonaRow[] {
-    const { personas } = tenantSchema;
-    return this.selectPersonas().where(where).orderBy(personas.createdAt, personas.personaId).all();
+      .leftJoin(personaMaxIdle, eq(personaMaxIdle.personaId, personas.personaId))
+      .where(where)
+      .orderBy(personas.createdAt, personas.personaId)
+      .all();
   }
 
   protected listPersonas(tenantId: string): StoredPersona[] {
@@ -1372,15 +1386,25 @@ export class Tenant extends TenantArbiters {
     harness,
     secretSetId,
   }: TenantInput<"listPersonas">): TenantResult<"listPersonas"> {
-    const { personas, personaSecretSets } = tenantSchema;
+    const { personas, personaMaxIdle, personaSecretSets, sessionRecords } = tenantSchema;
+    const opened = this.tenantDb
+      .select({ personaId: sessionRecords.personaId, lastTurnAt: max(sessionRecords.lastTurnAt).as("opened_turn_at") })
+      .from(sessionRecords)
+      .where(sql`${sessionRecords.isOpen} = 1`)
+      .groupBy(sessionRecords.personaId)
+      .as("opened");
+    const closed = sql`(SELECT max(${sessionRecords.lastTurnAt}) FROM ${sessionRecords}
+      WHERE ${sessionRecords.isOpen} = 0 AND ${sessionRecords.personaId} = ${personas.personaId})`;
+    const lastUsedAt = sql<number | null>`nullif(max(coalesce(${closed}, 0), coalesce(${opened.lastTurnAt}, 0)), 0)`;
     const field = orderedBy(order, PERSONA_ORDER);
     const byHarness = field === "harness";
-    const page = keyset(
-      order,
-      byHarness ? [personas.harness, personas.name] : personas[field],
-      personas.personaId,
-      after,
-    );
+    const key =
+      field === "lastUsedAt"
+        ? sql`coalesce(${lastUsedAt}, ${absentKey(order)})`
+        : byHarness
+          ? [personas.harness, personas.name]
+          : personas[field];
+    const page = keyset(order, key, personas.personaId, after);
     const inSet =
       secretSetId === undefined
         ? undefined
@@ -1395,7 +1419,11 @@ export class Tenant extends TenantArbiters {
                 ),
               ),
           );
-    const rows = this.selectPersonas()
+    const rows = this.tenantDb
+      .select({ ...getTableColumns(personas), maxIdleSeconds: personaMaxIdle.maxIdleSeconds, lastUsedAt })
+      .from(personas)
+      .leftJoin(personaMaxIdle, eq(personaMaxIdle.personaId, personas.personaId))
+      .leftJoin(opened, eq(opened.personaId, personas.personaId))
       .where(
         and(
           eq(personas.tenantId, tenantId),
@@ -1412,8 +1440,8 @@ export class Tenant extends TenantArbiters {
       rows,
       limit,
       order,
-      (row) => ({ id: row.personaId, key: byHarness ? [row.harness, row.name] : row[field] }),
-      (row) => this.persona(row),
+      (row) => ({ id: row.personaId, key: byHarness ? [row.harness, row.name] : (row[field] ?? absentKey(order)) }),
+      (row) => ({ ...this.persona(row), lastUsedAt: row.lastUsedAt ?? undefined }),
     );
     return { personas: items, nextCursor };
   }
@@ -1764,10 +1792,23 @@ export class Tenant extends TenantArbiters {
     limit = 100,
     after,
   }: TenantInput<"listSecretSets">): TenantResult<"listSecretSets">["read"] {
-    const { secretSets: sets, secretValues: members } = tenantSchema;
+    const { secretExpiries, secretSets: sets, secretValues: members } = tenantSchema;
     const db = this.tenantDb;
-    const field = order.startsWith("Name") ? "name" : order.startsWith("Updated") ? "updatedAt" : "createdAt";
-    const key = field === "name" ? sql`${sets.name} COLLATE NOCASE` : sets[field];
+    const soonest = db
+      .select({
+        secretSetId: secretExpiries.secretSetId,
+        expiresAt: sql<number>`min(${epochMillis(secretExpiries.expiresAt)})`.as("soonest_expiry_at"),
+      })
+      .from(secretExpiries)
+      .groupBy(secretExpiries.secretSetId)
+      .as("soonest");
+    const field = orderedBy(order, SECRET_SET_ORDER);
+    const key =
+      field === "name"
+        ? sql`${sets.name} COLLATE NOCASE`
+        : field === "expiresAt"
+          ? sql`coalesce(${soonest.expiresAt}, ${absentKey(order)})`
+          : sets[field];
     const descending = order.endsWith("Descending");
     const sort = descending ? desc : asc;
     const compare = descending ? lt : gt;
@@ -1794,8 +1835,9 @@ export class Tenant extends TenantArbiters {
             ),
           );
     const rows = db
-      .select()
+      .select({ ...getTableColumns(sets), expiresAt: soonest.expiresAt })
       .from(sets)
+      .leftJoin(soonest, eq(soonest.secretSetId, sets.secretSetId))
       .where(and(matches, cursor))
       .orderBy(sort(key), sort(sets.secretSetId))
       .limit(limit + 1)
@@ -1809,7 +1851,8 @@ export class Tenant extends TenantArbiters {
       secretSets.push(read.secretSet);
     }
     const last = rows.at(-1);
-    const nextCursor = hasMore && last !== undefined ? `${order}:${last.secretSetId}:${last[field]}` : null;
+    const nextCursor =
+      hasMore && last !== undefined ? `${order}:${last.secretSetId}:${last[field] ?? absentKey(order)}` : null;
     return { kind: "Read", secretSets, nextCursor };
   }
 

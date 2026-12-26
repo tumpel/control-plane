@@ -487,7 +487,7 @@ const handleListMembers = async (url: URL, env: Env, caller: Caller): Promise<Re
   );
   const page = listedPage(members, query.value, "CreatedDescending", (member, order) => ({
     id: member.principalId,
-    key: member[orderedBy(order, { Created: "createdAt", Updated: "updatedAt", Email: "email" })],
+    key: member[orderedBy(order, { Created: "createdAt", Updated: "updatedAt", Email: "email", Role: "role" })],
   }));
   return json(PrincipalPageSchema.parse(page));
 };
@@ -501,11 +501,9 @@ const handleListInvitations = async (url: URL, env: Env, caller: Caller): Promis
   );
   const page = listedPage(invitations, query.value, "CreatedDescending", (invitation, order) => ({
     id: invitation.invitationId,
-    key: order.startsWith("Email")
-      ? invitation.email
-      : order.startsWith("Expires")
-        ? Date.parse(invitation.expiresAt)
-        : invitation.createdAt,
+    key: order.startsWith("Expires")
+      ? Date.parse(invitation.expiresAt)
+      : invitation[orderedBy(order, { Created: "createdAt", Email: "email", Role: "role" })],
   }));
   return json(InvitationPageSchema.parse(page));
 };

@@ -4198,7 +4198,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const { startedBy } = input;
       if (startedBy.kind === "Trigger" && this.records.fired(startedBy)) return "Superseded";
       if (claim !== null && claim() !== null) return "Superseded";
-      if (startedBy.kind === "Trigger" && !this.records.fire(startedBy) && claim === null) return "Superseded";
+      if (startedBy.kind === "Trigger" && !this.records.fire(startedBy, now) && claim === null) return "Superseded";
       return null;
     };
     let refused: StartPrebuildRefused | "Superseded" | null = null;

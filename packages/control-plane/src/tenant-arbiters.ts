@@ -120,7 +120,7 @@ export abstract class TenantArbiters extends TenantCrews {
     after,
     provider,
   }: TenantInput<"listArbiters">): TenantResult<"listArbiters"> {
-    const field = orderedBy(order, NAMED_ORDER);
+    const field = orderedBy(order, { ...NAMED_ORDER, Provider: "provider", Model: "model" });
     const page = keyset(order, arbiters[field], arbiters.arbiterId, after);
     const rows = durableDb(this.ctx.storage, tenantSchema)
       .select()

@@ -223,7 +223,7 @@ after(async () => {
   server.close();
 });
 
-test("a suspend writes its session twice and one event, and an archive writes its session, its place in the two closed orders, one event, the box to discard and the snapshots to delete", async () => {
+test("a suspend writes its session twice and one event, and an archive writes its session, its place in the three indexes of closed sessions, one event, the box to discard and the snapshots to delete", async () => {
   await storeSessions("suspending", 1, "Idle", "Completed");
   const snapshot = {
     snapshotId: "kept",
@@ -251,13 +251,24 @@ test("a suspend writes its session twice and one event, and an archive writes it
   const event = 1;
   const suspend = 1 + 1 + event;
   const session = 1;
-  const closedOrders = 2;
+  const closedIndexes = 3;
   const discard = 1;
   const queuedDeletion = 3;
   assert.equal(due.written + suspended.written, suspend);
-  assert.equal(archived.written, session + closedOrders + event + discard + queuedDeletion);
+  assert.equal(archived.written, session + closedIndexes + event + discard + queuedDeletion);
   await rowsOf("alarm");
   points.length = 0;
+});
+
+test("the personas ordered by last use read the open sessions and one archived session each", async () => {
+  await store("INSERT INTO secret_sets (secret_set_id, name, created_at, updated_at) VALUES ('used', 'used', 1, 1)");
+  await store("INSERT INTO persona_secret_sets (persona_id, secret_set_id) VALUES ('persona', 'used')");
+  const { personas } = await call("listPersonas", { order: "LastUsedDescending" });
+  const { read } = await rowsOf("listPersonas");
+  assert.equal((personas as { lastUsedAt: number }[])[0]?.lastUsedAt, ARCHIVED);
+  assert.ok(read <= 200, `the personas read ${read} rows`);
+  await store("DELETE FROM persona_secret_sets");
+  await store("DELETE FROM secret_sets");
 });
 
 test("a heartbeat reads the open sessions and the waiting turns, not the archived sessions", async () => {

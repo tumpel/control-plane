@@ -1011,6 +1011,7 @@ export const sessionRecords = sqliteTable(
     refusedWakes: text("refused_wakes").notNull().default(sql`'{}'`),
   },
   (table) => [
+    index("session_records_closed_persona").on(table.personaId, table.lastTurnAt).where(sql`is_open = 0`),
     index("session_records_closed_created").on(table.createdAt, table.sessionId).where(sql`is_open = 0`),
     index("session_records_closed").on(table.updatedAt, table.sessionId).where(sql`is_open = 0`),
     index("session_records_open").on(table.hostId, table.sessionId).where(sql`is_open = 1`),
@@ -1130,6 +1131,14 @@ export const triggerCronSchedules = sqliteTable("trigger_cron_schedules", {
     .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
   expression: text("expression").notNull(),
   timeZone: text("time_zone").notNull(),
+});
+
+export const triggerEventLastRuns = sqliteTable("trigger_event_last_runs", {
+  triggerId: text("trigger_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+  firedAt: integer("fired_at").notNull(),
 });
 
 export const triggerFirings = sqliteTable(
@@ -1279,6 +1288,14 @@ export const wakeSchedules = sqliteTable(
     unique().on(table.name),
   ],
 );
+
+export const wakeTriggerLastRuns = sqliteTable("wake_trigger_last_runs", {
+  triggerId: text("trigger_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => wakeTriggers.triggerId, { onDelete: "cascade" }),
+  firedAt: integer("fired_at").notNull(),
+});
 
 export const wakeTriggers = sqliteTable(
   "wake_triggers",
