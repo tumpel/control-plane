@@ -77,7 +77,7 @@ import {
   PREBUILD_CHANNEL_PROTOCOL,
   UNNAMED_MODEL_CHANNEL_PROTOCOL,
 } from "./channel/protocol.ts";
-import { SETUP_BOX } from "./claude-setup.ts";
+import { SIZED_SETUP_BOX } from "./claude-setup.ts";
 import {
   addCost,
   compactorOf,
@@ -1505,7 +1505,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const persona = this.personaRow(personaId);
     if (persona !== null) return persona;
     if (this.setupOwner(personaId))
-      return { name: SETUP_PERSONA_NAME, ...SETUP_BOX, boxRetention: "Warm", tumpelMcp: false };
+      return { name: SETUP_PERSONA_NAME, ...SIZED_SETUP_BOX, boxRetention: "Warm", tumpelMcp: false };
     throw new Error(`persona ${personaId} is gone, so its box size is unknown`);
   }
 
