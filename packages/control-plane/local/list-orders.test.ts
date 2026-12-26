@@ -224,6 +224,22 @@ test("triggers order by their next and last run, a refused start counts as a run
   assert.deepEqual((await ordered("LastRunDescending")).slice(0, 2), ["ran", "started"]);
 });
 
+test("a wake trigger set again without a change answers with its last run", async () => {
+  const { call, runTurn } = await openTenant("wakes", []);
+  await runTurn("woken", "host", 1024);
+  const by = { principalId: "principal", caller: { kind: "Person", principalId: "principal" } };
+  const wake = { source: { kind: "GitHub", event: "status", conditions: [] }, prompt: "Look" };
+  const set = async (triggerId: string): Promise<(number | undefined)[]> => {
+    const input = { sessionId: "woken", wakeName: "pr-1", triggers: [{ ...wake, triggerId }], ...by, now: 1 };
+    const answer = (await call("setWakeTriggers", input)) as { set: { triggers: { lastRunAt?: number }[] } };
+    return answer.set.triggers.map(({ lastRunAt }) => lastRunAt);
+  };
+  assert.deepEqual(await set("one"), [undefined]);
+  const refusal = { code: "InvalidRequest", detail: "detail", fix: "fix" };
+  await call("triggerFired", { triggerId: "one", deliveryId: "a", fired: { kind: "Refused", refusal }, now: 5 });
+  assert.deepEqual(await set("two"), [5]);
+});
+
 test("prebuild configurations order by each column and keep the repositories a search matches", async () => {
   const { call, store, runTurn } = await openTenant("prebuilds", []);
   const rows = {

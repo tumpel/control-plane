@@ -76,8 +76,8 @@ const SESSION_VIEW_LIMIT = 20;
 
 const pageWith = <Item>(items: Item[] | null, nextCursor: string | null) => ({ items: items ?? [], nextCursor });
 
-const summaryOf = ({ prompt: _prompt, ...summary }: Trigger, lastRunAt?: number) =>
-  TriggerSummarySchema.parse({ ...summary, lastRunAt });
+const summaryOf = ({ prompt: _prompt, ...summary }: Trigger, lastRunAt: number | null) =>
+  TriggerSummarySchema.parse({ ...summary, lastRunAt: lastRunAt ?? undefined });
 
 const wakeOf = (
   held: Pick<WakeTrigger, "sessionId" | "wakeName" | "name">,
@@ -376,7 +376,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       limit,
       order,
       (row) => ({ id: row.triggerId, key: row[field] ?? absentKey(order) }),
-      ({ triggerId, lastRunAt }) => summaryOf(this.presentTrigger(tenantId, triggerId), lastRunAt ?? undefined),
+      ({ triggerId, lastRunAt }) => summaryOf(this.presentTrigger(tenantId, triggerId), lastRunAt),
     );
     const total = withTotal ? this.db().select({ total: count() }).from(listed).where(matches).get()?.total : undefined;
     return { triggers: items, nextCursor, total };
@@ -630,7 +630,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     }));
     const listed = this.listedTriggers();
     const named = db
-      .select({ triggerId: listed.triggerId, name: listed.name })
+      .select({ triggerId: listed.triggerId, name: listed.name, lastRunAt: listed.lastRunAt })
       .from(listed)
       .where(
         inJsonList(
@@ -655,7 +655,12 @@ export abstract class TenantTriggers extends TenantWebhooks {
       wakeAccepted(this.records, sessionId, wakeName);
       if (removedTriggerIds.length > 0) this.restartStoppedTimer(sessionId, now);
     });
-    return { kind: "Set", triggers: set.map((wake) => summaryOf(triggerOfWake(tenantId, wake))), removedTriggerIds };
+    const lastRunOf = (triggerId: string) => named.find((kept) => kept.triggerId === triggerId)?.lastRunAt ?? null;
+    return {
+      kind: "Set",
+      triggers: set.map((wake) => summaryOf(triggerOfWake(tenantId, wake), lastRunOf(wake.triggerId))),
+      removedTriggerIds,
+    };
   }
 
   private storeWakes(
