@@ -89,12 +89,13 @@ const list = async (url: URL, env: Env, caller: Caller): Promise<Response> => {
   if (!query.ok) return query.response;
   const { repository, ...window } = query.value;
   const target = repository === undefined ? null : githubRepository(repository);
-  if (repository !== undefined && target === null) return json({ items: [], nextCursor: null });
-  const { prebuildConfigurations, nextCursor } = await tenantApi(env.TENANT, caller.tenantId).call(
+  if (repository !== undefined && target === null)
+    return json({ items: [], nextCursor: null, ...(window.withTotal ? { total: 0 } : {}) });
+  const { prebuildConfigurations, ...page } = await tenantApi(env.TENANT, caller.tenantId).call(
     "listPrebuildConfigurations",
     { ...window, tenantId: caller.tenantId, repository: target === null ? null : repositoryUrl(target) },
   );
-  return json({ items: prebuildConfigurations, nextCursor });
+  return json({ items: prebuildConfigurations, ...page });
 };
 
 const branchExists = async (

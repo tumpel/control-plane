@@ -148,6 +148,7 @@ import {
   type Parsed,
   parseBody,
   problem,
+  queryOf,
   type Refused,
   readJson,
   readParams,
@@ -664,6 +665,7 @@ const handlePersonasList = async (request: Request, url: URL, env: Env): Promise
         })),
       })),
       nextCursor: page.nextCursor,
+      total: page.total,
     }),
   );
 };
@@ -671,7 +673,9 @@ const handlePersonasList = async (request: Request, url: URL, env: Env): Promise
 const handlePersonasListMetadata = async (request: Request, url: URL, env: Env): Promise<Response> => {
   const page = await personaPage(request, url, env, "personas.listMetadata");
   if (page instanceof Response) return page;
-  return json(PersonaMetadataListSchema.parse({ items: page.personas, nextCursor: page.nextCursor }));
+  return json(
+    PersonaMetadataListSchema.parse({ items: page.personas, nextCursor: page.nextCursor, total: page.total }),
+  );
 };
 
 const personaNotFound = (personaId: string): Response =>
@@ -1163,12 +1167,7 @@ const handlePersonaFileUpload = async (request: Request, _url: URL, env: Env): P
 const handleSecretSetsList = async (request: Request, url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
-  const query = Object.fromEntries(url.searchParams);
-  const limit = query.limit;
-  const parsed = SecretSetQuery.safeParse({
-    ...query,
-    limit: limit !== undefined && /^\d+$/.test(limit) ? Number(limit) : limit,
-  });
+  const parsed = SecretSetQuery.safeParse(queryOf(url, ["limit"], ["withTotal"]));
   if (!parsed.success) {
     return problem(400, {
       code: "InvalidRequest",
@@ -1182,7 +1181,7 @@ const handleSecretSetsList = async (request: Request, url: URL, env: Env): Promi
     ...parsed.data,
   });
   if (read.kind === "Unreadable") return unreadable("secretSets.list", read);
-  return json(SecretSetPageSchema.parse({ items: read.secretSets, nextCursor: read.nextCursor }));
+  return json(SecretSetPageSchema.parse({ items: read.secretSets, nextCursor: read.nextCursor, total: read.total }));
 };
 
 const handleSecretSetCreate = async (request: Request, _url: URL, env: Env): Promise<Response> => {

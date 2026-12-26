@@ -6,7 +6,7 @@ import {
   type ConnectorWebhookSchema,
   type SetStaticTokenResultSchema,
 } from "@tumpel/schemas";
-import { and, eq, inArray, lte, ne, sql } from "drizzle-orm";
+import { and, count, eq, inArray, lte, ne, sql } from "drizzle-orm";
 import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
 import {
@@ -267,6 +267,7 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
     order = "CreatedDescending",
     limit = PAGE_LIMIT,
     after,
+    withTotal,
   }: TenantInput<"listConnectors">): TenantResult<"listConnectors"> {
     const matches = searched(
       search,
@@ -297,7 +298,13 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
       );
     };
     const { items, nextCursor } = page();
-    return { connectors: items.map((row) => this.presentConnector(tenantId, toNameRow(row), now)), nextCursor };
+    const total = withTotal
+      ? this.connectorDb()
+          .select({ total: count() })
+          .from(this.selectConnectorNames().where(matches).as("matches"))
+          .get()?.total
+      : undefined;
+    return { connectors: items.map((row) => this.presentConnector(tenantId, toNameRow(row), now)), nextCursor, total };
   }
 
   protected getConnector(tenantId: string, connectorId: string, now: number): Connector | null {

@@ -563,11 +563,11 @@ export const handleTriggers = async (
     const { tenantId } = caller;
     const query = listQuery(url, pagedQuery(TriggerListQuerySchema, "CreatedDescending"), "triggers.list");
     if (!query.ok) return query.response;
-    const { triggers, nextCursor } = await tenantApi(env.TENANT, tenantId).call("listTriggers", {
+    const { triggers, ...page } = await tenantApi(env.TENANT, tenantId).call("listTriggers", {
       tenantId,
       ...query.value,
     });
-    return json(TriggerPageSchema.parse({ items: triggers, nextCursor }));
+    return json(TriggerPageSchema.parse({ items: triggers, ...page }));
   }
   const raw = decodeURIComponent(match?.[1] ?? "");
   const path = TriggerPathSchema.safeParse({ triggerId: raw });

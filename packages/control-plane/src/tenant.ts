@@ -15,6 +15,7 @@ import {
 import {
   and,
   asc,
+  count,
   desc,
   eq,
   exists,
@@ -1385,6 +1386,7 @@ export class Tenant extends TenantArbiters {
     after,
     harness,
     secretSetId,
+    withTotal,
   }: TenantInput<"listPersonas">): TenantResult<"listPersonas"> {
     const { personas, personaMaxIdle, personaSecretSets, sessionRecords } = tenantSchema;
     const opened = this.tenantDb
@@ -1419,20 +1421,18 @@ export class Tenant extends TenantArbiters {
                 ),
               ),
           );
+    const matches = and(
+      eq(personas.tenantId, tenantId),
+      searched(search, personas.name, personas.harness),
+      harness === undefined ? undefined : eq(personas.harness, harness),
+      inSet,
+    );
     const rows = this.tenantDb
       .select({ ...getTableColumns(personas), maxIdleSeconds: personaMaxIdle.maxIdleSeconds, lastUsedAt })
       .from(personas)
       .leftJoin(personaMaxIdle, eq(personaMaxIdle.personaId, personas.personaId))
       .leftJoin(opened, eq(opened.personaId, personas.personaId))
-      .where(
-        and(
-          eq(personas.tenantId, tenantId),
-          searched(search, personas.name, personas.harness),
-          harness === undefined ? undefined : eq(personas.harness, harness),
-          inSet,
-          page.where,
-        ),
-      )
+      .where(and(matches, page.where))
       .orderBy(...page.orderBy)
       .limit(limit + 1)
       .all();
@@ -1443,7 +1443,10 @@ export class Tenant extends TenantArbiters {
       (row) => ({ id: row.personaId, key: byHarness ? [row.harness, row.name] : (row[field] ?? absentKey(order)) }),
       (row) => ({ ...this.persona(row), lastUsedAt: row.lastUsedAt ?? undefined }),
     );
-    return { personas: items, nextCursor };
+    const total = withTotal
+      ? this.tenantDb.select({ total: count() }).from(personas).where(matches).get()?.total
+      : undefined;
+    return { personas: items, nextCursor, total };
   }
 
   protected getPersona(tenantId: string, personaId: string): StoredPersona | null {
@@ -1791,6 +1794,7 @@ export class Tenant extends TenantArbiters {
     order = DEFAULT_SECRET_SET_ORDER,
     limit = 100,
     after,
+    withTotal,
   }: TenantInput<"listSecretSets">): TenantResult<"listSecretSets">["read"] {
     const { secretExpiries, secretSets: sets, secretValues: members } = tenantSchema;
     const db = this.tenantDb;
@@ -1853,7 +1857,8 @@ export class Tenant extends TenantArbiters {
     const last = rows.at(-1);
     const nextCursor =
       hasMore && last !== undefined ? `${order}:${last.secretSetId}:${last[field] ?? absentKey(order)}` : null;
-    return { kind: "Read", secretSets, nextCursor };
+    const total = withTotal ? db.select({ total: count() }).from(sets).where(matches).get()?.total : undefined;
+    return { kind: "Read", secretSets, nextCursor, total };
   }
 
   protected getSecretSet(tenantId: string, secretSetId: string): SecretSetRead {

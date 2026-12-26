@@ -11,7 +11,7 @@ import {
   TriggerSummarySchema,
   type UpdateTriggerResultSchema,
 } from "@tumpel/schemas";
-import { and, eq, lte, type SQL, sql } from "drizzle-orm";
+import { and, count, eq, lte, type SQL, sql } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
@@ -76,7 +76,8 @@ const SESSION_VIEW_LIMIT = 20;
 
 const pageWith = <Item>(items: Item[] | null, nextCursor: string | null) => ({ items: items ?? [], nextCursor });
 
-const summaryOf = ({ prompt: _prompt, ...summary }: Trigger) => TriggerSummarySchema.parse(summary);
+const summaryOf = ({ prompt: _prompt, ...summary }: Trigger, lastRunAt?: number) =>
+  TriggerSummarySchema.parse({ ...summary, lastRunAt });
 
 const wakeOf = (
   held: Pick<WakeTrigger, "sessionId" | "wakeName" | "name">,
@@ -354,20 +355,19 @@ export abstract class TenantTriggers extends TenantWebhooks {
     after,
     personaId,
     sessionId,
+    withTotal,
   }: TenantInput<"listTriggers">): TenantResult<"listTriggers"> {
     const field = orderedBy(order, TRIGGER_ORDER);
     const listed = sessionId === undefined ? this.listedTriggers() : this.listedWakes(sessionId);
     const page = keyset(order, sql`coalesce(${listed[field]}, ${absentKey(order)})`, listed.triggerId, after);
+    const matches = and(
+      searched(search, sql`${listed.name}`, sql`${listed.prompt}`),
+      personaId === undefined ? undefined : eq(listed.personaId, personaId),
+    );
     const rows = this.db()
       .select()
       .from(listed)
-      .where(
-        and(
-          searched(search, sql`${listed.name}`, sql`${listed.prompt}`),
-          personaId === undefined ? undefined : eq(listed.personaId, personaId),
-          page.where,
-        ),
-      )
+      .where(and(matches, page.where))
       .orderBy(...page.orderBy)
       .limit(limit + 1)
       .all();
@@ -376,9 +376,10 @@ export abstract class TenantTriggers extends TenantWebhooks {
       limit,
       order,
       (row) => ({ id: row.triggerId, key: row[field] ?? absentKey(order) }),
-      ({ triggerId }) => summaryOf(this.presentTrigger(tenantId, triggerId)),
+      ({ triggerId, lastRunAt }) => summaryOf(this.presentTrigger(tenantId, triggerId), lastRunAt ?? undefined),
     );
-    return { triggers: items, nextCursor };
+    const total = withTotal ? this.db().select({ total: count() }).from(listed).where(matches).get()?.total : undefined;
+    return { triggers: items, nextCursor, total };
   }
 
   protected async readSessionView(input: TenantInput<"readSessionView">): Promise<SessionView | null> {

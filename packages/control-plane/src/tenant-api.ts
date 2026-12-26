@@ -538,7 +538,7 @@ const RecordRulingOutcomeInputSchema = GetRulingInputSchema.extend({
 export const TENANT_OPERATIONS = {
   listArbiters: {
     input: ListArbitersInputSchema.extend(ArbiterListQuerySchema.shape),
-    result: z.object({ arbiters: ArbiterSchema.array(), nextCursor: ArbiterPageSchema.shape.nextCursor }),
+    result: ArbiterPageSchema.omit({ items: true }).extend({ arbiters: ArbiterSchema.array() }),
   },
   getArbiter: { input: GetArbiterInputSchema, result: z.object({ arbiter: ArbiterSchema.nullable() }) },
   createArbiter: { input: CreateArbiterInputSchema, result: ArbiterWrittenSchema },

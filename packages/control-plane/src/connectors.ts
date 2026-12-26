@@ -369,12 +369,12 @@ export const handleConnectors = async (
   if (listing) {
     const query = listQuery(url, pagedQuery(ConnectorListQuerySchema, "CreatedDescending"), "connectors.list");
     if (!query.ok) return query.response;
-    const { connectors, nextCursor } = await tenantApi(env.TENANT, caller.tenantId).call("listConnectors", {
+    const { connectors, ...page } = await tenantApi(env.TENANT, caller.tenantId).call("listConnectors", {
       tenantId: caller.tenantId,
       now: Date.now(),
       ...query.value,
     });
-    return json(ConnectorPageSchema.parse({ items: connectors, nextCursor }));
+    return json(ConnectorPageSchema.parse({ items: connectors, ...page }));
   }
   if (creating) return create(request, env, caller, pathname === "/v1/static-connectors" ? "Static" : "OAuth");
   const raw = one?.[1] ?? authorizing ?? tokenFor ?? "";

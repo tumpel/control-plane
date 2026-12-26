@@ -294,8 +294,8 @@ export const handleArbiters = async (
   if (listing) {
     const query = listQuery(url, pagedQuery(ArbiterListQuerySchema, "CreatedDescending"), "arbiters.list");
     if (!query.ok) return query.response;
-    const { arbiters, nextCursor } = await tenant.call("listArbiters", { tenantId, ...query.value });
-    return json(ArbiterPageSchema.parse({ items: arbiters, nextCursor }));
+    const { arbiters, ...page } = await tenant.call("listArbiters", { tenantId, ...query.value });
+    return json(ArbiterPageSchema.parse({ items: arbiters, ...page }));
   }
   const raw = decodeURIComponent(matched ?? ruled ?? "");
   const path = ArbiterPathSchema.safeParse({ arbiterId: raw });

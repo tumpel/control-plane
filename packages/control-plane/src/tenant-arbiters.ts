@@ -5,7 +5,7 @@ import {
   type RulingListQuerySchema,
   RulingMetadataSchema,
 } from "@tumpel/schemas";
-import { and, desc, eq, type SQL, sql } from "drizzle-orm";
+import { and, count, desc, eq, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
@@ -119,20 +119,20 @@ export abstract class TenantArbiters extends TenantCrews {
     limit = PAGE_LIMIT,
     after,
     provider,
+    withTotal,
   }: TenantInput<"listArbiters">): TenantResult<"listArbiters"> {
     const field = orderedBy(order, { ...NAMED_ORDER, Provider: "provider", Model: "model" });
     const page = keyset(order, arbiters[field], arbiters.arbiterId, after);
-    const rows = durableDb(this.ctx.storage, tenantSchema)
+    const matches = and(
+      eq(arbiters.tenantId, tenantId),
+      searched(search, arbiters.name, arbiters.model),
+      provider === undefined ? undefined : eq(arbiters.provider, provider),
+    );
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const rows = db
       .select()
       .from(arbiters)
-      .where(
-        and(
-          eq(arbiters.tenantId, tenantId),
-          searched(search, arbiters.name, arbiters.model),
-          provider === undefined ? undefined : eq(arbiters.provider, provider),
-          page.where,
-        ),
-      )
+      .where(and(matches, page.where))
       .orderBy(...page.orderBy)
       .limit(limit + 1)
       .all();
@@ -143,7 +143,8 @@ export abstract class TenantArbiters extends TenantCrews {
       (row) => ({ id: row.arbiterId, key: row[field] }),
       (row) => ArbiterSchema.parse(row),
     );
-    return { arbiters: items, nextCursor };
+    const total = withTotal ? db.select({ total: count() }).from(arbiters).where(matches).get()?.total : undefined;
+    return { arbiters: items, nextCursor, total };
   }
 
   protected getArbiter(tenantId: string, arbiterId: string): Arbiter | null {
