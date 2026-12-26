@@ -613,7 +613,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
             .map(({ imageDigest }) => imageDigest)
         : [];
     await this.dropHolds(tenantId, dropped);
-    const late = this.records.transaction(() => {
+    const last = this.records.transaction(() => {
       const prebuildIds = db
         .select({ prebuildId: builds.prebuildId })
         .from(builds)
@@ -622,15 +622,17 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         .map(({ prebuildId }) => prebuildId);
       this.queueLayerDeletions(prebuildIds, now);
       db.delete(configs).where(eq(configs.prebuildConfigurationId, prebuildConfigurationId)).run();
-      if (dropped.length > 0) db.delete(baseImages).where(inArray(baseImages.imageDigest, dropped)).run();
-      if (this.hasConfigurations()) return [];
+      if (this.hasConfigurations()) {
+        if (dropped.length > 0) db.delete(baseImages).where(inArray(baseImages.imageDigest, dropped)).run();
+        return [];
+      }
       return db.delete(baseImages).returning({ imageDigest: baseImages.imageDigest }).all();
     });
+    await this.armAlarm();
     await this.dropHolds(
       tenantId,
-      late.map(({ imageDigest }) => imageDigest),
+      last.map(({ imageDigest }) => imageDigest),
     );
-    await this.armAlarm();
     await this.flushSnapshotDeletions(tenantId, now);
     return true;
   }
@@ -647,16 +649,12 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   private async holdBase(tenantId: string, base: BaseImage, now: number): Promise<void> {
     const { imageDigest, kernelDigest, manifestDigest } = base;
     await this.env.RELEASES.put(baseHoldKey(imageDigest, tenantId), JSON.stringify(base));
-    const held = this.records.transaction(() => {
-      if (!this.hasConfigurations()) return false;
-      this.prebuildDb()
-        .insert(baseImages)
-        .values({ imageDigest, kernelDigest, manifestDigest, releasedAt: now })
-        .onConflictDoNothing()
-        .run();
-      return true;
-    });
-    if (!held) await this.dropHolds(tenantId, [imageDigest]);
+    if (!this.hasConfigurations()) return this.dropHolds(tenantId, [imageDigest]);
+    this.prebuildDb()
+      .insert(baseImages)
+      .values({ imageDigest, kernelDigest, manifestDigest, releasedAt: now })
+      .onConflictDoNothing()
+      .run();
   }
 
   protected async prebuildPushed({

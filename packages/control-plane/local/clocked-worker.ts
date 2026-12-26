@@ -152,7 +152,7 @@ const olderTenants = new Set<string>();
 export class Tenant extends LiveTenant {
   private readonly tenantId = String(this.ctx.id.name);
   private endsNext: "Reset" | "Fault" | null = null;
-  private readonly dropStarts = Promise.withResolvers<void>();
+  private readonly dropLands = Promise.withResolvers<void>();
   private readonly dropEnds = Promise.withResolvers<void>();
 
   constructor(...[ctx, env]: ConstructorParameters<typeof LiveTenant>) {
@@ -213,14 +213,14 @@ export class Tenant extends LiveTenant {
 
   holdDrop(): void {
     this.onNext("RELEASES", "delete", async (keys) => {
-      this.dropStarts.resolve();
-      await this.dropEnds.promise;
       await this.env.RELEASES.delete(keys);
+      this.dropLands.resolve();
+      await this.dropEnds.promise;
     });
   }
 
-  dropStarted(): Promise<void> {
-    return this.dropStarts.promise;
+  dropLanded(): Promise<void> {
+    return this.dropLands.promise;
   }
 
   finishDrop(): void {

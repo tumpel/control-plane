@@ -34,7 +34,7 @@ type LocalEnv = {
       armedAt(): Promise<number | null>;
       restart(): Promise<void>;
       holdDrop(): Promise<void>;
-      dropStarted(): Promise<void>;
+      dropLanded(): Promise<void>;
       finishDrop(): Promise<void>;
     };
   };
