@@ -321,6 +321,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     order = "CreatedDescending",
     limit = 100,
     after,
+    withTotal,
   }: TenantInput<"listPrebuildConfigurations">): TenantResult<"listPrebuildConfigurations"> {
     const db = this.prebuildDb();
     const newest = db
@@ -334,17 +335,15 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     const field = orderedBy(order, CONFIGURATION_ORDER);
     const key = field === "newestStartedAt" ? sql`coalesce(${newest.startedAt}, ${absentKey(order)})` : configs[field];
     const page = keyset(order, key, configs.prebuildConfigurationId, after);
+    const matches = and(
+      repository === null ? undefined : eq(configs.repository, repository),
+      searched(search, configs.repository),
+    );
     const rows = db
       .select({ ...getTableColumns(configs), newestStartedAt: newest.startedAt })
       .from(configs)
       .leftJoin(newest, eq(newest.prebuildConfigurationId, configs.prebuildConfigurationId))
-      .where(
-        and(
-          repository === null ? undefined : eq(configs.repository, repository),
-          searched(search, configs.repository),
-          page.where,
-        ),
-      )
+      .where(and(matches, page.where))
       .orderBy(...page.orderBy)
       .limit(limit + 1)
       .all();
@@ -355,7 +354,8 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       (row) => ({ id: row.prebuildConfigurationId, key: row[field] ?? absentKey(order) }),
       (row) => this.presentConfiguration(row),
     );
-    return { prebuildConfigurations: items, nextCursor };
+    const total = withTotal ? db.select({ total: count() }).from(configs).where(matches).get()?.total : undefined;
+    return { prebuildConfigurations: items, nextCursor, total };
   }
 
   protected getPrebuildConfiguration(prebuildConfigurationId: string): PrebuildConfiguration | null {

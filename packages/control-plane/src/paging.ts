@@ -8,11 +8,13 @@ export interface PageQuery {
   order?: string | undefined;
   limit?: number | undefined;
   after?: string | undefined;
+  withTotal?: boolean | undefined;
 }
 
 export interface Page<Item> {
   items: Item[];
   nextCursor: string | null;
+  total?: number | undefined;
 }
 
 export type Key = string | number;
@@ -95,7 +97,7 @@ export const listQuery = <Output>(
   url: URL,
   schema: z.ZodType<Output>,
   operation: string,
-  { flags = [], lists = [] }: QueryShape = {},
+  { flags = ["withTotal"], lists = [] }: QueryShape = {},
 ): Parsed<Output> => {
   const parsed = schema.safeParse(queryOf(url, ["limit"], flags, lists));
   if (parsed.success) return { ok: true, value: parsed.data };
@@ -205,12 +207,13 @@ export const pageItems = <Item>(
 
 export const listedPage = <Item>(
   items: readonly Item[],
-  { order, limit = PAGE_LIMIT, after }: PageQuery,
+  { order, limit = PAGE_LIMIT, after, withTotal }: PageQuery,
   defaultOrder: string,
   position: (item: Item, order: string) => Position,
 ): Page<Item> => {
   const ordered = order ?? defaultOrder;
-  return pageItems(items, { order: ordered, limit, after }, (item) => position(item, ordered));
+  const page = pageItems(items, { order: ordered, limit, after }, (item) => position(item, ordered));
+  return withTotal ? { ...page, total: items.length } : page;
 };
 
 export const orderedBy = <Field extends string>(order: string, fields: Readonly<Record<string, Field>>): Field => {

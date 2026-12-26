@@ -9,17 +9,21 @@ after(() => harness.close());
 const DEVICE = randomBytes(32).toString("base64url");
 
 type Call = Awaited<ReturnType<typeof openTenant>>["call"];
-type Listed = Record<string, string> & { nextCursor: string | null };
+type Listed = Record<string, string> & { nextCursor: string | null; total?: number };
+type Read = [ids: string[], next: string | null, total: number | undefined];
 
-const everyId = async (read: (after: string | undefined) => Promise<[string[], string | null]>): Promise<string[]> => {
+const everyId = async (read: (after: string | undefined) => Promise<Read>): Promise<string[]> => {
   const ids: string[] = [];
+  const totals = new Set<number | undefined>();
   let cursor: string | undefined;
   do {
-    const [page, next] = await read(cursor);
+    const [page, next, total] = await read(cursor);
     ids.push(...page);
+    totals.add(total);
     assert.ok(ids.length < 20, `the pages repeat: ${ids.join(", ")}`);
     cursor = next ?? undefined;
   } while (cursor !== undefined);
+  assert.deepEqual([...totals], [ids.length]);
   return ids;
 };
 
@@ -27,20 +31,33 @@ const tenantOrder =
   (call: Call, operation: string, list: string, id: string, input: object = {}) =>
   (order: string): Promise<string[]> =>
     everyId(async (after) => {
-      const answer = (await call(operation, { ...input, order, limit: 1, after })) as object;
+      const answer = (await call(operation, { ...input, order, limit: 1, after, withTotal: true })) as object;
       const page = ((answer as { read?: object }).read ?? answer) as Listed;
-      return [(page[list] as unknown as Record<string, string>[]).map((item) => item[id] ?? ""), page.nextCursor];
+      return [
+        (page[list] as unknown as Record<string, string>[]).map((item) => item[id] ?? ""),
+        page.nextCursor,
+        page.total,
+      ];
     });
 
 const requestOrder =
   (path: string, id: string) =>
   (order: string): Promise<string[]> =>
     everyId(async (after) => {
-      const query = new URLSearchParams({ order, limit: "1", ...(after === undefined ? {} : { after }) });
+      const query = new URLSearchParams({
+        order,
+        limit: "1",
+        withTotal: "true",
+        ...(after === undefined ? {} : { after }),
+      });
       const response = await harness.fetch(`${path}?${query}`, { headers: { authorization: `Bearer ${DEVICE}` } });
-      const page = (await response.json()) as { items: Record<string, string>[]; nextCursor: string | null };
+      const page = (await response.json()) as {
+        items: Record<string, string>[];
+        nextCursor: string | null;
+        total?: number;
+      };
       assert.equal(response.status, 200, JSON.stringify(page));
-      return [page.items.map((item) => item[id] ?? ""), page.nextCursor];
+      return [page.items.map((item) => item[id] ?? ""), page.nextCursor, page.total];
     });
 
 const bothWays = async (
@@ -74,9 +91,11 @@ test("personas order by the newest turn of an open or an archived session, unuse
     ["persona", "archived", "unused-1", "unused-2"],
     ["archived", "persona", "unused-2", "unused-1"],
   );
-  const { personas } = (await call("listPersonas", { order: "LastUsedDescending" })) as {
+  const { personas, total } = (await call("listPersonas", { order: "LastUsedDescending" })) as {
     personas: { lastUsedAt?: number }[];
+    total?: number;
   };
+  assert.equal(total, undefined);
   assert.deepEqual(
     personas.map(({ lastUsedAt }) => lastUsedAt),
     [90, 50, undefined, undefined],
@@ -190,9 +209,35 @@ test("triggers order by their next and last run, a refused start counts as a run
   assert.deepEqual((await ordered("NextRunDescending")).slice(0, 2), ["ran", "armed"]);
   assert.equal((await ordered("NextRunAscending")).length, 6);
 
+  const { triggers } = (await call("listTriggers", { order: "LastRunDescending" })) as {
+    triggers: { name: string; lastRunAt?: number }[];
+  };
+  assert.deepEqual(triggers.map(({ name, lastRunAt }) => [name, lastRunAt]).slice(0, 4), [
+    ["refused", noon + 3],
+    ["ran", noon + 2],
+    ["started", noon + 1],
+    [triggers[3]?.name, undefined],
+  ]);
+
   const update = { patch: { source: daily }, principalId: "principal", now: noon + 4 };
   await call("updateTrigger", { triggerId: refused, ...update });
   assert.deepEqual((await ordered("LastRunDescending")).slice(0, 2), ["ran", "started"]);
+});
+
+test("a wake trigger set again without a change answers with its last run", async () => {
+  const { call, runTurn } = await openTenant("wakes", []);
+  await runTurn("woken", "host", 1024);
+  const by = { principalId: "principal", caller: { kind: "Person", principalId: "principal" } };
+  const wake = { source: { kind: "GitHub", event: "status", conditions: [] }, prompt: "Look" };
+  const set = async (triggerId: string): Promise<(number | undefined)[]> => {
+    const input = { sessionId: "woken", wakeName: "pr-1", triggers: [{ ...wake, triggerId }], ...by, now: 1 };
+    const answer = (await call("setWakeTriggers", input)) as { set: { triggers: { lastRunAt?: number }[] } };
+    return answer.set.triggers.map(({ lastRunAt }) => lastRunAt);
+  };
+  assert.deepEqual(await set("one"), [undefined]);
+  const refusal = { code: "InvalidRequest", detail: "detail", fix: "fix" };
+  await call("triggerFired", { triggerId: "one", deliveryId: "a", fired: { kind: "Refused", refusal }, now: 5 });
+  assert.deepEqual(await set("two"), [5]);
 });
 
 test("prebuild configurations order by each column and keep the repositories a search matches", async () => {
@@ -238,7 +283,7 @@ test("prebuild configurations order by each column and keep the repositories a s
   assert.deepEqual(await search("zzz"), []);
 });
 
-test("hosts order by state and by last report, online ones as reporting now and silent ones last, and members by role", async (t) => {
+test("hosts order by state and by last report, online ones as reporting now and silent ones last, members by role, and each list counts its matches", async (t) => {
   const { connect, store } = await openTenant("fleet", ["gone", "online-1", "online-2", "quiet"]);
   for (const hostId of ["gone", "online-1", "online-2"]) {
     const channel = await connect(hostId, []);
@@ -262,4 +307,22 @@ test("hosts order by state and by last report, online ones as reporting now and 
   await bothWays(hosts, "State", ["quiet", "gone", "online-1", "online-2"], ["online-2", "online-1", "gone", "quiet"]);
 
   await bothWays(requestOrder("/v1/members", "principalId"), "Role", ["member", "owner"], ["owner", "member"]);
+
+  await store("DELETE FROM persona_files");
+  const totals: Record<string, number> = {
+    "/v1/arbiters": 0,
+    "/v1/connectors": 0,
+    "/v1/devices": 1,
+    "/v1/invitations": 0,
+    "/v1/personas": 1,
+    "/v1/prebuild-configurations": 0,
+    "/v1/secret-sets": 1,
+    "/v1/triggers": 0,
+    "/v2/personas": 1,
+  };
+  for (const [path, total] of Object.entries(totals)) {
+    const response = await harness.fetch(`${path}?withTotal=true`, { headers: { authorization: `Bearer ${DEVICE}` } });
+    const page = (await response.json()) as { total?: number };
+    assert.equal(page.total, total, `${path}: ${JSON.stringify(page)}`);
+  }
 });
