@@ -258,10 +258,10 @@ test("a tenant past its lowered limit on wake-up triggers renews a list, refuses
   assert.equal(scheduled.status, 200, await scheduled.text());
 
   const past = await refusal(
-    await request("PUT", "/v1/limits", device, { wakeTriggersPerTenant: { soft: 2, hard: 291 } }),
+    await request("PUT", "/v1/limits", device, { wakeTriggersPerTenant: { soft: 2, hard: 341 } }),
   );
   assert.deepEqual([past.status, past.code], [400, "InvalidRequest"]);
-  assert.match(past.detail, /past the ceiling of this deployment: wakeTriggersPerTenant\.hard 291 is over 290/);
+  assert.match(past.detail, /past the ceiling of this deployment: wakeTriggersPerTenant\.hard 341 is over 340/);
   assert.deepEqual(
     points
       .filter(({ metric, index }) => metric === "controlplane.rate.refused" && index.endsWith(`:${tenantId}`))
