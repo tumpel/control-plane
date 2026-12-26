@@ -237,3 +237,23 @@ test("a later turn that is cancelled while the build runs leaves the build to fi
     { state: "Done" },
   ]);
 });
+
+test("a waiting build starts before a session that queued earlier", async () => {
+  const [first, second] = await fillHost();
+  const earlier = await start(true, "ClaudeCode", NOW - 1);
+  const headSha = await merge("ten");
+  await assertWaits(headSha);
+
+  await giveUpBox(first, second);
+  const build = await claimTurn(host);
+  assert.equal(build.prebuildCommitSha, headSha);
+  await finishBuild(build);
+  const next = await claimTurn(host);
+  assert.equal(next.sessionId, earlier);
+
+  for (const offer of [second, next]) {
+    await finishTurn(offer, host);
+    await archive(offer);
+  }
+  await archive(first);
+});
