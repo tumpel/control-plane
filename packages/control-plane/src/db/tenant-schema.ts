@@ -313,6 +313,14 @@ export const hostWelcomes = sqliteTable("host_welcomes", {
   hostId: text("host_id").notNull().primaryKey(),
 });
 
+export const judgementsDue = sqliteTable("judgements_due", {
+  turnId: text("turn_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => turnRecords.turnId, { onDelete: "cascade" }),
+  dueAt: integer("due_at").notNull(),
+});
+
 export const mistralSignInCompletions = sqliteTable("mistral_sign_in_completions", {
   mistralSignInId: text("mistral_sign_in_id")
     .primaryKey()
@@ -1017,6 +1025,16 @@ export const sessionRecords = sqliteTable(
     index("session_records_open").on(table.hostId, table.sessionId).where(sql`is_open = 1`),
   ],
 );
+
+export const smartSubscriptions = sqliteTable("smart_subscriptions", {
+  sessionId: text("session_id").notNull().primaryKey(),
+  foremanSessionId: text("foreman_session_id")
+    .notNull()
+    .references((): AnySQLiteColumn => sessionRecords.sessionId, { onDelete: "cascade" }),
+  conditions: text("conditions").notNull(),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
 
 export const snapshotDeletions = sqliteTable("snapshot_deletions", {
   storageKey: text("storage_key").primaryKey(),

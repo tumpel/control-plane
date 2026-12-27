@@ -187,6 +187,7 @@ import tenant0180 from "../migrations/tenant/0180_refused_wakes.sql";
 import tenant0181 from "../migrations/tenant/0181_prebuild_host_faults.sql";
 import tenant0182 from "../migrations/tenant/0182_list_orders.sql";
 import tenant0183 from "../migrations/tenant/0183_subscription_settings.sql";
+import tenant0184 from "../migrations/tenant/0184_smart_subscriptions.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -379,4 +380,5 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0181_prebuild_host_faults", sql: tenant0181 },
   { name: "0182_list_orders", sql: tenant0182 },
   { name: "0183_subscription_settings", sql: tenant0183 },
+  { name: "0184_smart_subscriptions", sql: tenant0184 },
 ];

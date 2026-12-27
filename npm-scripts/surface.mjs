@@ -27,6 +27,7 @@ const NOUNS = {
   SessionStatuses: "session",
   SessionViews: "session",
   WakeTriggers: "session",
+  SmartSubscriptions: "session",
   Turns: "turn",
   Transcripts: "transcript",
   Snapshots: "snapshot",
@@ -60,6 +61,7 @@ const VERBS = {
   SessionStatuses_list: "statuses",
   SessionViews_read: "view",
   WakeTriggers_set: "set-wake-triggers",
+  SmartSubscriptions_set: "set-smart-subscriptions",
   Identity_listTenants: "tenants",
   EnrolmentTokens_mint: "mint-token",
   EnrolmentTokens_list: "list-tokens",
@@ -217,6 +219,11 @@ const MCP_ONLY = {
     tool: "tumpel_session_set_wake_triggers",
     reason:
       "the pinned CLI has no tumpel session set-wake-triggers yet; it leaves this list when the CLI ships the command",
+  },
+  SmartSubscriptions_set: {
+    tool: "tumpel_session_set_smart_subscriptions",
+    reason:
+      "the pinned CLI has no tumpel session set-smart-subscriptions yet; it leaves this list when the CLI ships the command",
   },
   Triggers_pause: {
     tool: "tumpel_trigger_pause",

@@ -293,6 +293,7 @@ import { SecretSetQuery } from "./secret-set-list.ts";
 import { deleteSnapshots, type SnapshotDeletionMessage } from "./session-archive.ts";
 import { handleSessions, secretUnionConflict } from "./sessions";
 import { settingsOf } from "./settings";
+import { handleSmartSubscriptions } from "./smart-subscriptions.ts";
 import { handleSubscriptions } from "./subscriptions.ts";
 import type { PersonaPatch, PersonaWrite, Tenant } from "./tenant";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
@@ -444,7 +445,7 @@ const PERSONA_ROUTE = /^\/v1\/personas\/[^/]+$/;
 const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
   ["POST", /^\/v1\/sessions(?:\/(?:from-issue|bulk-edit))?$/],
   ["POST", /^\/v1\/sessions\/[^/]+\/(?:turns|stop|archive)$/],
-  ["PUT", /^\/v1\/sessions\/[^/]+\/(?:tags|wake-triggers\/[^/]+)$/],
+  ["PUT", /^\/v1\/sessions\/[^/]+\/(?:tags|smart-subscriptions|wake-triggers\/[^/]+)$/],
   ["PATCH", /^\/v1\/sessions\/[^/]+(?:\/tags)?$/],
   ["POST", /^\/v1\/turns\/[^/]+\/(?:cancel|steers)$/],
   ["POST", /^\/v1\/subscriptions$/],
@@ -2429,6 +2430,7 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
   const sessions =
     (await handleSessions(request, url, env, deviceCaller, !connectorTokens.has(request))) ??
     (await handleSubscriptions(request, url, env, deviceCaller)) ??
+    (await handleSmartSubscriptions(request, url, env, deviceCaller)) ??
     (await handlePushSubscriptions(request, url, env, deviceCaller)) ??
     (await handleArbiters(request, url, env, deviceCaller)) ??
     (await handleRulings(request, url, env, deviceCaller)) ??
