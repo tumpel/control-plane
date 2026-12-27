@@ -763,6 +763,7 @@ export const queuedStartSubscriptions = sqliteTable(
     prompt: text("prompt").notNull(),
     goal: text("goal").notNull(),
     details: text("details").notNull(),
+    activeSinceEventId: integer("active_since_event_id").notNull().default(sql`0`),
   },
   (table) => [index("queued_start_subscriptions_session").on(table.sessionId)],
 );
@@ -1084,6 +1085,7 @@ export const subscriptionRecords = sqliteTable(
     prompt: text("prompt").notNull(),
     goal: text("goal").notNull(),
     details: text("details").notNull(),
+    activeSinceEventId: integer("active_since_event_id").notNull().default(sql`0`),
   },
   (table) => [index("subscription_records_open").on(table.sessionId).where(sql`state != 'Ended'`)],
 );

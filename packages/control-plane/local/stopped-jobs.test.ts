@@ -59,7 +59,8 @@ const openCrew = async (t: TestContext, tenantId: string) => {
   };
   const plan = async (sessionId: string, crewTags = ["crew:x"]): Promise<string> => {
     const now = await tenant().pass(0);
-    const created = await planFor(call, sessionId, { now, lifetimeMs: DAY, events: ["SubscriptionEnded"], crewTags });
+    const events = ["QuestionAsked", "SubscriptionEnded"];
+    const created = await planFor(call, sessionId, { now, lifetimeMs: DAY, events, crewTags });
     assert.ok(created.subscription, created.kind);
     return created.subscription.subscriptionId;
   };
@@ -266,6 +267,37 @@ test("only a pause by the session itself records a question", async (t) => {
   await pause({ kind: "Turn", principalId: "principal", sessionId: foreman, turnId: "turn" });
   assert.equal(await questions(), 1);
 });
+
+for (const event of ["QuestionAsked", "SubscriptionEnded", "TurnFailed"]) {
+  test(`a busy foreman still gets the ${event} of a job whose own subscription is active again by then`, async (t) => {
+    const { tenant, call, foreman, claimOffer, complete, fail, startJob, plan } = await openCrew(t, `late-${event}`);
+    const job = await startJob();
+    const { sessionId } = job;
+    const now = await tenant().pass(0);
+    await call("sendTurn", { sessionId: foreman, send: { prompt: "from a person" }, caller: PERSON, hosts: [], now });
+    const busy = await claimOffer();
+
+    if (event === "TurnFailed") {
+      await fail(job);
+      await plan(sessionId, ["crew:y"]);
+    } else {
+      const subscriptionId = await plan(sessionId, ["crew:y"]);
+      if (event === "QuestionAsked") {
+        const caller = { kind: "Turn", principalId: "principal", sessionId, turnId: job.turnId };
+        await call("pauseSubscription", { subscriptionId, message: "Which one?", now, caller });
+        await call("resumeSubscription", { subscriptionId, now });
+      } else {
+        await call("completeSubscription", { subscriptionId, now });
+        await plan(sessionId, ["crew:y"]);
+      }
+    }
+
+    await complete(busy);
+    const wake = await claimOffer();
+    assert.equal(wake.sessionId, foreman);
+    assert.match(wake.prompt, new RegExp(`"event":"${event}".*"sessionId":"${sessionId}"`));
+  });
+}
 
 test("a subscription without a list keeps the default list of the moment it was created", async (t) => {
   const { tenant, call, foreman } = await openCrew(t, "defaults");
