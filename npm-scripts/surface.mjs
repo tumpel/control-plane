@@ -2,6 +2,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { cliCommands, kebab } from "./cli-commands.mjs";
 import { cliSource, RELEASE_CACHE, releasePins } from "./release-download.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -75,8 +76,7 @@ const VERBS = {
   StaticConnectors_create: "create-static",
   OAuthConnectors_create: "create-oauth",
 };
-const CLI_VERBS = { Events_list: "wait" };
-const kebab = (name) => name.replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase();
+const CLI_VERBS = { Events_list: "wait", Rulings_recordOutcome: "outcome" };
 
 const namesFor = (operationId) => {
   const [group, op = ""] = operationId.split("_");
@@ -165,172 +165,9 @@ const CLI_ONLY = {
 };
 
 const MCP_ONLY = {
-  DeploymentLimitsOperations_get: {
-    tool: "tumpel_deployment_limits_get",
-    reason:
-      "the pinned CLI has no tumpel deployment-limits get yet; it leaves this list when the CLI ships the command",
-  },
-  DeploymentLimitsOperations_update: {
-    tool: "tumpel_deployment_limits_set",
-    reason:
-      "the pinned CLI has no tumpel deployment-limits set yet; it leaves this list when the CLI ships the command",
-  },
-  Crews_create: {
-    tool: "tumpel_crew_create",
-    reason: "the pinned CLI has no tumpel crew create yet; it leaves this list when the CLI ships the command",
-  },
-  Crews_list: {
-    tool: "tumpel_crew_list",
-    reason: "the pinned CLI has no tumpel crew list yet; it leaves this list when the CLI ships the command",
-  },
-  Crews_get: {
-    tool: "tumpel_crew_get",
-    reason: "the pinned CLI has no tumpel crew get yet; it leaves this list when the CLI ships the command",
-  },
-  Crews_update: {
-    tool: "tumpel_crew_update",
-    reason: "the pinned CLI has no tumpel crew update yet; it leaves this list when the CLI ships the command",
-  },
-  Crews_delete: {
-    tool: "tumpel_crew_delete",
-    reason: "the pinned CLI has no tumpel crew delete yet; it leaves this list when the CLI ships the command",
-  },
-  Hosts_remove: {
-    tool: "tumpel_host_remove",
-    reason: "the pinned CLI has no tumpel host remove yet; it leaves this list when the CLI ships the command",
-  },
-  Hosts_patch: {
-    tool: "tumpel_host_patch",
-    reason: "the pinned CLI has no tumpel host patch yet; it leaves this list when the CLI ships the command",
-  },
   Personas_listMetadata: {
     tool: "tumpel_persona_list",
     reason: "MCP lists persona and file metadata through GET /v2/personas; the pinned CLI keeps the full v1 list",
-  },
-  SessionStatuses_list: {
-    tool: "tumpel_session_statuses",
-    reason: "the pinned CLI has no tumpel session statuses yet; it leaves this list when the CLI ships the command",
-  },
-  SessionViews_read: {
-    tool: "tumpel_session_view",
-    reason: "the pinned CLI has no tumpel session view yet; it leaves this list when the CLI ships the command",
-  },
-  WakeTriggers_set: {
-    tool: "tumpel_session_set_wake_triggers",
-    reason:
-      "the pinned CLI has no tumpel session set-wake-triggers yet; it leaves this list when the CLI ships the command",
-  },
-  SmartSubscriptions_set: {
-    tool: "tumpel_session_set_smart_subscriptions",
-    reason:
-      "the pinned CLI has no tumpel session set-smart-subscriptions yet; it leaves this list when the CLI ships the command",
-  },
-  Triggers_pause: {
-    tool: "tumpel_trigger_pause",
-    reason: "the pinned CLI has no tumpel trigger pause yet; it leaves this list when the CLI ships the command",
-  },
-  Triggers_resume: {
-    tool: "tumpel_trigger_resume",
-    reason: "the pinned CLI has no tumpel trigger resume yet; it leaves this list when the CLI ships the command",
-  },
-  MistralConnections_signIn: {
-    tool: "tumpel_mistral_sign_in",
-    reason: "the pinned CLI has no tumpel mistral sign-in yet; it leaves this list when the CLI ships the command",
-  },
-  Arbiters_create: {
-    tool: "tumpel_arbiter_create",
-    reason: "the pinned CLI has no tumpel arbiter create yet; it leaves this list when the CLI ships the command",
-  },
-  Arbiters_list: {
-    tool: "tumpel_arbiter_list",
-    reason: "the pinned CLI has no tumpel arbiter list yet; it leaves this list when the CLI ships the command",
-  },
-  Arbiters_get: {
-    tool: "tumpel_arbiter_get",
-    reason: "the pinned CLI has no tumpel arbiter get yet; it leaves this list when the CLI ships the command",
-  },
-  Arbiters_update: {
-    tool: "tumpel_arbiter_update",
-    reason: "the pinned CLI has no tumpel arbiter update yet; it leaves this list when the CLI ships the command",
-  },
-  Arbiters_delete: {
-    tool: "tumpel_arbiter_delete",
-    reason: "the pinned CLI has no tumpel arbiter delete yet; it leaves this list when the CLI ships the command",
-  },
-  Arbiters_rule: {
-    tool: "tumpel_arbiter_rule",
-    reason: "the pinned CLI has no tumpel arbiter rule yet; it leaves this list when the CLI ships the command",
-  },
-  Rulings_list: {
-    tool: "tumpel_ruling_list",
-    reason: "the pinned CLI has no tumpel ruling list yet; it leaves this list when the CLI ships the command",
-  },
-  Rulings_get: {
-    tool: "tumpel_ruling_get",
-    reason: "the pinned CLI has no tumpel ruling get yet; it leaves this list when the CLI ships the command",
-  },
-  Rulings_recordOutcome: {
-    tool: "tumpel_ruling_record_outcome",
-    reason:
-      "the pinned CLI has no tumpel ruling record-outcome yet; it leaves this list when the CLI ships the command",
-  },
-  SessionLifecycle_get: {
-    tool: "tumpel_session_lifecycle_get",
-    reason:
-      "the pinned CLI has no tumpel session-lifecycle get yet; it leaves this list when the CLI ships the command",
-  },
-  SessionLifecycle_set: {
-    tool: "tumpel_session_lifecycle_set",
-    reason:
-      "the pinned CLI has no tumpel session-lifecycle set yet; it leaves this list when the CLI ships the command",
-  },
-  SubscriptionSettingsOperations_get: {
-    tool: "tumpel_subscription_settings_get",
-    reason:
-      "the pinned CLI has no tumpel subscription-settings get yet; it leaves this list when the CLI ships the command",
-  },
-  SubscriptionSettingsOperations_set: {
-    tool: "tumpel_subscription_settings_set",
-    reason:
-      "the pinned CLI has no tumpel subscription-settings set yet; it leaves this list when the CLI ships the command",
-  },
-  Sessions_patch: {
-    tool: "tumpel_session_patch",
-    reason: "the pinned CLI has no tumpel session patch yet; it leaves this list when the CLI ships the command",
-  },
-  Sessions_bulkEdit: {
-    tool: "tumpel_session_bulk_edit",
-    reason: "the pinned CLI has no tumpel session bulk-edit yet; it leaves this list when the CLI ships the command",
-  },
-  PrebuildConfigurations_create: {
-    tool: "tumpel_prebuild_configuration_create",
-    reason:
-      "the pinned CLI has no tumpel prebuild-configuration create yet; it leaves this list when the CLI ships the command",
-  },
-  PrebuildConfigurations_list: {
-    tool: "tumpel_prebuild_configuration_list",
-    reason:
-      "the pinned CLI has no tumpel prebuild-configuration list yet; it leaves this list when the CLI ships the command",
-  },
-  PrebuildConfigurations_get: {
-    tool: "tumpel_prebuild_configuration_get",
-    reason:
-      "the pinned CLI has no tumpel prebuild-configuration get yet; it leaves this list when the CLI ships the command",
-  },
-  PrebuildConfigurations_update: {
-    tool: "tumpel_prebuild_configuration_update",
-    reason:
-      "the pinned CLI has no tumpel prebuild-configuration update yet; it leaves this list when the CLI ships the command",
-  },
-  PrebuildConfigurations_setStatus: {
-    tool: "tumpel_prebuild_configuration_set_status",
-    reason:
-      "the pinned CLI has no tumpel prebuild-configuration set-status yet; it leaves this list when the CLI ships the command",
-  },
-  PrebuildConfigurations_delete: {
-    tool: "tumpel_prebuild_configuration_delete",
-    reason:
-      "the pinned CLI has no tumpel prebuild-configuration delete yet; it leaves this list when the CLI ships the command",
   },
   PrebuildConfigurationSecretSets_attach: {
     tool: "tumpel_prebuild_secret_set_attach",
@@ -342,19 +179,10 @@ const MCP_ONLY = {
     reason:
       "the pinned CLI has no tumpel prebuild-secret-set detach yet; it leaves this list when the CLI ships the command",
   },
-  PrebuildSettingsOperations_get: {
-    tool: "tumpel_prebuild_settings_get",
+  PrebuildTemplates_getPullRequest: {
+    tool: "tumpel_prebuild_template_get_pull_request",
     reason:
-      "the pinned CLI has no tumpel prebuild-settings get yet; it leaves this list when the CLI ships the command",
-  },
-  PrebuildSettingsOperations_update: {
-    tool: "tumpel_prebuild_settings_set",
-    reason:
-      "the pinned CLI has no tumpel prebuild-settings set yet; it leaves this list when the CLI ships the command",
-  },
-  MistralConnections_getSignIn: {
-    tool: "tumpel_mistral_get_sign_in",
-    reason: "the pinned CLI has no tumpel mistral get-sign-in yet; it leaves this list when the CLI ships the command",
+      "the pinned CLI has no tumpel prebuild-template get-pull-request yet; it leaves this list when the CLI ships the command",
   },
 };
 
@@ -369,25 +197,6 @@ const tools = () => {
       ]),
     ),
   };
-};
-
-const commands = () => {
-  const source = readFileSync(CLI, "utf8");
-  const enums = new Map();
-  for (const [, name, body] of source.matchAll(/#\[derive\(Subcommand\)\]\s*enum (\w+) \{([\s\S]*?)\n\}/g)) {
-    enums.set(
-      name,
-      [...body.matchAll(/^ {4}([A-Z]\w*)\s*(?:\{([\s\S]*?)^ {4}\}|,)/gm)].map(([, variant, fields]) => ({
-        name: kebab(variant),
-        nested: fields?.match(/command: (\w+)/)?.[1],
-      })),
-    );
-  }
-  const expand = (prefix, enumName) =>
-    (enums.get(enumName) ?? []).flatMap(({ name, nested }) =>
-      nested ? [`${prefix} ${name}`, ...expand(`${prefix} ${name}`, nested)] : [`${prefix} ${name}`],
-    );
-  return new Set(expand("tumpel", "Command"));
 };
 
 const table = ([header, ...body]) => {
@@ -412,7 +221,8 @@ const render = (rows) =>
     "`StaticConnectors_create` and `OAuthConnectors_create`",
     "the verbs `create-static` and `create-oauth`,",
     "`Sessions_listCredentialHandovers` the verb `handovers` and `Sessions_listStopFailures` the verb",
-    "`stop-failures`. `Releases_current` needs no sign-in over REST and is listed because a signed-in",
+    "`stop-failures`. The commands of `Events_list` and `Rulings_recordOutcome` take the verbs `wait` and `outcome`.",
+    "`Releases_current` needs no sign-in over REST and is listed because a signed-in",
     "principal reads it too. The CLI's `transcript read` takes a turnId and reads that turn's lines of its",
     "session; `session get` also prints the session's stop failures.",
     "",
@@ -458,7 +268,7 @@ const rows = all
   .sort((a, b) => a.operationId.localeCompare(b.operationId));
 
 const { names: toolNames, routes: toolRoutes } = tools();
-const commandNames = commands();
+const commandNames = cliCommands(readFileSync(CLI, "utf8"), CLI);
 const failures = [
   ...Object.keys(ALLOWLIST)
     .filter((operationId) => !all.some((op) => op.operationId === operationId))
