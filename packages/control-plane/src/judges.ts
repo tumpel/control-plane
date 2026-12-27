@@ -28,7 +28,7 @@ const CHOICES = [
 
 const STATE_CHARS = 100_000;
 const ANSWER_CHARS = 20_000;
-export const MOST_PATTERN_STEPS = 1_000;
+export const MOST_PATTERN_STEPS = 5_000;
 const PROMPTS = ["What the session was asked to do first", "What its last turn was asked to do"];
 
 const asText = ({ prompt, goal }: Prompt): string => (goal === undefined ? prompt : `Goal: ${goal}\n${prompt}`);

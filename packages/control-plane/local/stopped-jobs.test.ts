@@ -485,7 +485,7 @@ test("only the session that started a job sets conditions on it, with a pattern 
     return [answer.status, code ?? kept];
   };
   assert.deepEqual(await set(job.sessionId, [regex, { judge: "Regex", pattern: "(?=x)" }]), [400, "InvalidRequest"]);
-  const half = { judge: "Regex", pattern: ".{600}" };
+  const half = { judge: "Regex", pattern: ".{1000}".repeat(3) };
   assert.deepEqual(await set(job.sessionId, [half, half]), [400, "InvalidRequest"]);
   assert.deepEqual(await set(stranger.sessionId, [regex]), [403, "Forbidden"]);
   assert.deepEqual(await set(job.sessionId, [{ judge: "Regex", pattern: "ready" }]), [

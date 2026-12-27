@@ -72,7 +72,7 @@ const refusedPatterns = (conditions: readonly SmartCondition[]): Response | null
     code: "InvalidRequest",
     title: "Patterns too large",
     detail: `the patterns together compile to ${steps} steps and the most is ${MOST_PATTERN_STEPS}, so no condition changed`,
-    fix: "Use smaller repeat counts, such as .* in place of .{0,500}, or fewer patterns",
+    fix: "Use smaller repeat counts, such as .* in place of .{0,1000}, or fewer patterns",
   });
 };
 
