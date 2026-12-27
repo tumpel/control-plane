@@ -110,7 +110,7 @@ export const chunksWithin = (chunks: readonly StoredChunk[], budget: number): St
   return within;
 };
 
-export const deleteTranscript = async (store: R2Bucket, prefix: string): Promise<void> => {
+export const deletePrefix = async (store: R2Bucket, prefix: string): Promise<void> => {
   for (;;) {
     const listed = await store.list({ prefix });
     if (listed.objects.length > 0) await store.delete(listed.objects.map((object) => object.key));

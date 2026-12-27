@@ -304,7 +304,7 @@ import {
 import {
   chunkKey,
   chunksAfter,
-  deleteTranscript,
+  deletePrefix,
   encodeChunk,
   firstChunkAfter,
   parsedJson,
@@ -5245,7 +5245,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected deleteTexts(tenantId: string, sessionId: string): Promise<void> {
-    return deleteTranscript(this.env.STORE, transcriptPrefix(tenantId, sessionId));
+    return deletePrefix(this.env.STORE, transcriptPrefix(tenantId, sessionId));
   }
 
   private async deleteArchived(tenantId: string, sessionId: string, now: number): Promise<SessionDeleted> {
@@ -5333,11 +5333,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async deletePacks(prefix: string): Promise<void> {
     if (this.records.holdsSnapshotUnder(LEGACY_SNAPSHOT_PATH)) return;
-    for (;;) {
-      const listed = await this.env.STORE.list({ prefix });
-      await this.deleteObjects(listed.objects.map(({ key }) => key));
-      if (!listed.truncated) return;
-    }
+    await deletePrefix(this.env.STORE, prefix);
   }
 
   protected async deleteObjects(keys: string[]): Promise<void> {

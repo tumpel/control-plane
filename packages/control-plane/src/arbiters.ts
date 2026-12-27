@@ -222,10 +222,6 @@ export const askArbiter = async (
       size: new TextEncoder().encode(document).byteLength,
     },
   });
-  if (!recorded) {
-    await env.STORE.delete(documentKey);
-    return { kind: "NotFound" };
-  }
   const ruling: Ruling = {
     ...metadata,
     tenantId,
@@ -255,6 +251,10 @@ export const askArbiter = async (
       dimensions: { ...dimensions, tokenKind: "Output" },
     },
   ]);
+  if (!recorded) {
+    await env.STORE.delete(documentKey);
+    return { kind: "NotFound" };
+  }
   return { kind: "Ruled", ruling };
 };
 
