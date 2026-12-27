@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
@@ -48,6 +51,31 @@ export const HOUR = 3_600_000;
 export const QUEUED = 16;
 export const RESULT = JSON.stringify({ type: "result", subtype: "success", is_error: false });
 const SECRETS_KEK = randomBytes(32).toString("base64");
+type Question = { state: string; questions: { ruling: { instructions: string } } };
+export type Ruling = { choice: "Yes" | "No"; confidence: number };
+export const arbiter = {
+  asked: [] as Question[],
+  rule: (_: Question): Promise<Ruling> | Ruling => ({ choice: "No", confidence: 1 }),
+};
+const arbiterServer = createServer(async (incoming, outgoing) => {
+  const question = JSON.parse(await text(incoming)) as Question;
+  arbiter.asked.push(question);
+  const { choice, confidence } = await arbiter.rule(question);
+  const probabilities = { Yes: choice === "Yes" ? 1 : 0, No: choice === "No" ? 1 : 0 };
+  outgoing.setHeader("content-type", "application/json");
+  outgoing.end(
+    JSON.stringify({
+      model: "model",
+      answers: { ruling: { type: "choice", choice, confidence, probabilities } },
+      usage: { input_tokens: 1, output_tokens: 1 },
+    }),
+  );
+});
+await new Promise<void>((resolve) => arbiterServer.listen(0, "127.0.0.1", resolve));
+arbiterServer.unref();
+arbiterServer.on("connection", (socket) => socket.unref());
+const arbiterOrigin = `http://127.0.0.1:${(arbiterServer.address() as AddressInfo).port}`;
+
 const root = fileURLToPath(new URL("..", import.meta.url));
 const config = unstable_readConfig({ config: `${root}/wrangler.jsonc` });
 export const harness = createTestHarness({
@@ -62,6 +90,8 @@ export const harness = createTestHarness({
       vars: {
         API_ORIGIN: "http://api.localhost",
         DASHBOARD_ORIGIN: "http://dashboard.localhost",
+        SYSTEM_ONE_BASE: { TypeSafe: arbiterOrigin, OpenRouter: arbiterOrigin },
+        TUMPEL_SETTINGS: { ...(config.vars.TUMPEL_SETTINGS as object), arbiterCallSeconds: 2 },
       },
       secrets: {
         R2_ACCOUNT_ID: "account",
@@ -125,11 +155,15 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
     await store(`UPDATE turn_records SET is_open = 0, state = 'Completed' WHERE turn_id = '${id}'`);
   };
 
-  const start = async (own: { boxMemoryMib?: number; tags?: string[] } = {}, now = 10): Promise<Session> => {
+  const start = async (
+    own: { boxMemoryMib?: number; tags?: string[] } = {},
+    now = 10,
+    startedBy: object = { kind: "Person", principalId: "principal" },
+  ): Promise<Session> => {
     const { started } = (await call("startSession", {
       input: {
         principalId: "principal",
-        startedBy: { kind: "Person", principalId: "principal" },
+        startedBy,
         hosts: [],
         harness: "ClaudeCode",
         harnessVersion: CLAUDE_CODE_VERSION,
@@ -229,7 +263,7 @@ export const publish = (release: object | string): Promise<unknown> =>
 
 await publish(localRelease());
 
-export const turnRequests = async (tenantId: string, id: string, now: number) => {
+export const turnRequests = async (tenantId: string, id: string, now: number, turnId = id) => {
   const principalId = `person-${tenantId}`;
   for (const statement of [
     `INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES ('${principalId}', '${tenantId}@localhost', 1, 1)`,
@@ -237,7 +271,7 @@ export const turnRequests = async (tenantId: string, id: string, now: number) =>
   ])
     await env.DB.prepare(statement).run();
   const key = await keyStoreOf({ SECRETS_KEK }).signingKey(TURN_TOKEN_SIGNING_PURPOSE);
-  const token = await mintTurnToken(key, { tenantId, principalId, sessionId: id, turnId: id, expiresAt: now + HOUR });
+  const token = await mintTurnToken(key, { tenantId, principalId, sessionId: id, turnId, expiresAt: now + HOUR });
   return (path: string, init: RequestInit): Promise<Response> =>
     fetch(new URL(path, origin), { ...init, headers: { authorization: `Bearer ${token}` } });
 };

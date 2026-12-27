@@ -19,8 +19,8 @@ import { listQuery, pagedQuery } from "./paging.ts";
 import { nameCall } from "./rate-limit.ts";
 import { settingsOf } from "./settings.ts";
 import { askSystemOne, systemOneBaseOf } from "./system-one.ts";
-import { tenantApi } from "./tenant-api.ts";
-import type { ArbiterWritten } from "./tenant-arbiters.ts";
+import { type TenantInput, tenantApi } from "./tenant-api.ts";
+import type { ArbiterKey, ArbiterWritten } from "./tenant-arbiters.ts";
 
 type Ruling = z.infer<typeof RulingSchema>;
 type SamplePoint = z.infer<typeof MetricBatchSchema>["samples"][number];
@@ -128,48 +128,48 @@ export const recordPoints = async (env: Env, tenantId: string, samples: SamplePo
     });
 };
 
-const rulingFailed = async (
-  env: Env,
-  tenantId: string,
-  dimensions: Record<string, string>,
-  reason: "CredentialMissing" | "Declined" | "ProviderFailed",
-): Promise<void> =>
-  recordPoints(env, tenantId, [
-    {
-      metric: "arbiter.ruling.failed",
-      at: new Date().toISOString(),
-      value: 1,
-      dimensions: { ...dimensions, reason },
-    },
-  ]);
+type RulingFailure = { detail: string; fix: string };
+type AskedArbiter =
+  | { kind: "Ruled"; ruling: Ruling }
+  | { kind: "NotFound" }
+  | ({ kind: "CredentialMissing" | "Declined" | "ProviderFailed" } & RulingFailure);
+
+type ArbiterQuestion = Pick<Caller, "tenantId" | "principalId" | "origin"> & {
+  arbiterId: string;
+  question: string;
+  state: string;
+  choices: Ruling["choices"];
+};
+
+export type RulingRecords = {
+  arbiterKey: () => Promise<ArbiterKey>;
+  recordRuling: (ruling: TenantInput<"recordRuling">["ruling"]) => Promise<boolean> | boolean;
+  recordPoints: (samples: SamplePoint[]) => Promise<void> | void;
+};
 
 const rulingDocumentKey = (tenantId: string, rulingId: string): string => `${tenantId}/rulings/${rulingId}.json`;
 
-const rule = async (request: Request, env: Env, caller: Caller, arbiterId: string): Promise<Response> => {
-  const body = await parseBody(request, RulingRequestSchema, "arbiters.rule");
-  if (!body.ok) return body.response;
-  const { question, state, choices } = body.value;
-  const keys = choices.map(({ key }) => key);
-  const repeated = keys.find((key, index) => keys.indexOf(key) !== index);
-  if (repeated !== undefined) {
-    return problem(400, {
-      code: "InvalidRequest",
-      title: "Choice key repeated",
-      detail: `arbiters.rule offers the choice key ${JSON.stringify(repeated)} more than once`,
-      fix: "Give each choice its own key",
-    });
-  }
-  const { tenantId, principalId, origin } = caller;
-  const tenant = tenantApi(env.TENANT, tenantId);
-  const { found } = await tenant.call("arbiterKey", { tenantId, arbiterId });
-  if (found.kind === "NotFound") return notFound(arbiterId);
+export const askArbiter = async (
+  env: Env,
+  records: RulingRecords,
+  { tenantId, principalId, origin, arbiterId, question, state, choices }: ArbiterQuestion,
+): Promise<AskedArbiter> => {
+  const found = await records.arbiterKey();
+  if (found.kind === "NotFound") return found;
   const { arbiter } = found;
   const dimensions = { arbiterId, provider: arbiter.provider, model: arbiter.model, callerKind: origin.kind };
+  const failed = async (
+    kind: Exclude<AskedArbiter["kind"], "Ruled" | "NotFound">,
+    { detail, fix }: RulingFailure,
+  ): Promise<AskedArbiter> => {
+    const at = new Date().toISOString();
+    await records.recordPoints([
+      { metric: "arbiter.ruling.failed", at, value: 1, dimensions: { ...dimensions, reason: kind } },
+    ]);
+    return { kind, detail, fix };
+  };
   if (found.kind === "CredentialMissing") {
-    await rulingFailed(env, tenantId, dimensions, "CredentialMissing");
-    return problem(409, {
-      code: "ArbiterCredentialMissing",
-      title: "Arbiter has no key",
+    return failed("CredentialMissing", {
       detail: `arbiter ${arbiter.name} reads secret set ${found.secretSetName} (${arbiter.secretSetId}), which holds no ApiKey for ${arbiter.provider}`,
       fix: `Write an ApiKey for ${arbiter.provider} into secret set ${found.secretSetName} from the dashboard or the CLI's --stdin${arbiter.provider === "OpenRouter" ? ", or sign in to OpenRouter with that set" : ""}, then ask again`,
     });
@@ -189,22 +189,7 @@ const rule = async (request: Request, env: Env, caller: Caller, arbiterId: strin
     settingsOf(env).arbiterCallSeconds,
   );
   const now = Date.now();
-  if (answered.kind !== "Ruled") {
-    await rulingFailed(env, tenantId, dimensions, answered.kind);
-    return answered.kind === "Declined"
-      ? problem(422, {
-          code: "ArbiterDeclined",
-          title: "Arbiter declined",
-          detail: answered.detail,
-          fix: answered.fix,
-        })
-      : problem(502, {
-          code: "ArbiterProviderFailed",
-          title: "Arbiter's provider failed",
-          detail: answered.detail,
-          fix: answered.fix,
-        });
-  }
+  if (answered.kind !== "Ruled") return failed(answered.kind, answered);
   const { ruling: answer } = answered;
   const rulingId = newId();
   const document = JSON.stringify({ state, choices, probabilities: answer.probabilities, answer: answer.answer });
@@ -225,20 +210,17 @@ const rule = async (request: Request, env: Env, caller: Caller, arbiterId: strin
     latencyMilliseconds: now - started,
     createdAt: now,
   };
-  const { recorded } = await tenant.call("recordRuling", {
-    tenantId,
-    ruling: {
-      ...metadata,
-      principalId,
-      arbiterModel: arbiter.model,
-      document: {
-        key: documentKey,
-        digest: await sha256Hex(document),
-        size: new TextEncoder().encode(document).byteLength,
-      },
+  const recorded = await records.recordRuling({
+    ...metadata,
+    principalId,
+    arbiterModel: arbiter.model,
+    document: {
+      key: documentKey,
+      digest: await sha256Hex(document),
+      size: new TextEncoder().encode(document).byteLength,
     },
   });
-  if (!recorded) return notFound(arbiterId);
+  if (!recorded) return { kind: "NotFound" };
   const ruling: Ruling = {
     ...metadata,
     tenantId,
@@ -249,7 +231,7 @@ const rule = async (request: Request, env: Env, caller: Caller, arbiterId: strin
   };
   const at = new Date(now).toISOString();
   const picked = { ...dimensions, pick: ruling.pick };
-  await recordPoints(env, tenantId, [
+  await records.recordPoints([
     { metric: "arbiter.ruling.latency", at, value: ruling.latencyMilliseconds / 1000, dimensions: picked },
     { metric: "arbiter.ruling.confidence", at, value: ruling.confidence, dimensions: picked },
     ...(ruling.cost.costBasis === "Billed"
@@ -268,7 +250,61 @@ const rule = async (request: Request, env: Env, caller: Caller, arbiterId: strin
       dimensions: { ...dimensions, tokenKind: "Output" },
     },
   ]);
-  return json(ruling);
+  return { kind: "Ruled", ruling };
+};
+
+const rule = async (request: Request, env: Env, caller: Caller, arbiterId: string): Promise<Response> => {
+  const body = await parseBody(request, RulingRequestSchema, "arbiters.rule");
+  if (!body.ok) return body.response;
+  const { question, state, choices } = body.value;
+  const keys = choices.map(({ key }) => key);
+  const repeated = keys.find((key, index) => keys.indexOf(key) !== index);
+  if (repeated !== undefined) {
+    return problem(400, {
+      code: "InvalidRequest",
+      title: "Choice key repeated",
+      detail: `arbiters.rule offers the choice key ${JSON.stringify(repeated)} more than once`,
+      fix: "Give each choice its own key",
+    });
+  }
+  const { tenantId, principalId, origin } = caller;
+  const tenant = tenantApi(env.TENANT, tenantId);
+  const asked = await askArbiter(
+    env,
+    {
+      arbiterKey: async () => (await tenant.call("arbiterKey", { tenantId, arbiterId })).found,
+      recordRuling: async (ruling) => (await tenant.call("recordRuling", { tenantId, ruling })).recorded,
+      recordPoints: (samples) => recordPoints(env, tenantId, samples),
+    },
+    { tenantId, principalId, origin, arbiterId, question, state, choices },
+  );
+  switch (asked.kind) {
+    case "Ruled":
+      return json(asked.ruling);
+    case "NotFound":
+      return notFound(arbiterId);
+    case "CredentialMissing":
+      return problem(409, {
+        code: "ArbiterCredentialMissing",
+        title: "Arbiter has no key",
+        detail: asked.detail,
+        fix: asked.fix,
+      });
+    case "Declined":
+      return problem(422, {
+        code: "ArbiterDeclined",
+        title: "Arbiter declined",
+        detail: asked.detail,
+        fix: asked.fix,
+      });
+    case "ProviderFailed":
+      return problem(502, {
+        code: "ArbiterProviderFailed",
+        title: "Arbiter's provider failed",
+        detail: asked.detail,
+        fix: asked.fix,
+      });
+  }
 };
 
 export const handleArbiters = async (

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type Compactor, compactorOf, compactText } from "./compact.ts";
-import { emptyPage, type Page, type PageRead, pageOf, type TranscriptLine } from "./transcript.ts";
+import { emptyPage, endOf, type Page, type PageRead, pageOf, type TranscriptLine } from "./transcript.ts";
 
 const line = (lineSeq: number, text: string): TranscriptLine => ({
   sessionId: "ses_1",
@@ -119,4 +119,27 @@ test("a compact page without a limit keeps every line up to the byte cap", () =>
   const page = read(pageOf(emptyPage(0), lines, claudeCode(), null, 1048576));
   assert.equal(page.lines.length, 1500);
   assert.equal(page.full, false);
+});
+
+test("the end of a transcript holds the text after the last tool call of the turn as its last answer", () => {
+  const said = (turnId: string, lineSeq: number, text: string) => ({ ...line(lineSeq, text), turnId });
+  const call = assistant({ type: "tool_use", name: "Bash", input: { command: "npm test" } });
+  const lines = [
+    said("trn_1", 1, assistant({ type: "text", text: "PR #1 is open" })),
+    said("trn_2", 2, assistant({ type: "text", text: "Running the tests" })),
+    said("trn_2", 3, call),
+    said("trn_2", 4, "not JSON"),
+    said("trn_2", 5, assistant({ type: "text", text: "All tests pass" })),
+    said("trn_2", 6, assistant({ type: "text", text: "PR #2 is open" })),
+  ];
+  assert.deepEqual(endOf(lines, claudeCode(), "trn_2"), {
+    transcript: "PR #1 is open\nRunning the tests\n[Bash] npm test\nAll tests pass\nPR #2 is open",
+    lastAnswer: "All tests pass\nPR #2 is open",
+  });
+  assert.equal(endOf(lines.slice(0, 3), claudeCode(), "trn_2").lastAnswer, "Running the tests");
+  assert.equal(endOf([said("trn_2", 1, call)], claudeCode(), "trn_2").lastAnswer, "");
+  assert.deepEqual(endOf([said("trn_1", 1, "{}"), said("trn_2", 2, "[]")], null, "trn_2"), {
+    transcript: "{}\n[]",
+    lastAnswer: "[]",
+  });
 });

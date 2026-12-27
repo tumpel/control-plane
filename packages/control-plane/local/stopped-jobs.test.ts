@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, type TestContext, test } from "node:test";
 import type { TurnFailureReason } from "../src/turn-failures.ts";
-import { env, harness, openTenant, planFor, RESULT } from "./hosted-tenant.ts";
+import { arbiter, env, harness, openTenant, planFor, RESULT, type Ruling, turnRequests } from "./hosted-tenant.ts";
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
@@ -23,10 +23,14 @@ const openCrew = async (t: TestContext, tenantId: string) => {
     await channel.send({ type: "TurnClaim", turnId, boxId });
     return { sessionId, turnId, prompt };
   };
-  const complete = async ({ sessionId, turnId }: Turn): Promise<void> => {
-    const lastLineSeq = (lines.get(sessionId) ?? 0) + 1;
+  const complete = async ({ sessionId, turnId }: Turn, answer?: string): Promise<void> => {
+    const content = [{ type: "text", text: answer }];
+    const said = answer === undefined ? [] : [JSON.stringify({ type: "assistant", message: { content } })];
+    const printed = [...said, RESULT];
+    const firstLineSeq = (lines.get(sessionId) ?? 0) + 1;
+    const lastLineSeq = firstLineSeq + printed.length - 1;
     lines.set(sessionId, lastLineSeq);
-    await channel.send({ type: "TurnLines", turnId, firstLineSeq: lastLineSeq, lines: [RESULT] });
+    await channel.send({ type: "TurnLines", turnId, firstLineSeq, lines: printed });
     await channel.send({ type: "TurnComplete", turnId, lastLineSeq, completedAt: new Date().toISOString() });
     let asked = await channel.next("SnapshotRequest");
     while (asked.turnId !== turnId) asked = await channel.next("SnapshotRequest");
@@ -280,4 +284,218 @@ test("a subscription without a list keeps the default list of the moment it was 
   const builtIn = await create();
   assert.ok(builtIn.includes("QuestionAsked") && !builtIn.includes("TurnCompleted"));
   assert.deepEqual(await create(), ["TurnCompleted"]);
+});
+
+type Verdict = { verdict: string; detail?: string; condition: object };
+type Judged = { event: string; sessionId: string; turnId: string; atRest: boolean; verdicts: Verdict[] };
+
+const openJudged = async (t: TestContext, tenantId: string) => {
+  const crew = await openCrew(t, tenantId);
+  const { tenant, call, store, start, foreman, claimOffer } = crew;
+  const [{ secretSetId } = assert.fail("no secret set")] = (await store(
+    "SELECT secret_set_id AS secretSetId FROM secret_sets",
+  )) as {
+    secretSetId: string;
+  }[];
+  const member = { kind: "ApiKey", name: "KEY", provider: "TypeSafe", value: "key" };
+  const by = { caller: PERSON, now: await tenant().pass(0) };
+  await call("setSecretMember", { secretSetId, member, githubUser: { githubUserId: 1, login: "user" }, ...by });
+  const { written } = (await call("createArbiter", {
+    arbiter: { name: "judge", provider: "TypeSafe", model: "model", secretSetId },
+    ...by,
+  })) as { written: { arbiter: { arbiterId: string } } };
+  const { arbiterId } = written.arbiter;
+  const goalMet = { judge: "Arbiter", arbiterId, condition: "the goal is met" };
+
+  const startOwn = async (conditions: object[]): Promise<Turn> => {
+    await start({ tags: ["crew:x"] }, 10, {
+      kind: "Turn",
+      principalId: "principal",
+      sessionId: foreman,
+      turnId: "turn",
+    });
+    const job = await claimOffer();
+    const { set } = (await call("setSmartSubscription", {
+      sessionId: job.sessionId,
+      foremanSessionId: foreman,
+      conditions,
+      now: await tenant().pass(0),
+    })) as { set: { kind: string } };
+    assert.equal(set.kind, "Set");
+    return job;
+  };
+  const judgedOf = async ({ sessionId }: Turn): Promise<Judged[]> => {
+    const filter = { events: ["TurnJudged"], sessionId, triggerId: null, afterEventId: 0 };
+    return ((await call("listEvents", filter)) as { listed: { page: { events: Judged[] } } }).listed.page.events;
+  };
+  return { ...crew, arbiterId, goalMet, startOwn, judgedOf };
+};
+
+const eventsIn = ({ prompt }: Turn): Judged[] =>
+  prompt.split("\n").flatMap((each) => (each.startsWith('{"event') ? [JSON.parse(each) as Judged] : []));
+
+const namesIn = (turn: Turn): string[] => eventsIn(turn).map(({ event }) => event);
+
+const holdArbiter = () => {
+  const [asked, answered] = [Promise.withResolvers<void>(), Promise.withResolvers<Ruling>()];
+  arbiter.rule = () => {
+    asked.resolve();
+    return answered.promise;
+  };
+  return { asked: asked.promise, answer: answered.resolve };
+};
+
+test("a foreman gets no turn while every verdict is no and its job goes on, then one turn with the verdict and the stop", async (t) => {
+  const crew = await openJudged(t, "judged-no");
+  const { foreman, goalMet, startOwn, wakeAt, complete, judgedOf, turnsOf, passMinute, claimOffer, eventsOf } = crew;
+  arbiter.rule = () => ({ choice: "No", confidence: 1 });
+  const job = await startOwn([goalMet, { judge: "Regex", pattern: "PR #\\d+ is open" }]);
+  await wakeAt(job.sessionId, "again");
+  await complete(job, "half of it");
+  await passMinute([foreman, job.sessionId]);
+  const again = await claimOffer();
+  assert.equal(again.sessionId, job.sessionId);
+  const [first] = await judgedOf(job);
+  assert.deepEqual([first?.atRest, first?.verdicts.map(({ verdict }) => verdict)], [false, ["No", "No"]]);
+  assert.equal(await turnsOf(foreman), 1);
+
+  await complete(again, "still half");
+  const wake = await claimOffer();
+  assert.equal(wake.sessionId, foreman);
+  assert.deepEqual(namesIn(wake), ["TurnJudged", "SessionAtRest"]);
+  assert.deepEqual([eventsIn(wake)[0]?.turnId, eventsIn(wake)[0]?.atRest], [again.turnId, true]);
+  await complete(wake);
+  assert.equal(await turnsOf(foreman), 2);
+  assert.equal(atRest(await eventsOf(job.sessionId)), 1);
+});
+
+test("a yes from either judge wakes the foreman of a job that goes on, and the regex reads only the last answer", async (t) => {
+  const crew = await openJudged(t, "judged-yes");
+  const { foreman, goalMet, startOwn, wakeAt, complete, passMinute, claimOffer } = crew;
+  arbiter.rule = ({ state }) => ({ choice: state.includes("all of it") ? "Yes" : "No", confidence: 1 });
+  const job = await startOwn([goalMet, { judge: "Regex", pattern: "PR #\\d+ is open" }]);
+  await wakeAt(job.sessionId, "first");
+  await complete(job, "PR #12 is open");
+  const opened = await claimOffer();
+  assert.equal(opened.sessionId, foreman);
+  assert.deepEqual(namesIn(opened), ["TurnJudged"]);
+  assert.deepEqual(
+    eventsIn(opened)[0]?.verdicts.map(({ verdict }) => verdict),
+    ["No", "Yes"],
+  );
+  await complete(opened);
+
+  await passMinute([foreman, job.sessionId]);
+  const again = await claimOffer();
+  await wakeAt(job.sessionId, "second");
+  await complete(again, "all of it");
+  const met = await claimOffer();
+  assert.equal(met.sessionId, foreman);
+  assert.deepEqual(
+    eventsIn(met)[0]?.verdicts.map(({ verdict }) => verdict),
+    ["Yes", "No"],
+  );
+  const { state, questions } = arbiter.asked.at(-1) ?? assert.fail("the arbiter was not asked");
+  assert.match(questions.ruling.instructions, /the goal is met$/);
+  assert.match(
+    state,
+    /asked to do first:\nprompt\n[\s\S]*asked to do:\nlook again\n[\s\S]*PR #12 is open\n[\s\S]*all of it/,
+  );
+});
+
+for (const [fault, detail] of [
+  ["never answers", /did not answer/],
+  ["is unsure", /0\.4, below 0\.7/],
+  ["is deleted", /owns no arbiter/],
+  ["has no transcript to read", /subrequest depth/],
+] as const) {
+  test(`a foreman hears in one turn that its job stopped when its judge ${fault}`, async (t) => {
+    const crew = await openJudged(t, `judged-${fault.replaceAll(" ", "-")}`);
+    const { tenant, call, foreman, arbiterId, goalMet, startOwn, complete, claimOffer, turnsOf } = crew;
+    const held = holdArbiter();
+    if (fault !== "never answers") held.answer({ choice: "No", confidence: 0.4 });
+    const job = await startOwn([goalMet]);
+    if (fault === "is deleted") await call("deleteArbiter", { arbiterId });
+    if (fault === "has no transcript to read") await tenant().failNext("Read");
+    await complete(job, "done");
+    const wake = await claimOffer();
+    assert.equal(wake.sessionId, foreman);
+    assert.deepEqual(namesIn(wake), ["TurnJudged", "SessionAtRest"]);
+    const [verdict] = eventsIn(wake)[0]?.verdicts ?? [];
+    assert.equal(verdict?.verdict, "Unsure");
+    assert.match(verdict.detail ?? "", detail);
+    held.answer({ choice: "Yes", confidence: 1 });
+    await complete(wake);
+    assert.equal(await turnsOf(foreman), 2);
+  });
+}
+
+test("a foreman hears in one turn that its job stopped when the tenant restarts while the arbiter decides", async (t) => {
+  const crew = await openJudged(t, "judged-twice");
+  const { tenant, foreman, goalMet, startOwn, complete, claimOffer, judgedOf, passMinute } = crew;
+  const held = holdArbiter();
+  const job = await startOwn([goalMet]);
+  await complete(job, "done");
+  await held.asked;
+  await tenant()
+    .reset()
+    .catch(() => undefined);
+  await passMinute([foreman, job.sessionId]);
+  const wake = await claimOffer();
+  assert.deepEqual(namesIn(wake), ["TurnJudged", "SessionAtRest"]);
+  assert.match(eventsIn(wake)[0]?.verdicts[0]?.detail ?? "", /restarted/);
+  held.answer({ choice: "No", confidence: 1 });
+  assert.equal((await judgedOf(job)).length, 1);
+});
+
+test("archiving a job while its judge decides tells its foreman at once that it stopped", async (t) => {
+  const crew = await openJudged(t, "judged-archived");
+  const { tenant, call, foreman, goalMet, startOwn, complete, claimOffer, judgedOf, turnsOf } = crew;
+  const held = holdArbiter();
+  const job = await startOwn([goalMet]);
+  await complete(job, "done");
+  await held.asked;
+  await call("archiveSession", { sessionId: job.sessionId, now: await tenant().pass(0) });
+  const wake = await claimOffer();
+  assert.deepEqual([wake.sessionId, ...namesIn(wake)], [foreman, "SessionAtRest"]);
+  held.answer({ choice: "Yes", confidence: 1 });
+  await complete(wake);
+  assert.deepEqual([await judgedOf(job), await turnsOf(foreman)], [[], 2]);
+});
+
+test("only the session that started a job sets conditions on it, with a pattern RE2 can read", async (t) => {
+  const { tenant, foreman, claimOffer, complete, startJob, startOwn, call } = await openJudged(t, "judged-set");
+  const regex = { judge: "Regex", pattern: "done" };
+  const job = await startOwn([regex]);
+  const stranger = await startJob();
+  await complete(stranger);
+  await call("sendTurn", {
+    sessionId: foreman,
+    send: { prompt: "go on" },
+    caller: PERSON,
+    hosts: [],
+    now: await tenant().pass(0),
+  });
+  const heard = await claimOffer();
+  const request = await turnRequests("judged-set", foreman, await tenant().pass(0), heard.turnId);
+  const set = async (sessionId: string, conditions: object[]) => {
+    const body = JSON.stringify({ conditions });
+    const answer = await request(`/v1/sessions/${sessionId}/smart-subscriptions`, { method: "PUT", body });
+    const { code, conditions: kept } = (await answer.json()) as { code?: string; conditions?: object[] };
+    return [answer.status, code ?? kept];
+  };
+  assert.deepEqual(await set(job.sessionId, [regex, { judge: "Regex", pattern: "(?=x)" }]), [400, "InvalidRequest"]);
+  const half = { judge: "Regex", pattern: ".{1000}".repeat(3) };
+  assert.deepEqual(await set(job.sessionId, [half, half]), [400, "InvalidRequest"]);
+  assert.deepEqual(await set(stranger.sessionId, [regex]), [403, "Forbidden"]);
+  assert.deepEqual(await set(job.sessionId, [{ judge: "Regex", pattern: "ready" }]), [
+    200,
+    [{ judge: "Regex", pattern: "ready" }],
+  ]);
+  const view = async () =>
+    ((await call("readSessionView", { sessionId: job.sessionId })) as { view: { smartSubscription?: object } }).view
+      .smartSubscription;
+  assert.ok(await view());
+  assert.deepEqual(await set(job.sessionId, []), [200, []]);
+  assert.equal(await view(), undefined);
 });
