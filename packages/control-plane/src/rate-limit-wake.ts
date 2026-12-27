@@ -51,7 +51,11 @@ export const retryWake = (records: TenantRecords, wake: DueWake, dueAt: string):
   replaceWake(records, wake, (held) => [{ ...held, attempts: wake.attempts + 1, dueAt }]);
 };
 
-export const takeWake = (records: TenantRecords, wake: DueWake): boolean => replaceWake(records, wake, () => []);
+export const takeWake = (records: TenantRecords, wake: DueWake): boolean => {
+  const taken = replaceWake(records, wake, () => []);
+  if (taken) records.mayRest(wake.sessionId);
+  return taken;
+};
 
 export const wakePrompt = ({ action, refusedAt }: DueWake): string =>
   `Tumpel refused your ${action} at ${refusedAt} because your session passed its hard limit for writes, and nothing of it was written. It fits again by now, so send it again if you did not do so yet.`;

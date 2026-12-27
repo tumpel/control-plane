@@ -21,5 +21,6 @@ export const retryResend = (records: TenantRecords, { turn, attempts }: DueResen
 export const takeResend = (records: TenantRecords, turn: TurnRecord): boolean => {
   if (!pendingResend(records, turn)) return false;
   records.updateSession(turn.sessionId, { details: { resend: undefined } });
+  records.mayRest(turn.sessionId);
   return true;
 };

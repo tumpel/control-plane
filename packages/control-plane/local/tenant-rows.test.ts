@@ -223,7 +223,7 @@ after(async () => {
   server.close();
 });
 
-test("a suspend writes its session twice and one event, and an archive writes its session, its place in the two closed orders, one event, the box to discard and the snapshots to delete", async () => {
+test("a suspend writes its session twice and one event, and an archive writes its session, its place in the three indexes of closed sessions, one event, the box to discard and the snapshots to delete", async () => {
   await storeSessions("suspending", 1, "Idle", "Completed");
   const snapshot = {
     snapshotId: "kept",
@@ -251,13 +251,24 @@ test("a suspend writes its session twice and one event, and an archive writes it
   const event = 1;
   const suspend = 1 + 1 + event;
   const session = 1;
-  const closedOrders = 2;
+  const closedIndexes = 3;
   const discard = 1;
   const queuedDeletion = 3;
   assert.equal(due.written + suspended.written, suspend);
-  assert.equal(archived.written, session + closedOrders + event + discard + queuedDeletion);
+  assert.equal(archived.written, session + closedIndexes + event + discard + queuedDeletion);
   await rowsOf("alarm");
   points.length = 0;
+});
+
+test("the personas ordered by last use read the open sessions and one archived session each", async () => {
+  await store("INSERT INTO secret_sets (secret_set_id, name, created_at, updated_at) VALUES ('used', 'used', 1, 1)");
+  await store("INSERT INTO persona_secret_sets (persona_id, secret_set_id) VALUES ('persona', 'used')");
+  const { personas } = await call("listPersonas", { order: "LastUsedDescending" });
+  const { read } = await rowsOf("listPersonas");
+  assert.equal((personas as { lastUsedAt: number }[])[0]?.lastUsedAt, ARCHIVED);
+  assert.ok(read <= 200, `the personas read ${read} rows`);
+  await store("DELETE FROM persona_secret_sets");
+  await store("DELETE FROM secret_sets");
 });
 
 test("a heartbeat reads the open sessions and the waiting turns, not the archived sessions", async () => {
@@ -430,7 +441,7 @@ test("an operation reads the open subscriptions, not the ended ones, and expires
   await store(`
     INSERT INTO subscription_records
     SELECT 'subscription-' || session_id, session_id, NULL, iif(state = 'Archived', 'Ended', 'Paused'), 0, '2026-01-01T00:00:00Z', 1, 1,
-      'prompt', 'goal', '${JSON.stringify(details)}'
+      'prompt', 'goal', '${JSON.stringify(details)}', 0
     FROM session_records WHERE session_id = 'running-1' OR (session_id LIKE 'archived-%' AND created_at <= 200)`);
 
   const { subscription } = await call("getSubscription", { subscriptionId: "subscription-running-1" });
@@ -496,7 +507,12 @@ test("a push delivery reports its rows once it has stored the outcome of its req
     now,
   });
   const subscriptionId = await subscribe("running-1", "TurnCompleted", []);
-  await call("pauseSubscription", { subscriptionId, message: "paused", now });
+  await call("pauseSubscription", {
+    subscriptionId,
+    message: "paused",
+    now,
+    caller: { kind: "Person", principalId: "principal" },
+  });
 
   const delivery = await rowsOf("deliverPushes");
   const [stored] = await store("SELECT attempts FROM push_event_deliveries");
@@ -678,7 +694,7 @@ test("a stopped session is archived at the due time it holds, however long ago i
       UPDATE session_records SET details = json_set(details, '$.due', json_object('step', 'Archive', 'dueAt', ${dueAt}))
       WHERE session_id = '${sessionId}'`);
   points.length = 0;
-  await subscribe("elsewhere-2", "TurnCompleted", []);
+  await subscribe("elsewhere-2", "TurnCompleted", ["elsewhere"]);
   await rowsOf("alarm");
   assert.deepEqual(await store("SELECT session_id, state FROM session_records WHERE session_id LIKE 'resting-%'"), [
     { session_id: "resting-1", state: "Archived" },
@@ -870,13 +886,15 @@ test("a set of wake triggers writes two rows per new one, two for the signal pas
   assert.deepEqual([repeated.set.triggers, repeated.written], [first.set.triggers, 0]);
 
   const fields = Array.from({ length: 10 }, (_, index) => wake(`field-${index}`));
-  assert.equal((await set("pr-0", fields)).written, 22);
+  assert.equal((await set("pr-0", fields)).written, 20);
+  assert.equal((await set("pr-9", fields)).written, 22);
   const refused = await set("pr-2", fields);
-  const limit = { kind: "LimitReached", scope: "Session", held: 13, hard: 20, place: 8 };
+  const limit = { kind: "LimitReached", scope: "Session", held: 23, hard: 30, place: 8 };
   assert.deepEqual([refused.set, refused.written], [limit, 1]);
   assert.equal((await set("pr-2", fields)).written, 0);
   assert.equal((await set("pr-2", [])).written, 1);
   await set("pr-0", []);
+  await set("pr-9", []);
 
   const replaced = await set("pr-1", ["sha", "label", "author"].map(wake));
   assert.deepEqual(replaced.set.triggers[0], first.set.triggers[0]);

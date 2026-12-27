@@ -11,7 +11,7 @@ import {
   TriggerSummarySchema,
   type UpdateTriggerResultSchema,
 } from "@tumpel/schemas";
-import { and, eq, lte, type SQL, sql } from "drizzle-orm";
+import { and, count, eq, lte, type SQL, sql } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
@@ -24,11 +24,12 @@ import type { Outcome } from "./hosts.ts";
 import { type Refused, refuse } from "./http.ts";
 import { newId } from "./id.ts";
 import type { LimitsProfile } from "./limits.ts";
-import { keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
+import { absentKey, keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { SettingsUnreadError, UNNAMED_MODEL } from "./persona-model.ts";
 import { forgetRefusedWakes, wakeAccepted } from "./refused-wakes.ts";
 import { placed, sendFailure, sessionNotFound } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
+import { epochMillis } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";
 import type { SessionRecord } from "./tenant-records.ts";
@@ -75,7 +76,8 @@ const SESSION_VIEW_LIMIT = 20;
 
 const pageWith = <Item>(items: Item[] | null, nextCursor: string | null) => ({ items: items ?? [], nextCursor });
 
-const summaryOf = ({ prompt: _prompt, ...summary }: Trigger) => TriggerSummarySchema.parse(summary);
+const summaryOf = ({ prompt: _prompt, ...summary }: Trigger, lastRunAt: number | null) =>
+  TriggerSummarySchema.parse({ ...summary, lastRunAt: lastRunAt ?? undefined });
 
 const wakeOf = (
   held: Pick<WakeTrigger, "sessionId" | "wakeName" | "name">,
@@ -281,14 +283,18 @@ const toTrigger = (tenantId: string, row: TriggerRow, conditionRows: readonly Co
 const {
   personas,
   triggerConditions,
+  triggerEventLastRuns,
   triggerScheduleDues,
   triggerScheduleFailures,
   triggerScheduleLastRuns,
   triggerSchedulePauses,
   triggers,
   wakeSchedules,
+  wakeTriggerLastRuns,
   wakeTriggers,
 } = tenantSchema;
+
+const TRIGGER_ORDER = { ...NAMED_ORDER, NextRun: "nextRunAt", LastRun: "lastRunAt" } as const;
 
 export abstract class TenantTriggers extends TenantWebhooks {
   private signalledWakes: ReadonlyMap<string, number> = new Map();
@@ -318,22 +324,29 @@ export abstract class TenantTriggers extends TenantWebhooks {
   }
 
   protected removeWakes(triggered: SQL, scheduled?: SQL): number {
-    const db = this.db();
-    const removed = db.delete(wakeTriggers).where(triggered).returning({ sessionId: wakeTriggers.sessionId }).all();
-    const schedules =
-      scheduled === undefined
-        ? []
-        : db
-            .delete(wakeSchedules)
-            .where(scheduled)
-            .returning({
-              sessionId: wakeSchedules.sessionId,
-              woke: sql`${wakeSchedules.state} = 'Armed' AND ${wakesSession}`.mapWith(Boolean),
-            })
-            .all();
-    for (const { sessionId } of [...removed, ...schedules.filter(({ woke }) => woke)])
-      this.restartStoppedTimer(sessionId, Date.now());
-    return removed.length + schedules.length;
+    return this.records.transaction(() => {
+      const db = this.db();
+      const removed = db.delete(wakeTriggers).where(triggered).returning({ sessionId: wakeTriggers.sessionId }).all();
+      const schedules =
+        scheduled === undefined
+          ? []
+          : db
+              .delete(wakeSchedules)
+              .where(scheduled)
+              .returning({
+                sessionId: wakeSchedules.sessionId,
+                woke: sql`${wakeSchedules.state} = 'Armed' AND ${wakesSession}`.mapWith(Boolean),
+              })
+              .all();
+      for (const { sessionId } of [...removed, ...schedules.filter(({ woke }) => woke)])
+        this.wakeGone(sessionId, Date.now());
+      return removed.length + schedules.length;
+    });
+  }
+
+  private wakeGone(sessionId: string, now: number): void {
+    this.restartStoppedTimer(sessionId, now);
+    this.records.mayRest(sessionId);
   }
 
   protected override turnSettled(settled: TurnSettled, now: number): void {
@@ -349,20 +362,19 @@ export abstract class TenantTriggers extends TenantWebhooks {
     after,
     personaId,
     sessionId,
+    withTotal,
   }: TenantInput<"listTriggers">): TenantResult<"listTriggers"> {
-    const field = orderedBy(order, NAMED_ORDER);
+    const field = orderedBy(order, TRIGGER_ORDER);
     const listed = sessionId === undefined ? this.listedTriggers() : this.listedWakes(sessionId);
-    const page = keyset(order, sql`${listed[field]}`, listed.triggerId, after);
+    const page = keyset(order, sql`coalesce(${listed[field]}, ${absentKey(order)})`, listed.triggerId, after);
+    const matches = and(
+      searched(search, sql`${listed.name}`, sql`${listed.prompt}`),
+      personaId === undefined ? undefined : eq(listed.personaId, personaId),
+    );
     const rows = this.db()
       .select()
       .from(listed)
-      .where(
-        and(
-          searched(search, sql`${listed.name}`, sql`${listed.prompt}`),
-          personaId === undefined ? undefined : eq(listed.personaId, personaId),
-          page.where,
-        ),
-      )
+      .where(and(matches, page.where))
       .orderBy(...page.orderBy)
       .limit(limit + 1)
       .all();
@@ -370,10 +382,11 @@ export abstract class TenantTriggers extends TenantWebhooks {
       rows,
       limit,
       order,
-      (row) => ({ id: row.triggerId, key: row[field] }),
-      ({ triggerId }) => summaryOf(this.presentTrigger(tenantId, triggerId)),
+      (row) => ({ id: row.triggerId, key: row[field] ?? absentKey(order) }),
+      ({ triggerId, lastRunAt }) => summaryOf(this.presentTrigger(tenantId, triggerId), lastRunAt),
     );
-    return { triggers: items, nextCursor };
+    const total = withTotal ? this.db().select({ total: count() }).from(listed).where(matches).get()?.total : undefined;
+    return { triggers: items, nextCursor, total };
   }
 
   protected async readSessionView(input: TenantInput<"readSessionView">): Promise<SessionView | null> {
@@ -406,8 +419,17 @@ export abstract class TenantTriggers extends TenantWebhooks {
         personaId: sql<string>`${triggers.personaId}`.as("persona_id"),
         createdAt: triggers.createdAt,
         updatedAt: triggers.updatedAt,
+        nextRunAt: sql<number | null>`${epochMillis(triggerScheduleDues.dueAt)}`.as("next_run_at"),
+        lastRunAt: sql<
+          number | null
+        >`iif(${triggers.source} = 'Schedule', ${triggerScheduleLastRuns.firedAt}, ${triggerEventLastRuns.firedAt})`.as(
+          "last_run_at",
+        ),
       })
-      .from(triggers);
+      .from(triggers)
+      .leftJoin(triggerScheduleDues, eq(triggerScheduleDues.triggerId, triggers.triggerId))
+      .leftJoin(triggerScheduleLastRuns, eq(triggerScheduleLastRuns.triggerId, triggers.triggerId))
+      .leftJoin(triggerEventLastRuns, eq(triggerEventLastRuns.triggerId, triggers.triggerId));
     return unionAll(starting, ...this.wakeArms()).as("listed");
   }
 
@@ -425,8 +447,11 @@ export abstract class TenantTriggers extends TenantWebhooks {
         personaId: sql<string>`json_extract(${wakeTriggers.details}, '$.personaId')`.as("persona_id"),
         createdAt: wakeTriggers.createdAt,
         updatedAt: wakeTriggers.updatedAt,
+        nextRunAt: sql<number | null>`NULL`.as("next_run_at"),
+        lastRunAt: sql<number | null>`${wakeTriggerLastRuns.firedAt}`.as("last_run_at"),
       })
       .from(wakeTriggers)
+      .leftJoin(wakeTriggerLastRuns, eq(wakeTriggerLastRuns.triggerId, wakeTriggers.triggerId))
       .where(sessionId === undefined ? undefined : eq(wakeTriggers.sessionId, sessionId));
     const scheduled = db
       .select({
@@ -436,6 +461,10 @@ export abstract class TenantTriggers extends TenantWebhooks {
         personaId: sql<string>`json_extract(${wakeSchedules.details}, '$.personaId')`.as("persona_id"),
         createdAt: wakeSchedules.createdAt,
         updatedAt: wakeSchedules.updatedAt,
+        nextRunAt: sql<
+          number | null
+        >`iif(${wakeSchedules.state} = 'Armed', ${epochMillis(wakeSchedules.dueAt)}, NULL)`.as("next_run_at"),
+        lastRunAt: sql<number | null>`json_extract(${wakeSchedules.details}, '$.lastRun.firedAt')`.as("last_run_at"),
       })
       .from(wakeSchedules)
       .where(sessionId === undefined ? undefined : and(eq(wakeSchedules.sessionId, sessionId), wakesSession));
@@ -479,7 +508,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if ((pause && source.state.kind === "Paused") || (!pause && source.state.kind === "Armed")) return current;
     this.records.transaction(() => {
       this.setScheduleState(triggerId, pause ? null : nextScheduleDue(source.when, now), now);
-      if (pause && current.sessionId !== undefined) this.restartStoppedTimer(current.sessionId, now);
+      if (pause && current.sessionId !== undefined) this.wakeGone(current.sessionId, now);
     });
     return this.presentTrigger(tenantId, triggerId);
   }
@@ -608,7 +637,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     }));
     const listed = this.listedTriggers();
     const named = db
-      .select({ triggerId: listed.triggerId, name: listed.name })
+      .select({ triggerId: listed.triggerId, name: listed.name, lastRunAt: listed.lastRunAt })
       .from(listed)
       .where(
         inJsonList(
@@ -631,9 +660,14 @@ export abstract class TenantTriggers extends TenantWebhooks {
       }
       for (const wake of set) if (!replaced.includes(wake.triggerId)) insertWakeTrigger(db, wake);
       wakeAccepted(this.records, sessionId, wakeName);
-      if (removedTriggerIds.length > 0) this.restartStoppedTimer(sessionId, now);
+      if (removedTriggerIds.length > 0) this.wakeGone(sessionId, now);
     });
-    return { kind: "Set", triggers: set.map((wake) => summaryOf(triggerOfWake(tenantId, wake))), removedTriggerIds };
+    const lastRunOf = (triggerId: string) => named.find((kept) => kept.triggerId === triggerId)?.lastRunAt ?? null;
+    return {
+      kind: "Set",
+      triggers: set.map((wake) => summaryOf(triggerOfWake(tenantId, wake), lastRunOf(wake.triggerId))),
+      removedTriggerIds,
+    };
   }
 
   private storeWakes(
@@ -956,16 +990,21 @@ export abstract class TenantTriggers extends TenantWebhooks {
       const { triggerId, tenantId } = trigger;
       if (this.getTrigger(tenantId, triggerId) === null) return false;
       const db = this.db();
-      const armer = (wakeTrigger(db, triggerId) ?? wakeSchedule(db, triggerId))?.details.armedBySessionId;
+      const wake = wakeTrigger(db, triggerId);
+      const armer = (wake ?? wakeSchedule(db, triggerId))?.details.armedBySessionId;
       if (
         trigger.source.kind === "Schedule" &&
         this.scheduleClaim(trigger, origin.deliveryId, now, remove)() !== null
       ) {
         return false;
       }
-      if (remove && trigger.source.kind !== "Schedule" && !this.deleteTrigger(trigger.triggerId)) return false;
+      if (trigger.source.kind !== "Schedule") {
+        if (!remove) this.records.ran(wake === null ? triggerEventLastRuns : wakeTriggerLastRuns, triggerId, now);
+        else if (!this.deleteTrigger(triggerId)) return false;
+      }
       const event = {
         event: "TriggerStartRefused",
+        ...(trigger.sessionId === undefined ? {} : { sessionId: trigger.sessionId }),
         triggerId: origin.triggerId,
         deliveryId: origin.deliveryId,
         refusal,
@@ -1158,10 +1197,13 @@ export abstract class TenantTriggers extends TenantWebhooks {
         continue;
       }
       this.setScheduleState(triggerId, null, now);
-      this.restartStoppedTimer(settled.sessionId, now);
+      const wake = wakeSchedule(this.db(), triggerId);
+      const wakes = wake?.details.wakes === "Session";
+      if (wakes) this.wakeGone(settled.sessionId, now);
       this.appendEvent(
         {
           event: "TriggerStartRefused",
+          ...(wakes ? { sessionId: settled.sessionId } : {}),
           triggerId,
           deliveryId: turnId,
           refusal: triggerFailureRefusal(reason, turnId, detail),

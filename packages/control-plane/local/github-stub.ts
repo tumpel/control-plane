@@ -140,6 +140,7 @@ export const listenGitHubStub = async (): Promise<GitHubStub> => {
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   server.unref();
+  server.on("connection", (socket) => socket.unref());
   origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   return { origin, webhookSecret, push, holdNextCommit };
 };

@@ -4,6 +4,7 @@ import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import {
   hostDrains,
+  judgementsDue,
   prebuildKeyReads,
   prebuildRecords,
   pushDeliveries,
@@ -106,7 +107,15 @@ const earliestDueAt = (storage: AlarmStorage, { sessionDueTimes, pushRecoveryAt,
     .orderBy(prebuildKeyReads.dueAt)
     .limit(1)
     .get();
+  const judgement = db
+    .select({ dueAt: judgementsDue.dueAt })
+    .from(judgementsDue)
+    .where(isLater(judgementsDue.dueAt))
+    .orderBy(judgementsDue.dueAt)
+    .limit(1)
+    .get();
   const at = Math.min(
+    judgement === undefined ? Number.POSITIVE_INFINITY : judgement.dueAt,
     keyRead === undefined ? Number.POSITIVE_INFINITY : keyRead.dueAt,
     ...sessionDueTimes.filter((dueAt) => after === undefined || dueAt > after),
     drain === undefined ? Number.POSITIVE_INFINITY : drain.revokeAt,

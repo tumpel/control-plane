@@ -12,7 +12,23 @@ import {
   TranscriptFollowSchema,
   type TriggerLimitScopeSchema,
 } from "@tumpel/schemas";
-import { and, asc, desc, eq, exists, getTableColumns, getTableName, gt, lt, ne, or, type SQL, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  count,
+  desc,
+  eq,
+  exists,
+  getTableColumns,
+  getTableName,
+  gt,
+  lt,
+  max,
+  ne,
+  or,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { turnFailureDetail } from "./bounded-detail.ts";
@@ -64,7 +80,7 @@ import {
 import { meteredState } from "./metered-state.ts";
 import { writeRateRefused } from "./metrics-sink.ts";
 import { labelRows, reportingRows } from "./operation-rows.ts";
-import { keyset, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
+import { absentKey, keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import type { AdmissionRefused } from "./rate-limit.ts";
 import { dueWakes, retryWake, storeWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
@@ -114,13 +130,14 @@ import {
   writeTenantTimeouts,
 } from "./session-lifecycle.ts";
 import { checkStart, refusalCode, sendFailure, startRefusal, stranded, unplaced } from "./sessions.ts";
+import { subscriptionSettingsOf, writeSubscriptionSettings } from "./subscription-settings.ts";
 import {
   recordSupervisorUpdate,
   type SupervisorUpdateMessage,
   type SupervisorUpdates,
   supervisorUpdatesByHost,
 } from "./supervisor-updates";
-import { armLaterTenantAlarm, PLATFORM_ALARM_RETRY_LIMIT, ringTenantAlarm } from "./tenant-alarm.ts";
+import { armLaterTenantAlarm, epochMillis, PLATFORM_ALARM_RETRY_LIMIT, ringTenantAlarm } from "./tenant-alarm.ts";
 import {
   serveTenantRequest,
   type TenantHandlers,
@@ -130,7 +147,6 @@ import {
   type TenantResponse,
   type TenantResult,
 } from "./tenant-api.ts";
-import { TenantArbiters } from "./tenant-arbiters.ts";
 import { eventCursor, type ListEventsInput, type Listed, latestSignals, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import {
@@ -141,6 +157,7 @@ import {
   sealContext,
   type TurnSend,
 } from "./tenant-sessions";
+import { TenantSmartSubscriptions } from "./tenant-smart-subscriptions.ts";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
 import { groupTurnMemory, listTurnMemory, recordTurnMemory } from "./turn-memory.ts";
 import { type DueResend, dueResends, pendingResend, retryResend, takeResend } from "./turn-resend.ts";
@@ -206,7 +223,8 @@ type DueSend = {
 
 type PersonaRow = typeof tenantSchema.personas.$inferSelect & { maxIdleSeconds: number | null };
 
-const PERSONA_ORDER = { Created: "createdAt", Updated: "updatedAt", Name: "name", Harness: "harness" } as const;
+const PERSONA_ORDER = { ...NAMED_ORDER, Harness: "harness", LastUsed: "lastUsedAt" } as const;
+const SECRET_SET_ORDER = { ...NAMED_ORDER, Expires: "expiresAt" } as const;
 
 const sameList = (left: readonly string[], right: readonly string[]): boolean =>
   left.length === right.length && left.every((each, index) => each === right[index]);
@@ -247,7 +265,7 @@ const RESET_INTERVAL_MS = 5_000;
 type ClientRate = { kind: RateLimitKind; client: LimitClient; use: RateUse };
 type RatedCall = Pick<TenantInput<"admit">, "call" | "kind" | "budgets" | "now">;
 
-export class Tenant extends TenantArbiters {
+export class Tenant extends TenantSmartSubscriptions {
   private readonly cursors: { readonly rowsRead: number; readonly rowsWritten: number }[];
   private readonly tenantDb: DurableDb<typeof tenantSchema>;
   private savedUsage: SavedCounter[] = [];
@@ -297,6 +315,7 @@ export class Tenant extends TenantArbiters {
     this.expireQueuedSubscriptions(now);
     await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
     await this.takeDueKeyReads(tenantId, now);
+    this.endLateJudgements(now);
     this.takeLifecycleAlarmDirty();
     this.takePushDirty();
     this.ctx.waitUntil(this.deliverPushes(tenantId));
@@ -319,7 +338,7 @@ export class Tenant extends TenantArbiters {
     if (due.length === 0) return;
     let hosts: Promise<TenantInput<"sendTurn">["hosts"]> | undefined;
     for (const resend of due) {
-      if (!pendingResend(this.records, resend.turn)) continue;
+      if (!pendingResend(this.records, resend.turn) || this.deliverAgain(resend.turn, now)) continue;
       await this.armAlarm(resend.turn.turnId);
       hosts ??= this.hostRecords(tenantId);
       await hosts.then(
@@ -826,7 +845,7 @@ export class Tenant extends TenantArbiters {
     await this.deleteSnapshotObjects(storageKey);
   }
 
-  private async finish(): Promise<void> {
+  protected override async finish(): Promise<void> {
     const tenantId = this.tenantName();
     await this.advanceDrains(tenantId, Date.now());
     await this.offerDue(tenantId);
@@ -837,6 +856,8 @@ export class Tenant extends TenantArbiters {
     this.wakeEvents();
     this.wakeWebhooks();
     if (pushDirty) this.ctx.waitUntil(this.deliverPushes(tenantId));
+    const judged = this.takeTurnsToJudge();
+    if (judged.length > 0) this.ctx.waitUntil(this.judgeTurns(tenantId, judged));
   }
 
   private tenantName(): string {
@@ -1076,13 +1097,12 @@ export class Tenant extends TenantArbiters {
     getSubscription: ({ tenantId, subscriptionId }) => ({
       subscription: this.getSubscription(tenantId, subscriptionId),
     }),
-    pauseSubscription: ({ tenantId, subscriptionId, message, now }) => ({
-      paused: this.pauseSubscription(tenantId, subscriptionId, message, now),
-    }),
+    pauseSubscription: (input) => ({ paused: this.pauseSubscription(input) }),
     resumeSubscription: ({ tenantId, subscriptionId, now }) => ({
       resumed: this.resumeSubscription(tenantId, subscriptionId, now),
     }),
     deleteSubscription: ({ subscriptionId, now }) => ({ deleted: this.deleteSubscription(subscriptionId, now) }),
+    setSmartSubscription: (input) => ({ set: this.setSmartSubscription(input) }),
     createTrigger: async ({ tenantId, trigger, principalId, now, caller }) => {
       const created = this.createTrigger(tenantId, trigger, principalId, now, caller);
       if (created.kind === "Created") await this.armAlarm();
@@ -1124,6 +1144,11 @@ export class Tenant extends TenantArbiters {
     completeSubscription: ({ tenantId, subscriptionId, now }) => ({
       completed: this.completeSubscription(tenantId, subscriptionId, now),
     }),
+    readSubscriptionSettings: () => ({ settings: subscriptionSettingsOf(this.tenantDb) }),
+    setSubscriptionSettings: ({ settings }) => {
+      writeSubscriptionSettings(this.tenantDb, settings);
+      return { settings: subscriptionSettingsOf(this.tenantDb) };
+    },
     setBulkSessionTags: (input) => this.setBulkSessionTags(input),
     patchSession: async (input) => ({ patched: await this.patchSession(input) }),
     patchSessionTags: ({ tenantId, sessionId, patch, now }) => ({
@@ -1195,8 +1220,8 @@ export class Tenant extends TenantArbiters {
       await this.failUnheldClaudeSetups(hostId, input.heldClaudeSetupIds, now);
       return { wakeDiskAvailableMib: this.wakeDisk(tenantId, hostId) };
     },
-    hostGone: ({ hostId, heardAt }) => {
-      this.hostGone(hostId, Date.parse(heardAt));
+    hostGone: async ({ tenantId, hostId, heardAt }) => {
+      await this.hostGone(tenantId, hostId, Date.parse(heardAt));
       return {};
     },
     hostAdmissionRaised: async ({ tenantId, hostId }) => {
@@ -1346,17 +1371,15 @@ export class Tenant extends TenantArbiters {
     });
   }
 
-  private selectPersonas() {
+  private personaRows(where: SQL | undefined): PersonaRow[] {
     const { personas, personaMaxIdle } = tenantSchema;
     return this.tenantDb
       .select({ ...getTableColumns(personas), maxIdleSeconds: personaMaxIdle.maxIdleSeconds })
       .from(personas)
-      .leftJoin(personaMaxIdle, eq(personaMaxIdle.personaId, personas.personaId));
-  }
-
-  private personaRows(where: SQL | undefined): PersonaRow[] {
-    const { personas } = tenantSchema;
-    return this.selectPersonas().where(where).orderBy(personas.createdAt, personas.personaId).all();
+      .leftJoin(personaMaxIdle, eq(personaMaxIdle.personaId, personas.personaId))
+      .where(where)
+      .orderBy(personas.createdAt, personas.personaId)
+      .all();
   }
 
   protected listPersonas(tenantId: string): StoredPersona[] {
@@ -1371,16 +1394,27 @@ export class Tenant extends TenantArbiters {
     after,
     harness,
     secretSetId,
+    withTotal,
   }: TenantInput<"listPersonas">): TenantResult<"listPersonas"> {
-    const { personas, personaSecretSets } = tenantSchema;
+    const { personas, personaMaxIdle, personaSecretSets, sessionRecords } = tenantSchema;
+    const opened = this.tenantDb
+      .select({ personaId: sessionRecords.personaId, lastTurnAt: max(sessionRecords.lastTurnAt).as("opened_turn_at") })
+      .from(sessionRecords)
+      .where(sql`${sessionRecords.isOpen} = 1`)
+      .groupBy(sessionRecords.personaId)
+      .as("opened");
+    const closed = sql`(SELECT max(${sessionRecords.lastTurnAt}) FROM ${sessionRecords}
+      WHERE ${sessionRecords.isOpen} = 0 AND ${sessionRecords.personaId} = ${personas.personaId})`;
+    const lastUsedAt = sql<number | null>`nullif(max(coalesce(${closed}, 0), coalesce(${opened.lastTurnAt}, 0)), 0)`;
     const field = orderedBy(order, PERSONA_ORDER);
     const byHarness = field === "harness";
-    const page = keyset(
-      order,
-      byHarness ? [personas.harness, personas.name] : personas[field],
-      personas.personaId,
-      after,
-    );
+    const key =
+      field === "lastUsedAt"
+        ? sql`coalesce(${lastUsedAt}, ${absentKey(order)})`
+        : byHarness
+          ? [personas.harness, personas.name]
+          : personas[field];
+    const page = keyset(order, key, personas.personaId, after);
     const inSet =
       secretSetId === undefined
         ? undefined
@@ -1395,16 +1429,18 @@ export class Tenant extends TenantArbiters {
                 ),
               ),
           );
-    const rows = this.selectPersonas()
-      .where(
-        and(
-          eq(personas.tenantId, tenantId),
-          searched(search, personas.name, personas.harness),
-          harness === undefined ? undefined : eq(personas.harness, harness),
-          inSet,
-          page.where,
-        ),
-      )
+    const matches = and(
+      eq(personas.tenantId, tenantId),
+      searched(search, personas.name, personas.harness),
+      harness === undefined ? undefined : eq(personas.harness, harness),
+      inSet,
+    );
+    const rows = this.tenantDb
+      .select({ ...getTableColumns(personas), maxIdleSeconds: personaMaxIdle.maxIdleSeconds, lastUsedAt })
+      .from(personas)
+      .leftJoin(personaMaxIdle, eq(personaMaxIdle.personaId, personas.personaId))
+      .leftJoin(opened, eq(opened.personaId, personas.personaId))
+      .where(and(matches, page.where))
       .orderBy(...page.orderBy)
       .limit(limit + 1)
       .all();
@@ -1412,10 +1448,13 @@ export class Tenant extends TenantArbiters {
       rows,
       limit,
       order,
-      (row) => ({ id: row.personaId, key: byHarness ? [row.harness, row.name] : row[field] }),
-      (row) => this.persona(row),
+      (row) => ({ id: row.personaId, key: byHarness ? [row.harness, row.name] : (row[field] ?? absentKey(order)) }),
+      (row) => ({ ...this.persona(row), lastUsedAt: row.lastUsedAt ?? undefined }),
     );
-    return { personas: items, nextCursor };
+    const total = withTotal
+      ? this.tenantDb.select({ total: count() }).from(personas).where(matches).get()?.total
+      : undefined;
+    return { personas: items, nextCursor, total };
   }
 
   protected getPersona(tenantId: string, personaId: string): StoredPersona | null {
@@ -1763,11 +1802,25 @@ export class Tenant extends TenantArbiters {
     order = DEFAULT_SECRET_SET_ORDER,
     limit = 100,
     after,
+    withTotal,
   }: TenantInput<"listSecretSets">): TenantResult<"listSecretSets">["read"] {
-    const { secretSets: sets, secretValues: members } = tenantSchema;
+    const { secretExpiries, secretSets: sets, secretValues: members } = tenantSchema;
     const db = this.tenantDb;
-    const field = order.startsWith("Name") ? "name" : order.startsWith("Updated") ? "updatedAt" : "createdAt";
-    const key = field === "name" ? sql`${sets.name} COLLATE NOCASE` : sets[field];
+    const soonest = db
+      .select({
+        secretSetId: secretExpiries.secretSetId,
+        expiresAt: sql<number>`min(${epochMillis(secretExpiries.expiresAt)})`.as("soonest_expiry_at"),
+      })
+      .from(secretExpiries)
+      .groupBy(secretExpiries.secretSetId)
+      .as("soonest");
+    const field = orderedBy(order, SECRET_SET_ORDER);
+    const key =
+      field === "name"
+        ? sql`${sets.name} COLLATE NOCASE`
+        : field === "expiresAt"
+          ? sql`coalesce(${soonest.expiresAt}, ${absentKey(order)})`
+          : sets[field];
     const descending = order.endsWith("Descending");
     const sort = descending ? desc : asc;
     const compare = descending ? lt : gt;
@@ -1794,8 +1847,9 @@ export class Tenant extends TenantArbiters {
             ),
           );
     const rows = db
-      .select()
+      .select({ ...getTableColumns(sets), expiresAt: soonest.expiresAt })
       .from(sets)
+      .leftJoin(soonest, eq(soonest.secretSetId, sets.secretSetId))
       .where(and(matches, cursor))
       .orderBy(sort(key), sort(sets.secretSetId))
       .limit(limit + 1)
@@ -1809,8 +1863,10 @@ export class Tenant extends TenantArbiters {
       secretSets.push(read.secretSet);
     }
     const last = rows.at(-1);
-    const nextCursor = hasMore && last !== undefined ? `${order}:${last.secretSetId}:${last[field]}` : null;
-    return { kind: "Read", secretSets, nextCursor };
+    const nextCursor =
+      hasMore && last !== undefined ? `${order}:${last.secretSetId}:${last[field] ?? absentKey(order)}` : null;
+    const total = withTotal ? db.select({ total: count() }).from(sets).where(matches).get()?.total : undefined;
+    return { kind: "Read", secretSets, nextCursor, total };
   }
 
   protected getSecretSet(tenantId: string, secretSetId: string): SecretSetRead {

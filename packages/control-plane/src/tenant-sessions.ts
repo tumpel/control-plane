@@ -77,7 +77,7 @@ import {
   PREBUILD_CHANNEL_PROTOCOL,
   UNNAMED_MODEL_CHANNEL_PROTOCOL,
 } from "./channel/protocol.ts";
-import { SETUP_BOX } from "./claude-setup.ts";
+import { SIZED_SETUP_BOX } from "./claude-setup.ts";
 import {
   addCost,
   compactorOf,
@@ -304,7 +304,7 @@ import {
 import {
   chunkKey,
   chunksAfter,
-  deleteTranscript,
+  deletePrefix,
   encodeChunk,
   firstChunkAfter,
   parsedJson,
@@ -1008,23 +1008,6 @@ const OFFER_TRIES = 10;
 
 const newDrain = (): Drain => ({ reads: null, refused: new Set(), evicts: true, failsWaiting: true });
 
-const undelivered = (host: string, sent: Exclude<OfferSent, "Sent">): [TurnFailureReason, string] => {
-  if (sent === "Incompatible")
-    return [
-      "HostUpdating",
-      `host ${host} cannot run Antigravity on its current connection; update the supervisor and send the turn again`,
-    ];
-  if (sent === "Offline")
-    return [
-      "Undelivered",
-      `host ${host} is offline, so the turn never reached it; check that its supervisor runs, then send the turn again`,
-    ];
-  return [
-    "HostDegraded",
-    `host ${host} missed its heartbeat and counts as Degraded, so the turn never reached it; check that its supervisor runs and reaches the control plane, then send the turn again`,
-  ];
-};
-
 const offerPrompt = (harness: string, turn: TurnRow): string => {
   if (turn.goal === null) return turn.prompt;
   const goalFold = GOAL_FOLDS.get(harness);
@@ -1106,8 +1089,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private readonly runningTails = new Map<string, Promise<RunningTail>>();
   private readonly dispatchingOffers = new Map<string, DispatchingOffer>();
   private readonly offeringTurns = new Set<string>();
-  protected readonly records = new TenantRecords(() => this.ctx.storage);
+  protected readonly records = new TenantRecords(
+    () => this.ctx.storage,
+    (sessionIds) => this.settleRest(sessionIds),
+  );
   protected readonly refusedTurns = new Map<string, Set<string>>();
+
+  protected abstract settleRest(sessionIds: string[]): void;
 
   protected abstract storedConnectorToken(connectorId: string, now: number): Promise<string | null>;
 
@@ -1309,11 +1297,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.records.appendEvent({
       createdAt: now,
       payload: storedPayload(event),
-      ...(sessionId === undefined ? {} : { sessionId, tags: this.eventTags(sessionId) }),
+      ...(sessionId === undefined ? {} : { tags: this.eventTags(sessionId) }),
+      ...(sessionId === undefined || event.event === "TriggerStartRefused" ? {} : { sessionId }),
     });
   }
 
-  private eventTags(sessionId: string): string[] {
+  protected eventTags(sessionId: string): string[] {
     return (
       this.records.session(sessionId)?.details.tags ?? this.queuedStartRow("session_id", sessionId)?.start.tags ?? []
     );
@@ -1522,7 +1511,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const persona = this.personaRow(personaId);
     if (persona !== null) return persona;
     if (this.setupOwner(personaId))
-      return { name: SETUP_PERSONA_NAME, ...SETUP_BOX, boxRetention: "Warm", tumpelMcp: false };
+      return { name: SETUP_PERSONA_NAME, ...SIZED_SETUP_BOX, boxRetention: "Warm", tumpelMcp: false };
     throw new Error(`persona ${personaId} is gone, so its box size is unknown`);
   }
 
@@ -1891,14 +1880,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     from: Placed,
   ): Promise<boolean> {
     const sent = await this.deliver(tenantId, session, turn, prompt);
-    if (sent === "Refused" || sent === "Unsent") {
+    if (sent === "Refused" || sent === "Offline" || sent === "Unsent") {
       const previous: "Idle" | ColdSessionState = this.boxUnborn(turn)
         ? isCold(session.state)
           ? session.state
           : "Stopped"
         : "Idle";
       const requeued = this.requeue(turn.turn_id, session, previous, from);
-      if (sent === "Unsent") await this.wakeHosts(tenantId);
+      await this.wakeHosts(tenantId);
       return requeued;
     }
     const offering = this.offeringTurns.has(turn.turn_id) && this.records.turn(turn.turn_id)?.phase === "Waiting";
@@ -2116,7 +2105,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return "Requeued";
   }
 
-  private reportRefusesOffer(hostId: string): "Refused" | "Degraded" | null {
+  private reportRefusesOffer(hostId: string): "Refused" | null {
     const { hostDrains, hostReports } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const drain = db.select({ hostId: hostDrains.hostId }).from(hostDrains).where(eq(hostDrains.hostId, hostId)).get();
@@ -2127,8 +2116,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .where(eq(hostReports.hostId, hostId))
       .get();
     if (row === undefined) return null;
-    if (row.reportedHealth !== "Healthy") return "Refused";
-    return row.present === 0 ? "Degraded" : null;
+    return row.reportedHealth !== "Healthy" || row.present === 0 ? "Refused" : null;
   }
 
   private async offerAfter(
@@ -2289,8 +2277,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     this.turnSettled({ kind: "Failed", sessionId, turnId, reason, detail, advancesStreak }, now);
   }
 
-  protected resends(_turnId: string): boolean {
-    return true;
+  protected resends({ session_id: sessionId }: TurnRow): boolean {
+    return this.nextQueued(sessionId) === null;
   }
 
   protected survivesArchive(_turnId: string): boolean {
@@ -2381,10 +2369,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const turn = queued === null ? this.turnRow(turnId) : null;
     const session = queued?.session ?? (turn === null ? null : this.sessionRow(turn.session_id));
     if (session === null || (queued === null && turn?.state !== "Offered")) return null;
+    const gone = session.state === "Idle" && !this.hostPresent(session.host_id);
+    if (gone && this.unstoredWork(this.records.presentSession(session.session_id))) return null;
     const now = Date.now();
     const runs = await this.offerModel(tenantId, turnId, session, turn ?? session, drain);
     if (runs === null) return null;
-    const leaves = session.state === "Idle" && this.hostHeadroom(session.host_id)?.reported_health === "Deteriorated";
+    const leaves =
+      gone || (session.state === "Idle" && this.hostHeadroom(session.host_id)?.reported_health === "Deteriorated");
     if (session.state === "Idle" && !leaves) {
       if (drain.refused.has(session.host_id) || this.reportRefusesOffer(session.host_id) === "Refused") return null;
       if (session.harness === "Antigravity") {
@@ -2427,13 +2418,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
         ? null
         : place(open.filter((host) => host.hostId === session.host_id && host.state === "Online"));
     const placement = stays?.kind === "Placed" && stays.evict.length === 0 ? stays : place(open);
-    if (!isCold(session.state)) {
+    if (leaves && !gone) {
       if (placement.kind === "Refused" || placement.evict.length > 0) return null;
       return this.leaveHost(tenantId, session.session_id, runs, drain, now);
     }
-    if (this.holdsTurn(session, turnId, placement, hosts, usages, image.image, now)) return null;
+    if (!gone && this.holdsTurn(session, turnId, placement, hosts, usages, image.image, now)) return null;
     if (placement.kind === "Refused") {
-      if (!drain.failsWaiting) return null;
+      if (!isCold(session.state) || !drain.failsWaiting) return null;
       const detail = `no host of your tenant can ever take this box: ${placement.hosts.map(why).join(", ")}; ${refusedAction(placement.hosts, "send the turn again")}`;
       if (queued !== null) return this.failQueued(turnId, "PoolExhausted", detail, now);
       await this.failTurn(tenantId, turnId, "PoolExhausted", detail, iso(now), session.state);
@@ -2490,6 +2481,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { ...row, session: { ...startRow(row.session_id, start, "", start.boxId, row.created_at), state }, start };
   }
 
+  protected queuedTags(): string[][] {
+    const { queuedStarts } = tenantSchema;
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select({ input: queuedStarts.input })
+      .from(queuedStarts)
+      .where(isNull(queuedStarts.failedAt))
+      .all()
+      .map(({ input }) => (JSON.parse(input) as QueuedStart).tags);
+  }
+
   private queuesStart(sessionId: string): boolean {
     return this.queuedStartRow("session_id", sessionId) !== null;
   }
@@ -2534,6 +2535,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const moved: SessionRow = { ...boxed, state: "Running" };
     const { host_id: hostId, box_id: boxId, box_memory_mib: boxMemoryMib } = moved;
     await this.host(hostId).raiseWake();
+    const leftBox = target.kind === "Placed" && !isCold(session.state);
+    const from = leftBox ? `host ${await this.hostName(tenantId, session.host_id)}` : "";
     const committed = this.records.transaction(() => {
       if (target.kind === "Placed") {
         const [usage] = this.hostUsageWithout(tenantId, session.session_id, hostId);
@@ -2564,6 +2567,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (this.deleting.has(session.session_id) || this.awaitsKeyRead(session.session_id)) return null;
       const current = this.records.session(session.session_id);
       if (current === null || current.updatedAt !== session.updated_at) return null;
+      if (target.kind === "Placed" && leftBox) this.settleSnapshotRequests(session, from, target.host.name, iso(now));
       const name = this.wakeName(current);
       this.records.updateSession(current.sessionId, {
         state: "Running",
@@ -2580,6 +2584,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
     if (committed === null) return null;
     await this.discardLeftDisk(session.session_id, hostId);
+    if (leftBox) await this.discardBox(session.session_id, session.host_id, session.box_id);
     this.drainCommitted(tenantId, drain);
     return this.dispatchAttempt(tenantId, moved, committed.turn, committed.prompt, previous, session, drain);
   }
@@ -2642,13 +2647,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
-  private waitingHeads(sessionIds: string[] | null): { turnId: string; createdAt: number }[] {
+  private waitingHeads(sessionIds: string[] | null): { turnId: string; createdAt: number; builds: boolean }[] {
     const { queuedStarts } = tenantSchema;
     const placed = this.waitingSessions(sessionIds).flatMap((session) => {
       if (session.state !== "Idle" && !isCold(session.state)) return [];
       const [head] = this.inFlightOf(session);
       return head?.state === "Offered" && head.offer_sent === 0
-        ? [{ turnId: head.turn_id, createdAt: head.created_at }]
+        ? [
+            {
+              turnId: head.turn_id,
+              createdAt: head.created_at,
+              builds: this.setupBuild(session.sessionId) !== null,
+            },
+          ]
         : [];
     });
     const queued = durableDb(this.ctx.storage, tenantSchema)
@@ -2662,7 +2673,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       )
       .orderBy(asc(queuedStarts.createdAt), asc(rowId(queuedStarts)))
       .all();
-    return [...placed, ...queued].sort((a, b) => a.createdAt - b.createdAt);
+    return [...placed, ...queued.map((start) => ({ ...start, builds: false }))].sort(
+      (a, b) => Number(b.builds) - Number(a.builds) || a.createdAt - b.createdAt,
+    );
   }
 
   private waitingSessions(sessionIds: string[] | null): SessionRecord[] {
@@ -2762,20 +2775,25 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     turnId: string,
     { host_id: hostId, box_id: boxId }: Placed,
-    sent: OfferSent,
+    sent: Exclude<OfferSent, "Offline">,
   ): Promise<void> {
     const turn = this.turnRow(turnId);
     if (turn?.offer_sent !== 1 || turn.host_id !== hostId || turn.box_id !== boxId) return;
     await this.sendSettled(tenantId, turnId, hostId, sent);
   }
 
-  private async sendSettled(tenantId: string, turnId: string, hostId: string, sent: OfferSent): Promise<void> {
+  private async sendSettled(
+    tenantId: string,
+    turnId: string,
+    hostId: string,
+    sent: Exclude<OfferSent, "Offline">,
+  ): Promise<void> {
     if (sent === "Sent") return;
     const host = (await hostOf(this.env.DB, tenantId, hostId))?.name ?? hostId;
     const turn = this.turnRow(turnId);
     if (turn === null || !IN_FLIGHT.includes(turn.state)) return;
-    const [reason, detail] = undelivered(host, sent);
-    await this.failTurn(tenantId, turnId, reason, detail, iso(Date.now()));
+    const detail = `host ${host} cannot run Antigravity on its current connection; update the supervisor and send the turn again`;
+    await this.failTurn(tenantId, turnId, "HostUpdating", detail, iso(Date.now()));
   }
 
   private async armOffer(tenantId: string, session: SessionRow, turn: TurnRow): Promise<StoredTurnOffer | null> {
@@ -3376,7 +3394,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     for (const { sessionId, boxId } of unneeded) await this.host(hostId).send({ type: "BoxDiscard", sessionId, boxId });
   }
 
-  protected hostGone(hostId: string, heardAt: number): void {
+  protected async hostGone(tenantId: string, hostId: string, heardAt: number): Promise<void> {
     this.drainsTouched.add(hostId);
     const { hostReports } = tenantSchema;
     durableDb(this.ctx.storage, tenantSchema)
@@ -3384,6 +3402,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .set({ present: 0, heardAt: query`MAX(${hostReports.heardAt}, ${heardAt})` })
       .where(and(eq(hostReports.hostId, hostId), eq(hostReports.present, 1)))
       .run();
+    await this.offerHeld(
+      tenantId,
+      this.records.openSessions(hostId).map(({ sessionId }) => sessionId),
+    );
   }
 
   protected async revokeHost(
@@ -3610,11 +3632,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private unstoredWork(session: SessionRecord): boolean {
-    for (const turn of this.records.newestFirst(session)) {
-      if (snapshotHeld(session, turn)) return false;
-      if (isHead(turn) && turn.state !== "Offered") return true;
-    }
-    return false;
+    const latest = this.lastRanTurn(session.sessionId);
+    return latest !== null && !snapshotHeld(session, latest);
   }
 
   protected runningTurnsByHost(): RunningTurns[] {
@@ -4195,7 +4214,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const { startedBy } = input;
       if (startedBy.kind === "Trigger" && this.records.fired(startedBy)) return "Superseded";
       if (claim !== null && claim() !== null) return "Superseded";
-      if (startedBy.kind === "Trigger" && !this.records.fire(startedBy) && claim === null) return "Superseded";
+      if (startedBy.kind === "Trigger" && !this.records.fire(startedBy, now) && claim === null) return "Superseded";
       return null;
     };
     let refused: StartPrebuildRefused | "Superseded" | null = null;
@@ -5112,7 +5131,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected retireSession(sessionId: string, _by: "Stop" | "Archive"): void {
-    this.records.updateSession(sessionId, { details: { resend: undefined, rateLimitWakes: [] } });
+    this.records.transaction(() => {
+      const { resend, rateLimitWakes } = this.records.presentSession(sessionId).details;
+      if (resend === undefined && rateLimitWakes.length === 0) return;
+      this.records.updateSession(sessionId, { details: { resend: undefined, rateLimitWakes: [] } });
+      this.records.mayRest(sessionId);
+    });
   }
 
   protected async archiveSession(
@@ -5220,12 +5244,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return deleted;
   }
 
+  protected deleteTexts(tenantId: string, sessionId: string): Promise<void> {
+    return deletePrefix(this.env.STORE, transcriptPrefix(tenantId, sessionId));
+  }
+
   private async deleteArchived(tenantId: string, sessionId: string, now: number): Promise<SessionDeleted> {
     if (this.setupBuild(sessionId) !== null) return { kind: "NotStopped", state: "Archived" };
     const archived = await this.archiveSession(tenantId, sessionId, now);
     if (archived.kind !== "Archived") return archived;
     const db = durableDb(this.ctx.storage, tenantSchema);
-    await deleteTranscript(this.env.STORE, transcriptPrefix(tenantId, sessionId));
+    await this.deleteTexts(tenantId, sessionId);
     const { wakeTriggers } = tenantSchema;
     const deleted = this.records.transaction(() => {
       const triggered = db
@@ -5305,14 +5333,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async deletePacks(prefix: string): Promise<void> {
     if (this.records.holdsSnapshotUnder(LEGACY_SNAPSHOT_PATH)) return;
-    for (;;) {
-      const listed = await this.env.STORE.list({ prefix });
-      await this.deleteObjects(listed.objects.map(({ key }) => key));
-      if (!listed.truncated) return;
-    }
+    await deletePrefix(this.env.STORE, prefix);
   }
 
-  private async deleteObjects(keys: string[]): Promise<void> {
+  protected async deleteObjects(keys: string[]): Promise<void> {
     for (let start = 0; start < keys.length; start += STORE_DELETE_BATCH) {
       await this.env.STORE.delete(keys.slice(start, start + STORE_DELETE_BATCH));
     }
@@ -6970,8 +6994,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const { entered, emit, resetsAt, tells } = record(ended);
       this.recordCost(turn.turn_id, ended.cost);
       const reset = resetsAt === undefined ? null : Date.parse(resetsAt);
-      const resendScheduled =
-        reset !== null && reset > Date.now() && this.nextQueued(turn.session_id) === null && this.resends(turn.turn_id);
+      const resendScheduled = reset !== null && reset > Date.now() && this.resends(turn);
       if (resendScheduled)
         this.records.updateSession(turn.session_id, {
           details: { resend: { turnId: turn.turn_id, resendAt: iso(reset), attempts: 0 } },

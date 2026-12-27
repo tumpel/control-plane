@@ -1,4 +1,4 @@
-import { StartRefusalCodeSchema, TenantEventSchema, TurnFailureReasonSchema } from "@tumpel/schemas";
+import { type StartRefusalCodeSchema, TenantEventSchema, TurnFailureReasonSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { storedEvent } from "./bounded-detail.ts";
 import type { StoredEvent } from "./tenant-records.ts";
@@ -7,6 +7,7 @@ import { FAILURE_ROUTES, type FailureRoute, routedEvent, type TurnFailureReason 
 export const DELIVERY_BATCH = 100;
 export const DELIVERY_PROMPT_LIMIT = 100000;
 const SESSION_ID_MAX = 64;
+export const ALWAYS_DELIVERED = ["TurnFailed", "SessionFailed", "SessionAtRest", "TriggerStartRefused"];
 
 type TenantEvent = z.infer<typeof TenantEventSchema>;
 type StartRefusalCode = z.infer<typeof StartRefusalCodeSchema>;
@@ -25,39 +26,17 @@ const eventReference = (eventId: number, event: string, context: EventReference)
     tooLongToInline: `read it in full with GET /v1/events?afterEventId=${eventId - 1}&event=${event}${"sessionId" in context ? `&sessionId=${context.sessionId}` : ""} (tumpel_events_list); it is the first event of the page`,
   });
 
-const longestCode = StartRefusalCodeSchema.options.reduce((longest, code) =>
-  code.length > longest.length ? code : longest,
-);
-
 const failureReference = (sessionId: string, reason: TurnFailureReason): FailureReference => ({
   sessionId,
   reason,
   ...FAILURE_ROUTES[reason],
 });
 
-const widest = (references: string[]): string =>
-  references.reduce((widest, reference) => (reference.length > widest.length ? reference : widest), "");
-
-export const widestReference = (events: string[]): string =>
-  widest(
-    [...events, "TriggerStartRefused"].flatMap((event) =>
-      event === "TurnFailed"
-        ? TurnFailureReasonSchema.options.map((reason) =>
-            eventReference(Number.MAX_SAFE_INTEGER, event, failureReference("x".repeat(SESSION_ID_MAX), reason)),
-          )
-        : [
-            eventReference(
-              Number.MAX_SAFE_INTEGER,
-              event,
-              event === "StartRefused"
-                ? { code: longestCode }
-                : event === "CapacityAvailable" || event === "TriggerStartRefused"
-                  ? {}
-                  : { sessionId: "x".repeat(SESSION_ID_MAX) },
-            ),
-          ],
-    ),
-  );
+export const WIDEST_REFERENCE = TurnFailureReasonSchema.options
+  .map((reason) =>
+    eventReference(Number.MAX_SAFE_INTEGER, "TurnFailed", failureReference("x".repeat(SESSION_ID_MAX), reason)),
+  )
+  .reduce((widest, reference) => (reference.length > widest.length ? reference : widest));
 
 const eventLine = (event: TenantEvent): string => JSON.stringify(routedEvent(event));
 

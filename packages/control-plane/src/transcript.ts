@@ -110,7 +110,7 @@ export const chunksWithin = (chunks: readonly StoredChunk[], budget: number): St
   return within;
 };
 
-export const deleteTranscript = async (store: R2Bucket, prefix: string): Promise<void> => {
+export const deletePrefix = async (store: R2Bucket, prefix: string): Promise<void> => {
   for (;;) {
     const listed = await store.list({ prefix });
     if (listed.objects.length > 0) await store.delete(listed.objects.map((object) => object.key));
@@ -171,6 +171,58 @@ export const parsedJson = (text: string): { ok: true; value: unknown } | { ok: f
   } catch {
     return { ok: false };
   }
+};
+
+const END_BYTES = 800_000;
+const END_LINES = 4_000;
+const END_CHARS = 100_000;
+
+type TranscriptEnd = { transcript: string; lastAnswer: string };
+
+const endingIn = (texts: readonly string[]): string => texts.join("\n").slice(-END_CHARS).toWellFormed();
+
+const lastAnswerIn = (parts: readonly CompactPart[]): string => {
+  const said = parts.filter(({ kind }) => kind !== "Report");
+  const last = said.findLastIndex(({ kind }) => kind === "Text");
+  const before = said.slice(0, Math.max(last, 0)).findLastIndex(({ kind }) => kind !== "Text");
+  return endingIn([compactText(said.slice(before + 1, last + 1))]);
+};
+
+export const endOf = (lines: readonly TranscriptLine[], compact: Compactor | null, turnId: string): TranscriptEnd => {
+  if (compact === null) {
+    const ofTurn = lines.filter((line) => line.turnId === turnId);
+    return {
+      transcript: endingIn(lines.map(({ text }) => text)),
+      lastAnswer: endingIn(ofTurn.map(({ text }) => text)),
+    };
+  }
+  const read = lines.flatMap(({ turnId, text }) => {
+    const parsed = parsedJson(text);
+    const parts = parsed.ok ? compact(parsed.value) : [];
+    return parts.length === 0 ? [] : [{ turnId, parts }];
+  });
+  return {
+    transcript: endingIn(read.map(({ parts }) => compactText(parts))),
+    lastAnswer: lastAnswerIn(read.flatMap((line) => (line.turnId === turnId ? line.parts : []))),
+  };
+};
+
+export const readEnd = async (
+  store: R2Bucket,
+  prefix: string,
+  compact: Compactor | null,
+  { turnId, lastLineSeq }: { turnId: string; lastLineSeq: number },
+): Promise<TranscriptEnd> => {
+  const chunks = await chunksAfter(store, prefix, Math.max(0, lastLineSeq - END_LINES));
+  const newest = chunks.filter((chunk) => chunk.lastLineSeq <= lastLineSeq).toReversed();
+  const lines = await Promise.all(
+    chunksWithin(newest, END_BYTES).map(async ({ storageKey }) => {
+      const object = await store.get(storageKey);
+      if (object === null) throw new Error(`transcript chunk ${storageKey} is listed but missing from the store`);
+      return decodeLines(await object.text());
+    }),
+  );
+  return endOf(lines.toReversed().flat(), compact, turnId);
 };
 
 const PARTS_PER_LINE = 1000;

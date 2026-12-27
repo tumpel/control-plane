@@ -125,6 +125,7 @@ import type { HostChannel } from "./host-channel";
 import {
   enrolHost,
   HOST_DRAIN_MS,
+  type Host,
   hostNotFound,
   hostOf,
   hostReads,
@@ -147,6 +148,7 @@ import {
   type Parsed,
   parseBody,
   problem,
+  queryOf,
   type Refused,
   readJson,
   readParams,
@@ -244,6 +246,7 @@ import {
   wantsHtml,
 } from "./pages";
 import {
+  absentKey,
   keysOf,
   listedPage,
   listQuery,
@@ -290,6 +293,7 @@ import { SecretSetQuery } from "./secret-set-list.ts";
 import { deleteSnapshots, type SnapshotDeletionMessage } from "./session-archive.ts";
 import { handleSessions, secretUnionConflict } from "./sessions";
 import { settingsOf } from "./settings";
+import { handleSmartSubscriptions } from "./smart-subscriptions.ts";
 import { handleSubscriptions } from "./subscriptions.ts";
 import type { PersonaPatch, PersonaWrite, Tenant } from "./tenant";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
@@ -441,7 +445,7 @@ const PERSONA_ROUTE = /^\/v1\/personas\/[^/]+$/;
 const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
   ["POST", /^\/v1\/sessions(?:\/(?:from-issue|bulk-edit))?$/],
   ["POST", /^\/v1\/sessions\/[^/]+\/(?:turns|stop|archive)$/],
-  ["PUT", /^\/v1\/sessions\/[^/]+\/(?:tags|wake-triggers\/[^/]+)$/],
+  ["PUT", /^\/v1\/sessions\/[^/]+\/(?:tags|smart-subscriptions|wake-triggers\/[^/]+)$/],
   ["PATCH", /^\/v1\/sessions\/[^/]+(?:\/tags)?$/],
   ["POST", /^\/v1\/turns\/[^/]+\/(?:cancel|steers)$/],
   ["POST", /^\/v1\/subscriptions$/],
@@ -662,6 +666,7 @@ const handlePersonasList = async (request: Request, url: URL, env: Env): Promise
         })),
       })),
       nextCursor: page.nextCursor,
+      total: page.total,
     }),
   );
 };
@@ -669,7 +674,9 @@ const handlePersonasList = async (request: Request, url: URL, env: Env): Promise
 const handlePersonasListMetadata = async (request: Request, url: URL, env: Env): Promise<Response> => {
   const page = await personaPage(request, url, env, "personas.listMetadata");
   if (page instanceof Response) return page;
-  return json(PersonaMetadataListSchema.parse({ items: page.personas, nextCursor: page.nextCursor }));
+  return json(
+    PersonaMetadataListSchema.parse({ items: page.personas, nextCursor: page.nextCursor, total: page.total }),
+  );
 };
 
 const personaNotFound = (personaId: string): Response =>
@@ -1161,12 +1168,7 @@ const handlePersonaFileUpload = async (request: Request, _url: URL, env: Env): P
 const handleSecretSetsList = async (request: Request, url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
-  const query = Object.fromEntries(url.searchParams);
-  const limit = query.limit;
-  const parsed = SecretSetQuery.safeParse({
-    ...query,
-    limit: limit !== undefined && /^\d+$/.test(limit) ? Number(limit) : limit,
-  });
+  const parsed = SecretSetQuery.safeParse(queryOf(url, ["limit"], ["withTotal"]));
   if (!parsed.success) {
     return problem(400, {
       code: "InvalidRequest",
@@ -1180,7 +1182,7 @@ const handleSecretSetsList = async (request: Request, url: URL, env: Env): Promi
     ...parsed.data,
   });
   if (read.kind === "Unreadable") return unreadable("secretSets.list", read);
-  return json(SecretSetPageSchema.parse({ items: read.secretSets, nextCursor: read.nextCursor }));
+  return json(SecretSetPageSchema.parse({ items: read.secretSets, nextCursor: read.nextCursor, total: read.total }));
 };
 
 const handleSecretSetCreate = async (request: Request, _url: URL, env: Env): Promise<Response> => {
@@ -1582,6 +1584,13 @@ const handleEnrol = async (request: Request, _url: URL, env: Env): Promise<Respo
   return enrolled.ok ? json(EnrolledHostSchema.parse(enrolled.value)) : refusal(enrolled);
 };
 
+const REPORTING_NOW = Number.MAX_SAFE_INTEGER - 1;
+
+const lastReport = (host: Host): number | undefined => {
+  if (host.presence === "Online") return REPORTING_NOW;
+  return "heardAt" in host ? Date.parse(host.heardAt) : undefined;
+};
+
 const handleListHosts = async (request: Request, url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
@@ -1605,7 +1614,9 @@ const handleListHosts = async (request: Request, url: URL, env: Env): Promise<Re
   );
   const page = listedPage(reads, query.value, "CreatedDescending", (host, order) => ({
     id: host.hostId,
-    key: host[orderedBy(order, NAMED_ORDER)],
+    key: order.startsWith("LastReport")
+      ? (lastReport(host) ?? absentKey(order))
+      : host[orderedBy(order, { ...NAMED_ORDER, State: "state" })],
   }));
   return json(HostPageSchema.parse(page));
 };
@@ -2419,6 +2430,7 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
   const sessions =
     (await handleSessions(request, url, env, deviceCaller, !connectorTokens.has(request))) ??
     (await handleSubscriptions(request, url, env, deviceCaller)) ??
+    (await handleSmartSubscriptions(request, url, env, deviceCaller)) ??
     (await handlePushSubscriptions(request, url, env, deviceCaller)) ??
     (await handleArbiters(request, url, env, deviceCaller)) ??
     (await handleRulings(request, url, env, deviceCaller)) ??

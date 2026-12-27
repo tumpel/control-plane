@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { after, type TestContext, test } from "node:test";
-import { env, harness, openTenant, turnRequests } from "./hosted-tenant.ts";
+import { env, harness, openTenant, RESULT, turnRequests } from "./hosted-tenant.ts";
 
-const RESULT = JSON.stringify({ type: "result", subtype: "success", is_error: false });
 const MINUTE = 60_000;
 const PERSON = { kind: "Person", principalId: "principal" };
 const source = { kind: "GitHub", event: "status", conditions: [] };
@@ -81,7 +80,7 @@ const openFull = async (t: TestContext, tenantId: string) => {
     return JSON.parse((row as { names: string }).names);
   };
 
-  assert.deepEqual([await set("held-1", 10), await set("held-2", 10)], ["Set", "Set"]);
+  for (const wakeName of ["held-1", "held-2", "held-3"]) assert.equal(await set(wakeName, 10), "Set");
   return {
     call,
     connect,

@@ -6,7 +6,7 @@ import {
   type ConnectorWebhookSchema,
   type SetStaticTokenResultSchema,
 } from "@tumpel/schemas";
-import { and, eq, inArray, lte, ne, sql } from "drizzle-orm";
+import { and, count, eq, inArray, lte, ne, sql } from "drizzle-orm";
 import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
 import {
@@ -34,7 +34,7 @@ import { seal, unseal } from "./envelope.ts";
 import { type Fetch, signState } from "./github.ts";
 import { newId } from "./id.ts";
 import { keyStoreOf } from "./key-store.ts";
-import { keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
+import { keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, type Page, pageItems, pageOf, searched } from "./paging.ts";
 import { pkcePair } from "./provider-connect.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { TenantMistralSignIns } from "./tenant-mistral-sign-ins";
@@ -267,27 +267,44 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
     order = "CreatedDescending",
     limit = PAGE_LIMIT,
     after,
+    withTotal,
   }: TenantInput<"listConnectors">): TenantResult<"listConnectors"> {
-    const field = orderedBy(order, NAMED_ORDER);
-    const page = keyset(order, connectorNames[field], connectorNames.connectorId, after);
-    const rows = this.selectConnectorNames()
-      .where(
-        and(
-          searched(search, connectorNames.name, sql`coalesce(${staticConnectors.url}, ${oauthConnectors.url})`),
-          page.where,
-        ),
-      )
-      .orderBy(...page.orderBy)
-      .limit(limit + 1)
-      .all();
-    const { items, nextCursor } = pageOf(
-      rows,
-      limit,
-      order,
-      (row) => ({ id: row.connectorId, key: row[field] }),
-      (row) => this.presentConnector(tenantId, toNameRow(row), now),
+    const matches = searched(
+      search,
+      connectorNames.name,
+      sql`coalesce(${staticConnectors.url}, ${oauthConnectors.url})`,
     );
-    return { connectors: items, nextCursor };
+    const page = (): Page<NameJoinRow> => {
+      if (order.startsWith("Status")) {
+        const rows = this.selectConnectorNames().where(matches).all();
+        return pageItems(rows, { order, limit, after }, ({ connectorId }) => ({
+          id: connectorId,
+          key: this.connectorStatus(connectorId, now).state,
+        }));
+      }
+      const field = orderedBy(order, NAMED_ORDER);
+      const { where, orderBy } = keyset(order, connectorNames[field], connectorNames.connectorId, after);
+      const rows = this.selectConnectorNames()
+        .where(and(matches, where))
+        .orderBy(...orderBy)
+        .limit(limit + 1)
+        .all();
+      return pageOf(
+        rows,
+        limit,
+        order,
+        (row) => ({ id: row.connectorId, key: row[field] }),
+        (row) => row,
+      );
+    };
+    const { items, nextCursor } = page();
+    const total = withTotal
+      ? this.connectorDb()
+          .select({ total: count() })
+          .from(this.selectConnectorNames().where(matches).as("matches"))
+          .get()?.total
+      : undefined;
+    return { connectors: items.map((row) => this.presentConnector(tenantId, toNameRow(row), now)), nextCursor, total };
   }
 
   protected getConnector(tenantId: string, connectorId: string, now: number): Connector | null {

@@ -27,6 +27,7 @@ const NOUNS = {
   SessionStatuses: "session",
   SessionViews: "session",
   WakeTriggers: "session",
+  SmartSubscriptions: "session",
   Turns: "turn",
   Transcripts: "transcript",
   Snapshots: "snapshot",
@@ -51,6 +52,7 @@ const NOUNS = {
   StaticConnectors: "connector",
   OAuthConnectors: "connector",
   Subscriptions: "subscription",
+  SubscriptionSettingsOperations: "subscription-settings",
   Triggers: "trigger",
   Arbiters: "arbiter",
   Rulings: "ruling",
@@ -59,6 +61,7 @@ const VERBS = {
   SessionStatuses_list: "statuses",
   SessionViews_read: "view",
   WakeTriggers_set: "set-wake-triggers",
+  SmartSubscriptions_set: "set-smart-subscriptions",
   Identity_listTenants: "tenants",
   EnrolmentTokens_mint: "mint-token",
   EnrolmentTokens_list: "list-tokens",
@@ -217,6 +220,11 @@ const MCP_ONLY = {
     reason:
       "the pinned CLI has no tumpel session set-wake-triggers yet; it leaves this list when the CLI ships the command",
   },
+  SmartSubscriptions_set: {
+    tool: "tumpel_session_set_smart_subscriptions",
+    reason:
+      "the pinned CLI has no tumpel session set-smart-subscriptions yet; it leaves this list when the CLI ships the command",
+  },
   Triggers_pause: {
     tool: "tumpel_trigger_pause",
     reason: "the pinned CLI has no tumpel trigger pause yet; it leaves this list when the CLI ships the command",
@@ -275,6 +283,16 @@ const MCP_ONLY = {
     tool: "tumpel_session_lifecycle_set",
     reason:
       "the pinned CLI has no tumpel session-lifecycle set yet; it leaves this list when the CLI ships the command",
+  },
+  SubscriptionSettingsOperations_get: {
+    tool: "tumpel_subscription_settings_get",
+    reason:
+      "the pinned CLI has no tumpel subscription-settings get yet; it leaves this list when the CLI ships the command",
+  },
+  SubscriptionSettingsOperations_set: {
+    tool: "tumpel_subscription_settings_set",
+    reason:
+      "the pinned CLI has no tumpel subscription-settings set yet; it leaves this list when the CLI ships the command",
   },
   Sessions_patch: {
     tool: "tumpel_session_patch",

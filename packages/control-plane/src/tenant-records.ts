@@ -11,7 +11,7 @@ import {
   TurnFailureSchema,
   TurnImageSchema,
 } from "@tumpel/schemas";
-import { and, asc, desc, eq, getTableColumns, gt, gte, lt, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gt, gte, lt, or, type SQL, sql } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 import { HarnessResultSchema } from "./compact.ts";
@@ -28,10 +28,12 @@ const {
   sessionRecordTags,
   subscriptionRecords,
   subscriptionRecordTags,
+  triggerEventLastRuns,
   triggerFirings,
   triggers,
   turnRecords,
   wakeSchedules,
+  wakeTriggerLastRuns,
 } = tenantSchema;
 
 export const everySubscription = (db: DurableDb<typeof tenantSchema>) =>
@@ -482,15 +484,18 @@ class Unit {
   readonly turns = new Map<string, Held<TurnRecord>>();
   readonly subscriptions = new Map<string, HeldSubscription>();
   readonly events: StoredEvent[] = [];
+  readonly loosened = new Set<string>();
   lastEventId: number | null = null;
 }
 
 export class TenantRecords {
   private readonly storage: () => DurableStorage;
+  private readonly settleRest: (sessionIds: string[]) => void;
   private unit: Unit | null = null;
 
-  constructor(storage: () => DurableStorage) {
+  constructor(storage: () => DurableStorage, settleRest: (sessionIds: string[]) => void) {
     this.storage = storage;
+    this.settleRest = settleRest;
   }
 
   private db() {
@@ -499,16 +504,22 @@ export class TenantRecords {
 
   transaction<Result>(run: () => Result): Result {
     if (this.unit !== null) return run();
-    this.unit = new Unit();
+    const unit = new Unit();
+    this.unit = unit;
     try {
       return this.storage().transactionSync(() => {
         const result = run();
+        if (unit.loosened.size > 0) this.settleRest([...unit.loosened]);
         this.write();
         return result;
       });
     } finally {
       this.unit = null;
     }
+  }
+
+  mayRest(sessionId: string): void {
+    this.transaction(() => this.held().loosened.add(sessionId));
   }
 
   write(): void {
@@ -645,7 +656,9 @@ export class TenantRecords {
           gt(entry("$.eventId"), afterEventId),
           gte(entry("$.createdAt"), this.eventsKeptSince()),
           names.length === 0 ? undefined : inJsonList(entry("$.payload.event"), names),
-          sessionId === undefined ? undefined : eq(entry("$.sessionId"), sessionId),
+          sessionId === undefined
+            ? undefined
+            : or(eq(entry("$.sessionId"), sessionId), eq(entry("$.payload.sessionId"), sessionId)),
           triggerId === undefined ? undefined : eq(entry("$.payload.triggerId"), triggerId),
         ),
       )
@@ -711,7 +724,7 @@ export class TenantRecords {
   addressEvent(eventId: number, sessionId: string): void {
     const event = this.held().events.find((each) => each.eventId === eventId);
     if (event === undefined) throw new Error(`event ${eventId} was written before it was addressed to ${sessionId}`);
-    Object.assign(event, { sessionId, tags: [] });
+    event.sessionId = sessionId;
   }
 
   appendEvent(event: Omit<StoredEvent, "eventId">): number {
@@ -851,22 +864,31 @@ export class TenantRecords {
     return this.db().select().from(triggerFirings).where(key).get() !== undefined;
   }
 
-  fire({ triggerId, deliveryId }: TriggerFiring): boolean {
+  fire({ triggerId, deliveryId }: TriggerFiring, now: number): boolean {
     const db = this.db();
     const held = db
-      .select({ triggerId: triggers.triggerId })
+      .select({ source: triggers.source })
       .from(triggers)
       .where(eq(triggers.triggerId, triggerId))
       .unionAll(
         db
-          .select({ triggerId: wakeSchedules.triggerId })
+          .select({ source: sql<string>`'Schedule'` })
           .from(wakeSchedules)
           .where(eq(wakeSchedules.triggerId, triggerId)),
       )
       .get();
     if (held === undefined) return false;
     db.insert(triggerFirings).values({ triggerId, deliveryId }).run();
+    if (held.source !== "Schedule") this.ran(triggerEventLastRuns, triggerId, now);
     return true;
+  }
+
+  ran(lastRuns: typeof triggerEventLastRuns | typeof wakeTriggerLastRuns, triggerId: string, firedAt: number): void {
+    this.db()
+      .insert(lastRuns)
+      .values({ triggerId, firedAt })
+      .onConflictDoUpdate({ target: lastRuns.triggerId, set: { firedAt } })
+      .run();
   }
 
   openSessions(hostId?: string): SessionRecord[] {

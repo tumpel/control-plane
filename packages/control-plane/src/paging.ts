@@ -8,11 +8,13 @@ export interface PageQuery {
   order?: string | undefined;
   limit?: number | undefined;
   after?: string | undefined;
+  withTotal?: boolean | undefined;
 }
 
 export interface Page<Item> {
   items: Item[];
   nextCursor: string | null;
+  total?: number | undefined;
 }
 
 export type Key = string | number;
@@ -24,11 +26,14 @@ export interface Position {
 
 export const PAGE_LIMIT = 100;
 
-const TEXT_ORDER = /^(?:Name|Email|Harness|Kind|AccountLogin|ClientName|Id)(?:Ascending|Descending)$/;
+const TEXT_ORDER =
+  /^(?:Name|Email|Harness|Kind|AccountLogin|ClientName|Id|Repository|Status|Branch|Provider|Model)(?:Ascending|Descending)$/;
 
 const isTextOrder = (order: string): boolean => TEXT_ORDER.test(order);
 
 const isDescending = (order: string): boolean => order.endsWith("Descending");
+
+export const absentKey = (order: string): number => (isDescending(order) ? -1 : Number.MAX_SAFE_INTEGER);
 
 export const keysOf = (key: Key | readonly Key[]): readonly Key[] =>
   typeof key === "string" || typeof key === "number" ? [key] : key;
@@ -65,17 +70,23 @@ export const cursorPosition = (after: string, order: string): Position | null =>
 
 export const CURSOR_ISSUE = { path: ["after"], message: "Use the next cursor from a page in the same order" };
 
-export const pagedQuery = <Shape extends z.ZodRawShape>(
-  schema: z.ZodObject<Shape>,
-  defaultOrder: string,
-  accepts: (position: Position, order: string) => boolean = (position) => keysOf(position.key).length === 1,
-) =>
-  schema.strict().refine((query: PageQuery) => {
-    const { after, order = defaultOrder } = query;
+type AcceptsPosition = (position: Position, order: string) => boolean;
+
+const oneKey: AcceptsPosition = (position) => keysOf(position.key).length === 1;
+
+export const readableCursor =
+  (defaultOrder: string, accepts = oneKey) =>
+  ({ after, order = defaultOrder }: PageQuery): boolean => {
     if (after === undefined) return true;
     const position = cursorPosition(after, order);
     return position !== null && accepts(position, order);
-  }, CURSOR_ISSUE);
+  };
+
+export const pagedQuery = <Shape extends z.ZodRawShape>(
+  schema: z.ZodObject<Shape>,
+  defaultOrder: string,
+  accepts?: AcceptsPosition,
+) => schema.strict().refine(readableCursor(defaultOrder, accepts), CURSOR_ISSUE);
 
 export interface QueryShape {
   flags?: readonly string[];
@@ -86,7 +97,7 @@ export const listQuery = <Output>(
   url: URL,
   schema: z.ZodType<Output>,
   operation: string,
-  { flags = [], lists = [] }: QueryShape = {},
+  { flags = ["withTotal"], lists = [] }: QueryShape = {},
 ): Parsed<Output> => {
   const parsed = schema.safeParse(queryOf(url, ["limit"], flags, lists));
   if (parsed.success) return { ok: true, value: parsed.data };
@@ -196,12 +207,13 @@ export const pageItems = <Item>(
 
 export const listedPage = <Item>(
   items: readonly Item[],
-  { order, limit = PAGE_LIMIT, after }: PageQuery,
+  { order, limit = PAGE_LIMIT, after, withTotal }: PageQuery,
   defaultOrder: string,
   position: (item: Item, order: string) => Position,
 ): Page<Item> => {
   const ordered = order ?? defaultOrder;
-  return pageItems(items, { order: ordered, limit, after }, (item) => position(item, ordered));
+  const page = pageItems(items, { order: ordered, limit, after }, (item) => position(item, ordered));
+  return withTotal ? { ...page, total: items.length } : page;
 };
 
 export const orderedBy = <Field extends string>(order: string, fields: Readonly<Record<string, Field>>): Field => {

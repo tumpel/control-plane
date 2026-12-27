@@ -11,7 +11,24 @@ import {
   ProblemSchema,
   type ReleaseBaseImageSchema,
 } from "@tumpel/schemas";
-import { and, asc, count, desc, eq, gt, inArray, lt, lte, max, ne, notInArray, or, type SQL, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  count,
+  desc,
+  eq,
+  getTableColumns,
+  gt,
+  inArray,
+  lt,
+  lte,
+  max,
+  ne,
+  notInArray,
+  or,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
@@ -22,6 +39,7 @@ import { CONTENTS_READ, githubRepository } from "./github.ts";
 import { HARNESS_CATALOG } from "./harness-catalog.ts";
 import type { Outcome } from "./hosts.ts";
 import { newId, prebuildConfigurationIdOf } from "./id.ts";
+import { absentKey, keyset, orderedBy, pageOf, searched, TIMESTAMP_ORDER } from "./paging.ts";
 import { type PrebuildBase, readPrebuildBase } from "./prebuild-base.ts";
 import {
   type BuildFault,
@@ -45,7 +63,7 @@ import {
 } from "./prebuild-rules.ts";
 import { baseHoldKey } from "./release-prune.ts";
 import { apiOriginOf, settingsOf, turnCredentialSeconds } from "./settings.ts";
-import { noBuildRuns } from "./tenant-alarm.ts";
+import { epochMillis, noBuildRuns } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { TenantPushSubscriptions } from "./tenant-push-subscriptions.ts";
 import { type PrebuildDetails, PrebuildDetailsSchema } from "./tenant-records.ts";
@@ -88,6 +106,15 @@ const DETAIL_MAX = ProblemSchema.shape.detail.maxLength;
 const NEWER_READ = "a newer read of the branch";
 const setupPrompt = (repository: string, headSha: string, prebuildId: string): string =>
   `Run the setup step of ${repository} at ${headSha} for prebuild ${prebuildId}`;
+const CONFIGURATION_ORDER = {
+  ...TIMESTAMP_ORDER,
+  Repository: "repository",
+  Status: "state",
+  Branch: "branch",
+  NewestPrebuild: "newestStartedAt",
+  AutomaticBuilds: "automaticBuilds",
+} as const;
+
 const iso = (at: number): string => new Date(at).toISOString();
 
 const pastCursor = (after: string, column: SQLiteColumn, id: SQLiteColumn, beyond: typeof gt): SQL | undefined => {
@@ -290,33 +317,45 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
 
   protected listPrebuildConfigurations({
     repository,
+    search,
     order = "CreatedDescending",
     limit = 100,
     after,
+    withTotal,
   }: TenantInput<"listPrebuildConfigurations">): TenantResult<"listPrebuildConfigurations"> {
-    const key = order.startsWith("Created") ? "createdAt" : "updatedAt";
-    const column = configs[key];
-    const ascending = order.endsWith("Ascending");
-    const direction = ascending ? asc : desc;
-    const rows = this.prebuildDb()
-      .select()
+    const db = this.prebuildDb();
+    const newest = db
+      .select({
+        prebuildConfigurationId: builds.prebuildConfigurationId,
+        startedAt: sql<number>`max(${epochMillis(builds.startedAt)})`.as("newest_started_at"),
+      })
+      .from(builds)
+      .groupBy(builds.prebuildConfigurationId)
+      .as("newest");
+    const field = orderedBy(order, CONFIGURATION_ORDER);
+    const key = field === "newestStartedAt" ? sql`coalesce(${newest.startedAt}, ${absentKey(order)})` : configs[field];
+    const page = keyset(order, key, configs.prebuildConfigurationId, after);
+    const matches = and(
+      repository === null ? undefined : eq(configs.repository, repository),
+      searched(search, configs.repository),
+    );
+    const rows = db
+      .select({ ...getTableColumns(configs), newestStartedAt: newest.startedAt })
       .from(configs)
-      .where(
-        and(
-          repository === null ? undefined : eq(configs.repository, repository),
-          after === undefined
-            ? undefined
-            : pastCursor(after, column, configs.prebuildConfigurationId, ascending ? gt : lt),
-        ),
-      )
-      .orderBy(direction(column), direction(configs.prebuildConfigurationId))
+      .leftJoin(newest, eq(newest.prebuildConfigurationId, configs.prebuildConfigurationId))
+      .where(and(matches, page.where))
+      .orderBy(...page.orderBy)
       .limit(limit + 1)
       .all();
-    const last = rows.length > limit ? rows[limit - 1] : undefined;
-    return {
-      prebuildConfigurations: rows.slice(0, limit).map((row) => this.presentConfiguration(row)),
-      nextCursor: last === undefined ? null : `${last[key]}:${last.prebuildConfigurationId}`,
-    };
+    const { items, nextCursor } = pageOf(
+      rows,
+      limit,
+      order,
+      (row) => ({ id: row.prebuildConfigurationId, key: row[field] ?? absentKey(order) }),
+      (row) => this.presentConfiguration(row),
+    );
+    const total = withTotal ? db.select({ total: count() }).from(configs).where(matches).get()?.total : undefined;
+    return { prebuildConfigurations: items, nextCursor, total };
   }
 
   protected getPrebuildConfiguration(prebuildConfigurationId: string): PrebuildConfiguration | null {
@@ -574,7 +613,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
             .map(({ imageDigest }) => imageDigest)
         : [];
     await this.dropHolds(tenantId, dropped);
-    this.records.transaction(() => {
+    const last = this.records.transaction(() => {
       const prebuildIds = db
         .select({ prebuildId: builds.prebuildId })
         .from(builds)
@@ -583,9 +622,17 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         .map(({ prebuildId }) => prebuildId);
       this.queueLayerDeletions(prebuildIds, now);
       db.delete(configs).where(eq(configs.prebuildConfigurationId, prebuildConfigurationId)).run();
-      if (dropped.length > 0) db.delete(baseImages).where(inArray(baseImages.imageDigest, dropped)).run();
+      if (this.hasConfigurations()) {
+        if (dropped.length > 0) db.delete(baseImages).where(inArray(baseImages.imageDigest, dropped)).run();
+        return [];
+      }
+      return db.delete(baseImages).returning({ imageDigest: baseImages.imageDigest }).all();
     });
     await this.armAlarm();
+    await this.dropHolds(
+      tenantId,
+      last.map(({ imageDigest }) => imageDigest),
+    );
     await this.flushSnapshotDeletions(tenantId, now);
     return true;
   }
@@ -595,8 +642,19 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     await this.env.RELEASES.delete(imageDigests.map((imageDigest) => baseHoldKey(imageDigest, tenantId)));
   }
 
-  private async holdBase(tenantId: string, base: BaseImage): Promise<void> {
-    await this.env.RELEASES.put(baseHoldKey(base.imageDigest, tenantId), JSON.stringify(base));
+  private hasConfigurations(): boolean {
+    return this.prebuildDb().select({ id: configs.prebuildConfigurationId }).from(configs).limit(1).get() !== undefined;
+  }
+
+  private async holdBase(tenantId: string, base: BaseImage, now: number): Promise<void> {
+    const { imageDigest, kernelDigest, manifestDigest } = base;
+    await this.env.RELEASES.put(baseHoldKey(imageDigest, tenantId), JSON.stringify(base));
+    if (!this.hasConfigurations()) return this.dropHolds(tenantId, [imageDigest]);
+    this.prebuildDb()
+      .insert(baseImages)
+      .values({ imageDigest, kernelDigest, manifestDigest, releasedAt: now })
+      .onConflictDoNothing()
+      .run();
   }
 
   protected async prebuildPushed({
@@ -628,18 +686,9 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     now,
   }: TenantInput<"baseImageReleased">): Promise<number> {
     const db = this.prebuildDb();
-    if (db.select({ id: configs.prebuildConfigurationId }).from(configs).limit(1).get() === undefined) return 0;
-    await this.holdBase(tenantId, baseImage);
+    if (!this.hasConfigurations()) return 0;
+    await this.holdBase(tenantId, baseImage, now);
     const { dropped, written } = this.records.transaction(() => {
-      db.insert(baseImages)
-        .values({
-          imageDigest: baseImage.imageDigest,
-          kernelDigest: baseImage.kernelDigest,
-          manifestDigest: baseImage.manifestDigest,
-          releasedAt: now,
-        })
-        .onConflictDoNothing()
-        .run();
       const kept = this.prebuildSettingsOf().keptBaseImages;
       const unbuilt = db
         .select({ imageDigest: builds.guestImageDigest })
@@ -902,19 +951,10 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         `no ${PREBUILD_ARCHITECTURE} host of the tenant runs a supervisor that builds prebuilds; update a host's supervisor`,
       );
     }
-    await this.holdBase(tenantId, base);
-    this.prebuildDb()
-      .insert(baseImages)
-      .values({
-        imageDigest: base.imageDigest,
-        kernelDigest: base.kernelDigest,
-        manifestDigest: base.manifestDigest,
-        releasedAt: now,
-      })
-      .onConflictDoNothing()
-      .run();
+    await this.holdBase(tenantId, base, now);
     const commit = { branch: row.branch, headSha, ...key, startedBy: JSON.stringify(startedBy), updatedAt: now };
     const settled = this.records.transaction(() => {
+      if (this.configRow(id) === null) return true;
       const { waiting } = this.unfinishedBuild(id);
       const [turnId] = waiting === null ? [] : this.waitingTurns(waiting.sessionId);
       if (waiting === null || turnId === undefined) return false;

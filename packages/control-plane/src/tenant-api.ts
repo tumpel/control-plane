@@ -192,6 +192,8 @@ import {
   ReadLimitsResultSchema,
   ReadSessionLifecycleInputSchema,
   ReadSessionLifecycleResultSchema,
+  ReadSubscriptionSettingsInputSchema,
+  ReadSubscriptionSettingsResultSchema,
   ReadUsageInputSchema,
   ReadUsageResultSchema,
   RecordSendRefusalInputSchema,
@@ -244,8 +246,12 @@ import {
   SetSecretMemberResultSchema,
   SetSessionLifecycleInputSchema,
   SetSessionLifecycleResultSchema,
+  SetSmartSubscriptionInputSchema,
+  SetSmartSubscriptionResultSchema,
   SetStaticTokenInputSchema,
   SetStaticTokenResultSchema,
+  SetSubscriptionSettingsInputSchema,
+  SetSubscriptionSettingsResultSchema,
   SetWebhookEndpointStatusInputSchema,
   SetWebhookEndpointStatusResultSchema,
   StartClaudeSetupInputSchema,
@@ -300,7 +306,7 @@ import {
 } from "@tumpel/schemas";
 import { z } from "zod";
 import { problem } from "./http.ts";
-import { pagedQuery } from "./paging.ts";
+import { CURSOR_ISSUE, pagedQuery, readableCursor } from "./paging.ts";
 import { ListSecretSetsInput } from "./secret-set-list.ts";
 
 const UnprocessedSchema = z.object({ unprocessed: z.string() });
@@ -327,11 +333,11 @@ const listAfter = PrebuildListQuerySchema.shape.after
   .regex(/^\d{1,15}:[\s\S]{1,64}$/, "use the nextCursor from the previous page")
   .optional();
 export const PagedPrebuildListQuerySchema = PrebuildListQuerySchema.extend({ after: listAfter });
-export const PagedPrebuildConfigurationListQuerySchema = PrebuildConfigurationListQuerySchema.extend({
-  after: listAfter,
-});
+export const PagedPrebuildConfigurationListQuerySchema = PrebuildConfigurationListQuerySchema.refine(
+  readableCursor("CreatedDescending"),
+  CURSOR_ISSUE,
+);
 const ListPrebuildsInput = ListPrebuildsInputSchema.extend({ after: listAfter });
-const ListPrebuildConfigurationsInput = ListPrebuildConfigurationsInputSchema.extend({ after: listAfter });
 export const PagedSessionStatusQuerySchema = SessionStatusQuerySchema.extend({ after: listAfter });
 const StartSessionInput = StartSessionInputSchema;
 const StartSessionFromIssueInput = StartSessionFromIssueInputSchema;
@@ -538,7 +544,7 @@ const RecordRulingOutcomeInputSchema = GetRulingInputSchema.extend({
 export const TENANT_OPERATIONS = {
   listArbiters: {
     input: ListArbitersInputSchema.extend(ArbiterListQuerySchema.shape),
-    result: z.object({ arbiters: ArbiterSchema.array(), nextCursor: ArbiterPageSchema.shape.nextCursor }),
+    result: ArbiterPageSchema.omit({ items: true }).extend({ arbiters: ArbiterSchema.array() }),
   },
   getArbiter: { input: GetArbiterInputSchema, result: z.object({ arbiter: ArbiterSchema.nullable() }) },
   createArbiter: { input: CreateArbiterInputSchema, result: ArbiterWrittenSchema },
@@ -672,7 +678,7 @@ export const TENANT_OPERATIONS = {
     result: CreatePrebuildConfigurationResultSchema,
   },
   listPrebuildConfigurations: {
-    input: ListPrebuildConfigurationsInput,
+    input: ListPrebuildConfigurationsInputSchema,
     result: ListPrebuildConfigurationsResultSchema,
   },
   getPrebuildConfiguration: {
@@ -720,6 +726,15 @@ export const TENANT_OPERATIONS = {
   resumeSubscription: { input: ResumeSubscriptionInputSchema, result: ResumeSubscriptionResultSchema },
   deleteSubscription: { input: DeleteSubscriptionInputSchema, result: DeleteSubscriptionResultSchema },
   completeSubscription: { input: CompleteSubscriptionInputSchema, result: CompleteSubscriptionResultSchema },
+  readSubscriptionSettings: {
+    input: ReadSubscriptionSettingsInputSchema,
+    result: ReadSubscriptionSettingsResultSchema,
+  },
+  setSubscriptionSettings: {
+    input: SetSubscriptionSettingsInputSchema,
+    result: SetSubscriptionSettingsResultSchema,
+  },
+  setSmartSubscription: { input: SetSmartSubscriptionInputSchema, result: SetSmartSubscriptionResultSchema },
   createTrigger: {
     input: CreateTriggerInputSchema.extend({ caller: RequestCallerSchema }),
     result: CreateTriggerOrConnectorNotAttachedResultSchema,
