@@ -5244,12 +5244,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return deleted;
   }
 
+  protected deleteTexts(tenantId: string, sessionId: string): Promise<void> {
+    return deleteTranscript(this.env.STORE, transcriptPrefix(tenantId, sessionId));
+  }
+
   private async deleteArchived(tenantId: string, sessionId: string, now: number): Promise<SessionDeleted> {
     if (this.setupBuild(sessionId) !== null) return { kind: "NotStopped", state: "Archived" };
     const archived = await this.archiveSession(tenantId, sessionId, now);
     if (archived.kind !== "Archived") return archived;
     const db = durableDb(this.ctx.storage, tenantSchema);
-    await deleteTranscript(this.env.STORE, transcriptPrefix(tenantId, sessionId));
+    await this.deleteTexts(tenantId, sessionId);
     const { wakeTriggers } = tenantSchema;
     const deleted = this.records.transaction(() => {
       const triggered = db
@@ -5336,7 +5340,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
-  private async deleteObjects(keys: string[]): Promise<void> {
+  protected async deleteObjects(keys: string[]): Promise<void> {
     for (let start = 0; start < keys.length; start += STORE_DELETE_BATCH) {
       await this.env.STORE.delete(keys.slice(start, start + STORE_DELETE_BATCH));
     }

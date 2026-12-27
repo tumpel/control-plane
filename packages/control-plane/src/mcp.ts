@@ -604,14 +604,14 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/rulings",
     RulingListQuerySchema,
-    "List rulings newest first, without their state, choices and probabilities: filter by arbiterId, or by sessionId to keep the rulings a turn of that session asked for. Reads up to limit (1 to 100, default 100); send after as the last rulingId of a page to read the next, older page.",
+    "List rulings newest first, without their state, choices and probabilities: filter by arbiterId, or by sessionId to keep the rulings a turn of that session asked for and those that judged its finished turns. Reads up to limit (1 to 100, default 100); send after as the last rulingId of a page to read the next, older page.",
   ),
   rest(
     "tumpel_ruling_get",
     "GET",
     "/v1/rulings/{rulingId}",
     RulingPathSchema,
-    "Read one ruling in full: the question, state, choices, pick, confidence, probabilities, cost, latency and the outcome, Pending until someone records one.",
+    "Read one ruling in full: the question, state, which for a judged turn holds the session's prompts and the end of its transcript, choices, pick, confidence, probabilities, cost, latency and the outcome, Pending until someone records one.",
   ),
   rest(
     "tumpel_ruling_record_outcome",
@@ -1064,7 +1064,7 @@ export const TOOLS: ToolDefinition[] = [
     "PUT",
     "/v1/sessions/{sessionId}/smart-subscriptions",
     SessionPathSchema.extend(SmartSubscriptionSetSchema.shape),
-    "Set conditions on a session one of your own turns started, so you wake when one holds instead of after every finished turn. conditions is the whole list, up to 10; it replaces the conditions you set before, all or none, and an empty list removes them. judge Arbiter takes an arbiterId from tumpel_arbiter_list and a condition, one sentence it can answer with yes or no, such as 'the goal is met' or 'the job waits for an answer to a question'. It reads what the session was asked to do and the end of its transcript, and both go to the arbiter's model, so choosing an arbiter is choosing to send them there. judge Regex takes a pattern in RE2 syntax and matches it against the last answer of the finished turn, at most its last 20,000 characters. After every finished turn each condition gets a verdict: Yes, No or Unsure. A Yes or an Unsure wakes you with a TurnJudged event that holds the verdicts. When every verdict is No you sleep on while the session goes on by itself, and you wake once it is at rest. A judge that fails answers Unsure with the cause. It saves turns only while your subscription does not list TurnCompleted. Conditions set while a turn runs count for the end of that turn. Only a turn may call it, and its session needs an active subscription whose crew tags the session carries. Refused Forbidden otherwise, NotFound for an unknown session or arbiter, SessionArchived, SessionFailed, and InvalidRequest for a pattern RE2 can't read or patterns that are too large together, which large repeat counts cause. tumpel_session_view shows the conditions, and tumpel_events_list with the sessionId and event TurnJudged shows the verdicts.",
+    "Set conditions on a session one of your own turns started, so you wake when one holds instead of after every finished turn. conditions is the whole list, up to 10; it replaces the conditions you set before, all or none, and an empty list removes them. judge Arbiter takes an arbiterId from tumpel_arbiter_list and a condition, one sentence it can answer with yes or no, such as 'the goal is met' or 'the job waits for an answer to a question'. It reads what the session was asked to do and the end of its transcript, and both go to the arbiter's model, so choosing an arbiter is choosing to send them there. Tumpel keeps both in the ruling, which tumpel_ruling_get reads, until the session is deleted. judge Regex takes a pattern in RE2 syntax and matches it against the last answer of the finished turn, at most its last 20,000 characters. After every finished turn each condition gets a verdict: Yes, No or Unsure. A Yes or an Unsure wakes you with a TurnJudged event that holds the verdicts. When every verdict is No you sleep on while the session goes on by itself, and you wake once it is at rest. A judge that fails answers Unsure with the cause. It saves turns only while your subscription does not list TurnCompleted. Conditions set while a turn runs count for the end of that turn. Only a turn may call it, and its session needs an active subscription whose crew tags the session carries. Refused Forbidden otherwise, NotFound for an unknown session or arbiter, SessionArchived, SessionFailed, and InvalidRequest for a pattern RE2 can't read or patterns that are too large together, which large repeat counts cause. tumpel_session_view shows the conditions, and tumpel_events_list with the sessionId and event TurnJudged shows the verdicts.",
   ),
   {
     name: "tumpel_session_stop",
@@ -1227,7 +1227,7 @@ export const TOOLS: ToolDefinition[] = [
     "DELETE",
     "/v1/sessions/{sessionId}",
     SessionPathSchema,
-    "Delete an Idle, Stopped, Failed or Archived session for good: its turns, transcript and snapshots. A snapshot chunk another session still holds stays. Refused while a turn runs or the session stops, and while an Idle session's host is offline.",
+    "Delete an Idle, Stopped, Failed or Archived session for good: its turns, transcript, snapshots and the rulings on conditions set on it, with the prompts and transcript text they hold. A ruling the session asked for itself stays, with its outcome. A snapshot chunk another session still holds stays. Refused while a turn runs or the session stops, and while an Idle session's host is offline.",
   ),
   rest(
     "tumpel_session_stop_failures",

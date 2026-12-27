@@ -20,6 +20,7 @@ export type AskArbiter = (
   asked: { question: string; state: string; choices: { key: string; description: string }[] },
 ) => Promise<ArbiterAnswer>;
 
+export const JUDGED_QUESTION = "Does this condition hold at the end of the transcript? ";
 const LEAST_CONFIDENCE = 0.7;
 const CHOICES = [
   { key: "Yes", description: "The condition holds" },
@@ -50,7 +51,7 @@ const byArbiter = async (
   turn: JudgedTurn,
   askArbiter: AskArbiter,
 ): Promise<Answer> => {
-  const question = `Does this condition hold at the end of the transcript? ${condition}`;
+  const question = `${JUDGED_QUESTION}${condition}`;
   const asked = await askArbiter(arbiterId, { question, state: stateOf(turn), choices: CHOICES });
   if (asked.kind === "NotFound") return unsure(`your tenant owns no arbiter ${arbiterId}`);
   if (asked.kind !== "Ruled") return unsure(asked.detail);

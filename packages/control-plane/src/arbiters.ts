@@ -139,6 +139,7 @@ type ArbiterQuestion = Pick<Caller, "tenantId" | "principalId" | "origin"> & {
   question: string;
   state: string;
   choices: Ruling["choices"];
+  documentPrefix: string;
 };
 
 export type RulingRecords = {
@@ -147,12 +148,13 @@ export type RulingRecords = {
   recordPoints: (samples: SamplePoint[]) => Promise<void> | void;
 };
 
-const rulingDocumentKey = (tenantId: string, rulingId: string): string => `${tenantId}/rulings/${rulingId}.json`;
+export const judgedRulingsPrefix = (tenantId: string, sessionId: string): string =>
+  `${tenantId}/judged-rulings/${sessionId}/`;
 
 export const askArbiter = async (
   env: Env,
   records: RulingRecords,
-  { tenantId, principalId, origin, arbiterId, question, state, choices }: ArbiterQuestion,
+  { tenantId, principalId, origin, arbiterId, question, state, choices, documentPrefix }: ArbiterQuestion,
 ): Promise<AskedArbiter> => {
   const found = await records.arbiterKey();
   if (found.kind === "NotFound") return found;
@@ -193,7 +195,7 @@ export const askArbiter = async (
   const { ruling: answer } = answered;
   const rulingId = newId();
   const document = JSON.stringify({ state, choices, probabilities: answer.probabilities, answer: answer.answer });
-  const documentKey = rulingDocumentKey(tenantId, rulingId);
+  const documentKey = `${documentPrefix}${rulingId}.json`;
   await env.STORE.put(documentKey, document);
   const metadata = {
     rulingId,
@@ -220,7 +222,10 @@ export const askArbiter = async (
       size: new TextEncoder().encode(document).byteLength,
     },
   });
-  if (!recorded) return { kind: "NotFound" };
+  if (!recorded) {
+    await env.STORE.delete(documentKey);
+    return { kind: "NotFound" };
+  }
   const ruling: Ruling = {
     ...metadata,
     tenantId,
@@ -276,7 +281,7 @@ const rule = async (request: Request, env: Env, caller: Caller, arbiterId: strin
       recordRuling: async (ruling) => (await tenant.call("recordRuling", { tenantId, ruling })).recorded,
       recordPoints: (samples) => recordPoints(env, tenantId, samples),
     },
-    { tenantId, principalId, origin, arbiterId, question, state, choices },
+    { tenantId, principalId, origin, arbiterId, question, state, choices, documentPrefix: `${tenantId}/rulings/` },
   );
   switch (asked.kind) {
     case "Ruled":

@@ -1,11 +1,11 @@
 import { HarnessSchema, SmartConditionSchema, type SmartSubscriptionSchema } from "@tumpel/schemas";
-import { and, eq, exists, isNull, lte, or, type SQL, sql } from "drizzle-orm";
+import { and, eq, exists, inArray, isNull, lte, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
-import { askArbiter, recordPoints } from "./arbiters.ts";
+import { askArbiter, judgedRulingsPrefix, recordPoints } from "./arbiters.ts";
 import { compactorOf } from "./compact.ts";
 import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
-import { type AskArbiter, type ConditionVerdict, type JudgedTurn, judge, unjudged } from "./judges.ts";
+import { type AskArbiter, type ConditionVerdict, JUDGED_QUESTION, type JudgedTurn, judge, unjudged } from "./judges.ts";
 import { reportingRows } from "./operation-rows.ts";
 import { settingsOf } from "./settings.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
@@ -14,11 +14,11 @@ import type { NewTenantEvent } from "./tenant-events.ts";
 import type { TurnRecord } from "./tenant-records.ts";
 import type { TurnSettled } from "./tenant-sessions.ts";
 import { carriesTags } from "./tenant-subscriptions.ts";
-import { readEnd, transcriptPrefix } from "./transcript.ts";
+import { deleteTranscript, readEnd, transcriptPrefix } from "./transcript.ts";
 
 type SmartSubscription = z.infer<typeof SmartSubscriptionSchema>;
 
-const { judgementsDue, smartSubscriptions, turnRecords } = tenantSchema;
+const { judgementsDue, rulings, rulingTurnCallers, smartSubscriptions, turnRecords } = tenantSchema;
 const JUDGED_TOO_LATE = "the judge did not answer in time, for example because Tumpel restarted while it judged";
 const ConditionsSchema = z.array(SmartConditionSchema);
 
@@ -112,6 +112,20 @@ export abstract class TenantSmartSubscriptions extends TenantArbiters {
     if (reason === "SessionArchived") this.dropSmartSubscriptions(eq(smartSubscriptions.sessionId, sessionId));
   }
 
+  protected override async deleteTexts(tenantId: string, sessionId: string): Promise<void> {
+    await super.deleteTexts(tenantId, sessionId);
+    const db = this.smartDb();
+    const ofSession = db
+      .select({ rulingId: rulingTurnCallers.rulingId })
+      .from(rulingTurnCallers)
+      .where(eq(rulingTurnCallers.sessionId, sessionId));
+    const judged = and(inArray(rulings.rulingId, ofSession), sql`instr(${rulings.question}, ${JUDGED_QUESTION}) = 1`);
+    const documents = db.select({ documentKey: rulings.documentKey }).from(rulings).where(judged).all();
+    await this.deleteObjects(documents.map(({ documentKey }) => documentKey));
+    await deleteTranscript(this.env.STORE, judgedRulingsPrefix(tenantId, sessionId));
+    db.delete(rulings).where(judged).run();
+  }
+
   protected override async readSessionView(input: TenantInput<"readSessionView">) {
     const view = await super.readSessionView(input);
     if (view === null) return null;
@@ -177,6 +191,10 @@ export abstract class TenantSmartSubscriptions extends TenantArbiters {
     await this.finish();
   }
 
+  private isDue(turnId: string): boolean {
+    return this.smartDb().select().from(judgementsDue).where(eq(judgementsDue.turnId, turnId)).get() !== undefined;
+  }
+
   private storeVerdicts(
     turnId: string,
     sessionId: string,
@@ -220,10 +238,17 @@ export abstract class TenantSmartSubscriptions extends TenantArbiters {
         this.env,
         {
           arbiterKey: () => this.arbiterKey(tenantId, arbiterId),
-          recordRuling: (ruling) => this.recordRuling(tenantId, ruling),
+          recordRuling: (ruling) => this.isDue(turnId) && this.recordRuling(tenantId, ruling),
           recordPoints: (samples) => this.ctx.waitUntil(recordPoints(this.env, tenantId, samples)),
         },
-        { tenantId, principalId, origin: { kind: "Turn", sessionId, turnId }, arbiterId, ...asked },
+        {
+          tenantId,
+          principalId,
+          origin: { kind: "Turn", sessionId, turnId },
+          arbiterId,
+          documentPrefix: judgedRulingsPrefix(tenantId, sessionId),
+          ...asked,
+        },
       );
   }
 }
