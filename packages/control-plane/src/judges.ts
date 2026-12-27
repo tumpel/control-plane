@@ -1,7 +1,6 @@
 import { ConditionUnsureSchema, type ConditionVerdictSchema, type SmartConditionSchema } from "@tumpel/schemas";
 import { RE2JS } from "re2js";
 import type { z } from "zod";
-import type { AskedArbiter } from "./arbiters.ts";
 import { errorOf } from "./backoff.ts";
 import { boundedTo } from "./bounded-detail.ts";
 
@@ -12,10 +11,14 @@ type Answer = { verdict: "Yes" | "No" } | { verdict: "Unsure"; detail: string };
 
 type Prompt = { prompt: string; goal?: string | undefined };
 export type JudgedTurn = { asked: Prompt[][]; transcript: string; lastAnswer: string };
+type ArbiterAnswer =
+  | { kind: "Ruled"; ruling: { pick: string; confidence: number } }
+  | { kind: "NotFound" }
+  | { kind: "CredentialMissing" | "Declined" | "ProviderFailed"; detail: string };
 export type AskArbiter = (
   arbiterId: string,
   asked: { question: string; state: string; choices: { key: string; description: string }[] },
-) => Promise<AskedArbiter>;
+) => Promise<ArbiterAnswer>;
 
 const LEAST_CONFIDENCE = 0.7;
 const CHOICES = [

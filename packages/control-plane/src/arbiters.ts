@@ -129,7 +129,7 @@ export const recordPoints = async (env: Env, tenantId: string, samples: SamplePo
 };
 
 type RulingFailure = { detail: string; fix: string };
-export type AskedArbiter =
+type AskedArbiter =
   | { kind: "Ruled"; ruling: Ruling }
   | { kind: "NotFound" }
   | ({ kind: "CredentialMissing" | "Declined" | "ProviderFailed" } & RulingFailure);
