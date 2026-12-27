@@ -23,11 +23,13 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           changed=$(git diff --no-renames --name-only HEAD^1 HEAD)
-          if grep -vE '\.md$|^doc/assets/' <<<"$changed" || grep -E '^doc/(surface\.md$|personas/)' <<<"$changed"; then
+          if grep -vE '\.md$|^doc/.*\.(png|svg)$' <<<"$changed" || grep -E '^doc/(surface\.md$|personas/)' <<<"$changed"; then
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "code=false" >> "$GITHUB_OUTPUT"
           fi
+      - run: node npm-scripts/secrets-check.mjs
+        if: steps.changes.outputs.code == 'false'
       - uses: actions/setup-node@v4
         if: steps.changes.outputs.code != 'false'
         with:
