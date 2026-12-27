@@ -28,6 +28,8 @@ const toolCall = (name: string, input: Record<string, unknown>): CompactPart => 
 
 const failure = (text: string): CompactPart => ({ kind: "Report", text: `[error] ${oneLine(text)}` });
 
+export const unparsed = (text: string): CompactPart => ({ kind: "Report", text: oneLine(text) });
+
 const partText = (part: CompactPart): string => {
   if (part.kind !== "ToolCall") return part.text;
   return part.argument === "" ? `[${part.tool}]` : `[${part.tool}] ${part.argument}`;

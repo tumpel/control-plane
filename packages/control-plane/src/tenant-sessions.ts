@@ -308,6 +308,7 @@ import {
   encodeChunk,
   firstChunkAfter,
   parsedJson,
+  partsOf,
   type ResultChunk,
   resultMetadata,
   type TranscriptCursor,
@@ -7063,9 +7064,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const result = readResult === null ? null : lastResult(readResult, values);
     const read = printed.map(({ line, json }) => ({
       line,
-      parts: compactor !== null && json.ok ? compactor(json.value) : null,
+      parts: compactor === null ? [] : partsOf(compactor, line.text, json),
     }));
-    const cost = reportedCost(read.flatMap(({ parts }) => parts ?? []));
+    const cost = reportedCost(read.flatMap(({ parts }) => parts));
     await this.env.STORE.put(storageKey, encodeChunk(lines).body, {
       customMetadata: resultMetadata(result, cost),
     });

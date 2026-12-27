@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type Compactor, compactorOf, compactText } from "./compact.ts";
-import { emptyPage, endOf, type Page, type PageRead, pageOf, type TranscriptLine } from "./transcript.ts";
+import {
+  emptyPage,
+  endOf,
+  pageOf,
+  parsedJson,
+  partsOf,
+  type TranscriptLine,
+  transcriptBatchFrame,
+} from "./transcript.ts";
 
 const line = (lineSeq: number, text: string): TranscriptLine => ({
   sessionId: "ses_1",
@@ -16,11 +24,6 @@ const claudeCode = (): Compactor => {
   const compactor = compactorOf("ClaudeCode");
   assert.ok(compactor);
   return compactor;
-};
-
-const read = (paged: PageRead): Page => {
-  assert.ok(paged.ok);
-  return paged.page;
 };
 
 const assistant = (...content: unknown[]): string => JSON.stringify({ type: "assistant", message: { content } });
@@ -55,14 +58,12 @@ test("compact keeps assistant text, shortens a tool call to its name and first a
 });
 
 test("a compact page drops lines without ending early, and its cursor passes the dropped tail", () => {
-  const page = read(
-    pageOf(
-      emptyPage(0),
-      SAMPLE.map((text, index) => line(index + 1, text)),
-      claudeCode(),
-      64,
-      32768,
-    ),
+  const page = pageOf(
+    emptyPage(0),
+    SAMPLE.map((text, index) => line(index + 1, text)),
+    claudeCode(),
+    64,
+    32768,
   );
   assert.deepEqual(
     page.lines.map((kept) => kept.lineSeq),
@@ -76,8 +77,8 @@ test("a compact page drops lines without ending early, and its cursor passes the
 });
 
 test("a page with no line to read keeps the cursor it was given", () => {
-  assert.deepEqual(read(pageOf(emptyPage(7), [], claudeCode(), 64, 100)), emptyPage(7));
-  assert.deepEqual(read(pageOf(emptyPage(7), [], null, 64, 100)), emptyPage(7));
+  assert.deepEqual(pageOf(emptyPage(7), [], claudeCode(), 64, 100), emptyPage(7));
+  assert.deepEqual(pageOf(emptyPage(7), [], null, 64, 100), emptyPage(7));
 });
 
 test("a compact cut leaves the dropped lines before the cut line behind the cursor", () => {
@@ -86,7 +87,7 @@ test("a compact cut leaves the dropped lines before the cut line behind the curs
     line(2, JSON.stringify({ type: "user", message: { content: [{ type: "tool_result" }] } })),
     line(3, assistant({ type: "text", text: "bbbb" })),
   ];
-  const page = read(pageOf(emptyPage(0), lines, claudeCode(), 64, 6));
+  const page = pageOf(emptyPage(0), lines, claudeCode(), 64, 6);
   assert.deepEqual(
     page.lines.map((kept) => kept.lineSeq),
     [1],
@@ -97,26 +98,54 @@ test("a compact cut leaves the dropped lines before the cut line behind the curs
 test("a page carries parts only when asked, and a line over 1,000 parts returns its text alone", () => {
   const lines = [1, 2].map((lineSeq) => line(lineSeq, assistant({ type: "tool_use", name: "Read", input: {} })));
   assert.deepEqual(
-    read(pageOf(emptyPage(0), lines, claudeCode(), null, 100, false)).lines.map(({ text, parts }) => ({ text, parts })),
+    pageOf(emptyPage(0), lines, claudeCode(), null, 100, false).lines.map(({ text, parts }) => ({ text, parts })),
     [
       { text: "[Read]", parts: undefined },
       { text: "[Read]", parts: undefined },
     ],
   );
   const blocks = Array.from({ length: 1001 }, () => ({ type: "text", text: "x" }));
-  const [long] = read(pageOf(emptyPage(0), [line(1, assistant(...blocks))], claudeCode(), null, 32768)).lines;
+  const [long] = pageOf(emptyPage(0), [line(1, assistant(...blocks))], claudeCode(), null, 32768).lines;
   assert.deepEqual([long?.text.length, long?.parts], [2001, undefined]);
 });
 
-test("a compact page names the first line that is not JSON instead of throwing", () => {
-  const lines = [line(1, assistant({ type: "text", text: "aaaa" })), line(2, "npm ERR! not json"), line(3, "{}")];
-  assert.deepEqual(pageOf(emptyPage(0), lines, claudeCode(), null, 32768), { ok: false, lineSeq: 2 });
-  assert.equal(read(pageOf(emptyPage(0), lines, null, null, 32768)).lines.length, 3);
+test("a line that is not JSON is a short report in a compact page and in a live batch, and both read on", () => {
+  const leftOut = "tumpel: harness line 2 was left out: LongText: longer than 1048576 characters";
+  const lines = [
+    line(1, assistant({ type: "text", text: "aaaa" })),
+    line(2, leftOut),
+    line(3, `npm ERR!\n${"x".repeat(600)}`),
+    line(4, assistant({ type: "text", text: "bbbb" })),
+  ];
+  const parts = [
+    [{ kind: "Text", text: "aaaa" }],
+    [{ kind: "Report", text: leftOut }],
+    [{ kind: "Report", text: `npm ERR! ${"x".repeat(391)}…` }],
+    [{ kind: "Text", text: "bbbb" }],
+  ];
+  const page = pageOf(emptyPage(0), lines, claudeCode(), null, 32768);
+  assert.deepEqual(
+    page.lines.map((kept) => kept.parts),
+    parts,
+  );
+  assert.equal(page.cursor, 4);
+
+  const frame = transcriptBatchFrame(
+    lines.map((sent) => ({ line: sent, parts: partsOf(claudeCode(), sent.text, parsedJson(sent.text)) })),
+    true,
+    { sessionId: "ses_1", turnId: "trn_1", after: 0, sessionState: "Running", lastLineSeq: 4 },
+  );
+  assert.ok(frame.page.form === "Compact");
+  assert.deepEqual(
+    frame.page.turns.flatMap((turn) => turn.lines.map((kept) => kept.parts)),
+    parts,
+  );
+  assert.equal(frame.page.cursor, 4);
 });
 
 test("a compact page without a limit keeps every line up to the byte cap", () => {
   const lines = Array.from({ length: 1500 }, (_, index) => line(index + 1, assistant({ type: "text", text: "x" })));
-  const page = read(pageOf(emptyPage(0), lines, claudeCode(), null, 1048576));
+  const page = pageOf(emptyPage(0), lines, claudeCode(), null, 1048576);
   assert.equal(page.lines.length, 1500);
   assert.equal(page.full, false);
 });
