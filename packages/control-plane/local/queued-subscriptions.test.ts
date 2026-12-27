@@ -32,7 +32,12 @@ test("a queued session takes a subscription, and its first delivery holds the cr
   const subscriptionId = created.subscription?.subscriptionId;
   const failedAt = new Date().toISOString();
   await channel.send({ type: "TurnFailed", turnId: "crew", reason: "HarnessExited", detail: "crew broke", failedAt });
-  await call("pauseSubscription", { subscriptionId, message: "wait", now: Date.now() });
+  await call("pauseSubscription", {
+    subscriptionId,
+    message: "wait",
+    now: Date.now(),
+    caller: { kind: "Person", principalId: "principal" },
+  });
   await call("resumeSubscription", { subscriptionId, now: Date.now() });
   const { subscriptions } = (await call("listSubscriptions", { filter: { sessionId: queued.sessionId } })) as {
     subscriptions: { subscriptionId: string; state: string }[];

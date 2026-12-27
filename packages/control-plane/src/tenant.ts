@@ -130,6 +130,7 @@ import {
   writeTenantTimeouts,
 } from "./session-lifecycle.ts";
 import { checkStart, refusalCode, sendFailure, startRefusal, stranded, unplaced } from "./sessions.ts";
+import { subscriptionSettingsOf, writeSubscriptionSettings } from "./subscription-settings.ts";
 import {
   recordSupervisorUpdate,
   type SupervisorUpdateMessage,
@@ -336,7 +337,7 @@ export class Tenant extends TenantArbiters {
     if (due.length === 0) return;
     let hosts: Promise<TenantInput<"sendTurn">["hosts"]> | undefined;
     for (const resend of due) {
-      if (!pendingResend(this.records, resend.turn)) continue;
+      if (!pendingResend(this.records, resend.turn) || this.deliverAgain(resend.turn, now)) continue;
       await this.armAlarm(resend.turn.turnId);
       hosts ??= this.hostRecords(tenantId);
       await hosts.then(
@@ -1093,9 +1094,7 @@ export class Tenant extends TenantArbiters {
     getSubscription: ({ tenantId, subscriptionId }) => ({
       subscription: this.getSubscription(tenantId, subscriptionId),
     }),
-    pauseSubscription: ({ tenantId, subscriptionId, message, now }) => ({
-      paused: this.pauseSubscription(tenantId, subscriptionId, message, now),
-    }),
+    pauseSubscription: (input) => ({ paused: this.pauseSubscription(input) }),
     resumeSubscription: ({ tenantId, subscriptionId, now }) => ({
       resumed: this.resumeSubscription(tenantId, subscriptionId, now),
     }),
@@ -1141,6 +1140,11 @@ export class Tenant extends TenantArbiters {
     completeSubscription: ({ tenantId, subscriptionId, now }) => ({
       completed: this.completeSubscription(tenantId, subscriptionId, now),
     }),
+    readSubscriptionSettings: () => ({ settings: subscriptionSettingsOf(this.tenantDb) }),
+    setSubscriptionSettings: ({ settings }) => {
+      writeSubscriptionSettings(this.tenantDb, settings);
+      return { settings: subscriptionSettingsOf(this.tenantDb) };
+    },
     setBulkSessionTags: (input) => this.setBulkSessionTags(input),
     patchSession: async (input) => ({ patched: await this.patchSession(input) }),
     patchSessionTags: ({ tenantId, sessionId, patch, now }) => ({

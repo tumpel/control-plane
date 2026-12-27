@@ -324,22 +324,29 @@ export abstract class TenantTriggers extends TenantWebhooks {
   }
 
   protected removeWakes(triggered: SQL, scheduled?: SQL): number {
-    const db = this.db();
-    const removed = db.delete(wakeTriggers).where(triggered).returning({ sessionId: wakeTriggers.sessionId }).all();
-    const schedules =
-      scheduled === undefined
-        ? []
-        : db
-            .delete(wakeSchedules)
-            .where(scheduled)
-            .returning({
-              sessionId: wakeSchedules.sessionId,
-              woke: sql`${wakeSchedules.state} = 'Armed' AND ${wakesSession}`.mapWith(Boolean),
-            })
-            .all();
-    for (const { sessionId } of [...removed, ...schedules.filter(({ woke }) => woke)])
-      this.restartStoppedTimer(sessionId, Date.now());
-    return removed.length + schedules.length;
+    return this.records.transaction(() => {
+      const db = this.db();
+      const removed = db.delete(wakeTriggers).where(triggered).returning({ sessionId: wakeTriggers.sessionId }).all();
+      const schedules =
+        scheduled === undefined
+          ? []
+          : db
+              .delete(wakeSchedules)
+              .where(scheduled)
+              .returning({
+                sessionId: wakeSchedules.sessionId,
+                woke: sql`${wakeSchedules.state} = 'Armed' AND ${wakesSession}`.mapWith(Boolean),
+              })
+              .all();
+      for (const { sessionId } of [...removed, ...schedules.filter(({ woke }) => woke)])
+        this.wakeGone(sessionId, Date.now());
+      return removed.length + schedules.length;
+    });
+  }
+
+  private wakeGone(sessionId: string, now: number): void {
+    this.restartStoppedTimer(sessionId, now);
+    this.records.mayRest(sessionId);
   }
 
   protected override turnSettled(settled: TurnSettled, now: number): void {
@@ -501,7 +508,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if ((pause && source.state.kind === "Paused") || (!pause && source.state.kind === "Armed")) return current;
     this.records.transaction(() => {
       this.setScheduleState(triggerId, pause ? null : nextScheduleDue(source.when, now), now);
-      if (pause && current.sessionId !== undefined) this.restartStoppedTimer(current.sessionId, now);
+      if (pause && current.sessionId !== undefined) this.wakeGone(current.sessionId, now);
     });
     return this.presentTrigger(tenantId, triggerId);
   }
@@ -653,7 +660,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       }
       for (const wake of set) if (!replaced.includes(wake.triggerId)) insertWakeTrigger(db, wake);
       wakeAccepted(this.records, sessionId, wakeName);
-      if (removedTriggerIds.length > 0) this.restartStoppedTimer(sessionId, now);
+      if (removedTriggerIds.length > 0) this.wakeGone(sessionId, now);
     });
     const lastRunOf = (triggerId: string) => named.find((kept) => kept.triggerId === triggerId)?.lastRunAt ?? null;
     return {
@@ -997,6 +1004,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       }
       const event = {
         event: "TriggerStartRefused",
+        ...(trigger.sessionId === undefined ? {} : { sessionId: trigger.sessionId }),
         triggerId: origin.triggerId,
         deliveryId: origin.deliveryId,
         refusal,
@@ -1189,10 +1197,13 @@ export abstract class TenantTriggers extends TenantWebhooks {
         continue;
       }
       this.setScheduleState(triggerId, null, now);
-      this.restartStoppedTimer(settled.sessionId, now);
+      const wake = wakeSchedule(this.db(), triggerId);
+      const wakes = wake?.details.wakes === "Session";
+      if (wakes) this.wakeGone(settled.sessionId, now);
       this.appendEvent(
         {
           event: "TriggerStartRefused",
+          ...(wakes ? { sessionId: settled.sessionId } : {}),
           triggerId,
           deliveryId: turnId,
           refusal: triggerFailureRefusal(reason, turnId, detail),

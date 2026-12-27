@@ -46,10 +46,17 @@ type PushOutcome =
 
 type PreparedPush = { kind: "Ready"; payload: Awaited<ReturnType<typeof buildPushPayload>> };
 
-type PushedEvent = { event: "SubscriptionPaused" | "SubscriptionEnded" | "SessionFailed" };
+const PUSHED_EVENTS = [
+  "SubscriptionPaused",
+  "SubscriptionEnded",
+  "SessionFailed",
+  "SessionAtRest",
+  "QuestionAsked",
+] as const;
+type PushedEvent = { event: (typeof PUSHED_EVENTS)[number] };
 
 const isPushed = <E extends { event: string }>(event: E): event is Extract<E, PushedEvent> =>
-  event.event === "SubscriptionPaused" || event.event === "SubscriptionEnded" || event.event === "SessionFailed";
+  PUSHED_EVENTS.some((pushed) => pushed === event.event);
 
 const PUSH_SUBSCRIPTION_NAMESPACE = uuidV5("tumpel:push-subscription", uuidV5.URL);
 const PUSH_TTL_SECONDS = 86_400;
@@ -582,16 +589,24 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
               body: "The session takes no more turns. Open it to read what failed.",
               path,
             }
-          : {
-              title: `Subscription ended in ${repository.name}`,
-              body: {
-                SessionArchived: "The session was archived.",
-                SessionFailed: "The session failed.",
-                Expired: "The subscription expired.",
-                GoalMet: "The subscription reached its goal.",
-              }[event.reason],
-              path,
-            };
+          : event.event === "SessionAtRest"
+            ? {
+                title: `Session stopped in ${repository.name}`,
+                body: "The session finished its turn and nothing starts it again. Open it to read the result.",
+                path,
+              }
+            : event.event === "QuestionAsked"
+              ? { title: `Question in ${repository.name}`, body: event.question, path }
+              : {
+                  title: `Subscription ended in ${repository.name}`,
+                  body: {
+                    SessionArchived: "The session was archived.",
+                    SessionFailed: "The session failed.",
+                    Expired: "The subscription expired.",
+                    GoalMet: "The subscription reached its goal.",
+                  }[event.reason],
+                  path,
+                };
     const payload = await buildPushPayload(
       { data: PushNotificationSchema.parse(data), options: { ttl: PUSH_TTL_SECONDS } },
       {

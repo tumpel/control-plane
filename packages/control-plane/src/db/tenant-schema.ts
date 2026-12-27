@@ -1070,6 +1070,11 @@ export const subscriptionRecords = sqliteTable(
   (table) => [index("subscription_records_open").on(table.sessionId).where(sql`state != 'Ended'`)],
 );
 
+export const subscriptionSettings = sqliteTable("subscription_settings", {
+  singleton: integer("singleton").primaryKey(),
+  events: text("events").notNull(),
+});
+
 export const supervisorUpdateLatestFailures = sqliteTable("supervisor_update_latest_failures", {
   hostId: text("host_id").primaryKey(),
   fromSha256: text("from_sha256").notNull(),

@@ -192,6 +192,8 @@ import {
   ReadLimitsResultSchema,
   ReadSessionLifecycleInputSchema,
   ReadSessionLifecycleResultSchema,
+  ReadSubscriptionSettingsInputSchema,
+  ReadSubscriptionSettingsResultSchema,
   ReadUsageInputSchema,
   ReadUsageResultSchema,
   RecordSendRefusalInputSchema,
@@ -246,6 +248,8 @@ import {
   SetSessionLifecycleResultSchema,
   SetStaticTokenInputSchema,
   SetStaticTokenResultSchema,
+  SetSubscriptionSettingsInputSchema,
+  SetSubscriptionSettingsResultSchema,
   SetWebhookEndpointStatusInputSchema,
   SetWebhookEndpointStatusResultSchema,
   StartClaudeSetupInputSchema,
@@ -720,6 +724,14 @@ export const TENANT_OPERATIONS = {
   resumeSubscription: { input: ResumeSubscriptionInputSchema, result: ResumeSubscriptionResultSchema },
   deleteSubscription: { input: DeleteSubscriptionInputSchema, result: DeleteSubscriptionResultSchema },
   completeSubscription: { input: CompleteSubscriptionInputSchema, result: CompleteSubscriptionResultSchema },
+  readSubscriptionSettings: {
+    input: ReadSubscriptionSettingsInputSchema,
+    result: ReadSubscriptionSettingsResultSchema,
+  },
+  setSubscriptionSettings: {
+    input: SetSubscriptionSettingsInputSchema,
+    result: SetSubscriptionSettingsResultSchema,
+  },
   createTrigger: {
     input: CreateTriggerInputSchema.extend({ caller: RequestCallerSchema }),
     result: CreateTriggerOrConnectorNotAttachedResultSchema,
