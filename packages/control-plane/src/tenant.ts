@@ -147,7 +147,6 @@ import {
   type TenantResponse,
   type TenantResult,
 } from "./tenant-api.ts";
-import { TenantArbiters } from "./tenant-arbiters.ts";
 import { eventCursor, type ListEventsInput, type Listed, latestSignals, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import {
@@ -158,6 +157,7 @@ import {
   sealContext,
   type TurnSend,
 } from "./tenant-sessions";
+import { TenantSmartSubscriptions } from "./tenant-smart-subscriptions.ts";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
 import { groupTurnMemory, listTurnMemory, recordTurnMemory } from "./turn-memory.ts";
 import { type DueResend, dueResends, pendingResend, retryResend, takeResend } from "./turn-resend.ts";
@@ -265,7 +265,7 @@ const RESET_INTERVAL_MS = 5_000;
 type ClientRate = { kind: RateLimitKind; client: LimitClient; use: RateUse };
 type RatedCall = Pick<TenantInput<"admit">, "call" | "kind" | "budgets" | "now">;
 
-export class Tenant extends TenantArbiters {
+export class Tenant extends TenantSmartSubscriptions {
   private readonly cursors: { readonly rowsRead: number; readonly rowsWritten: number }[];
   private readonly tenantDb: DurableDb<typeof tenantSchema>;
   private savedUsage: SavedCounter[] = [];
@@ -844,7 +844,7 @@ export class Tenant extends TenantArbiters {
     await this.deleteSnapshotObjects(storageKey);
   }
 
-  private async finish(): Promise<void> {
+  protected override async finish(): Promise<void> {
     const tenantId = this.tenantName();
     await this.advanceDrains(tenantId, Date.now());
     await this.offerDue(tenantId);
@@ -855,6 +855,8 @@ export class Tenant extends TenantArbiters {
     this.wakeEvents();
     this.wakeWebhooks();
     if (pushDirty) this.ctx.waitUntil(this.deliverPushes(tenantId));
+    const judged = this.takeJudgementsDue(Date.now());
+    if (judged.length > 0) this.ctx.waitUntil(this.judgeTurns(tenantId, judged));
   }
 
   private tenantName(): string {
@@ -1099,6 +1101,7 @@ export class Tenant extends TenantArbiters {
       resumed: this.resumeSubscription(tenantId, subscriptionId, now),
     }),
     deleteSubscription: ({ subscriptionId, now }) => ({ deleted: this.deleteSubscription(subscriptionId, now) }),
+    setSmartSubscription: (input) => ({ set: this.setSmartSubscription(input) }),
     createTrigger: async ({ tenantId, trigger, principalId, now, caller }) => {
       const created = this.createTrigger(tenantId, trigger, principalId, now, caller);
       if (created.kind === "Created") await this.armAlarm();

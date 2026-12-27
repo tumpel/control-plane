@@ -1,0 +1,89 @@
+import { ConditionUnsureSchema, type ConditionVerdictSchema, type SmartConditionSchema } from "@tumpel/schemas";
+import { RE2JS } from "re2js";
+import type { z } from "zod";
+import type { AskedArbiter } from "./arbiters.ts";
+import { errorOf } from "./backoff.ts";
+import { boundedTo } from "./bounded-detail.ts";
+
+export type SmartCondition = z.infer<typeof SmartConditionSchema>;
+export type ConditionVerdict = z.infer<typeof ConditionVerdictSchema>;
+type Condition<Judge extends SmartCondition["judge"]> = Extract<SmartCondition, { judge: Judge }>;
+type Answer = { verdict: "Yes" | "No" } | { verdict: "Unsure"; detail: string };
+
+type Prompt = { prompt: string; goal?: string | undefined };
+export type JudgedTurn = { asked: Prompt[][]; transcript: string; lastAnswer: string };
+export type AskArbiter = (
+  arbiterId: string,
+  asked: { question: string; state: string; choices: { key: string; description: string }[] },
+) => Promise<AskedArbiter>;
+
+const LEAST_CONFIDENCE = 0.7;
+const CHOICES = [
+  { key: "Yes", description: "The condition holds" },
+  { key: "No", description: "The condition does not hold" },
+];
+
+const STATE_CHARS = 100_000;
+const PROMPTS = ["What the session was asked to do first", "What its last turn was asked to do"];
+
+const asText = ({ prompt, goal }: Prompt): string => (goal === undefined ? prompt : `Goal: ${goal}\n${prompt}`);
+
+export const stateOf = ({ asked, transcript }: Pick<JudgedTurn, "asked" | "transcript">): string => {
+  const share = STATE_CHARS / 2 / asked.length;
+  const prompts = asked.map((turn, at) => boundedTo(share, `${PROMPTS[at]}:\n${turn.map(asText).join("\n")}`));
+  const above = `${prompts.join("\n\n")}\n\nThe end of its transcript:\n`;
+  return `${above}${transcript.slice(above.length - STATE_CHARS)}`.toWellFormed();
+};
+
+const unsure = (detail: string): Answer => ({
+  verdict: "Unsure",
+  detail: boundedTo(ConditionUnsureSchema.shape.detail.maxLength, detail),
+});
+
+const byArbiter = async (
+  { arbiterId, condition }: Condition<"Arbiter">,
+  turn: JudgedTurn,
+  askArbiter: AskArbiter,
+): Promise<Answer> => {
+  const question = `Does this condition hold at the end of the transcript? ${condition}`;
+  const asked = await askArbiter(arbiterId, { question, state: stateOf(turn), choices: CHOICES });
+  if (asked.kind === "NotFound") return unsure(`your tenant owns no arbiter ${arbiterId}`);
+  if (asked.kind !== "Ruled") return unsure(asked.detail);
+  const { pick, confidence } = asked.ruling;
+  if (confidence < LEAST_CONFIDENCE)
+    return unsure(`the arbiter picked ${pick} with a confidence of ${confidence}, below ${LEAST_CONFIDENCE}`);
+  return { verdict: pick === "Yes" ? "Yes" : "No" };
+};
+
+const byRegex = ({ pattern }: Condition<"Regex">, { lastAnswer }: JudgedTurn): Answer => ({
+  verdict: RE2JS.compile(pattern).test(lastAnswer) ? "Yes" : "No",
+});
+
+const answerOf = (condition: SmartCondition, turn: JudgedTurn, askArbiter: AskArbiter): Answer | Promise<Answer> => {
+  switch (condition.judge) {
+    case "Arbiter":
+      return byArbiter(condition, turn, askArbiter);
+    case "Regex":
+      return byRegex(condition, turn);
+  }
+};
+
+export const judge = async (
+  condition: SmartCondition,
+  turn: Promise<JudgedTurn>,
+  askArbiter: AskArbiter,
+): Promise<ConditionVerdict> => {
+  const answer = await turn
+    .then((read) => answerOf(condition, read, askArbiter))
+    .catch((error: unknown) => unsure(errorOf(error).message));
+  return { ...answer, condition };
+};
+
+export const patternFault = (pattern: string): string | null => {
+  try {
+    RE2JS.compile(pattern);
+    return null;
+  } catch (error) {
+    return errorOf(error).message;
+  }
+};

@@ -7,6 +7,7 @@ import {
   type SubscriptionPauseReasonSchema,
   SubscriptionSchema,
   SubscriptionSummarySchema,
+  TurnJudgedEventSchema,
 } from "@tumpel/schemas";
 import { and, eq, lte, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -77,6 +78,8 @@ const RefusedForSchema = z.object({
   crewTags: z.array(z.string()),
 });
 
+const JudgedSchema = TurnJudgedEventSchema.pick({ foremanSessionId: true, atRest: true, verdicts: true });
+
 const toSubscription = (tenantId: string, record: SubscriptionRecord): Subscription => {
   const { details, state, crewId, ...columns } = record;
   const { events, crewTags, spineItem, crewFailuresInARow, deliveryFailuresInARow, pause, end } = details;
@@ -95,7 +98,7 @@ const toSubscription = (tenantId: string, record: SubscriptionRecord): Subscript
   });
 };
 
-const carriesTags = ({ details: { crewTags } }: SubscriptionRecord, tags: readonly string[]): boolean =>
+export const carriesTags = ({ details: { crewTags } }: SubscriptionRecord, tags: readonly string[]): boolean =>
   crewTags.every((tag) => tags.includes(tag));
 
 const refusalReaches = (
@@ -117,8 +120,21 @@ const inCrew = (
   (event.name === "SessionArchived" || !subscribed.has(event.sessionId)) &&
   carriesTags(subscription, event.tags);
 
+const verdictWakes = (
+  subscription: SubscriptionRecord,
+  payload: StoredEvent["payload"],
+  tags: readonly string[],
+): boolean => {
+  const { foremanSessionId, atRest, verdicts } = JudgedSchema.parse(payload);
+  return (
+    foremanSessionId === subscription.sessionId &&
+    carriesTags(subscription, tags) &&
+    (atRest || verdicts.some(({ verdict }) => verdict !== "No"))
+  );
+};
+
 const listened = ({ details: { events } }: SubscriptionRecord): string[] => [
-  ...new Set([...events, ...ALWAYS_DELIVERED]),
+  ...new Set([...events, ...ALWAYS_DELIVERED, "TurnJudged"]),
 ];
 
 const holdsDelivery = (settled: TurnSettled): boolean =>
@@ -359,7 +375,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return this.records.queuedSubscriptions(sessionId).filter(({ state }) => state !== "Ended");
   }
 
-  private activeSubscriptions(sessionId?: string): SubscriptionRecord[] {
+  protected activeSubscriptions(sessionId?: string): SubscriptionRecord[] {
     return this.records.openSubscriptions(sessionId).filter(({ state }) => state === "Active");
   }
 
@@ -408,7 +424,14 @@ export abstract class TenantSubscriptions extends TenantSessions {
     }
     this.matchCrew(event, event.sessionId, now);
     if (event.event === "SessionIdle") this.matchOwnIdle(eventId, event, now);
+    if (event.event === "TurnJudged")
+      for (const { subscriptionId } of this.activeSubscriptions(event.foremanSessionId))
+        this.deliverIfDue(subscriptionId, now);
     return eventId;
+  }
+
+  protected goingOn(): Set<string> {
+    return wakingSessions(durableDb(this.ctx.storage, tenantSchema));
   }
 
   private wakesItself(session: SessionRecord, waking: ReadonlySet<string>): boolean {
@@ -442,8 +465,13 @@ export abstract class TenantSubscriptions extends TenantSessions {
     );
   }
 
+  protected atRest(sessionId: string, waking = this.goingOn()): boolean {
+    const session = this.records.presentSession(sessionId);
+    return session.state !== "Failed" && !this.goesOn(session, waking);
+  }
+
   protected override settleRest(sessionIds: string[]): void {
-    const waking = wakingSessions(durableDb(this.ctx.storage, tenantSchema));
+    const waking = this.goingOn();
     const subscribed = this.subscribedSessions();
     const crewFirst = sessionIds
       .flatMap((sessionId) => this.records.session(sessionId) ?? [])
@@ -452,9 +480,9 @@ export abstract class TenantSubscriptions extends TenantSessions {
           Number(subscribed.has(a.sessionId)) - Number(subscribed.has(b.sessionId)) || b.createdAt - a.createdAt,
       );
     for (const { sessionId } of crewFirst) {
-      const session = this.records.presentSession(sessionId);
-      if (session.state === "Failed" || this.goesOn(session, waking)) continue;
-      this.appendEvent({ event: "SessionAtRest", sessionId, turnId: session.lastTurnId }, Date.now());
+      if (!this.atRest(sessionId, waking)) continue;
+      const { lastTurnId } = this.records.presentSession(sessionId);
+      this.appendEvent({ event: "SessionAtRest", sessionId, turnId: lastTurnId }, Date.now());
     }
   }
 
@@ -479,6 +507,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (name === "TriggerStartRefused" && sessionId === subscription.sessionId) return true;
     if (ALWAYS_DELIVERED.includes(name))
       return typeof payload.sessionId === "string" && this.hearsOf(subscription, payload.sessionId, tags, subscribed);
+    if (name === "TurnJudged") return verdictWakes(subscription, payload, tags);
     if (!events.includes(name)) return false;
     if (name === "StartRefused") return refusalReaches(subscription, payload, subscribed);
     if (name === "CapacityAvailable") return roomSignalEventId === eventId;
@@ -498,8 +527,9 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const turn = this.records.presentTurn(turnId);
     const outOfPlan =
       turn.details.failure?.reason === "PlanLimitReached" && turn.details.subscription?.composed === true;
-    const waking = wakingSessions(durableDb(this.ctx.storage, tenantSchema));
-    if (outOfPlan || this.wakesItself(this.records.presentSession(sessionId), waking)) return;
+    const scheduled = wakingSessions(durableDb(this.ctx.storage, tenantSchema));
+    if (outOfPlan || this.wakesItself(this.records.presentSession(sessionId), scheduled)) return;
+    const waking = this.goingOn();
     const woken = this.withFolded(turn).map(({ details }) => details.idleWakeSubscriptionId);
     for (const subscription of listening) {
       const { subscriptionId } = subscription;
@@ -621,7 +651,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     }
   }
 
-  private withFolded(turn: TurnRecord): TurnRecord[] {
+  protected withFolded(turn: TurnRecord): TurnRecord[] {
     return [turn, ...this.records.turns(turn.details.foldedTurnIds)];
   }
 
@@ -756,8 +786,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
   private lastActiveGone(row: SubscriptionRecord, now: number): void {
     if (row.state !== "Active") return;
     this.restartStoppedTimer(row.sessionId, now);
-    if (this.crewGoesOn(row, wakingSessions(durableDb(this.ctx.storage, tenantSchema))))
-      this.records.mayRest(row.sessionId);
+    if (this.crewGoesOn(row, this.goingOn())) this.records.mayRest(row.sessionId);
   }
 
   private oldestEventId(): number {

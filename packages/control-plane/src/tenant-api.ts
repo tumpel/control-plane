@@ -246,6 +246,8 @@ import {
   SetSecretMemberResultSchema,
   SetSessionLifecycleInputSchema,
   SetSessionLifecycleResultSchema,
+  SetSmartSubscriptionInputSchema,
+  SetSmartSubscriptionResultSchema,
   SetStaticTokenInputSchema,
   SetStaticTokenResultSchema,
   SetSubscriptionSettingsInputSchema,
@@ -732,6 +734,7 @@ export const TENANT_OPERATIONS = {
     input: SetSubscriptionSettingsInputSchema,
     result: SetSubscriptionSettingsResultSchema,
   },
+  setSmartSubscription: { input: SetSmartSubscriptionInputSchema, result: SetSmartSubscriptionResultSchema },
   createTrigger: {
     input: CreateTriggerInputSchema.extend({ caller: RequestCallerSchema }),
     result: CreateTriggerOrConnectorNotAttachedResultSchema,

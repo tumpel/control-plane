@@ -1,0 +1,33 @@
+# 012. A foreman's conditions are judged after a turn
+
+Status: accepted
+
+A foreman, a session with an active subscription, sets conditions on a job, a session that one of its own turns started. After every finished turn of the job, a judge gives each condition a verdict: yes, no or unsure. A yes or an unsure wakes the foreman. When every verdict is no, the foreman sleeps on while the job goes on by itself.
+
+## Why this differs from tenet 3 and ADR 007
+
+Tenet 3 says that Tumpel never reads or judges a harness transcript. [ADR 007](007-turn-goal-on-harness-goal-feature.md) applies it to the goal of a turn. In both, Tumpel would read every transcript to steer a running turn, and it would do so in place of the harness. That stays rejected.
+
+A condition differs in three ways:
+
+- A foreman chooses one job, the words of the condition and the arbiter that reads them. Without conditions, no judge reads anything.
+- A verdict decides only whether the foreman wakes. It never sends, stops, repeats or changes a turn of the job, and it never changes how the turn ended.
+- A judge runs after the turn has ended. The harness still runs the whole agent loop.
+
+An arbiter sends the job's prompt, its goal and the end of its transcript to a model. The choice of an arbiter is the decision to send them, and the tool that sets a condition says so.
+
+## A judge never holds back the news of a stop
+
+- The end of a turn and the mark that its verdicts are due are stored in one transaction. The verdicts and the removal of that mark are one transaction too, so a turn gets one set of verdicts.
+- A judge has one attempt. Every failure becomes the verdict unsure with its cause, and the foreman looks for itself. There is no retry count. A tenant that restarts in between asks again, by the alarm it already has.
+- A job whose turn is being judged counts as going on. When the verdicts are stored, the tenant checks whether the job is at rest, so the foreman hears the verdicts and the stop in one turn.
+- When the conditions go, for example because the job is archived, the pending verdict goes with them, and the tenant checks at once whether the job is at rest.
+- A failed turn is never judged. It wakes the foreman by itself.
+
+## A judge knows no harness
+
+A judge gets a condition and plain text: the prompts, the end of the transcript in Tumpel's compact form, and the last answer. The code that makes the compact form is the only part that knows a transcript format. A harness without a compact form gives its raw lines.
+
+A new kind of judge is one variant in the contract and one function.
+
+A regular expression uses the RE2 syntax and reads at most 100,000 characters. An ordinary JavaScript expression can take a time that grows exponentially with the text, and it would hold the tenant's only thread for that long. The price is that a pattern has no lookahead, lookbehind or backreferences.
