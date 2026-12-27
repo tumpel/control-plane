@@ -69,7 +69,7 @@ const arbiterServer = createServer(async (incoming, outgoing) => {
   outgoing.end(
     JSON.stringify({
       model: "model",
-      answers: { ruling: { type: "choice", choice, confidence: probability, probabilities } },
+      answers: { ruling: { type: "choice", choice, confidence: 2 * probability - 1, probabilities } },
       usage: { input_tokens: 1, output_tokens: 1 },
     }),
   );
