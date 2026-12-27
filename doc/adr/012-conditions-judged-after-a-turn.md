@@ -34,6 +34,12 @@ An answer of an arbiter is stored as a ruling: the question with the condition, 
 - A ruling that the job asked for itself stays with its recorded outcome, because people compare arbiters by those outcomes.
 - The question of a judged ruling always begins with the same words, and the delete tells the two kinds apart by them. Those words never change while rulings that begin with them exist.
 
+## An arbiter compares the work with the whole job
+
+An arbiter reads the first prompt of the job, the prompt of its last turn and the end of its transcript. The heading above the first prompt says that this is the whole job, and that its goal is met only once all of it is done. Without that heading an arbiter says yes to "the goal is met" for a job that did what it could do now while a part of its goal waits. A foreman therefore puts the whole goal in the first prompt.
+
+An answer to which the arbiter gives a probability below 85 percent counts as unsure. The probability means the same for every model, and a confidence does not. The line and the headings were measured with one model, so a foreman that picks another model checks it with a half-done job first.
+
 ## A judge knows no harness
 
 A judge gets a condition and plain text: the prompts, the end of the transcript in Tumpel's compact form, and the last answer. The code that makes the compact form is the only part that knows a transcript format. A harness without a compact form gives its raw lines.
