@@ -315,6 +315,7 @@ export class Tenant extends TenantSmartSubscriptions {
     this.expireQueuedSubscriptions(now);
     await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
     await this.takeDueKeyReads(tenantId, now);
+    this.askAgain(now);
     this.takeLifecycleAlarmDirty();
     this.takePushDirty();
     this.ctx.waitUntil(this.deliverPushes(tenantId));
@@ -855,7 +856,7 @@ export class Tenant extends TenantSmartSubscriptions {
     this.wakeEvents();
     this.wakeWebhooks();
     if (pushDirty) this.ctx.waitUntil(this.deliverPushes(tenantId));
-    const judged = this.takeJudgementsDue(Date.now());
+    const judged = this.takeTurnsToJudge();
     if (judged.length > 0) this.ctx.waitUntil(this.judgeTurns(tenantId, judged));
   }
 

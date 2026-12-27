@@ -22,6 +22,8 @@ const { judgementsDue, smartSubscriptions, turnRecords } = tenantSchema;
 const ConditionsSchema = z.array(SmartConditionSchema);
 
 export abstract class TenantSmartSubscriptions extends TenantArbiters {
+  private readonly turnsToJudge: string[] = [];
+
   protected abstract finish(): Promise<void>;
 
   private smartDb() {
@@ -111,7 +113,9 @@ export abstract class TenantSmartSubscriptions extends TenantArbiters {
 
   protected override async readSessionView(input: TenantInput<"readSessionView">) {
     const view = await super.readSessionView(input);
-    return view === null ? null : { ...view, smartSubscription: this.smartSubscription(view.session.sessionId) };
+    if (view === null) return null;
+    const smartSubscription = this.smartSubscription(view.session.sessionId);
+    return { ...view, ...(smartSubscription === undefined ? {} : { smartSubscription }) };
   }
 
   protected override goingOn(): Set<string> {
@@ -131,17 +135,29 @@ export abstract class TenantSmartSubscriptions extends TenantArbiters {
     if (smart === undefined) return;
     const tags = this.eventTags(sessionId);
     if (!this.records.openSubscriptions(smart.foremanSessionId).some((open) => carriesTags(open, tags))) return;
-    this.smartDb().insert(judgementsDue).values({ turnId, dueAt: now }).run();
+    this.smartDb()
+      .insert(judgementsDue)
+      .values({ turnId, dueAt: this.askAgainAt(now) })
+      .run();
+    this.turnsToJudge.push(turnId);
   }
 
-  protected takeJudgementsDue(now: number): string[] {
-    return this.smartDb()
+  private askAgainAt(now: number): number {
+    return now + 2 * settingsOf(this.env).arbiterCallSeconds * 1000;
+  }
+
+  protected askAgain(now: number): void {
+    const due = this.smartDb()
       .update(judgementsDue)
-      .set({ dueAt: now + 2 * settingsOf(this.env).arbiterCallSeconds * 1000 })
+      .set({ dueAt: this.askAgainAt(now) })
       .where(lte(judgementsDue.dueAt, now))
       .returning({ turnId: judgementsDue.turnId })
-      .all()
-      .map(({ turnId }) => turnId);
+      .all();
+    this.turnsToJudge.push(...due.map(({ turnId }) => turnId));
+  }
+
+  protected takeTurnsToJudge(): string[] {
+    return this.turnsToJudge.splice(0);
   }
 
   protected judgeTurns(tenantId: string, turnIds: readonly string[]): Promise<void> {
@@ -155,8 +171,7 @@ export abstract class TenantSmartSubscriptions extends TenantArbiters {
     const turn = this.records.presentTurn(turnId);
     const { sessionId } = turn;
     const smart = this.smartSubscription(sessionId);
-    if (smart === undefined)
-      throw new Error(`turn ${turnId} is due a judgement, but session ${sessionId} has no conditions`);
+    if (smart === undefined) return;
     const judged = this.judgedTurn(tenantId, turn);
     const ask = this.askingAs(tenantId, turn);
     const verdicts = await Promise.all(smart.conditions.map((condition) => judge(condition, judged, ask)));
