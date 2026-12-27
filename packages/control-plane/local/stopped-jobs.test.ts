@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { after, type TestContext, test } from "node:test";
+import type { TurnFailureReason } from "../src/turn-failures.ts";
 import { env, harness, openTenant, planFor, RESULT } from "./hosted-tenant.ts";
 
 const MINUTE = 60_000;
@@ -33,11 +34,15 @@ const openCrew = async (t: TestContext, tenantId: string) => {
     await env.STORE.put(storageKey, "snapshot");
     await channel.send({ type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
   };
-  const fail = async ({ turnId }: Turn, resetsAt?: string): Promise<void> =>
+  const fail = async (
+    { turnId }: Turn,
+    resetsAt?: string,
+    reason: TurnFailureReason = resetsAt === undefined ? "HarnessExited" : "PlanLimitReached",
+  ): Promise<void> =>
     channel.send({
       type: "TurnFailed",
       turnId,
-      reason: resetsAt === undefined ? "HarnessExited" : "PlanLimitReached",
+      reason,
       detail: "ended",
       failedAt: new Date().toISOString(),
       ...(resetsAt === undefined ? {} : { resetsAt }),
@@ -212,6 +217,20 @@ for (const between of ["nothing", "a send"] as const) {
     assert.deepEqual([subscription.state, subscription.cursorEventId], ["Active", delivered.eventId]);
   });
 }
+
+test("a wake that a person cancelled waits for the next event, also when that person sends a turn", async (t) => {
+  const { tenant, call, foreman, claimOffer, complete, fail, startJob, turnsOf } = await openCrew(t, "cancelled");
+  await complete(await startJob());
+  const wake = await claimOffer();
+  await fail(wake, undefined, "Cancelled");
+  const now = await tenant().pass(0);
+  await call("sendTurn", { sessionId: foreman, send: { prompt: "from a person" }, caller: PERSON, hosts: [], now });
+  await complete(await claimOffer());
+  assert.equal(await turnsOf(foreman), 3);
+
+  await complete(await startJob());
+  assert.equal((await claimOffer()).prompt, wake.prompt);
+});
 
 test("a foreman wakes when a trigger could not wake its job, and the events of the job show it", async (t) => {
   const { tenant, call, foreman, claimOffer, complete, startJob, eventsOf } = await openCrew(t, "refused");

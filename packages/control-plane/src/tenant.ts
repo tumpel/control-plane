@@ -337,7 +337,7 @@ export class Tenant extends TenantArbiters {
     if (due.length === 0) return;
     let hosts: Promise<TenantInput<"sendTurn">["hosts"]> | undefined;
     for (const resend of due) {
-      if (!pendingResend(this.records, resend.turn)) continue;
+      if (!pendingResend(this.records, resend.turn) || this.deliverAgain(resend.turn, now)) continue;
       await this.armAlarm(resend.turn.turnId);
       hosts ??= this.hostRecords(tenantId);
       await hosts.then(
@@ -368,7 +368,6 @@ export class Tenant extends TenantArbiters {
     sendFailed: (error: unknown) => void,
   ): Promise<void> {
     const { turn, attempts } = resend;
-    if (this.deliverAgain(turn, now)) return;
     const { goal } = turn.details;
     const send = { prompt: turn.prompt, ...(goal === undefined ? {} : { goal }) };
     const { sender, caller } = this.resentBy(turn);

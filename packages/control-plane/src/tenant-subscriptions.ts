@@ -843,7 +843,14 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (settled.kind === "Completed") this.records.mayRest(settled.sessionId);
     if (holdsDelivery(settled)) return;
     for (const { subscriptionId, details } of this.activeSubscriptions(settled.sessionId))
-      if (details.failedDeliveryTurnId !== undefined) this.deliverIfDue(subscriptionId, now);
+      if (details.failedDeliveryTurnId !== undefined && this.lackedCapacity(details.failedDeliveryTurnId))
+        this.deliverIfDue(subscriptionId, now);
+  }
+
+  private lackedCapacity(turnId: string): boolean {
+    const { foldedInto = turnId } = this.records.presentTurn(turnId).details;
+    const { failure } = this.records.presentTurn(foldedInto).details;
+    return failure !== undefined && capacityFailure(failure.reason);
   }
 
   private sessionTurnSettled(settled: TurnSettled, row: SubscriptionRecord, now: number): void {
