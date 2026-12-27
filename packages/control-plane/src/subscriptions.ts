@@ -5,12 +5,14 @@ import {
   SubscriptionPathSchema,
   SubscriptionPauseSchema,
   type SubscriptionPersonaLacksTumpelMcpSchema,
+  SubscriptionSettingsSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
-import { DELIVERY_PROMPT_LIMIT, subscriptionPrompt, widestReference } from "./delivery-prompt.ts";
+import { DELIVERY_PROMPT_LIMIT, subscriptionPrompt, WIDEST_REFERENCE } from "./delivery-prompt.ts";
 import { json, type Problem, type ProblemStatus, parseBody, problem } from "./http.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
+import { ownerRequired } from "./members.ts";
 import { listQuery, pagedQuery } from "./paging.ts";
 import { nameCall } from "./rate-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
@@ -18,6 +20,7 @@ import type { Subscription } from "./tenant-subscriptions.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 
+const SETTINGS_PATH = "/v1/subscription-settings";
 const SUBSCRIPTION_PATH = /^\/v1\/subscriptions\/(?<subscriptionId>[^/]+)(\/pause|\/resume|\/complete)?$/d;
 
 const refused = (status: ProblemStatus, body: Problem): Response => problem(status, body);
@@ -94,7 +97,7 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
     );
   }
   const tenant = tenantApi(env.TENANT, caller.tenantId);
-  const leanest = `${subscription.prompt}\n\n${widestReference(subscription.events)}`;
+  const leanest = `${subscription.prompt}\n\n${WIDEST_REFERENCE}`;
   const length = subscriptionPrompt(leanest, subscription.goal).length;
   if (length > DELIVERY_PROMPT_LIMIT) {
     return invalid(
@@ -178,6 +181,7 @@ const one = async (
       subscriptionId,
       message: body.value.message,
       now,
+      caller: caller.origin,
     });
     return changed(paused, subscriptionId);
   }
@@ -196,6 +200,32 @@ const one = async (
   });
 };
 
+const readSettings = async (env: Env, { tenantId }: Caller): Promise<Response> => {
+  const { settings } = await tenantApi(env.TENANT, tenantId).call("readSubscriptionSettings", { tenantId });
+  return json(settings);
+};
+
+const setSettings = async (request: Request, env: Env, caller: Caller): Promise<Response> => {
+  if (caller.origin.kind === "Turn") {
+    return refused(403, {
+      code: "Forbidden",
+      title: "Only a person can do this",
+      detail: "subscriptionSettings.set refuses calls from inside a tumpel session",
+      fix: "Ask an Owner of the tenant to do it",
+    });
+  }
+  const notOwner = ownerRequired(caller, "subscriptionSettings.set");
+  if (notOwner !== null) return notOwner;
+  const body = await parseBody(request, SubscriptionSettingsSchema, "subscriptionSettings.set");
+  if (!body.ok) return body.response;
+  const { tenantId } = caller;
+  const { settings } = await tenantApi(env.TENANT, tenantId).call("setSubscriptionSettings", {
+    tenantId,
+    settings: body.value,
+  });
+  return json(settings);
+};
+
 export const handleSubscriptions = async (
   request: Request,
   url: URL,
@@ -205,14 +235,18 @@ export const handleSubscriptions = async (
   const { pathname } = url;
   const { method } = request;
   const listing = pathname === "/v1/subscriptions" && (method === "GET" || method === "POST");
+  const settings = pathname === SETTINGS_PATH && (method === "GET" || method === "PUT");
   const match = SUBSCRIPTION_PATH.exec(pathname);
   const action = match?.[2];
   const routed =
-    listing || (match !== null && (action === undefined ? method === "GET" || method === "DELETE" : method === "POST"));
+    listing ||
+    settings ||
+    (match !== null && (action === undefined ? method === "GET" || method === "DELETE" : method === "POST"));
   if (!routed) return null;
   nameCall(env, request, match);
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
+  if (settings) return method === "PUT" ? setSettings(request, env, caller) : readSettings(env, caller);
   if (listing) return method === "POST" ? create(request, env, caller) : list(url, env, caller);
   const raw = decodeURIComponent(match?.[1] ?? "");
   const path = SubscriptionPathSchema.safeParse({ subscriptionId: raw });

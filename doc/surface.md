@@ -4,7 +4,7 @@ Tenant operations have an MCP tool and a CLI command backed by the same REST han
 
 Naming: an operation `Group_op` is the tool `tumpel_<noun>_<verb>` and the command
 `tumpel <noun> <verb>`, where the verb is `op` in kebab-case and the noun comes from the group:
-Identity `(none)`, Devices `devices`, Members `member`, Invitations `invitation`, EnrolmentTokens `host`, Hosts `host`, HarnessCatalog `harness`, Releases `release`, Personas `persona`, Crews `crew`, SecretSets `secret-set`, GitHubConnections `github`, Sessions `session`, SessionStatuses `session`, SessionViews `session`, WakeTriggers `session`, Turns `turn`, Transcripts `transcript`, Snapshots `snapshot`, Prebuilds `prebuild`, PrebuildTemplates `prebuild-template`, PrebuildConfigurations `prebuild-configuration`, PrebuildConfigurationSecretSets `prebuild-secret-set`, PrebuildSettingsOperations `prebuild-settings`, DeploymentLimitsOperations `deployment-limits`, Connections `connection`, GitHubActionsConnections `github-actions`, CircleCIConnections `circleci`, CircleCIProjects `circleci project`, NamespaceConnections `namespace`, TenantConfigs `config`, OAuthGrants `oauth-grant`, ClaudeSetups `claude-setup`, OpenRouterConnections `openrouter`, MistralConnections `mistral`, Connectors `connector`, Events `events`, StaticConnectors `connector`, OAuthConnectors `connector`, Subscriptions `subscription`, Triggers `trigger`, Arbiters `arbiter`, Rulings `ruling`.
+Identity `(none)`, Devices `devices`, Members `member`, Invitations `invitation`, EnrolmentTokens `host`, Hosts `host`, HarnessCatalog `harness`, Releases `release`, Personas `persona`, Crews `crew`, SecretSets `secret-set`, GitHubConnections `github`, Sessions `session`, SessionStatuses `session`, SessionViews `session`, WakeTriggers `session`, Turns `turn`, Transcripts `transcript`, Snapshots `snapshot`, Prebuilds `prebuild`, PrebuildTemplates `prebuild-template`, PrebuildConfigurations `prebuild-configuration`, PrebuildConfigurationSecretSets `prebuild-secret-set`, PrebuildSettingsOperations `prebuild-settings`, DeploymentLimitsOperations `deployment-limits`, Connections `connection`, GitHubActionsConnections `github-actions`, CircleCIConnections `circleci`, CircleCIProjects `circleci project`, NamespaceConnections `namespace`, TenantConfigs `config`, OAuthGrants `oauth-grant`, ClaudeSetups `claude-setup`, OpenRouterConnections `openrouter`, MistralConnections `mistral`, Connectors `connector`, Events `events`, StaticConnectors `connector`, OAuthConnectors `connector`, Subscriptions `subscription`, SubscriptionSettingsOperations `subscription-settings`, Triggers `trigger`, Arbiters `arbiter`, Rulings `ruling`.
 `EnrolmentTokens_mint`, `_list` and `_revoke` take the verbs `mint-token`, `list-tokens` and `revoke-token`,
 `Turns_getFailure` and `Prebuilds_getFailure` the verb `failure`, `PrebuildSettingsOperations_update` the verb `set`,
 `StaticConnectors_create` and `OAuthConnectors_create`
@@ -157,6 +157,8 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Subscriptions_list`                     | `tumpel_subscription_list`                   | `tumpel subscription list`                   |
 | `Subscriptions_pause`                    | `tumpel_subscription_pause`                  | `tumpel subscription pause`                  |
 | `Subscriptions_resume`                   | `tumpel_subscription_resume`                 | `tumpel subscription resume`                 |
+| `SubscriptionSettingsOperations_get`     | `tumpel_subscription_settings_get`           | `(none)`                                     |
+| `SubscriptionSettingsOperations_set`     | `tumpel_subscription_settings_set`           | `(none)`                                     |
 | `TenantConfigs_apply`                    | `tumpel_config_apply`                        | `tumpel config apply`                        |
 | `TenantConfigs_plan`                     | `tumpel_config_plan`                         | `tumpel config plan`                         |
 | `Transcripts_read`                       | `tumpel_transcript_read`                     | `tumpel transcript read`                     |
@@ -211,6 +213,8 @@ MCP only: tenant operations with an MCP tool and no CLI command:
 - `Rulings_recordOutcome`: the pinned CLI has no tumpel ruling record-outcome yet; it leaves this list when the CLI ships the command.
 - `SessionLifecycle_get`: the pinned CLI has no tumpel session-lifecycle get yet; it leaves this list when the CLI ships the command.
 - `SessionLifecycle_set`: the pinned CLI has no tumpel session-lifecycle set yet; it leaves this list when the CLI ships the command.
+- `SubscriptionSettingsOperations_get`: the pinned CLI has no tumpel subscription-settings get yet; it leaves this list when the CLI ships the command.
+- `SubscriptionSettingsOperations_set`: the pinned CLI has no tumpel subscription-settings set yet; it leaves this list when the CLI ships the command.
 - `Sessions_patch`: the pinned CLI has no tumpel session patch yet; it leaves this list when the CLI ships the command.
 - `Sessions_bulkEdit`: the pinned CLI has no tumpel session bulk-edit yet; it leaves this list when the CLI ships the command.
 - `PrebuildConfigurations_create`: the pinned CLI has no tumpel prebuild-configuration create yet; it leaves this list when the CLI ships the command.

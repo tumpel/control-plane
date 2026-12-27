@@ -51,6 +51,7 @@ const NOUNS = {
   StaticConnectors: "connector",
   OAuthConnectors: "connector",
   Subscriptions: "subscription",
+  SubscriptionSettingsOperations: "subscription-settings",
   Triggers: "trigger",
   Arbiters: "arbiter",
   Rulings: "ruling",
@@ -275,6 +276,16 @@ const MCP_ONLY = {
     tool: "tumpel_session_lifecycle_set",
     reason:
       "the pinned CLI has no tumpel session-lifecycle set yet; it leaves this list when the CLI ships the command",
+  },
+  SubscriptionSettingsOperations_get: {
+    tool: "tumpel_subscription_settings_get",
+    reason:
+      "the pinned CLI has no tumpel subscription-settings get yet; it leaves this list when the CLI ships the command",
+  },
+  SubscriptionSettingsOperations_set: {
+    tool: "tumpel_subscription_settings_set",
+    reason:
+      "the pinned CLI has no tumpel subscription-settings set yet; it leaves this list when the CLI ships the command",
   },
   Sessions_patch: {
     tool: "tumpel_session_patch",

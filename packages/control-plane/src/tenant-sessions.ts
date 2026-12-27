@@ -1089,8 +1089,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private readonly runningTails = new Map<string, Promise<RunningTail>>();
   private readonly dispatchingOffers = new Map<string, DispatchingOffer>();
   private readonly offeringTurns = new Set<string>();
-  protected readonly records = new TenantRecords(() => this.ctx.storage);
+  protected readonly records = new TenantRecords(
+    () => this.ctx.storage,
+    (sessionIds) => this.settleRest(sessionIds),
+  );
   protected readonly refusedTurns = new Map<string, Set<string>>();
+
+  protected abstract settleRest(sessionIds: string[]): void;
 
   protected abstract storedConnectorToken(connectorId: string, now: number): Promise<string | null>;
 
@@ -1292,11 +1297,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.records.appendEvent({
       createdAt: now,
       payload: storedPayload(event),
-      ...(sessionId === undefined ? {} : { sessionId, tags: this.eventTags(sessionId) }),
+      ...(sessionId === undefined ? {} : { tags: this.eventTags(sessionId) }),
+      ...(sessionId === undefined || event.event === "TriggerStartRefused" ? {} : { sessionId }),
     });
   }
 
-  private eventTags(sessionId: string): string[] {
+  protected eventTags(sessionId: string): string[] {
     return (
       this.records.session(sessionId)?.details.tags ?? this.queuedStartRow("session_id", sessionId)?.start.tags ?? []
     );
@@ -2271,8 +2277,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     this.turnSettled({ kind: "Failed", sessionId, turnId, reason, detail, advancesStreak }, now);
   }
 
-  protected resends(_turnId: string): boolean {
-    return true;
+  protected resends({ session_id: sessionId }: TurnRow): boolean {
+    return this.nextQueued(sessionId) === null;
   }
 
   protected survivesArchive(_turnId: string): boolean {
@@ -2473,6 +2479,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const start: QueuedStart = JSON.parse(row.input);
     const state = row.failed_at === null ? "Stopped" : "Failed";
     return { ...row, session: { ...startRow(row.session_id, start, "", start.boxId, row.created_at), state }, start };
+  }
+
+  protected queuedTags(): string[][] {
+    const { queuedStarts } = tenantSchema;
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select({ input: queuedStarts.input })
+      .from(queuedStarts)
+      .where(isNull(queuedStarts.failedAt))
+      .all()
+      .map(({ input }) => (JSON.parse(input) as QueuedStart).tags);
   }
 
   private queuesStart(sessionId: string): boolean {
@@ -5115,7 +5131,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected retireSession(sessionId: string, _by: "Stop" | "Archive"): void {
-    this.records.updateSession(sessionId, { details: { resend: undefined, rateLimitWakes: [] } });
+    this.records.transaction(() => {
+      const { resend, rateLimitWakes } = this.records.presentSession(sessionId).details;
+      if (resend === undefined && rateLimitWakes.length === 0) return;
+      this.records.updateSession(sessionId, { details: { resend: undefined, rateLimitWakes: [] } });
+      this.records.mayRest(sessionId);
+    });
   }
 
   protected async archiveSession(
@@ -6973,8 +6994,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const { entered, emit, resetsAt, tells } = record(ended);
       this.recordCost(turn.turn_id, ended.cost);
       const reset = resetsAt === undefined ? null : Date.parse(resetsAt);
-      const resendScheduled =
-        reset !== null && reset > Date.now() && this.nextQueued(turn.session_id) === null && this.resends(turn.turn_id);
+      const resendScheduled = reset !== null && reset > Date.now() && this.resends(turn);
       if (resendScheduled)
         this.records.updateSession(turn.session_id, {
           details: { resend: { turnId: turn.turn_id, resendAt: iso(reset), attempts: 0 } },
