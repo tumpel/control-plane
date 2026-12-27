@@ -82,6 +82,11 @@ export type SystemOneResult =
 
 const failed = (error: unknown): Error => (error instanceof Error ? error : new Error(String(error)));
 
+const unanswered = (error: Error, timeoutSeconds: number, detail: string): string =>
+  error.name === "TimeoutError"
+    ? `The arbiter gave no answer within ${timeoutSeconds} seconds.`
+    : `${detail}: ${error.message}`;
+
 const REDACTED = "[the arbiter's key]";
 
 export const askSystemOne = async (
@@ -118,7 +123,7 @@ const ask = async (fetcher: Fetch, call: SystemOneCall, timeoutSeconds: number):
   if (response instanceof Error) {
     return {
       kind: "ProviderFailed",
-      detail: `${asked} did not answer POST ${url} within ${timeoutSeconds} s: ${response.message}`,
+      detail: unanswered(response, timeoutSeconds, `${asked} did not answer POST ${url} within ${timeoutSeconds} s`),
       fix: `ask again once ${call.provider} answers; arbiterCallSeconds in TUMPEL_SETTINGS bounds the call`,
     };
   }
@@ -126,7 +131,11 @@ const ask = async (fetcher: Fetch, call: SystemOneCall, timeoutSeconds: number):
   if (text instanceof Error) {
     return {
       kind: "ProviderFailed",
-      detail: `${asked} answered POST ${url} with ${response.status} but its body did not arrive within ${timeoutSeconds} s: ${text.message}`,
+      detail: unanswered(
+        text,
+        timeoutSeconds,
+        `${asked} answered POST ${url} with ${response.status} but its body did not arrive within ${timeoutSeconds} s`,
+      ),
       fix: `ask again once ${call.provider} answers; arbiterCallSeconds in TUMPEL_SETTINGS bounds the call`,
     };
   }
