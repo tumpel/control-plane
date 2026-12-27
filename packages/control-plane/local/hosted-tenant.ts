@@ -55,21 +55,21 @@ export const QUEUED = 16;
 export const RESULT = JSON.stringify({ type: "result", subtype: "success", is_error: false });
 const SECRETS_KEK = randomBytes(32).toString("base64");
 type Question = { state: string; questions: { ruling: { instructions: string } } };
-export type Ruling = { choice: "Yes" | "No"; confidence: number };
+export type Ruling = { choice: "Yes" | "No"; probability: number };
 export const arbiter = {
   asked: [] as Question[],
-  rule: (_: Question): Promise<Ruling> | Ruling => ({ choice: "No", confidence: 1 }),
+  rule: (_: Question): Promise<Ruling> | Ruling => ({ choice: "No", probability: 1 }),
 };
 const arbiterServer = createServer(async (incoming, outgoing) => {
   const question = JSON.parse(await text(incoming)) as Question;
   arbiter.asked.push(question);
-  const { choice, confidence } = await arbiter.rule(question);
-  const probabilities = { Yes: choice === "Yes" ? 1 : 0, No: choice === "No" ? 1 : 0 };
+  const { choice, probability } = await arbiter.rule(question);
+  const probabilities = { Yes: 1 - probability, No: 1 - probability, [choice]: probability };
   outgoing.setHeader("content-type", "application/json");
   outgoing.end(
     JSON.stringify({
       model: "model",
-      answers: { ruling: { type: "choice", choice, confidence, probabilities } },
+      answers: { ruling: { type: "choice", choice, confidence: 2 * probability - 1, probabilities } },
       usage: { input_tokens: 1, output_tokens: 1 },
     }),
   );

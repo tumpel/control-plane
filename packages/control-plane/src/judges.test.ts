@@ -9,10 +9,10 @@ test("a long prompt and a long transcript leave the arbiter the goal, both promp
     transcript: `${long} the last words`,
   });
   assert.equal(state.length, 100_000);
-  assert.match(state, /^What the session was asked to do first:\nGoal: all tests pass\nfirst x+\n\n/);
+  assert.match(state, /left for later:\nGoal: all tests pass\nfirst x+\n\n/);
   assert.match(
     state,
-    /What its last turn was asked to do:\nlater x+\n\nThe end of its transcript:\nx+ the last words$/,
+    /What only its last turn was asked to do:\nlater x+\n\nThe end of its transcript:\nx+ the last words$/,
   );
   assert.equal(stateOf({ asked: [[{ prompt: "p" }]], transcript: "" }).at(-1), "\n");
 });
