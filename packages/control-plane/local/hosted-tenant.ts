@@ -125,7 +125,7 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
     await store(`UPDATE turn_records SET is_open = 0, state = 'Completed' WHERE turn_id = '${id}'`);
   };
 
-  const start = async (own: { boxMemoryMib?: number } = {}, now = 10): Promise<Session> => {
+  const start = async (own: { boxMemoryMib?: number; tags?: string[] } = {}, now = 10): Promise<Session> => {
     const { started } = (await call("startSession", {
       input: {
         principalId: "principal",

@@ -507,7 +507,12 @@ test("a push delivery reports its rows once it has stored the outcome of its req
     now,
   });
   const subscriptionId = await subscribe("running-1", "TurnCompleted", []);
-  await call("pauseSubscription", { subscriptionId, message: "paused", now });
+  await call("pauseSubscription", {
+    subscriptionId,
+    message: "paused",
+    now,
+    caller: { kind: "Person", principalId: "principal" },
+  });
 
   const delivery = await rowsOf("deliverPushes");
   const [stored] = await store("SELECT attempts FROM push_event_deliveries");
@@ -689,7 +694,7 @@ test("a stopped session is archived at the due time it holds, however long ago i
       UPDATE session_records SET details = json_set(details, '$.due', json_object('step', 'Archive', 'dueAt', ${dueAt}))
       WHERE session_id = '${sessionId}'`);
   points.length = 0;
-  await subscribe("elsewhere-2", "TurnCompleted", []);
+  await subscribe("elsewhere-2", "TurnCompleted", ["elsewhere"]);
   await rowsOf("alarm");
   assert.deepEqual(await store("SELECT session_id, state FROM session_records WHERE session_id LIKE 'resting-%'"), [
     { session_id: "resting-1", state: "Archived" },
