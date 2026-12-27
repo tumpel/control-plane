@@ -59,7 +59,8 @@ const openCrew = async (t: TestContext, tenantId: string) => {
   };
   const plan = async (sessionId: string, crewTags = ["crew:x"]): Promise<string> => {
     const now = await tenant().pass(0);
-    const created = await planFor(call, sessionId, { now, lifetimeMs: DAY, events: ["SubscriptionEnded"], crewTags });
+    const events = ["QuestionAsked", "SubscriptionEnded"];
+    const created = await planFor(call, sessionId, { now, lifetimeMs: DAY, events, crewTags });
     assert.ok(created.subscription, created.kind);
     return created.subscription.subscriptionId;
   };
@@ -265,6 +266,57 @@ test("only a pause by the session itself records a question", async (t) => {
   assert.equal(await questions(), 0);
   await pause({ kind: "Turn", principalId: "principal", sessionId: foreman, turnId: "turn" });
   assert.equal(await questions(), 1);
+});
+
+test("a busy foreman still hears the question of a job that a person resumed by then", async (t) => {
+  const { tenant, call, foreman, claimOffer, complete, startJob, plan } = await openCrew(t, "late-question");
+  const { sessionId, turnId } = await startJob();
+  const subscriptionId = await plan(sessionId, ["crew:y"]);
+  const now = await tenant().pass(0);
+  await call("sendTurn", { sessionId: foreman, send: { prompt: "from a person" }, caller: PERSON, hosts: [], now });
+  const busy = await claimOffer();
+
+  const caller = { kind: "Turn", principalId: "principal", sessionId, turnId };
+  await call("pauseSubscription", { subscriptionId, message: "Which one?", now, caller });
+  await call("resumeSubscription", { subscriptionId, now });
+
+  await complete(busy);
+  const wake = await claimOffer();
+  assert.equal(wake.sessionId, foreman);
+  assert.match(wake.prompt, /"event":"QuestionAsked".*"question":"Which one\?"/);
+});
+
+test("a busy foreman still hears that the subscription of a job ended when the job has a new one by then", async (t) => {
+  const { tenant, call, foreman, claimOffer, complete, startJob, plan } = await openCrew(t, "late-end");
+  const { sessionId } = await startJob();
+  const subscriptionId = await plan(sessionId, ["crew:y"]);
+  const now = await tenant().pass(0);
+  await call("sendTurn", { sessionId: foreman, send: { prompt: "from a person" }, caller: PERSON, hosts: [], now });
+  const busy = await claimOffer();
+
+  await call("completeSubscription", { subscriptionId, now });
+  await plan(sessionId, ["crew:y"]);
+
+  await complete(busy);
+  const wake = await claimOffer();
+  assert.equal(wake.sessionId, foreman);
+  assert.match(wake.prompt, /"event":"SubscriptionEnded".*"reason":"GoalMet"/);
+});
+
+test("a busy foreman still hears that a job failed when the job has a subscription by then", async (t) => {
+  const { tenant, call, foreman, claimOffer, complete, fail, startJob, plan } = await openCrew(t, "late-failure");
+  const job = await startJob();
+  const now = await tenant().pass(0);
+  await call("sendTurn", { sessionId: foreman, send: { prompt: "from a person" }, caller: PERSON, hosts: [], now });
+  const busy = await claimOffer();
+
+  await fail(job);
+  await plan(job.sessionId, ["crew:y"]);
+
+  await complete(busy);
+  const wake = await claimOffer();
+  assert.equal(wake.sessionId, foreman);
+  assert.match(wake.prompt, /"event":"TurnFailed".*"reason":"HarnessExited"/);
 });
 
 test("a subscription without a list keeps the default list of the moment it was created", async (t) => {

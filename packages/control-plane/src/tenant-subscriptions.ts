@@ -248,6 +248,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       crewId: create.crewId ?? null,
       state: "Active",
       cursorEventId: this.records.lastEventId(),
+      activeSinceEventId: this.records.lastEventId(),
       expiresAt: create.expiresAt,
       createdAt: now,
       updatedAt: now,
@@ -306,6 +307,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       this.records.transaction(() => {
         this.records.updateSubscription(subscriptionId, {
           state: "Active",
+          activeSinceEventId: this.records.lastEventId(),
           updatedAt: now,
           details: {
             pause: undefined,
@@ -500,8 +502,11 @@ export abstract class TenantSubscriptions extends TenantSessions {
   private reaches(
     subscription: SubscriptionRecord,
     { eventId, payload, sessionId, tags = [] }: StoredEvent,
-    subscribed: ReadonlySet<string>,
+    active: readonly SubscriptionRecord[],
   ): boolean {
+    const subscribed = new Set(
+      active.filter(({ activeSinceEventId }) => activeSinceEventId < eventId).map(({ sessionId }) => sessionId),
+    );
     const { events, roomSignalEventId, idleSignalEventId } = subscription.details;
     const name = String(payload.event);
     if (name === "TriggerStartRefused" && sessionId === subscription.sessionId) return true;
@@ -722,10 +727,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
       if (details.subscription === undefined) throw new Error(`turn ${failedDeliveryTurnId} holds no events to resend`);
       return { kind: "Saved", prompt, lastEventId: details.subscription.lastEventId };
     }
-    const subscribed = this.subscribedSessions();
+    const active = this.activeSubscriptions();
     const events: StoredEvent[] = [];
     for (const event of this.records.eventsAfter(row.cursorEventId, listened(row))) {
-      if (this.reaches(row, event, subscribed)) events.push(event);
+      if (this.reaches(row, event, active)) events.push(event);
       if (events.length === DELIVERY_BATCH) break;
     }
     const plan = subscriptionPrompt(row.prompt, row.goal);
@@ -771,7 +776,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   protected override startPlaced(sessionId: string, subscriptions: SubscriptionRecord[], now: number): void {
     if (subscriptions.length === 0) return;
-    for (const subscription of subscriptions) this.records.insertSubscription(subscription);
+    const activeSinceEventId = this.records.lastEventId();
+    for (const subscription of subscriptions) this.records.insertSubscription({ ...subscription, activeSinceEventId });
     this.endExpired(this.records.openSubscriptions(sessionId), now);
     const oldest = this.oldestEventId();
     for (const row of this.activeSubscriptions(sessionId))
@@ -798,10 +804,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const session = this.records.session(row.sessionId);
     if (row.state !== "Active" || session === null || this.deliveriesOf(row).length > 0) return null;
     if (row.details.failedDeliveryTurnId === undefined) {
-      const subscribed = this.subscribedSessions();
-      if (
-        !this.records.hasEventAfter(row.cursorEventId, listened(row), (event) => this.reaches(row, event, subscribed))
-      )
+      const active = this.activeSubscriptions();
+      if (!this.records.hasEventAfter(row.cursorEventId, listened(row), (event) => this.reaches(row, event, active)))
         return null;
     }
     const turn = this.newTurn(session, session.hostId, session.boxId, { prompt: row.prompt }, now, {
