@@ -27,6 +27,8 @@ const CHOICES = [
 ];
 
 const STATE_CHARS = 100_000;
+const ANSWER_CHARS = 20_000;
+export const MOST_PATTERN_STEPS = 1_000;
 const PROMPTS = ["What the session was asked to do first", "What its last turn was asked to do"];
 
 const asText = ({ prompt, goal }: Prompt): string => (goal === undefined ? prompt : `Goal: ${goal}\n${prompt}`);
@@ -59,7 +61,7 @@ const byArbiter = async (
 };
 
 const byRegex = ({ pattern }: Condition<"Regex">, { lastAnswer }: JudgedTurn): Answer => ({
-  verdict: RE2JS.compile(pattern).test(lastAnswer) ? "Yes" : "No",
+  verdict: RE2JS.compile(pattern).test(lastAnswer.slice(-ANSWER_CHARS)) ? "Yes" : "No",
 });
 
 const answerOf = (condition: SmartCondition, turn: JudgedTurn, askArbiter: AskArbiter): Answer | Promise<Answer> => {
@@ -82,11 +84,13 @@ export const judge = async (
   return { ...answer, condition };
 };
 
-export const patternFault = (pattern: string): string | null => {
+export const unjudged = (conditions: readonly SmartCondition[], detail: string): ConditionVerdict[] =>
+  conditions.map((condition) => ({ ...unsure(detail), condition }));
+
+export const patternSteps = (pattern: string): { steps: number } | { fault: string } => {
   try {
-    RE2JS.compile(pattern);
-    return null;
+    return { steps: RE2JS.compile(pattern).programSize() };
   } catch (error) {
-    return errorOf(error).message;
+    return { fault: errorOf(error).message };
   }
 };

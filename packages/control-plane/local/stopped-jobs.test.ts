@@ -430,7 +430,7 @@ for (const [fault, detail] of [
   });
 }
 
-test("a tenant that restarts while the arbiter decides asks again and stores one set of verdicts", async (t) => {
+test("a foreman hears in one turn that its job stopped when the tenant restarts while the arbiter decides", async (t) => {
   const crew = await openJudged(t, "judged-twice");
   const { tenant, foreman, goalMet, startOwn, complete, claimOffer, judgedOf, passMinute } = crew;
   const held = holdArbiter();
@@ -440,10 +440,10 @@ test("a tenant that restarts while the arbiter decides asks again and stores one
   await tenant()
     .reset()
     .catch(() => undefined);
-  arbiter.rule = () => ({ choice: "Yes", confidence: 1 });
   await passMinute([foreman, job.sessionId]);
   const wake = await claimOffer();
   assert.deepEqual(namesIn(wake), ["TurnJudged", "SessionAtRest"]);
+  assert.match(eventsIn(wake)[0]?.verdicts[0]?.detail ?? "", /restarted/);
   held.answer({ choice: "No", confidence: 1 });
   assert.equal((await judgedOf(job)).length, 1);
 });
@@ -485,6 +485,8 @@ test("only the session that started a job sets conditions on it, with a pattern 
     return [answer.status, code ?? kept];
   };
   assert.deepEqual(await set(job.sessionId, [regex, { judge: "Regex", pattern: "(?=x)" }]), [400, "InvalidRequest"]);
+  const half = { judge: "Regex", pattern: ".{600}" };
+  assert.deepEqual(await set(job.sessionId, [half, half]), [400, "InvalidRequest"]);
   assert.deepEqual(await set(stranger.sessionId, [regex]), [403, "Forbidden"]);
   assert.deepEqual(await set(job.sessionId, [{ judge: "Regex", pattern: "ready" }]), [
     200,

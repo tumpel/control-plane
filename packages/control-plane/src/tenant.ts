@@ -315,7 +315,7 @@ export class Tenant extends TenantSmartSubscriptions {
     this.expireQueuedSubscriptions(now);
     await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
     await this.takeDueKeyReads(tenantId, now);
-    this.askAgain(now);
+    this.endLateJudgements(now);
     this.takeLifecycleAlarmDirty();
     this.takePushDirty();
     this.ctx.waitUntil(this.deliverPushes(tenantId));

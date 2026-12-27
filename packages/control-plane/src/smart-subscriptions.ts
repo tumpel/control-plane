@@ -2,7 +2,7 @@ import { SmartSubscriptionSetSchema } from "@tumpel/schemas";
 import type { Authenticate } from "./github-handlers.ts";
 import { json, parseBody, problem } from "./http.ts";
 import type { Env } from "./index.ts";
-import { patternFault, type SmartCondition } from "./judges.ts";
+import { MOST_PATTERN_STEPS, patternSteps, type SmartCondition } from "./judges.ts";
 import { nameCall } from "./rate-limit.ts";
 import { referencedSession } from "./sessions.ts";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
@@ -53,18 +53,27 @@ const refused = (set: SetRefusal, sessionId: string): Response => {
   }
 };
 
-const unreadablePattern = (conditions: readonly SmartCondition[]): Response | null => {
+const refusedPatterns = (conditions: readonly SmartCondition[]): Response | null => {
+  let steps = 0;
   for (const [index, condition] of conditions.entries()) {
-    const fault = condition.judge === "Regex" ? patternFault(condition.pattern) : null;
-    if (fault === null) continue;
-    return problem(400, {
-      code: "InvalidRequest",
-      title: "Pattern unreadable",
-      detail: `the pattern of condition ${index + 1} is not RE2 syntax, so no condition changed: ${fault}`,
-      fix: "Correct the pattern. RE2 has no lookahead, lookbehind or backreferences",
-    });
+    if (condition.judge !== "Regex") continue;
+    const read = patternSteps(condition.pattern);
+    if ("fault" in read)
+      return problem(400, {
+        code: "InvalidRequest",
+        title: "Pattern unreadable",
+        detail: `the pattern of condition ${index + 1} is not RE2 syntax, so no condition changed: ${read.fault}`,
+        fix: "Correct the pattern. RE2 has no lookahead, lookbehind or backreferences",
+      });
+    steps += read.steps;
   }
-  return null;
+  if (steps <= MOST_PATTERN_STEPS) return null;
+  return problem(400, {
+    code: "InvalidRequest",
+    title: "Patterns too large",
+    detail: `the patterns together compile to ${steps} steps and the most is ${MOST_PATTERN_STEPS}, so no condition changed`,
+    fix: "Use smaller repeat counts, such as .* in place of .{0,500}, or fewer patterns",
+  });
 };
 
 export const handleSmartSubscriptions = async (
@@ -93,8 +102,8 @@ export const handleSmartSubscriptions = async (
   const body = await parseBody(request, SmartSubscriptionSetSchema, OPERATION);
   if (!body.ok) return body.response;
   const { conditions } = body.value;
-  const unreadable = unreadablePattern(conditions);
-  if (unreadable !== null) return unreadable;
+  const refusedList = refusedPatterns(conditions);
+  if (refusedList !== null) return refusedList;
   const { set } = await tenantApi(env.TENANT, tenantId).call("setSmartSubscription", {
     tenantId,
     sessionId,
