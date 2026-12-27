@@ -32,7 +32,10 @@ type LocalEnv = {
   };
   HOST: { getByName(name: string): { untilClosed(): Promise<void> } };
   RELEASES: { put(key: string, value: Uint8Array): Promise<unknown> };
-  STORE: { put(key: string, value: string): Promise<unknown> };
+  STORE: {
+    put(key: string, value: string): Promise<unknown>;
+    list(options: { prefix: string }): Promise<{ objects: { key: string }[] }>;
+  };
 };
 
 type Turn = {

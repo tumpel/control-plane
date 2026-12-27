@@ -24,6 +24,16 @@ An arbiter sends the job's prompt, its goal and the end of its transcript to a m
 - When the conditions go, for example because the job is archived, the pending verdict goes with them, and the tenant checks at once whether the job is at rest.
 - A failed turn is never judged. It wakes the foreman by itself.
 
+## What a verdict stores, and when it goes
+
+An answer of an arbiter is stored as a ruling: the question with the condition, the answer, and the text the arbiter read, which holds the job's prompts and the end of its transcript. The verdicts themselves are in the event `TurnJudged`, which holds the conditions and no prompt or transcript text.
+
+- Deleting the job deletes the rulings that judged its turns, as a whole. A reader of the verdicts needs only the event, which goes with the event log after 7 days.
+- The text of a judged turn is stored under the job, so the delete finds it also when its arbiter is gone.
+- A ruling is stored only while its turn is still due a verdict. An arbiter that answers after its job is archived or deleted leaves nothing behind.
+- A ruling that the job asked for itself stays with its recorded outcome, because people compare arbiters by those outcomes.
+- The question of a judged ruling always begins with the same words, and the delete tells the two kinds apart by them. Those words never change while rulings that begin with them exist.
+
 ## A judge knows no harness
 
 A judge gets a condition and plain text: the prompts, the end of the transcript in Tumpel's compact form, and the last answer. The code that makes the compact form is the only part that knows a transcript format. A harness without a compact form gives its raw lines.
