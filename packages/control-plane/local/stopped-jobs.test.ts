@@ -400,7 +400,7 @@ const holdArbiter = () => {
 test("a foreman gets no turn while every verdict is no and its job goes on, then one turn with the verdict and the stop", async (t) => {
   const crew = await openJudged(t, "judged-no");
   const { foreman, goalMet, startOwn, wakeAt, complete, judgedOf, turnsOf, passMinute, claimOffer, eventsOf } = crew;
-  arbiter.rule = () => ({ choice: "No", confidence: 1 });
+  arbiter.rule = () => ({ choice: "No", probability: 1 });
   const job = await startOwn([goalMet, { judge: "Regex", pattern: "PR #\\d+ is open" }]);
   await wakeAt(job.sessionId, "again");
   await complete(job, "half of it");
@@ -424,7 +424,7 @@ test("a foreman gets no turn while every verdict is no and its job goes on, then
 test("a yes from either judge wakes the foreman of a job that goes on, and the regex reads only the last answer", async (t) => {
   const crew = await openJudged(t, "judged-yes");
   const { foreman, goalMet, startOwn, wakeAt, complete, passMinute, claimOffer } = crew;
-  arbiter.rule = ({ state }) => ({ choice: state.includes("all of it") ? "Yes" : "No", confidence: 1 });
+  arbiter.rule = ({ state }) => ({ choice: state.includes("all of it") ? "Yes" : "No", probability: 1 });
   const job = await startOwn([goalMet, { judge: "Regex", pattern: "PR #\\d+ is open" }]);
   await wakeAt(job.sessionId, "first");
   await complete(job, "PR #12 is open");
@@ -451,21 +451,21 @@ test("a yes from either judge wakes the foreman of a job that goes on, and the r
   assert.match(questions.ruling.instructions, /the goal is met$/);
   assert.match(
     state,
-    /asked to do first:\nprompt\n[\s\S]*asked to do:\nlook again\n[\s\S]*PR #12 is open\n[\s\S]*all of it/,
+    /left for later:\nprompt\n[\s\S]*only its last turn was asked to do:\nlook again\n[\s\S]*PR #12 is open\n[\s\S]*all of it/,
   );
 });
 
 for (const [fault, detail] of [
-  ["never answers", /did not answer/],
-  ["is unsure", /0\.4, below 0\.7/],
-  ["is deleted", /owns no arbiter/],
+  ["never answers", /^The arbiter gave no answer within 2 seconds\.$/],
+  ["is unsure", /^The arbiter leaned to no, but it was only 71 percent sure\.$/],
+  ["is deleted", /^The arbiter of this condition was deleted\.$/],
   ["has no transcript to read", /subrequest depth/],
 ] as const) {
   test(`a foreman hears in one turn that its job stopped when its judge ${fault}`, async (t) => {
     const crew = await openJudged(t, `judged-${fault.replaceAll(" ", "-")}`);
     const { tenant, call, foreman, arbiterId, goalMet, startOwn, complete, claimOffer, turnsOf } = crew;
     const held = holdArbiter();
-    if (fault !== "never answers") held.answer({ choice: "No", confidence: 0.4 });
+    if (fault !== "never answers") held.answer({ choice: "No", probability: 0.71 });
     const job = await startOwn([goalMet]);
     if (fault === "is deleted") await call("deleteArbiter", { arbiterId });
     if (fault === "has no transcript to read") await tenant().failNext("Read");
@@ -476,7 +476,7 @@ for (const [fault, detail] of [
     const [verdict] = eventsIn(wake)[0]?.verdicts ?? [];
     assert.equal(verdict?.verdict, "Unsure");
     assert.match(verdict.detail ?? "", detail);
-    held.answer({ choice: "Yes", confidence: 1 });
+    held.answer({ choice: "Yes", probability: 1 });
     await complete(wake);
     assert.equal(await turnsOf(foreman), 2);
   });
@@ -496,7 +496,7 @@ test("a foreman hears in one turn that its job stopped when the tenant restarts 
   const wake = await claimOffer();
   assert.deepEqual(namesIn(wake), ["TurnJudged", "SessionAtRest"]);
   assert.match(eventsIn(wake)[0]?.verdicts[0]?.detail ?? "", /restarted/);
-  held.answer({ choice: "No", confidence: 1 });
+  held.answer({ choice: "No", probability: 1 });
   assert.equal((await judgedOf(job)).length, 1);
 });
 
@@ -510,7 +510,7 @@ test("archiving a job while its judge decides tells its foreman at once that it 
   await call("archiveSession", { sessionId: job.sessionId, now: await tenant().pass(0) });
   const wake = await claimOffer();
   assert.deepEqual([wake.sessionId, ...namesIn(wake)], [foreman, "SessionAtRest"]);
-  held.answer({ choice: "Yes", confidence: 1 });
+  held.answer({ choice: "Yes", probability: 1 });
   await complete(wake);
   assert.deepEqual([await judgedOf(job), await turnsOf(foreman)], [[], 2]);
 });
@@ -523,7 +523,7 @@ const rulingDocuments = async (tenantId: string): Promise<string[]> =>
 test("deleting a job deletes the rulings on its turns, also one from before, and keeps the one it asked for itself", async (t) => {
   const crew = await openJudged(t, "judged-deleted");
   const { tenant, call, store, arbiterId, goalMet, startOwn, complete, claimOffer, judgedOf } = crew;
-  arbiter.rule = () => ({ choice: "No", confidence: 1 });
+  arbiter.rule = () => ({ choice: "No", probability: 1 });
   const job = await startOwn([goalMet]);
   const request = await turnRequests("judged-deleted", job.sessionId, await tenant().pass(0), job.turnId);
   const send = async (method: string, path: string, body: object): Promise<{ rulingId: string }> => {
@@ -578,7 +578,7 @@ test("a ruling that arrives after its job is deleted leaves nothing behind", asy
   await held.asked;
   await call("deleteSession", { sessionId: job.sessionId });
   const wake = await claimOffer();
-  held.answer({ choice: "No", confidence: 1 });
+  held.answer({ choice: "No", probability: 1 });
   const request = await turnRequests("judged-late", foreman, await tenant().pass(0), wake.turnId);
   const choices = ["Yes", "No"].map((key) => ({ key, description: key }));
   const asked = await request(`/v1/arbiters/${arbiterId}/rulings`, {
