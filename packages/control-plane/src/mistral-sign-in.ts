@@ -1,6 +1,7 @@
 import type { MistralSignInFailureReasonSchema, MistralSignInSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { type Fetch, parseJson } from "./github.ts";
+import { withTimeout } from "./http.ts";
 import { EXCHANGE_TIMEOUT_MS } from "./provider-connect.ts";
 
 export type MistralSignIn = z.infer<typeof MistralSignInSchema>;
@@ -28,17 +29,22 @@ const failed = (error: unknown): Error => (error instanceof Error ? error : new 
 
 type Reply = { status: number; ok: boolean; body: unknown };
 
-const call = async (fetcher: Fetch, url: string, init: RequestInit): Promise<Reply | null> => {
-  const response = await fetcher(url, {
-    ...init,
-    redirect: "manual",
-    signal: AbortSignal.timeout(EXCHANGE_TIMEOUT_MS),
-  }).catch(failed);
-  if (response instanceof Error || (response.status >= 300 && response.status < 400)) return null;
-  const text = await response.text().catch(failed);
-  if (text instanceof Error) return null;
-  return { status: response.status, ok: response.ok, body: parseJson(text) };
-};
+const call = (fetcher: Fetch, url: string, init: RequestInit): Promise<Reply | null> =>
+  withTimeout(EXCHANGE_TIMEOUT_MS, async (signal) => {
+    const response = await fetcher(url, {
+      ...init,
+      redirect: "manual",
+      signal,
+    }).catch(failed);
+    if (response instanceof Error) return null;
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel();
+      return null;
+    }
+    const text = await response.text().catch(failed);
+    if (text instanceof Error) return null;
+    return { status: response.status, ok: response.ok, body: parseJson(text) };
+  });
 
 const ESCAPE = /^%[0-9A-Fa-f]{2}/;
 

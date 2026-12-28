@@ -15,6 +15,7 @@ import * as tenantSchema from "./db/tenant-schema.ts";
 import { inJsonList } from "./db/values.ts";
 import { fromBase64, seal, unseal } from "./envelope.ts";
 import { githubRepository } from "./github.ts";
+import { withTimeout } from "./http.ts";
 import { reportingRows } from "./operation-rows.ts";
 import { CREATED_ORDER, keyset, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
@@ -636,14 +637,16 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     payload: PreparedPush["payload"],
     current: { pushSubscriptionId: string; retiredAt: number | null } | undefined,
   ): Promise<PushOutcome> {
-    const signal = AbortSignal.timeout(PUSH_SEND_TIMEOUT_MS);
     if (current === undefined) return { kind: "Abandoned" };
     if (current.retiredAt !== null) return { kind: "Failed", detail: PUSH_RETIRED_DETAIL, retire: false };
     const headers = new Headers(payload.headers);
     headers.delete("content-length");
-    const response = await fetch(row.endpoint, { ...payload, headers, signal }).catch((error: unknown) =>
-      signal.aborted ? "The push service did not answer within 10 seconds" : error,
+    const response = await withTimeout(PUSH_SEND_TIMEOUT_MS, (signal) =>
+      fetch(row.endpoint, { ...payload, headers, signal }).catch((error: unknown) =>
+        signal.aborted ? "The push service did not answer within 10 seconds" : error,
+      ),
     );
+    if (response instanceof Response) await response.body?.cancel();
     if (response instanceof Response && (response.status === 404 || response.status === 410)) {
       return {
         kind: "Failed",

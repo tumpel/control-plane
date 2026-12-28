@@ -13,7 +13,7 @@ import { tenants } from "./db/central-schema.ts";
 import { centralDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { fromBase64, toBase64 } from "./envelope.ts";
-import { noContent, problem } from "./http.ts";
+import { noContent, problem, withTimeout } from "./http.ts";
 import type { Env } from "./index.ts";
 import { type AdmissionRefused, guardEdge, nameCall, rateRefused } from "./rate-limit.ts";
 import { sendFailure } from "./sessions.ts";
@@ -95,6 +95,8 @@ const RECALL_EVENTS = [
   "thread.withdrawn",
 ] as const;
 
+const REQUEST_TIMEOUT_MS = 10_000;
+
 const RecallAccountSchema = z.object({ accountId: z.string() });
 const RecallRegistrationSchema = z.object({ id: z.string(), secret: z.string().regex(/^whsec_[A-Za-z0-9+/]+={0,2}$/) });
 const RecallWorkEventSchema = z.object({
@@ -114,22 +116,26 @@ const RecallWorkEventListSchema = z.object({ events: z.array(RecallWorkEventSche
 type RecallWorkEvent = z.infer<typeof RecallWorkEventSchema>;
 type RecallRegistration = z.infer<typeof RecallRegistrationSchema>;
 
-const recallRequest = async (url: URL, accessToken: string, method: string, body?: string): Promise<Response> => {
-  const headers = new Headers({ authorization: `Bearer ${accessToken}` });
-  if (body !== undefined) headers.set("content-type", "application/json");
-  const response = await fetch(url, { method, headers, body, redirect: "manual" });
-  if (!response.ok) throw new Error(`recall ${method} ${url.href} returned HTTP ${response.status}`);
-  return response;
-};
+const recallRequest = (url: URL, accessToken: string, method: string, body?: string): Promise<string> =>
+  withTimeout(REQUEST_TIMEOUT_MS, async (signal) => {
+    const headers = new Headers({ authorization: `Bearer ${accessToken}` });
+    if (body !== undefined) headers.set("content-type", "application/json");
+    const response = await fetch(url, { method, headers, body, redirect: "manual", signal });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`recall ${method} ${url.href} returned HTTP ${response.status}`);
+    }
+    return response.text();
+  });
 
 const registerRecallWebhook = async (origin: string, accessToken: string, url: string): Promise<RecallRegistration> => {
-  const response = await recallRequest(
+  const text = await recallRequest(
     new URL("/v2/webhooks", origin),
     accessToken,
     "POST",
     JSON.stringify({ url, events: RECALL_EVENTS }),
   );
-  const registered = RecallRegistrationSchema.safeParse(await response.json());
+  const registered = RecallRegistrationSchema.safeParse(JSON.parse(text));
   if (!registered.success) throw new Error(`recall webhook registration at ${origin} returned no valid id or secret`);
   return registered.data;
 };
@@ -146,8 +152,8 @@ const readRecallEvents = async (
 ): Promise<RecallWorkEvent[]> => {
   const url = new URL(`/v2/webhooks/${encodeURIComponent(webhookId)}/events`, origin);
   url.searchParams.set("after", String(cursor));
-  const response = await recallRequest(url, accessToken, "GET");
-  const read = RecallWorkEventListSchema.safeParse(await response.json());
+  const text = await recallRequest(url, accessToken, "GET");
+  const read = RecallWorkEventListSchema.safeParse(JSON.parse(text));
   if (!read.success) throw new Error(`recall webhook ${webhookId} at ${origin} returned invalid work events`);
   return read.data.events;
 };
@@ -168,8 +174,8 @@ export abstract class TenantRecallWebhooks extends TenantConnectorWebhooks {
   protected abstract admitDelivery(source: string, call: string, now: number): Promise<DeliveryRefused | null>;
 
   protected async readRecallAccount(origin: string, accessToken: string): Promise<RecallAccount> {
-    const response = await recallRequest(new URL("/v2/me", origin), accessToken, "GET");
-    const account = RecallAccountSchema.safeParse(await response.json());
+    const text = await recallRequest(new URL("/v2/me", origin), accessToken, "GET");
+    const account = RecallAccountSchema.safeParse(JSON.parse(text));
     if (!account.success) throw new Error(`recall account check at ${origin} returned no valid account id`);
     return { origin, accountId: account.data.accountId };
   }

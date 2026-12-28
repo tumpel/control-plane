@@ -30,7 +30,7 @@ main() {
   download="$dir/.tumpel-download.$$"
   trap 'rm -f "$download"' EXIT
 
-  curl -fsSL "$url" -o "$download" ||
+  curl -fsSL --max-time 300 "$url" -o "$download" ||
     fail "could not download the tumpel CLI from $url. Check your network connection, then run this command again."
 
   actual=$(sha256sum "$download" | cut -d ' ' -f 1)

@@ -320,7 +320,8 @@ export class Tenant extends TenantSmartSubscriptions {
     this.takePushDirty();
     this.ctx.waitUntil(this.deliverPushes(tenantId));
     await this.finish();
-    if (!(await this.flushSnapshotDeletions(tenantId, now))) await this.armAlarm();
+    await this.flushSnapshotDeletions(tenantId, Date.now());
+    await this.armAlarm();
   }
 
   private checkTriggerStart(tenantId: string, trigger: Trigger, now: number): Outcome<HarnessCatalogEntry> {

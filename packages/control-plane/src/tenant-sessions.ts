@@ -1154,14 +1154,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
   }
 
-  protected async flushSnapshotDeletions(tenantId: string, now: number): Promise<boolean> {
-    let touched = true;
-    try {
-      touched = await queueSnapshotDeletions(this.ctx.storage, this.env.SESSION_ARCHIVE, tenantId, now);
-      return touched;
-    } finally {
-      if (touched) await this.armAlarm();
-    }
+  protected flushSnapshotDeletions(tenantId: string, now: number): Promise<void> {
+    return queueSnapshotDeletions(this.ctx.storage, this.env.SESSION_ARCHIVE, tenantId, now);
   }
 
   private sessionRow(sessionId: string): SessionRow | null {
@@ -5186,7 +5180,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.queueLegacyPacks(tenantId, storageKeys, now);
       return storageKeys;
     });
-    if (storageKeys.length > 0) await this.armAlarm();
     for (const { hostId, boxId } of discards) await this.host(hostId).send({ type: "BoxDiscard", sessionId, boxId });
     if (storageKeys.length > 0) await this.flushSnapshotDeletions(tenantId, now);
     return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };

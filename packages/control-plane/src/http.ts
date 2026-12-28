@@ -152,6 +152,15 @@ const joined = (chunks: Uint8Array[], total: number): Uint8Array<ArrayBuffer> =>
   return bytes;
 };
 
+export const withTimeout = <T>(ms: number, call: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+  const timeout = new AbortController();
+  const timer = setTimeout(
+    () => timeout.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")),
+    ms,
+  );
+  return call(timeout.signal).finally(() => clearTimeout(timer));
+};
+
 export const readStreamWithin = async (
   stream: ReadableStream<Uint8Array>,
   bound: number,

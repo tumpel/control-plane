@@ -1,5 +1,5 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
-import { and, type Column, eq, gt, inArray, lt, ne, notExists, type SQL, type SQLWrapper, sql } from "drizzle-orm";
+import { and, type Column, eq, gt, inArray, ne, notExists, type SQL, type SQLWrapper, sql } from "drizzle-orm";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import {
@@ -17,7 +17,6 @@ import {
 import { RUNNING_BUILD_STATES } from "./prebuild-rules.ts";
 import { everySubscription } from "./tenant-records.ts";
 
-export const MAX_DELETION_SEND_ATTEMPTS = 10;
 export const PLATFORM_ALARM_RETRY_LIMIT = 6;
 
 export const epochMillis = (column: Column): SQL<number> =>
@@ -64,7 +63,7 @@ const earliestDueAt = (storage: AlarmStorage, { sessionDueTimes, pushRecoveryAt,
   const deletion = db
     .select({ retryAt: snapshotDeletions.retryAt })
     .from(snapshotDeletions)
-    .where(and(lt(snapshotDeletions.attempts, MAX_DELETION_SEND_ATTEMPTS), isLater(snapshotDeletions.retryAt)))
+    .where(gt(snapshotDeletions.retryAt, after ?? Date.now()))
     .orderBy(snapshotDeletions.retryAt)
     .limit(1)
     .get();

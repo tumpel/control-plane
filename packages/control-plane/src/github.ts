@@ -21,7 +21,7 @@ import {
   GitHubUserSchema,
   GitHubUserTokenSchema,
 } from "./github-schemas.ts";
-import type { Problem } from "./http.ts";
+import { type Problem, withTimeout } from "./http.ts";
 import { textMatches } from "./paging.ts";
 
 export type GitHubAppManifest = z.infer<typeof GitHubAppManifestSchema>;
@@ -250,56 +250,56 @@ export const callGitHub = async <T>(
   return answer.ok ? { ok: true, value: answer.value.body } : answer;
 };
 
-const exchangeGitHub = async <T>(
+const exchangeGitHub = <T>(
   fetcher: Fetch,
   request: GitHubRequest,
   schema: z.ZodType<T>,
   answerName: string,
-): Promise<GitHubAnswer<{ body: T; headers: Headers }>> => {
-  const { method, url, accept, bearer, body } = request;
-  const path = url.replace(/\?.*$/, "");
-  const headers: Record<string, string> = {
-    accept,
-    "x-github-api-version": API_VERSION,
-    "user-agent": "tumpel",
-  };
-  if (bearer !== null) headers.authorization = `Bearer ${bearer}`;
-  if (body !== null) headers["content-type"] = "application/json";
-  const signal = AbortSignal.timeout(GITHUB_TIMEOUT_MS);
-  const response = await fetcher(url, {
-    method,
-    headers,
-    body: body === null ? null : JSON.stringify(body),
-    signal,
-  }).catch(failed);
-  if (response instanceof Error) {
-    const limit = signal.aborted ? ` within ${GITHUB_TIMEOUT_MS / 1000} s` : "";
-    return { ok: false, status: 0, detail: `GitHub did not answer ${method} ${path}${limit}: ${response.message}` };
-  }
-  const text = await response.text().catch(failed);
-  if (text instanceof Error) {
+): Promise<GitHubAnswer<{ body: T; headers: Headers }>> =>
+  withTimeout(GITHUB_TIMEOUT_MS, async (signal) => {
+    const { method, url, accept, bearer, body } = request;
+    const path = url.replace(/\?.*$/, "");
+    const headers: Record<string, string> = {
+      accept,
+      "x-github-api-version": API_VERSION,
+      "user-agent": "tumpel",
+    };
+    if (bearer !== null) headers.authorization = `Bearer ${bearer}`;
+    if (body !== null) headers["content-type"] = "application/json";
+    const response = await fetcher(url, {
+      method,
+      headers,
+      body: body === null ? null : JSON.stringify(body),
+      signal,
+    }).catch(failed);
+    if (response instanceof Error) {
+      const limit = signal.aborted ? ` within ${GITHUB_TIMEOUT_MS / 1000} s` : "";
+      return { ok: false, status: 0, detail: `GitHub did not answer ${method} ${path}${limit}: ${response.message}` };
+    }
+    const text = await response.text().catch(failed);
+    if (text instanceof Error) {
+      return {
+        ok: false,
+        status: response.status,
+        detail: `GitHub answered ${method} ${path} with ${response.status}, and the body broke off: ${text.message}`,
+      };
+    }
+    if (!response.ok) {
+      const error = GitHubErrorSchema.safeParse(parseJson(text));
+      return {
+        ok: false,
+        status: response.status,
+        detail: `GitHub answered ${method} ${path} with ${response.status}: ${error.success ? error.data.message : "no error message"}`,
+      };
+    }
+    const parsed = schema.safeParse(parseJson(text));
+    if (parsed.success) return { ok: true, value: { body: parsed.data, headers: response.headers } };
     return {
       ok: false,
       status: response.status,
-      detail: `GitHub answered ${method} ${path} with ${response.status}, and the body broke off: ${text.message}`,
+      detail: `GitHub answered ${method} ${path} with a body that is not a ${answerName}: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`).join("; ")}`,
     };
-  }
-  if (!response.ok) {
-    const error = GitHubErrorSchema.safeParse(parseJson(text));
-    return {
-      ok: false,
-      status: response.status,
-      detail: `GitHub answered ${method} ${path} with ${response.status}: ${error.success ? error.data.message : "no error message"}`,
-    };
-  }
-  const parsed = schema.safeParse(parseJson(text));
-  if (parsed.success) return { ok: true, value: { body: parsed.data, headers: response.headers } };
-  return {
-    ok: false,
-    status: response.status,
-    detail: `GitHub answered ${method} ${path} with a body that is not a ${answerName}: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`).join("; ")}`,
-  };
-};
+  });
 
 export interface AppKey {
   clientId: string;

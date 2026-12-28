@@ -20,6 +20,7 @@ type TenantAnswer = { result: Record<string, unknown> };
 type TenantStub = {
   handle(request: object): Promise<TenantAnswer>;
   refuseNextDelete(): Promise<void>;
+  refuseNextQueued(): Promise<void>;
   nextDeletion(storageKey: string): Promise<void>;
   deleteTriggerInNextStart(triggerId: string): Promise<void>;
 };
@@ -256,7 +257,6 @@ test("a suspend writes its session twice and one event, and an archive writes it
   const queuedDeletion = 3;
   assert.equal(due.written + suspended.written, suspend);
   assert.equal(archived.written, session + closedIndexes + event + discard + queuedDeletion);
-  await rowsOf("alarm");
   points.length = 0;
 });
 
@@ -1165,6 +1165,33 @@ test("a refused delete of a replaced snapshot still ends the turn, and leaves th
   assert.deepEqual(await store("SELECT * FROM snapshot_deletions WHERE storage_key LIKE 'tenant/refused-%'"), [
     { storage_key: "tenant/refused-3/work/1", attempts: 3, retry_at: nextYear },
   ]);
+});
+
+test("a deletion the queue refuses stays as it was, and goes with the tenant's next alarm", async () => {
+  await storeSessions("unsent", 1, "Idle", "Completed");
+  const storageKey = "tenant/unsent-1/work/1";
+  const snapshot = { snapshotId: "unsent", boxId: "box-unsent-1", turnId: "turn-unsent-1", snapshotSeq: 1, storageKey };
+  await store(`
+    UPDATE session_records SET details = json_set(details, '$.snapshots',
+      json('${JSON.stringify([{ ...snapshot, sizeBytes: 8, createdAt: 1, updatedAt: 1 }])}'))
+    WHERE session_id = 'unsent-1'`);
+  const tenant = env.TENANT.getByName("tenant");
+  const queued = (): Promise<unknown[]> =>
+    store(`SELECT * FROM snapshot_deletions WHERE storage_key = '${storageKey}'`);
+
+  await tenant.refuseNextQueued();
+  const now = Date.now();
+  const { archived } = await call("archiveSession", { sessionId: "unsent-1", now });
+  assert.equal((archived as { kind: string }).kind, "Archived");
+  assert.deepEqual(await queued(), [{ storage_key: storageKey, attempts: 0, retry_at: now }]);
+
+  const deleted = tenant.nextDeletion(storageKey);
+  await store(`
+    UPDATE session_records SET details = json_set(details, '$.due', json_object('step', 'Archive', 'dueAt', 1))
+    WHERE session_id = 'resting-2'`);
+  await subscribe("elsewhere-1", "TurnCompleted", ["unsent"]);
+  await deleted;
+  assert.deepEqual(await queued(), []);
 });
 
 test("a page of a long session's turns or handovers reads about its own rows, and one turn's handovers read that turn", async () => {
