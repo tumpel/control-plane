@@ -4013,6 +4013,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const rows = db
       .select({
         ...getTableColumns(hostReports),
+        present: online(),
         reportedHealth: query<HostReportedHealth>`${hostReports.reportedHealth}`,
         reportedHealthDetail: query<string | null>`json_extract(${hostReports.details}, '$.reportedHealthDetail')`,
         disk_available_mib: hostDiskFree.diskAvailableMib,
@@ -5048,7 +5049,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const [turnId] = turnIds;
     if (turnId === undefined) throw new Error(`host ${hostId} asked for no turn of session ${sessionId}`);
     if (this.line.turn(turnId)?.hostId === hostId && !(await this.takeFromLine(tenantId, hostId, turnId, ready))) {
-      if (this.sessionBusy(sessionId)) this.unansweredReadies.set(sessionId, { hostId, ready });
+      if (this.sessionBusy(sessionId) && !this.signsRequests(hostId))
+        this.unansweredReadies.set(sessionId, { hostId, ready });
       return;
     }
     const turn = this.turnRow(turnId);

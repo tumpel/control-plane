@@ -21,7 +21,7 @@ for (const origin of supervisorApiUrl === undefined ? [apiUrl] : [apiUrl, superv
     const host = await enrolTestHost(run, "Paused", "host", origin);
     const path = { params: { path: { hostId: host.hostId } } };
     const channel = host.dial();
-    assert.equal((await channel.welcome).protocolVersion, ChannelProtocol.Version);
+    assert.equal((await channel.welcome).protocolVersion, CHANNEL_VERSION);
     channel.beat({ sessionIds: [], turnIds: [] });
 
     const online = must(await run.api.GET("/v1/hosts/{hostId}", path), "GET /v1/hosts/{hostId}");

@@ -1,6 +1,5 @@
 import { type KeyObject, sign } from "node:crypto";
 import type { components } from "@tumpel/openapi/paths";
-import { ChannelProtocol } from "@tumpel/schemas";
 
 export type Schemas = components["schemas"];
 export type ControlMessage = Schemas["Channel.ControlMessage"];
@@ -12,6 +11,7 @@ type OrderAnswer = Extract<HostEnvelope, { orderId: string }>;
 export type Pushed = ControlMessage | Order["order"];
 
 const HELLO_CONTEXT = "tumpel-channel-hello-v1";
+export const CHANNEL_VERSION = 64;
 export const USAGE = {
   loadAverage: 0.1,
   memoryAvailableMib: 16_384,
@@ -56,6 +56,7 @@ export type Channel = {
   unacked(): HostMessage[];
   resend(): Promise<void>[];
   close(): void;
+  standing?(): components["schemas"]["Channel.HostStanding"];
 };
 
 export const newInbox = (line: HostLine): Pick<Channel, "next"> & { arrive: (message: Pushed) => void } => {
@@ -118,7 +119,7 @@ export const dial = ({
   guestProtocol,
   received = 0,
   boxCapacity = 2,
-  protocolVersion = ChannelProtocol.Version,
+  protocolVersion = CHANNEL_VERSION,
   headers = {},
   line = newLine(),
 }: Dialled): Channel => {
