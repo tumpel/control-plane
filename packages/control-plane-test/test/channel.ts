@@ -2,17 +2,17 @@ import { type KeyObject, sign } from "node:crypto";
 import type { components } from "@tumpel/openapi/paths";
 import { ChannelProtocol } from "@tumpel/schemas";
 
-type Schemas = components["schemas"];
+export type Schemas = components["schemas"];
 export type ControlMessage = Schemas["Channel.ControlMessage"];
 export type HostMessage = Schemas["Channel.HostMessage"];
 type ControlEnvelope = Schemas["Channel.ControlEnvelope"];
 type HostEnvelope = Schemas["Channel.HostEnvelope"];
-type Order = Extract<ControlEnvelope, { type: "Order" }>;
+export type Order = Extract<ControlEnvelope, { type: "Order" }>;
 type OrderAnswer = Extract<HostEnvelope, { orderId: string }>;
-type Pushed = ControlMessage | Order["order"];
+export type Pushed = ControlMessage | Order["order"];
 
 const HELLO_CONTEXT = "tumpel-channel-hello-v1";
-const USAGE = {
+export const USAGE = {
   loadAverage: 0.1,
   memoryAvailableMib: 16_384,
   memoryBudgetMib: 16_384,
@@ -20,7 +20,7 @@ const USAGE = {
   diskBudgetMib: 200_000,
   diskHeldMib: 0,
 };
-const DISK = { diskAvailableMib: 200_000, diskFloorMib: 16_384 };
+export const DISK = { diskAvailableMib: 200_000, diskFloorMib: 16_384 };
 
 export type Held = { sessionIds: string[]; turnIds: string[]; claudeSetupIds?: string[] };
 
@@ -32,7 +32,7 @@ export type HostLine = { answers: boolean; turns: Map<string, WaitingTurn & { se
 
 export const newLine = (): HostLine => ({ answers: true, turns: new Map() });
 
-const answerTo = ({ orderId, order }: Order, { turns }: HostLine): OrderAnswer => {
+export const answerTo = ({ orderId, order }: Order, { turns }: HostLine): OrderAnswer => {
   if (order.type === "LineRead") {
     const waiting = order.turnIds.flatMap((turnId) => turns.get(turnId) ?? []);
     return { type: "LineTurns", orderId, waiting: waiting.map(({ sessionId: _, ...turn }) => turn) };
@@ -58,9 +58,40 @@ export type Channel = {
   close(): void;
 };
 
+export const newInbox = (line: HostLine): Pick<Channel, "next"> & { arrive: (message: Pushed) => void } => {
+  const inbox: Pushed[] = [];
+  const waiting: { type: string; resolve: (message: Pushed) => void }[] = [];
+  return {
+    arrive: (message) => {
+      if (message.type === "TurnGo") for (const turnId of message.joinedTurnIds) line.turns.delete(turnId);
+      if (message.type === "TurnNotWanted") for (const turnId of message.turnIds) line.turns.delete(turnId);
+      const waiter = waiting.findIndex(({ type }) => type === message.type);
+      if (waiter === -1) inbox.push(message);
+      else waiting.splice(waiter, 1)[0]?.resolve(message);
+    },
+    next: <T extends Pushed["type"]>(type: T) =>
+      new Promise<Extract<Pushed, { type: T }>>((resolve) => {
+        const matches = (message: Pushed): message is Extract<Pushed, { type: T }> => message.type === type;
+        const held = inbox.findIndex(matches);
+        const message = held === -1 ? undefined : inbox.splice(held, 1)[0];
+        if (message !== undefined && matches(message)) return resolve(message);
+        waiting.push({ type, resolve: (arrived) => matches(arrived) && resolve(arrived) });
+      }),
+  };
+};
+
+export const readyFrom = (line: HostLine, sessionId: string, boxId?: string): HostMessage => ({
+  type: "TurnReady",
+  sessionId,
+  ...(boxId === undefined ? {} : { boxId }),
+  waiting: [...line.turns.values()]
+    .filter((turn) => turn.sessionId === sessionId)
+    .map(({ sessionId: _, ...turn }) => turn),
+});
+
 export type GuestRange = { guestProtocolOldest: number; guestProtocolVersion: number };
 
-type Dialled = {
+export type Dialled = {
   origin: string;
   hostId: string;
   key: KeyObject;
@@ -72,7 +103,10 @@ type Dialled = {
   line?: HostLine;
 };
 
-const DialSocket = WebSocket as unknown as new (url: URL, init: { headers: Record<string, string> }) => WebSocket;
+export const DialSocket = WebSocket as unknown as new (
+  url: URL,
+  init: { headers: Record<string, string> },
+) => WebSocket;
 
 const helloBytes = (nonce: string, hostId: string): Buffer =>
   Buffer.concat([Buffer.from(HELLO_CONTEXT), Buffer.of(0), Buffer.from(nonce), Buffer.of(0), Buffer.from(hostId)]);
@@ -93,8 +127,7 @@ export const dial = ({
   const socket = new DialSocket(url, { headers });
   const welcome = Promise.withResolvers<Extract<ControlEnvelope, { type: "Welcome" }>>();
   const closed = Promise.withResolvers<{ code: number; reason: string }>();
-  const inbox: Pushed[] = [];
-  const waiting: { type: string; resolve: (message: Pushed) => void }[] = [];
+  const { arrive, next } = newInbox(line);
   const beats: PromiseWithResolvers<void>[] = [];
   let cursor = received;
   let sent = 0;
@@ -106,13 +139,6 @@ export const dial = ({
     unacked.set(sent, { message, frame });
     write({ type: "Frame", seq: sent, ack: cursor, message });
     return frame.promise;
-  };
-  const arrive = (message: Pushed): void => {
-    if (message.type === "TurnGo") for (const turnId of message.joinedTurnIds) line.turns.delete(turnId);
-    if (message.type === "TurnNotWanted") for (const turnId of message.turnIds) line.turns.delete(turnId);
-    const waiter = waiting.findIndex(({ type }) => type === message.type);
-    if (waiter === -1) inbox.push(message);
-    else waiting.splice(waiter, 1)[0]?.resolve(message);
   };
 
   socket.addEventListener("message", (event) => {
@@ -162,21 +188,9 @@ export const dial = ({
   return {
     welcome: welcome.promise,
     closed: closed.promise,
-    next: <T extends Pushed["type"]>(type: T) =>
-      new Promise<Extract<Pushed, { type: T }>>((resolve) => {
-        const matches = (message: Pushed): message is Extract<Pushed, { type: T }> => message.type === type;
-        const held = inbox.findIndex(matches);
-        const message = held === -1 ? undefined : inbox.splice(held, 1)[0];
-        if (message !== undefined && matches(message)) return resolve(message);
-        waiting.push({ type, resolve: (arrived) => matches(arrived) && resolve(arrived) });
-      }),
+    next,
     send,
-    ready: (sessionId, boxId) => {
-      const waiting = [...line.turns.values()]
-        .filter((turn) => turn.sessionId === sessionId)
-        .map(({ sessionId: _, ...turn }) => turn);
-      return send({ type: "TurnReady", sessionId, ...(boxId === undefined ? {} : { boxId }), waiting });
-    },
+    ready: (sessionId, boxId) => send(readyFrom(line, sessionId, boxId)),
     beat: (
       { sessionIds, turnIds, claudeSetupIds = [] },
       memoryAvailableMib = USAGE.memoryAvailableMib,
