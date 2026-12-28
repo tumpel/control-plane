@@ -85,7 +85,9 @@ export class WebhookSender extends DurableObject<Env> {
       for (const event of events) {
         const body = JSON.stringify(event);
         const signature = await signWebhook(keyStoreOf(this.env), state.tenantId, body);
-        const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+        const timeout = new AbortController();
+        const { signal } = timeout;
+        const timer = setTimeout(() => timeout.abort(), REQUEST_TIMEOUT_MS);
         const response = await fetch(endpoint.url, {
           method: "POST",
           headers: {
@@ -95,7 +97,10 @@ export class WebhookSender extends DurableObject<Env> {
           },
           body,
           signal,
-        }).catch((error: unknown) => (signal.aborted ? "The endpoint did not answer within 10 seconds" : error));
+        })
+          .catch((error: unknown) => (signal.aborted ? "The endpoint did not answer within 10 seconds" : error))
+          .finally(() => clearTimeout(timer));
+        if (response instanceof Response) await response.body?.cancel();
         if (!(response instanceof Response) || response.status < 200 || response.status >= 300) {
           const detail =
             response instanceof Response
