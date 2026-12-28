@@ -455,7 +455,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
           });
     if (sent.kind === "Sent" || sent.kind === "Stranded" || sent.kind === "Unplaced") return;
     if (sent.kind === "Draining" && due.ring?.lastTry === false)
-      throw new Error(`the host of session ${sessionId} is being emptied`);
+      throw new Error(`a deploy is in progress, so session ${sessionId} takes no turn yet`);
     if (sent.kind === "Draining" && due.ring === undefined && due.attempts < DUE_SEND_RETRIES) {
       due.retry(new Date(now + backoff(DUE_SEND_RETRY_BASE_MS, due.attempts)).toISOString());
       await this.armAlarm();

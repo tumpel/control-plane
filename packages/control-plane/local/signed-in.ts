@@ -74,7 +74,6 @@ export const openWorker = async (edgeLimit: number, vars: Record<string, unknown
         config: {
           ...config,
           main: "local/clocked-worker.ts",
-          services: [],
           triggers: { crons: [] },
           analytics_engine_datasets: [],
           services: [{ binding: "METRICS", service: "metrics-recorder" }],

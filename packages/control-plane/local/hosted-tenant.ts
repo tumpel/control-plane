@@ -38,7 +38,7 @@ type LocalEnv = {
   WORK: { send(message: WorkMessage): Promise<unknown> };
   CALLS: { send(message: WorkMessage): Promise<unknown> };
   HOST: { getByName(name: string): { untilClosed(): Promise<void> } };
-  RELEASES: { put(key: string, value: Uint8Array): Promise<unknown> };
+  RELEASES: { put(key: string, value: Uint8Array): Promise<unknown>; delete(key: string): Promise<unknown> };
   STORE: {
     put(key: string, value: string): Promise<unknown>;
     list(options: { prefix: string }): Promise<{ objects: { key: string }[] }>;

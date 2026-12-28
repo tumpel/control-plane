@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import type { TestContext } from "node:test";
 import type { TurnFailureReason } from "../src/turn-failures.ts";
-import { arbiter, env, openTenant, planFor, RESULT, type Ruling } from "./hosted-tenant.ts";
+import { type Address, arbiter, env, openTenant, planFor, RESULT, type Ruling } from "./hosted-tenant.ts";
 
 export const MINUTE = 60_000;
 export const DAY = 24 * 60 * MINUTE;
@@ -9,11 +9,11 @@ export const PERSON = { kind: "Person", principalId: "principal" };
 
 type Turn = { sessionId: string; turnId: string; prompt: string };
 
-export const openCrew = async (t: TestContext, tenantId: string) => {
-  const { tenant, call, store, start, connect } = await openTenant(tenantId, [tenantId]);
+export const openCrew = async (t: TestContext, tenantId: string, address: Address = {}) => {
+  const { tenant, call, store, start, connect, sessionOf } = await openTenant(tenantId, [tenantId]);
   await store("UPDATE personas SET tumpel_mcp = 1");
-  const channel = await connect(tenantId, []);
-  t.after(channel.close);
+  let channel = await connect(tenantId, [], 0, address);
+  t.after(() => channel.close());
   const lines = new Map<string, number>();
 
   const claimOffer = async (): Promise<Turn> => {
@@ -78,6 +78,10 @@ export const openCrew = async (t: TestContext, tenantId: string) => {
     };
     return created.trigger.triggerId;
   };
+  const reconnect = async (sessionIds: string[], through: Address): Promise<void> => {
+    channel.close();
+    channel = await connect(tenantId, sessionIds, channel.received(), through);
+  };
   const passMinute = async (sessionIds: string[]): Promise<void> => {
     await tenant().pass(MINUTE);
     await channel.beat({ sessionIds, turnIds: [] });
@@ -93,6 +97,9 @@ export const openCrew = async (t: TestContext, tenantId: string) => {
     call,
     store,
     start,
+    sessionOf,
+    channel: () => channel,
+    reconnect,
     foreman,
     subscriptionId,
     claimOffer,

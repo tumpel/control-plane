@@ -73,7 +73,6 @@ const harness = createTestHarness({
       config: {
         ...config,
         main: "local/refusing-store-worker.ts",
-        services: [],
         triggers: { crons: [] },
         analytics_engine_datasets: [],
         services: [{ binding: "METRICS", service: "metrics-recorder" }],
