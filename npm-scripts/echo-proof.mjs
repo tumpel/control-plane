@@ -218,11 +218,8 @@ const main = async () => {
   const clear = async () => {
     for (const { hostId } of await named("/v1/hosts", HOST)) await remove(api, "Host", hostId);
     for (const { personaId } of await named("/v1/personas", PERSONA)) {
-      const sessions = () => every("/v1/sessions", { personaId, limit: 50 });
-      await waitFor("deleting the echo's sessions", 120, async () => {
-        for (const { sessionId } of await sessions()) await remove(api, "Session", sessionId);
-        return { value: (await sessions()).length === 0 };
-      });
+      for (const { sessionId } of await every("/v1/sessions", { personaId, limit: 50 }))
+        await remove(api, "Session", sessionId);
       await remove(api, "Persona", personaId);
     }
     for (const { secretSetId } of await named("/v1/secret-sets", PERSONA)) await remove(api, "SecretSet", secretSetId);
