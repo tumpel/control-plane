@@ -12,6 +12,7 @@ export type Kind =
   | "Session"
   | "Crew"
   | "WebhookEndpoint"
+  | "PushSubscription"
   | "GitHubInstallation"
   | "PrebuildConfiguration";
 
@@ -46,6 +47,11 @@ const REMOVE: Record<Kind, { asked: string; remove: (api: Api, id: string) => An
     asked: "DELETE /v1/webhook-endpoints/{webhookEndpointId}",
     remove: (api, webhookEndpointId) =>
       api.DELETE("/v1/webhook-endpoints/{webhookEndpointId}", { params: { path: { webhookEndpointId } } }),
+  },
+  PushSubscription: {
+    asked: "DELETE /v1/push-subscriptions/{pushSubscriptionId}",
+    remove: (api, pushSubscriptionId) =>
+      api.DELETE("/v1/push-subscriptions/{pushSubscriptionId}", { params: { path: { pushSubscriptionId } } }),
   },
   GitHubInstallation: {
     asked: "DELETE /v1/github-connection/installations/{installationId}",
