@@ -144,6 +144,7 @@ try {
   unlinkSync(config);
 }
 wrangler(SUPERVISOR_API, ["deploy"]);
+wrangler(join(ROOT, "packages", "work"), ["deploy"]);
 const clockConfig = writeDeployConfig(CLOCK);
 try {
   wrangler(CLOCK, ["deploy", "--config", clockConfig]);

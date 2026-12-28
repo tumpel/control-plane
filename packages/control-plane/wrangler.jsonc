@@ -21,7 +21,11 @@
   ],
   "analytics_engine_datasets": [{ "binding": "METRICS", "dataset": "tumpel_metrics" }],
   "queues": {
-    "producers": [{ "binding": "SESSION_ARCHIVE", "queue": "tumpel-session-archive-prod" }],
+    "producers": [
+      { "binding": "SESSION_ARCHIVE", "queue": "tumpel-session-archive-prod" },
+      { "binding": "WORK", "queue": "tumpel-work-prod" },
+      { "binding": "CALLS", "queue": "tumpel-calls-prod" }
+    ],
     "consumers": [
       {
         "queue": "tumpel-releases",
@@ -105,7 +109,11 @@
       ],
       "analytics_engine_datasets": [{ "binding": "METRICS", "dataset": "tumpel_metrics_dev" }],
       "queues": {
-        "producers": [{ "binding": "SESSION_ARCHIVE", "queue": "tumpel-session-archive-dev" }],
+        "producers": [
+          { "binding": "SESSION_ARCHIVE", "queue": "tumpel-session-archive-dev" },
+          { "binding": "WORK", "queue": "tumpel-work-dev" },
+          { "binding": "CALLS", "queue": "tumpel-calls-dev" }
+        ],
         "consumers": [
           {
             "queue": "tumpel-releases-dev",

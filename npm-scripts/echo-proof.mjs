@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createECDH, createPublicKey, randomBytes, verify } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { createServer as createSecureServer } from "node:https";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { buffer } from "node:stream/consumers";
 import { setTimeout as pause } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { BoxDiskLimit, BoxMemoryLimit } from "@tumpel/schemas";
@@ -27,6 +30,11 @@ const TURN_SECONDS = 180;
 const CONNECT_SECONDS = 90;
 const DEPLOY_SECONDS = 1800;
 const RECONNECT_SECONDS = 300;
+const RECEIVER_PORT = 8790;
+const WEBHOOK_PATH = "/echo-proof-webhook";
+const PUSH_PATH = "/echo-proof-push";
+const CREW_TAG = "echo-proof-crew";
+const WEBHOOK_REFUSALS = 3;
 
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 const ISO_TIME = /\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|[+-]\d{2}:\d{2})/g;
@@ -59,7 +67,9 @@ const logged = (path) => (existsSync(path) ? readFileSync(path, "utf8") : "");
 const tail = (path) => logged(path).trimEnd().split("\n").slice(-15).join("\n");
 
 const settings = () => {
-  const { values } = parseArgs({ options: { new: { type: "string" }, deploy: { type: "string" } } });
+  const { values } = parseArgs({
+    options: { new: { type: "string" }, deploy: { type: "string" }, receiver: { type: "string" } },
+  });
   const { TUMPEL_PROOF_CLIENT_ID, TUMPEL_PROOF_CLIENT_SECRET, ...callerEnv } = process.env;
   const old = process.env.TUMPEL_API_URL || process.env.TUMPEL_PROOF_ENDPOINT;
   const next = values.new || process.env.TUMPEL_SUPERVISOR_API_URL;
@@ -75,6 +85,7 @@ const settings = () => {
     old: new URL(old).origin,
     next: new URL(next).origin,
     deploy: values.deploy,
+    receiver: values.receiver && new URL(values.receiver).origin,
     supervisor: resolve(supervisor),
     clientId: TUMPEL_PROOF_CLIENT_ID,
     clientSecret: TUMPEL_PROOF_CLIENT_SECRET,
@@ -159,10 +170,11 @@ const TURNS = [
 ];
 
 const main = async () => {
-  const { old, next, deploy, supervisor, clientId, clientSecret, repositoryToken, callerEnv, echoEnv } = settings();
+  const { old, next, deploy, receiver, supervisor, clientId, clientSecret, repositoryToken, callerEnv, echoEnv } =
+    settings();
   process.env.TUMPEL_API_URL = old;
   const { api: signedOut, must, signIn } = await import("@tumpel/control-plane-seed/client");
-  const { remove } = await import("@tumpel/control-plane-seed/run");
+  const { Ledger, remove } = await import("@tumpel/control-plane-seed/run");
   const limited = { onRequest: ({ request }) => new Request(request, { signal: AbortSignal.timeout(REQUEST_MS) }) };
   signedOut.use(limited);
   mkdirSync(STATE, { recursive: true, mode: 0o700 });
@@ -362,8 +374,9 @@ const main = async () => {
     const session = () => ({ path: { sessionId } });
     const state = async () => (await get("/v1/sessions/{sessionId}", session())).state;
     const on = {
-      start: async (prompt) => {
-        const body = { personaId, repository: REPOSITORY, model: MODEL, noPrebuild: true, prompt };
+      id: () => sessionId,
+      start: async (prompt, tags = []) => {
+        const body = { personaId, repository: REPOSITORY, model: MODEL, noPrebuild: true, prompt, tags };
         const started = await post("/v1/sessions", undefined, body);
         sessionId = started.session.sessionId;
         return started.turn.turnId;
@@ -450,6 +463,87 @@ const main = async () => {
     return `${JSON.stringify(results, null, 2)}\n`;
   };
 
+  const listen = async () => {
+    const { TUMPEL_RECEIVER_CERT: cert, TUMPEL_RECEIVER_KEY: key } = process.env;
+    const calls = [];
+    const answer = async (incoming, outgoing) => {
+      const { pathname } = new URL(incoming.url, receiver);
+      calls.push({ pathname, headers: incoming.headers, body: await buffer(incoming), at: Date.now() });
+      const event = incoming.headers["tumpel-event-id"];
+      const tries = calls.filter(({ headers }) => headers["tumpel-event-id"] === event).length;
+      outgoing.writeHead(pathname === WEBHOOK_PATH && tries <= WEBHOOK_REFUSALS ? 500 : 201).end();
+    };
+    const server = cert
+      ? createSecureServer({ cert: readFileSync(cert), key: readFileSync(key) }, answer)
+      : createServer(answer);
+    await new Promise((settle, reject) => server.once("error", reject).listen(RECEIVER_PORT, "127.0.0.1", settle));
+    return { to: (pathname) => calls.filter((call) => call.pathname === pathname), close: () => server.close() };
+  };
+
+  const runListeners = async (endpoint, personaId) => {
+    const calls = await listen();
+    const listeners = new Ledger();
+    try {
+      must(
+        await api.PATCH("/v1/personas/{personaId}", { params: { path: { personaId } }, body: { tumpelMcp: true } }),
+        "PATCH /v1/personas/{personaId}",
+      );
+      const lead = sessionAt(endpoint, personaId);
+      await lead.ended(await lead.start("lead"));
+      await post("/v1/subscriptions", undefined, {
+        sessionId: lead.id(),
+        prompt: "the crew is done",
+        goal: "the crew is done",
+        events: ["TurnCompleted"],
+        crewTags: [CREW_TAG],
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+      const crew = sessionAt(endpoint, personaId);
+      const turnId = await crew.start("wait", [CREW_TAG]);
+      await crew.shows(turnId, "wait");
+      const { webhookEndpointId } = await post("/v1/webhook-endpoints", undefined, {
+        url: `${receiver}${WEBHOOK_PATH}`,
+        events: ["TurnCompleted"],
+      });
+      listeners.record("WebhookEndpoint", webhookEndpointId);
+      const { pushSubscriptionId } = await post("/v1/push-subscriptions", undefined, {
+        endpoint: `${receiver}${PUSH_PATH}`,
+        events: ["SessionAtRest"],
+        keys: {
+          p256dh: createECDH("prime256v1").generateKeys().toString("base64url"),
+          auth: randomBytes(16).toString("base64url"),
+        },
+      });
+      listeners.record("PushSubscription", pushSubscriptionId);
+      await crew.steer(turnId, "end");
+
+      const woken = await waitFor("the wake of the session that listens", TURN_SECONDS, async () => {
+        const query = { order: "CreatedAscending" };
+        const [, wake] = await every("/v1/sessions/{sessionId}/turns", query, { sessionId: lead.id() });
+        return { value: wake };
+      });
+      await lead.ended(woken.turnId);
+      await waitFor("the push", TURN_SECONDS, async () => ({ value: calls.to(PUSH_PATH).length > 0 }));
+      const ofCrew = () => calls.to(WEBHOOK_PATH).filter(({ body }) => JSON.parse(body).turnId === turnId);
+      const posts = await waitFor("the webhook's last try", TURN_SECONDS, async () => {
+        const seen = ofCrew();
+        return { value: seen.length > WEBHOOK_REFUSALS && seen, seen: `${seen.length} requests` };
+      });
+      const { publicKey } = await get("/v1/webhook-signing-key");
+      const key = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: publicKey }, format: "jwk" });
+      const signed = ({ body, headers }) =>
+        verify(null, body, key, Buffer.from(headers["tumpel-signature"] ?? "", "base64url"));
+      if (!posts.every(signed)) fail("the webhook got a request without a good signature");
+      if (woken.createdAt > posts.at(-1).at) fail("the wake waited for the webhook");
+      console.log(
+        `     the wake and the push arrived, and the webhook took the event at try ${posts.length}, ${Math.round((posts.at(-1).at - posts[0].at) / 1000)} s after the first`,
+      );
+    } finally {
+      calls.close();
+      await listeners.clear(api);
+    }
+  };
+
   const difference = (one, other) =>
     spawnSync("git", ["diff", "--no-index", "--no-color", one, other], { encoding: "utf8", timeout: 30_000 }).stdout;
 
@@ -479,6 +573,11 @@ const main = async () => {
         `the old address gave two different results, so this run says nothing about the new one:\n${difference(passes[0].file, passes[2].file)}`,
       );
     if (first !== second) fail(`the new address behaves differently:\n${difference(passes[0].file, passes[1].file)}`);
+    if (!receiver) return;
+    console.log(`${next}, a turn's end with a session, a webhook and a device that listen`);
+    await startEcho(next);
+    await runListeners(next, personaId);
+    await stopEcho();
   };
 
   const outcomeOf = (work) =>
@@ -499,6 +598,7 @@ const main = async () => {
   if (unclean !== undefined)
     console.error(`proof:echo: cleaning up failed, and the next run cleans up first: ${unclean.message}`);
   if (failure === undefined) {
+    if (!receiver) console.log("Left out, because --receiver was not passed: a webhook, a push and a wake");
     if (leftOut.length > 0) console.log(`Left out, because --deploy was not passed: ${leftOut.join("; ")}`);
     console.log(
       `No difference: ${run.length} of ${turns.length} turns went the same at ${old}, ${next} and ${old} again.`,

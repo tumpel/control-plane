@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { once } from "node:events";
 import {
   existsSync,
   mkdirSync,
@@ -24,14 +25,11 @@ import { listenGitHubStub } from "./github-stub.ts";
 import { listenProviderStub } from "./provider-stub.ts";
 import { localBaseManifest, localRelease } from "./release.ts";
 import { listenRowCounter } from "./row-counter.ts";
+import { vapidSecrets, vapidVars } from "./vapid.ts";
 
-const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const WRANGLER = fileURLToPath(new URL("../../../node_modules/.bin/wrangler", import.meta.url));
-const CONTROL_PLANE_CONFIG = join(ROOT, "wrangler.jsonc");
-const AUXILIARY_CONFIGS = [
-  fileURLToPath(new URL("../../supervisor-api/wrangler.jsonc", import.meta.url)),
-  fileURLToPath(new URL("../../clock/wrangler.jsonc", import.meta.url)),
-];
+const configOf = (worker: string): string => fileURLToPath(new URL(`../../${worker}/wrangler.jsonc`, import.meta.url));
+const CONTROL_PLANE_CONFIG = configOf("control-plane");
 const USAGE = [
   "Usage: node packages/control-plane/local/serve.ts [--data-dir <folder>]",
   "",
@@ -49,38 +47,30 @@ const loadKek = async (dataDir: string | undefined): Promise<string> => {
     await importKeyEncryptionKey(key);
     return key;
   }
-  if (existsSync(dataDir) && readdirSync(dataDir).length > 0) {
+  mkdirSync(dataDir, { recursive: true });
+  if (readdirSync(dataDir).length > 0) {
     throw new Error(
       `${dataDir} already holds data without secrets-kek; restore the original secrets-kek file before starting`,
     );
   }
-  mkdirSync(dataDir, { recursive: true });
   const key = randomBytes(32).toString("base64");
   writeFileSync(keyPath, `${key}\n`, { mode: 0o600, flag: "wx" });
   return key;
 };
 
 const { values } = parseArgs({
-  allowPositionals: false,
   options: { "data-dir": { type: "string" }, help: { type: "boolean", short: "h" } },
 });
 if (values.help) {
   console.log(USAGE);
   process.exit(0);
 }
-const rawDataDir = values["data-dir"];
-if (rawDataDir !== undefined && rawDataDir.trim() === "") throw new Error("--data-dir requires a folder path");
-const dataDir = rawDataDir === undefined ? undefined : resolve(rawDataDir);
+const dataDir = values["data-dir"] === undefined ? undefined : resolve(values["data-dir"]);
 const kek = await loadKek(dataDir);
 
-const cleanupDirs: string[] = [];
-const stateDir = dataDir ?? mkdtempSync(join(tmpdir(), "tumpel-local-"));
-if (dataDir === undefined) cleanupDirs.push(stateDir);
-const registryDir = mkdtempSync(join(tmpdir(), "tumpel-registry-"));
-cleanupDirs.push(registryDir);
-process.on("exit", () => {
-  for (const dir of cleanupDirs) rmSync(dir, { recursive: true, force: true });
-});
+const temporaryDir = mkdtempSync(join(tmpdir(), "tumpel-local-"));
+process.on("exit", () => rmSync(temporaryDir, { recursive: true, force: true }));
+const stateDir = dataDir ?? join(temporaryDir, "state");
 
 const migrated = spawnSync(
   WRANGLER,
@@ -111,13 +101,14 @@ const vars = {
   GITHUB_WEB_ORIGIN: gitHub.origin,
   OPENROUTER_ORIGIN: providers,
   MISTRAL_CONSOLE_ORIGIN: providers,
+  ...vapidVars,
 };
 
 type StartWorkerInput = Parameters<unstable_DevEnv["startWorker"]>[0];
 
 const dev: StartWorkerInput["dev"] = {
   persist: stateDir,
-  registry: registryDir,
+  registry: join(temporaryDir, "registry"),
   server: { hostname: "127.0.0.1", port: 0 },
   inspector: false,
   watch: false,
@@ -128,53 +119,29 @@ const dev: StartWorkerInput["dev"] = {
   },
 };
 
-const errorCauseOf = (event: unknown): unknown =>
-  typeof event === "object" && event !== null && "type" in event && event.type === "error" && "cause" in event
-    ? event.cause
-    : event;
-
-const start = async (config: string, bindings?: StartWorkerInput["bindings"]) => {
-  const devEnv = new unstable_DevEnv();
-  const ready = Promise.withResolvers<void>();
-  const cleanup = (): void => {
-    devEnv.off("error", onFail);
-    devEnv.off("buildFailed", onFail);
-    devEnv.off("reloadComplete", onReload);
-  };
-  const onFail = (event: unknown): void => {
-    cleanup();
-    ready.reject(errorCauseOf(event));
-  };
-  const onReload = (): void => {
-    cleanup();
-    ready.resolve();
-  };
-  devEnv.once("error", onFail);
-  devEnv.once("buildFailed", onFail);
-  devEnv.once("reloadComplete", onReload);
-  return Promise.all([
-    devEnv.startWorker({ config, ...(bindings === undefined ? {} : { bindings }), dev }),
-    ready.promise,
-  ])
-    .then(async ([started]) => {
-      await started.ready;
-      return started;
-    })
-    .catch(async (error: unknown) => {
-      cleanup();
-      await devEnv.teardown();
-      throw error;
-    });
+const fail = (event: unknown): never => {
+  console.error(event);
+  process.exit(1);
 };
 
-const controlPlaneBindings: NonNullable<StartWorkerInput["bindings"]> = {
+const start = async (config: string, bindings: StartWorkerInput["bindings"] = {}) => {
+  const devEnv = new unstable_DevEnv();
+  devEnv.on("error", fail);
+  devEnv.on("buildFailed", fail);
+  const reloaded = once(devEnv, "reloadComplete");
+  const started = await devEnv.startWorker({ config, bindings, dev });
+  await reloaded;
+  return started;
+};
+
+const work = await start(configOf("work"));
+const controlPlane = await start(CONTROL_PLANE_CONFIG, {
   ...Object.fromEntries(Object.entries(vars).map(([name, value]) => [name, { type: "plain_text", value }])),
   SECRETS_KEK: { type: "secret_text", value: kek },
-};
-const controlPlane = await start(CONTROL_PLANE_CONFIG, controlPlaneBindings);
-const auxiliary = await Promise.all(AUXILIARY_CONFIGS.map((config) => start(config)));
-const [supervisor] = auxiliary;
-if (supervisor === undefined) throw new Error("supervisor-api worker did not start");
+  VAPID_PRIVATE_KEY: { type: "secret_text", value: vapidSecrets.VAPID_PRIVATE_KEY },
+});
+const supervisor = await start(configOf("supervisor-api"));
+const clock = await start(configOf("clock"));
 
 const mf = controlPlane.raw.runtimes[0]?.mf;
 if (mf === undefined) throw new Error("control-plane runtime did not expose Miniflare");
@@ -202,7 +169,7 @@ console.log(`TUMPEL_SUPERVISOR_API_URL=${supervisorApi.origin}`);
 console.log(`TUMPEL_API_URL=${edge.origin}`);
 
 const stop = (): void => {
-  Promise.all([controlPlane, ...auxiliary].map((started) => started.dispose())).then(() => process.exit(0));
+  Promise.all([work, controlPlane, supervisor, clock].map((started) => started.dispose())).then(() => process.exit(0));
 };
 process.once("SIGTERM", stop);
 process.once("SIGINT", stop);
