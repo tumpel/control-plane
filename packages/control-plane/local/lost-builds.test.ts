@@ -90,7 +90,7 @@ test("an evicted build leaves its repository open and waits for the next merge",
   await evict(lost);
   const { detail, fix } = await failureOf(lost);
   assert.match(detail, /failed Evicted: .* evicted the session's box while the turn ran$/);
-  assert.match(fix, /The next merge builds it, or an Owner sets the configuration Active/);
+  assert.match(fix, /An Owner sets the configuration Active to build it again/);
 
   await passAnHour();
   assert.deepEqual(
@@ -120,26 +120,12 @@ test("a merge that landed while a build lost its host is built", async () => {
   await finishBuild(build);
 });
 
-test("a rebuild that the previous release left waiting runs once at its time, and a refusal ends it", async () => {
-  await merge("waiting");
-  await evict(await claimTurn(host));
-  const leave = async (): Promise<void> => {
-    const dueAt = (await env.HOST.getByName("host").pass(0, "host")) + HOUR_MS;
-    await store(`INSERT INTO prebuild_key_reads (prebuild_configuration_id, started_by, due_at, rebuild)
-      SELECT prebuild_configuration_id, '{"kind":"Merge","deliveryId":"waiting"}', ${dueAt}, 1
-      FROM prebuild_configurations WHERE repository = 'local-user/sandbox'`);
-    await assert.rejects(tenant().restart());
-  };
-  await leave();
+test("a merge that a draining deploy refuses is not tried again", async () => {
   await env.RELEASES.put(DEPLOY_DRAIN_KEY, new Uint8Array());
-  await passAnHour();
+  await merge("drained");
   await env.RELEASES.delete(DEPLOY_DRAIN_KEY);
-  assert.deepEqual([await reads(), await unfinished()], [[], []]);
-
-  await leave();
   await passAnHour();
-  await finishBuild();
-  assert.deepEqual(await reads(), []);
+  assert.deepEqual([await reads(), await unfinished()], [[], []]);
 });
 
 test("a build that fails by itself still closes its repository until an Owner sets it Active", async () => {

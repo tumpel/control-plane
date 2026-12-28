@@ -102,7 +102,7 @@ const detailsOf = ({ details }: Pick<BuildRow, "details">): PrebuildDetails =>
 
 const DETAIL_MAX = ProblemSchema.shape.detail.maxLength;
 const HOST_FAULT_FIX =
-  "Nothing to fix in the repository: the host failed, not the build. The next merge builds it, or an Owner sets the configuration Active to build it now";
+  "Nothing to fix in the repository: the host failed, not the build. An Owner sets the configuration Active to build it again";
 const NEWER_READ = "a newer read of the branch";
 const setupPrompt = (repository: string, headSha: string, prebuildId: string): string =>
   `Run the setup step of ${repository} at ${headSha} for prebuild ${prebuildId}`;
