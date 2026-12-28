@@ -1,6 +1,6 @@
 import { inArray, lte } from "drizzle-orm";
 import { z } from "zod";
-import { errorOf } from "./backoff.ts";
+import { backoff, errorOf } from "./backoff.ts";
 import { durableDb } from "./db/client.ts";
 import { snapshotDeletions } from "./db/tenant-schema.ts";
 import type { Env } from "./index";
@@ -57,7 +57,7 @@ export const deleteSnapshots = async (batch: MessageBatch, env: Env): Promise<vo
           console.error(
             `deleting snapshot ${body.storageKey} failed on attempt ${message.attempts}, retrying: ${errorOf(error).message}`,
           );
-          message.retry({ delaySeconds: 60 * 2 ** (message.attempts - 1) });
+          message.retry({ delaySeconds: backoff(60, message.attempts - 1) });
         },
       );
   }
