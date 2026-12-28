@@ -12,7 +12,7 @@ Draft, for review by Matthijs van Henten.
 
 ## Context
 
-The control plane is a Cloudflare Worker in front of one Durable Object per tenant. Every request passes rate checks before it touches tenant data. At the edge, Workers Rate Limiting bindings count requests and writes per tenant. Webhook deliveries have their own edge limit per webhook source. Behind the edge, the Tenant Durable Object keeps one write count per tenant in a one minute window. It also checks the tenant's usage budgets of requests, rows read and rows written. Each host connection has its own frame limit. The deployment config, `TUMPEL_LIMITS`, holds the defaults and a ceiling. Tenant owners set their own limits within that ceiling.
+The control plane is a Cloudflare Worker in front of one Durable Object per tenant. Every request passes rate checks before it touches tenant data. At the edge, Workers Rate Limiting bindings count requests and writes per tenant. Webhook deliveries have their own edge limit per webhook source. Behind the edge, the Tenant Durable Object keeps one write count per tenant in a one minute window. It also checks the tenant's usage budgets of requests, rows read and rows written. The supervisor API has an edge limit of its own for the requests of hosts. The deployment config, `TUMPEL_LIMITS`, holds the defaults and a ceiling. Tenant owners set their own limits within that ceiling.
 
 ## Problem statement
 
@@ -116,7 +116,7 @@ The per-client rate controls bursts. So the built-in presets hold Hour and Day b
 
 ### Webhooks and hosts
 
-The `WEBHOOK_RATE` binding counts deliveries per webhook source and tenant. Its limit is the webhook delivery rate in `TUMPEL_LIMITS`. Host frames stay limited per host connection, kept in the WebSocket attachment. This meets FR-7 and NFR-1.
+The `WEBHOOK_RATE` binding counts deliveries per webhook source and tenant. Its limit is the webhook delivery rate in `TUMPEL_LIMITS`. The supervisor API counts the requests of hosts at its own edge guard, per address they come from. This meets FR-7 and NFR-1.
 
 ### Refusal
 

@@ -47,7 +47,7 @@ The cost: a session that waits past its timeouts wakes slower, and an Archived s
 - FR-7. A tenant owner reads and sets the tenant timeouts and the persona timeouts through the config file, the API, MCP and the dashboard. Every value reads back on every surface.
 - FR-8. Under memory pressure, a host evicts Idle sessions before Running sessions. Eviction takes an Idle session to Suspended.
 - FR-9. When a host evicts a Running session, its turn fails with a reason that names the eviction. The session keeps its transcript for the next turn.
-- FR-10. A host that still lacks room after every eviction it can make refuses a new turn.
+- FR-10. A new turn waits in the host's line while the host still lacks room after every eviction it can make.
 
 ## Non-functional requirements
 
@@ -61,7 +61,6 @@ The cost: a session that waits past its timeouts wakes slower, and an Archived s
 
 - A warning before a lifecycle step, and lifecycle events to foremen.
 - Moving the turn of an evicted Running session to another box.
-- How placement responds when a host refuses a turn.
 
 ## Design
 
@@ -84,7 +83,7 @@ A host under memory pressure evicts in this order:
 
 1. Idle sessions, the oldest first.
 2. Running sessions, the youngest first, because they have the least context to lose. Tumpel least wants to evict a Running session, so this is the last resort.
-3. When it still lacks room, the host refuses the new turn.
+3. When it still lacks room, the new turn waits in the host's line ([RFC System Design](RFC-System-Design.md)).
 
 ## FAQ
 
