@@ -1,8 +1,8 @@
 import { api, apiUrl, must } from "@tumpel/control-plane-seed/client";
 import { type Run, scopePrefix, startRun } from "@tumpel/control-plane-seed/run";
 
-export const accessCookie = async (email: string): Promise<string> => {
-  const signedIn = await fetch(new URL(`/cdn-cgi/access/sign-in?email=${encodeURIComponent(email)}`, apiUrl));
+export const accessCookie = async (email: string, origin = apiUrl): Promise<string> => {
+  const signedIn = await fetch(new URL(`/cdn-cgi/access/sign-in?email=${encodeURIComponent(email)}`, origin));
   const [cookie] = signedIn.headers.getSetCookie().map((header) => header.split(";")[0]);
   if (cookie === undefined) {
     throw new Error(`the local Access sign-in of ${email} answered ${signedIn.status} without a cookie`);

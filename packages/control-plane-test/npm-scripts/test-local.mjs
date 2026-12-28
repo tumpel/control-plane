@@ -4,14 +4,11 @@ import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { startLocalServer } from "../test/local-server.ts";
 import { runIdOf } from "./run-id.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const SERVE = fileURLToPath(new URL("../../control-plane/local/serve.ts", import.meta.url));
-const READY = "TUMPEL_API_URL";
-const STARTUP_SECONDS = 120;
 
 const receiver = mkdtempSync(join(tmpdir(), "tumpel-receiver-"));
 const RECEIVER = { TUMPEL_RECEIVER_CERT: join(receiver, "cert.pem"), TUMPEL_RECEIVER_KEY: join(receiver, "key.pem") };
@@ -28,39 +25,14 @@ if (minted.status !== 0) {
   );
 }
 
-const server = spawn(process.execPath, [SERVE], {
-  stdio: ["ignore", "pipe", "inherit"],
-  env: { ...process.env, NODE_EXTRA_CA_CERTS: RECEIVER.TUMPEL_RECEIVER_CERT },
-});
-const printed = await new Promise((resolve, reject) => {
-  const variables = {};
-  const deadline = setTimeout(() => {
-    server.kill("SIGKILL");
-    reject(new Error(`the local control plane did not print ${READY} within ${STARTUP_SECONDS} seconds`));
-  }, STARTUP_SECONDS * 1000);
-  createInterface({ input: server.stdout }).on("line", (line) => {
-    const match = /^(TUMPEL_[A-Z_]+)=(.*)$/.exec(line);
-    if (match === null) return console.log(line);
-    variables[match[1]] = match[2];
-    if (match[1] !== READY) return;
-    clearTimeout(deadline);
-    resolve(variables);
-  });
-  server.once("exit", (code) => {
-    clearTimeout(deadline);
-    reject(new Error(`the local control plane exited with ${code} before it printed ${READY}`));
-  });
-});
+const server = await startLocalServer([], { ...process.env, NODE_EXTRA_CA_CERTS: RECEIVER.TUMPEL_RECEIVER_CERT });
 
 const suite = spawn(process.execPath, ["--test", "--test-timeout=60000", "test/**/*.test.ts"], {
   cwd: ROOT,
   stdio: "inherit",
-  env: { ...process.env, ...printed, ...RECEIVER, TUMPEL_RUN_ID: runIdOf(process.env) ?? "local" },
+  env: { ...process.env, ...server.vars, ...RECEIVER, TUMPEL_RUN_ID: runIdOf(process.env) ?? "local" },
 });
 const [status] = await once(suite, "exit");
-if (server.exitCode === null && server.signalCode === null) {
-  server.kill("SIGTERM");
-  await once(server, "exit");
-}
+await server.stop();
 rmSync(receiver, { recursive: true });
 process.exit(status ?? 1);
