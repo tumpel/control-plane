@@ -496,6 +496,7 @@ export type SteerSent =
   | { kind: "Sent"; steer: Steer }
   | { kind: "NotFound" }
   | { kind: "NotRunning"; state: Turn["state"] }
+  | { kind: "HostSilent"; host: string }
   | { kind: "Unsupported"; detail: string };
 
 export type CancelTurn =
@@ -5327,10 +5328,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (given.kind === "Taken") return { kind: "Sent", steer: given.stored };
       if (given.answer.type === "OrderRefused" && given.answer.reason === "NotRunning")
         return { kind: "NotRunning", state: "Running" };
-      return {
-        kind: "Unsupported",
-        detail: `the turn did not get this steer: ${"detail" in given.answer ? given.answer.detail : given.answer.type}`,
-      };
+      if (given.answer.type === "OrderRefused") return { kind: "Unsupported", detail: given.answer.detail };
+      return { kind: "HostSilent", host: await this.hostName(tenantId, running.host_id) };
     }
     if (!running.takes_steers)
       return {

@@ -312,6 +312,8 @@ import { ListSecretSetsInput } from "./secret-set-list.ts";
 const UnprocessedSchema = z.object({ unprocessed: z.string() });
 export type Unprocessed = z.infer<typeof UnprocessedSchema>;
 const PrepareOfferInputSchema = PrepareTurnOfferInputSchema.extend({ boxId: StoredTurnOfferSchema.shape.boxId });
+const HostSilentSchema = z.object({ kind: z.literal("HostSilent"), host: z.string() });
+const SteerSentSchema = z.object({ sent: z.union([SteerTurnResultSchema.shape.sent, HostSilentSchema]) });
 export const PrepareOfferResultSchema = z.object({
   prepared: z.union([
     OfferReadySchema.extend({
@@ -715,7 +717,7 @@ export const TENANT_OPERATIONS = {
   sendTurn: { input: SendTurnInputSchema, result: SendTurnSentSchema },
   stopSession: { input: StopSessionInputSchema, result: StopSessionResultSchema },
   cancelTurn: { input: CancelTurnInputSchema, result: CancelTurnResultSchema },
-  steerTurn: { input: SteerTurnInputSchema, result: SteerTurnResultSchema },
+  steerTurn: { input: SteerTurnInputSchema, result: SteerSentSchema },
   listSteers: { input: ListSteersInputSchema, result: ListSteersResultSchema },
   archiveSession: { input: ArchiveSessionInputSchema, result: ArchiveSessionResultSchema },
   archiveBulkSessions: { input: ArchiveBulkSessionsInputSchema, result: ArchiveBulkSessionsResultSchema },

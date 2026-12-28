@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, type TestContext, test } from "node:test";
-import { type Channel, type HostLine, newLine } from "../../control-plane-test/test/channel.ts";
+import { type Channel, type HostLine, type HostMessage, newLine } from "../../control-plane-test/test/channel.ts";
 import { goTurn, type TurnOffer } from "../../control-plane-test/test/turns.ts";
 import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
 import { type Address, env, harness, openTenant, planFor, RESULT, supervisorApi } from "./hosted-tenant.ts";
@@ -168,8 +168,8 @@ test("a start that its host doesn't answer fails within three seconds and never 
   assert.deepEqual((await channel().next("TurnNotWanted")).turnIds, [turnId]);
 });
 
-test("a steer goes to the host at once", async (t) => {
-  const { call, channel, startNow } = await openLine(t, "steered");
+test("a steer goes to the host at once, and a host that gives no answer is told apart", async (t) => {
+  const { call, channel, line, startNow } = await openLine(t, "steered");
   const { sessionId } = await startNow();
   const { turnId } = await goTurn(channel(), sessionId);
   const { sent } = (await call("steerTurn", { turnId, steer: { prompt: "left" }, now: Date.now() })) as {
@@ -179,6 +179,14 @@ test("a steer goes to the host at once", async (t) => {
   const { steerId, prompt } = await channel().next("TurnSteer");
   assert.equal(prompt, "left");
   await channel().send({ type: "TurnSteerDelivered", turnId, steerId });
+
+  line.answers = false;
+  const unread = await call("steerTurn", { turnId, steer: { prompt: "right" }, now: Date.now() });
+  assert.deepEqual(unread, { sent: { kind: "HostSilent", host: "steered" } });
+  const stop = { sessionId, cancelledBy: "a person", now: Date.now() };
+  assert.deepEqual(await call("stopSession", stop), {
+    stopped: { kind: "CancelUnspoken", turnId, host: "steered" },
+  });
 });
 
 test("a host that is revoked ends the turns in its line with their prompts", async (t) => {
@@ -237,3 +245,34 @@ for (const [address, from] of [
     assert.equal((await turnOf(turnId)).state, "Failed");
   });
 }
+
+test("the same end of a turn a second time changes nothing, also when the next turn runs", async (t) => {
+  const { channel, startNow, send, cancel, turnOf, sessionOf } = await openLine(t, "repeated");
+  const { sessionId } = await startNow();
+  const { turnId, boxId } = await goTurn(channel(), sessionId);
+  const { turn: next } = await send(sessionId, "next");
+  const { turn: stopped } = await send(sessionId, "stopped");
+  await cancel(stopped.turnId);
+  const end = (id: string, reason: "HarnessExited" | "Cancelled"): HostMessage => ({
+    type: "TurnFailed",
+    turnId: id,
+    reason,
+    detail: "ended",
+    failedAt: new Date().toISOString(),
+  });
+  await channel().send(end(turnId, "HarnessExited"));
+  const ended = await turnOf(turnId);
+  await channel().send(end(turnId, "HarnessExited"));
+  assert.deepEqual(await turnOf(turnId), ended);
+  assert.equal((await goTurn(channel(), sessionId, boxId)).turnId, next.turnId);
+  for (const again of [
+    end(turnId, "HarnessExited"),
+    end(stopped.turnId, "Cancelled"),
+    end(stopped.turnId, "Cancelled"),
+  ])
+    await channel().send(again);
+  assert.deepEqual(await turnOf(turnId), ended);
+  assert.equal((await turnOf(stopped.turnId)).reason, "Cancelled");
+  assert.equal((await turnOf(next.turnId)).state, "Running");
+  assert.equal((await sessionOf(sessionId)).state, "Running");
+});

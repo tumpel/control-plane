@@ -933,6 +933,14 @@ export const sendFailure = (
   };
 };
 
+const hostSilent = (host: string, outcome: string, retry: string): Refused =>
+  refuse(409, {
+    code: "HostOffline",
+    title: "Host gave no answer",
+    detail: `host ${host} gave no answer within 3 seconds, so ${outcome}`,
+    fix: `Check that tumpel-supervisor runs on that host and reaches the control plane, then ${retry}`,
+  });
+
 export const stopSession = async (
   env: Env,
   caller: Caller,
@@ -953,14 +961,8 @@ export const stopSession = async (
   if (stopped.kind === "Stopping") return ok(stopped.session);
   if (stopped.kind === "NotFound") return sessionNotFound(sessionId);
   if (stopped.kind === "Archived") return sessionArchived(sessionId, "stop");
-  if (stopped.kind === "CancelUnspoken") {
-    return refuse(409, {
-      code: "HostOffline",
-      title: "Host gave no answer",
-      detail: `host ${stopped.host} gave no answer within 3 seconds, so turn ${stopped.turnId} still runs`,
-      fix: "Check that tumpel-supervisor runs on that host and reaches the control plane, then stop the session again",
-    });
-  }
+  if (stopped.kind === "CancelUnspoken")
+    return hostSilent(stopped.host, `turn ${stopped.turnId} may still run`, "stop the session again");
   return refuse(409, {
     code: "TurnInFlight",
     title: "A turn is running",
@@ -1216,6 +1218,7 @@ export const steerTurn = async (
       fix: "Send the prompt as the session's next turn instead",
     });
   }
+  if (sent.kind === "HostSilent") return hostSilent(sent.host, `turn ${turnId} may not get this steer`, "steer again");
   return refuse(409, {
     code: "SteerUnsupported",
     title: "Turn takes no steer",

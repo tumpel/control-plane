@@ -1,4 +1,5 @@
 import { type and, asc, count, eq } from "drizzle-orm";
+import { errorOf } from "./backoff.ts";
 import type { HostOrder, OrderAnswer } from "./channel/protocol.ts";
 import { type DurableStorage, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
@@ -91,7 +92,7 @@ export class HostLine {
       Math.max(0, answerBy - Date.now()),
       "the host",
       this.host(hostId).order(hostId, order, new Date(answerBy).toISOString()),
-    ).catch((error: unknown) => ({ type: "OrderUnanswered", detail: String(error) }));
+    ).catch((error: unknown) => ({ type: "OrderUnanswered", detail: errorOf(error).message }));
   }
 
   async give<Stored>(
