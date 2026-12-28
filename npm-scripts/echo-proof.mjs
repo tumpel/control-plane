@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { BoxDiskLimit, BoxMemoryLimit } from "@tumpel/schemas";
+import { derivedId } from "../packages/control-plane/src/id.ts";
 import { HOST_PRESSURE_FLOOR_MIB } from "../packages/control-plane/src/placement.ts";
 import { githubToken } from "./credentials.mjs";
 
@@ -33,7 +33,7 @@ const ISO_TIME = /\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|[+-]\d{2}:\d{2})/g;
 const TIME_FIELD = /"(\w*(?:duration|timestamp|_ms|_at))":\s*(?:"[^"]*"|[\d.]+)/g;
 const VERSION = /\bv?\d+\.\d+\.\d+(?:-rc\.\d+)?\b/g;
 
-export const scrub = (text, addresses) =>
+const scrub = (text, addresses) =>
   addresses
     .reduce((left, address) => left.replaceAll(address, "<address>"), text)
     .replace(UUID, "<id>")
@@ -46,6 +46,11 @@ const fail = (message) => {
   throw new Failed(message);
 };
 
+const die = (message) => {
+  console.error(`proof:echo: ${message}`);
+  process.exit(1);
+};
+
 const says = (value, text) =>
   value === text ||
   (typeof value === "object" && value !== null && Object.values(value).some((each) => says(each, text)));
@@ -55,17 +60,17 @@ const tail = (path) => logged(path).trimEnd().split("\n").slice(-15).join("\n");
 
 const settings = () => {
   const { values } = parseArgs({ options: { new: { type: "string" }, deploy: { type: "string" } } });
-  const { TUMPEL_PROOF_CLIENT_ID, TUMPEL_PROOF_CLIENT_SECRET, ...childEnv } = process.env;
+  const { TUMPEL_PROOF_CLIENT_ID, TUMPEL_PROOF_CLIENT_SECRET, ...callerEnv } = process.env;
   const old = process.env.TUMPEL_API_URL || process.env.TUMPEL_PROOF_ENDPOINT;
   const next = values.new || process.env.TUMPEL_SUPERVISOR_API_URL;
   const supervisor = process.env.TUMPEL_PROOF_SUPERVISOR;
-  if (!old) fail("TUMPEL_API_URL is unset; set it to the address of the control plane");
-  if (!next) fail("pass --new, or set TUMPEL_SUPERVISOR_API_URL, with the address of the supervisor API");
-  if (new URL(old).origin === new URL(next).origin) fail(`the new address ${next} is the old address`);
+  if (!old) die("TUMPEL_API_URL is unset; set it to the address of the control plane");
+  if (!next) die("pass --new, or set TUMPEL_SUPERVISOR_API_URL, with the address of the supervisor API");
+  if (new URL(old).origin === new URL(next).origin) die(`the new address ${next} is the old address`);
   if (!TUMPEL_PROOF_CLIENT_ID || !TUMPEL_PROOF_CLIENT_SECRET)
-    fail("set TUMPEL_PROOF_CLIENT_ID and TUMPEL_PROOF_CLIENT_SECRET, or run this through npm run proof");
+    die("set TUMPEL_PROOF_CLIENT_ID and TUMPEL_PROOF_CLIENT_SECRET, or run this through npm run proof");
   if (!supervisor || !existsSync(supervisor))
-    fail("TUMPEL_PROOF_SUPERVISOR is not a file; set it to a tumpel-supervisor binary that knows run --echo");
+    die("TUMPEL_PROOF_SUPERVISOR is not a file; set it to a tumpel-supervisor binary that knows run --echo");
   return {
     old: new URL(old).origin,
     next: new URL(next).origin,
@@ -73,9 +78,10 @@ const settings = () => {
     supervisor: resolve(supervisor),
     clientId: TUMPEL_PROOF_CLIENT_ID,
     clientSecret: TUMPEL_PROOF_CLIENT_SECRET,
-    repositoryToken: githubToken(fail),
-    childEnv: {
-      ...childEnv,
+    repositoryToken: githubToken(die),
+    callerEnv,
+    echoEnv: {
+      ...callerEnv,
       TUMPEL_SUPERVISOR_DIR: HOST_DIR,
       XDG_CACHE_HOME: join(HOST_DIR, "cache"),
       XDG_CONFIG_HOME: join(HOST_DIR, "config"),
@@ -153,7 +159,7 @@ const TURNS = [
 ];
 
 const main = async () => {
-  const { old, next, deploy, supervisor, clientId, clientSecret, repositoryToken, childEnv } = settings();
+  const { old, next, deploy, supervisor, clientId, clientSecret, repositoryToken, callerEnv, echoEnv } = settings();
   process.env.TUMPEL_API_URL = old;
   const { api: signedOut, must, signIn } = await import("@tumpel/control-plane-seed/client");
   const { remove } = await import("@tumpel/control-plane-seed/run");
@@ -168,19 +174,15 @@ const main = async () => {
 
   const waitFor = async (what, seconds, probe) => {
     const deadline = Date.now() + seconds * 1000;
-    let last = "";
+    let last;
     while (Date.now() < deadline) {
       interrupted?.throwIfAborted();
-      const { value, error } = await probe().then(
-        (value) => ({ value }),
-        (error) => ({ error }),
-      );
-      if (error instanceof Failed) throw error;
+      const { value, seen } = await probe();
       if (value) return value;
-      last = error === undefined ? "" : `; last seen: ${error.message}`;
+      last = seen;
       await pause(1000);
     }
-    return fail(`${what} did not happen within ${seconds} seconds${last}`);
+    return fail(`${what} did not happen within ${seconds} seconds${last === undefined ? "" : `; last seen: ${last}`}`);
   };
 
   let api;
@@ -219,7 +221,7 @@ const main = async () => {
       const sessions = () => every("/v1/sessions", { personaId, limit: 50 });
       await waitFor("deleting the echo's sessions", 120, async () => {
         for (const { sessionId } of await sessions()) await remove(api, "Session", sessionId);
-        return (await sessions()).length === 0;
+        return { value: (await sessions()).length === 0 };
       });
       await remove(api, "Persona", personaId);
     }
@@ -242,10 +244,7 @@ const main = async () => {
   };
 
   const enterTenant = async () => {
-    const hex = createHash("sha256").update(`tenant:${clientId}`).digest("hex");
-    const tenantId = [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20, 32)].join(
-      "-",
-    );
+    const tenantId = await derivedId("tenant", clientId);
     const deviceName = `${HOST}-${randomBytes(4).toString("hex")}`;
     api = await signIn(deviceName, {
       tenantId,
@@ -291,7 +290,7 @@ const main = async () => {
     const enrolled = spawnSync(supervisor, ["enrol", "--endpoint", next, "--token-file", "-", "--name", HOST], {
       input: `${token}\n`,
       encoding: "utf8",
-      env: childEnv,
+      env: echoEnv,
       timeout: 60_000,
     });
     if (enrolled.error) fail(`${supervisor} enrol did not run: ${enrolled.error.message}`);
@@ -306,11 +305,11 @@ const main = async () => {
       if (echo.failed) fail(`${supervisor} did not start: ${echo.failed.message}`);
       if (echo.exitCode !== null || echo.signalCode !== null)
         fail(`the echo ended by itself with ${echo.exitCode ?? echo.signalCode}`);
-      return logged(ECHO_LOG).slice(from).includes(line);
+      return { value: logged(ECHO_LOG).slice(from).includes(line) };
     });
     const { usage } = await waitFor("the echo's host reading Online", CONNECT_SECONDS, async () => {
       const host = await get("/v1/hosts/{hostId}", { path: { hostId } });
-      return host.presence === "Online" && host;
+      return { value: host.presence === "Online" && host, seen: `the host reads ${host.presence}` };
     });
     if (usage.memoryAvailableMib < HOST_PRESSURE_FLOOR_MIB || usage.memoryBudgetMib < BoxMemoryLimit.MinMib)
       fail(
@@ -322,7 +321,7 @@ const main = async () => {
     writeFileSync(HOST_CONFIG, JSON.stringify({ ...JSON.parse(readFileSync(HOST_CONFIG, "utf8")), endpoint }));
     const from = logged(ECHO_LOG).length;
     const log = openSync(ECHO_LOG, "a", 0o600);
-    const child = spawn(supervisor, ["run", "--echo"], { stdio: ["ignore", log, log], env: childEnv });
+    const child = spawn(supervisor, ["run", "--echo"], { stdio: ["ignore", log, log], env: echoEnv });
     child.once("error", (error) => {
       child.failed = error;
     });
@@ -333,7 +332,7 @@ const main = async () => {
 
   const stopEcho = async () => {
     echo.kill("SIGTERM");
-    await waitFor("the echo stopping", 60, async () => echo.exitCode !== null || echo.signalCode !== null);
+    await waitFor("the echo stopping", 60, async () => ({ value: echo.exitCode !== null || echo.signalCode !== null }));
     if (echo.exitCode !== 0) fail(`the echo stopped with ${echo.exitCode ?? echo.signalCode}, not with 0`);
   };
 
@@ -342,7 +341,7 @@ const main = async () => {
     const command = spawn(deploy, {
       shell: true,
       stdio: ["ignore", log, log],
-      env: childEnv,
+      env: callerEnv,
       signal: AbortSignal.any([interrupted, AbortSignal.timeout(DEPLOY_SECONDS * 1000)]),
     });
     closeSync(log);
@@ -377,24 +376,23 @@ const main = async () => {
       stop: (cancelTurn) => post("/v1/sessions/{sessionId}/stop", { ...session(), query: { cancelTurn } }),
       shows: (turnId, text) =>
         waitFor(`the transcript line "${text}"`, TURN_SECONDS, async () => {
-          if ((await linesOf(sessionId, turnId)).some((line) => says(JSON.parse(line.text), text))) return true;
+          if ((await linesOf(sessionId, turnId)).some((line) => says(JSON.parse(line.text), text)))
+            return { value: true };
           const turn = await turnOf(turnId);
           if (turn.state === "Failed")
             fail(`the turn failed before the line "${text}": ${turn.reason}: ${turn.detail}`);
-          throw new Error(`the turn reads ${turn.state}`);
+          return { seen: `the turn reads ${turn.state}` };
         }),
       ended: (turnId) =>
         waitFor("the end of the turn", TURN_SECONDS, async () => {
           const turn = await turnOf(turnId);
-          if (turn.state === "Completed" || turn.state === "Failed") return true;
-          throw new Error(`the turn reads ${turn.state}`);
+          return { value: turn.state === "Completed" || turn.state === "Failed", seen: `the turn reads ${turn.state}` };
         }),
       stored: (turnId) =>
-        waitFor("the stored snapshot of the turn", TURN_SECONDS, async () =>
-          (await every("/v1/sessions/{sessionId}/snapshots", {}, { sessionId })).some(
-            (snapshot) => snapshot.turnId === turnId && snapshot.outcome.state === "Stored",
-          ),
-        ),
+        waitFor("the stored snapshot of the turn", TURN_SECONDS, async () => {
+          const snapshots = await every("/v1/sessions/{sessionId}/snapshots", {}, { sessionId });
+          return { value: snapshots.some((each) => each.turnId === turnId && each.outcome.state === "Stored") };
+        }),
       restart: async () => {
         await stopEcho();
         await startEcho(endpoint);
@@ -410,8 +408,7 @@ const main = async () => {
         if (!["Stopping", "Stopped", "Failed"].includes(await state())) await on.stop(false);
         const rested = await waitFor("the session stopping", TURN_SECONDS, async () => {
           const now = await state();
-          if (now === "Stopped" || now === "Failed") return now;
-          throw new Error(`the session reads ${now}`);
+          return { value: (now === "Stopped" || now === "Failed") && now, seen: `the session reads ${now}` };
         });
         const records = [];
         for (const { turnId } of turns) {
@@ -439,11 +436,11 @@ const main = async () => {
   const runTurns = async (endpoint, personaId) => {
     const results = [];
     for (const { step, ends, run: drive } of run) {
+      console.log(`  ${step}`);
       const started = Date.now();
       const on = sessionAt(endpoint, personaId);
-      const result = await drive(on)
-        .then(on.record)
-        .catch((error) => fail(`at ${endpoint}, turn ${step}: ${error.message}`));
+      await drive(on);
+      const result = await on.record();
       const seen = result.turns.map(({ state, reason }) => (reason === undefined ? state : `${state} ${reason}`));
       const delivered = result.turns.every(({ steers }) => steers.every((steer) => steer.endsWith(": Delivered")));
       if (seen.join() !== ends.join() || !delivered)
@@ -451,7 +448,7 @@ const main = async () => {
           `at ${endpoint}, turn ${step}: expected ${ends.join(", ")} with every steer Delivered, and got\n${JSON.stringify(result, null, 2)}`,
         );
       results.push({ turn: step, ...result });
-      console.log(`  ${step}: ${seen.join(", ")} (${Math.round((Date.now() - started) / 1000)} s)`);
+      console.log(`     ${seen.join(", ")} (${Math.round((Date.now() - started) / 1000)} s)`);
     }
     return `${JSON.stringify(results, null, 2)}\n`;
   };
@@ -513,8 +510,4 @@ const main = async () => {
   process.exit(failure === undefined && unclean === undefined ? 0 : 1);
 };
 
-if (process.argv[1] === fileURLToPath(import.meta.url))
-  await main().catch((error) => {
-    console.error(`proof:echo: FAILED: ${error instanceof Failed ? error.message : error.stack}`);
-    process.exit(1);
-  });
+await main();
