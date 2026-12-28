@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { BoxDiskLimit, BoxMemoryLimit } from "@tumpel/schemas";
 import { HOST_PRESSURE_FLOOR_MIB } from "../packages/control-plane/src/placement.ts";
+import { githubToken } from "./credentials.mjs";
 
 const LIVE_TENANT = "13648761-0cbe-413a-9edf-989c480ef4dd";
 const PROOF_TENANT_NAME = "Tumpel proof";
@@ -72,6 +73,7 @@ const settings = () => {
     supervisor: resolve(supervisor),
     clientId: TUMPEL_PROOF_CLIENT_ID,
     clientSecret: TUMPEL_PROOF_CLIENT_SECRET,
+    repositoryToken: githubToken(fail),
     childEnv: {
       ...childEnv,
       TUMPEL_SUPERVISOR_DIR: HOST_DIR,
@@ -151,7 +153,7 @@ const TURNS = [
 ];
 
 const main = async () => {
-  const { old, next, deploy, supervisor, clientId, clientSecret, childEnv } = settings();
+  const { old, next, deploy, supervisor, clientId, clientSecret, repositoryToken, childEnv } = settings();
   process.env.TUMPEL_API_URL = old;
   const { api: signedOut, must, signIn } = await import("@tumpel/control-plane-seed/client");
   const { remove } = await import("@tumpel/control-plane-seed/run");
@@ -266,7 +268,10 @@ const main = async () => {
     const value = `sk-ant-${randomBytes(16).toString("hex")}`;
     const { secretSetId } = await post("/v1/secret-sets", undefined, {
       name: PERSONA,
-      secrets: [{ kind: "ApiKey", name: "ANTHROPIC_API_KEY", provider: "Anthropic", value }],
+      secrets: [
+        { kind: "ApiKey", name: "ANTHROPIC_API_KEY", provider: "Anthropic", value },
+        { kind: "Variable", name: "GITHUB_TOKEN", value: repositoryToken },
+      ],
     });
     const { personaId } = await post("/v1/personas", undefined, {
       name: PERSONA,
@@ -281,6 +286,7 @@ const main = async () => {
 
   const enrol = async () => {
     rmSync(HOST_DIR, { recursive: true, force: true });
+    rmSync(ECHO_LOG, { force: true });
     const { token } = await post("/v1/enrolment-tokens", undefined, { expiresInSeconds: 600 });
     const enrolled = spawnSync(supervisor, ["enrol", "--endpoint", next, "--token-file", "-", "--name", HOST], {
       input: `${token}\n`,
