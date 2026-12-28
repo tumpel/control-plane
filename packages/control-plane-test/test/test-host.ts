@@ -5,7 +5,12 @@ import { type Channel, dial, type GuestRange } from "./channel.ts";
 
 export type TestHost = { hostId: string; dial(key?: KeyObject, guest?: GuestRange, received?: number): Channel };
 
-export const enrolTestHost = async (run: Run, placement: "Open" | "Paused", name = "host"): Promise<TestHost> => {
+export const enrolTestHost = async (
+  run: Run,
+  placement: "Open" | "Paused",
+  name = "host",
+  origin = apiUrl,
+): Promise<TestHost> => {
   const keys = generateKeyPairSync("ed25519");
   const publicKey = Buffer.from(keys.publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
   const { token } = must(
@@ -14,6 +19,7 @@ export const enrolTestHost = async (run: Run, placement: "Open" | "Paused", name
   );
   const { hostId } = must(
     await run.api.POST("/v1/hosts/enrol", {
+      baseUrl: origin,
       body: {
         name: `${run.prefix}${name}`,
         architecture: "Amd64",
@@ -35,7 +41,6 @@ export const enrolTestHost = async (run: Run, placement: "Open" | "Paused", name
   }
   return {
     hostId,
-    dial: (key = keys.privateKey, guestProtocol, received) =>
-      dial({ origin: apiUrl, hostId, key, guestProtocol, received }),
+    dial: (key = keys.privateKey, guestProtocol, received) => dial({ origin, hostId, key, guestProtocol, received }),
   };
 };

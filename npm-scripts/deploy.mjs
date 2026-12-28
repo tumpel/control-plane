@@ -9,6 +9,7 @@ import { deployedProtocolBreaks } from "./dashboard-protocol.mjs";
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const CONTROL_PLANE = join(ROOT, "packages", "control-plane");
 const DASHBOARD = join(ROOT, "packages", "dashboard-site");
+const SUPERVISOR_API = join(ROOT, "packages", "supervisor-api");
 const STAGE = process.env.TUMPEL_STAGE ?? "dev";
 const BUILDER_BUCKET = "tumpel-builder-secrets";
 const HANDOFF_OBJECT = `infra-outputs-${STAGE}.json`;
@@ -140,4 +141,5 @@ try {
 } finally {
   unlinkSync(config);
 }
+wrangler(SUPERVISOR_API, ["deploy"]);
 console.log(`Deployed ${apiOrigin} and ${dashboardOrigin}.`);
