@@ -297,6 +297,7 @@ import { handleSmartSubscriptions } from "./smart-subscriptions.ts";
 import { handleSubscriptions } from "./subscriptions.ts";
 import type { PersonaPatch, PersonaWrite, Tenant } from "./tenant";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
+import type { SignedHostTenant } from "./tenant-hosts.ts";
 import type { TenantMetrics } from "./tenant-metrics";
 import { handleTriggers } from "./triggers.ts";
 import { TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
@@ -323,6 +324,7 @@ export interface Env extends SignerEnv, MetricSinkEnv {
   EVENTS: DurableObjectNamespace<EventChannel>;
   WEBHOOKS: DurableObjectNamespace<WebhookSender>;
   HOST: DurableObjectNamespace<HostChannel>;
+  HOST_ORDERS: { getByName(hostId: string): SignedHostTenant["orders"] };
   TENANT_METRICS: DurableObjectNamespace<TenantMetrics>;
   METRICS: AnalyticsEngineDataset;
   METRICS_DATASET: string;
@@ -2394,8 +2396,8 @@ const ROUTES: Record<string, Route> = {
   "GET /v1/releases/rollout": open(handleReleaseRollout),
   "GET /v1/releases/install.sh": open(handleInstallScript),
   [`GET ${DEVICE_PAGE}`]: open(handleDevicePage),
-  [`POST /mcp`]: (request, _url, env) => handleMcp(request, env),
-  [`GET /mcp`]: (request, _url, env) => handleMcp(request, env),
+  "POST /mcp": (request, _url, env) => handleMcp(request, env),
+  "GET /mcp": (request, _url, env) => handleMcp(request, env),
   [`POST ${REGISTER_PATH}`]: open((request, _url, env) => handleRegister(request, env)),
   [`GET ${AUTHORIZE_PATH}`]: open(handleAuthorize),
   [`GET ${CONSENT_PATH}`]: open(handleConsent),

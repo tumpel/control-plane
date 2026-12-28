@@ -1,19 +1,19 @@
 import type { HostOrders } from "./host-orders.ts";
 import { problem } from "./problem.ts";
+import { answerHost, REQUESTS, type RequestsEnv } from "./requests.ts";
 import { signIn } from "./sign-in.ts";
 
 export { HostOrders } from "./host-orders.ts";
 
-interface Env {
-  DB: D1Database;
+interface Env extends RequestsEnv {
   HOST: DurableObjectNamespace;
   HOST_ORDERS: DurableObjectNamespace<HostOrders>;
-  CONTROL_PLANE: Fetcher;
   EDGE_GUARD: RateLimit;
 }
 
 const CHANNEL_PATH = /^\/v1\/hosts\/([^/]+)\/channel$/;
 const ORDERS_PATH = /^\/v1\/hosts\/([^/]+)\/orders$/;
+const REQUEST_PATH = /^\/v1\/hosts\/([^/]+)\/(heartbeat|messages)$/;
 const CONTROL_PLANE_CALLS: ReadonlySet<string> = new Set(["POST /v1/hosts/enrol", "GET /v1/releases/current"]);
 const GUARD_WINDOW_SECONDS = 60;
 
@@ -47,6 +47,8 @@ export default {
     const path = new URL(request.url).pathname;
     const ordersOf = request.method === "GET" ? ORDERS_PATH.exec(path)?.[1] : undefined;
     if (ordersOf !== undefined) return openOrders(request, env, ordersOf);
+    const [, hostId, asked] = (request.method === "POST" && REQUEST_PATH.exec(path)) || [];
+    if (hostId !== undefined) return answerHost(request, env, hostId, REQUESTS[asked as keyof typeof REQUESTS]);
     const target = targetOf(request, path, env);
     if (target === null) {
       return problem(404, {

@@ -44,7 +44,12 @@ export const signIn = async (db: D1Database, request: Request, hostId: string, b
       HOST_READ_MS,
       "the hosts table",
       centralDb(db)
-        .select({ tenantId: hosts.tenantId, publicKey: hosts.publicKey, state: hosts.state })
+        .select({
+          tenantId: hosts.tenantId,
+          publicKey: hosts.publicKey,
+          state: hosts.state,
+          drainUntil: hosts.drainUntil,
+        })
         .from(hosts)
         .where(eq(hosts.hostId, hostId))
         .get(),
@@ -68,7 +73,7 @@ export const signIn = async (db: D1Database, request: Request, hostId: string, b
       fix: "Enrol the host again with tumpel-supervisor enrol",
     });
   }
-  if (host.state === "Revoked") {
+  if (host.state === "Revoked" && host.drainUntil <= now) {
     return refuse(403, {
       code: "HostRevoked",
       title: "Host revoked",
