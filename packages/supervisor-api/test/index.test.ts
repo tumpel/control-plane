@@ -17,6 +17,7 @@ before(async () => {
         env: "dev",
         vars: { DASHBOARD_ORIGIN: "http://dashboard.localhost" },
       },
+      { configPath: "../clock/wrangler.jsonc", env: "dev" },
     ],
   });
   await harness.listen();
