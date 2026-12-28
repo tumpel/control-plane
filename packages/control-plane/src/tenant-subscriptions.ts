@@ -457,7 +457,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       waking.has(sessionId) ||
       this.records.openTurns(session).some(inFlight) ||
       this.line.of(sessionId).length > 0 ||
-      this.work.wakes((subscriptionId) => this.records.subscription(subscriptionId)?.sessionId === sessionId)
+      this.activeSubscriptions(sessionId).some(({ subscriptionId }) => this.work.wakes(subscriptionId))
     );
   }
 
