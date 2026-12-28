@@ -12,5 +12,5 @@
     "types": ["@cloudflare/workers-types"],
     "allowImportingTsExtensions": true
   },
-  "include": ["src"]
+  "include": ["src", "test/order-giver.ts"]
 }

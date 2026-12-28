@@ -12,5 +12,5 @@
     "types": ["node"],
     "allowImportingTsExtensions": true
   },
-  "include": ["."]
+  "include": ["*.test.ts"]
 }
