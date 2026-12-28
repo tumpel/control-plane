@@ -31,6 +31,7 @@ import {
   PERSONA_CHANNEL_PROTOCOL,
   type Port,
   type PreparedClaudeSetup,
+  type PreparedMessage,
   type PreparedOffer,
   parseEnvelope,
   type ReportedUsage,
@@ -44,6 +45,7 @@ import {
   type StoredOffer,
   sequence,
   TOOLS_CHANNEL_PROTOCOL,
+  type TurnOffer,
   UNNAMED_MODEL_CHANNEL_PROTOCOL,
   UNNAMED_MODEL_GUEST_PROTOCOL,
 } from "./protocol.ts";
@@ -175,7 +177,7 @@ const verifies = async (publicKey: string, signature: string, bytes: Uint8Array<
   return crypto.subtle.verify({ name: "Ed25519" }, imported, signed, bytes);
 };
 
-export const preparedOffer = (stored: StoredOffer, prepared: PreparedOffer): ControlMessage => {
+export const preparedOffer = (stored: StoredOffer, prepared: PreparedOffer): PreparedMessage => {
   if (prepared.kind === "Withdrawn") return { type: "TurnWithdrawn", turnId: stored.turnId };
   const {
     harnessVersion,
@@ -208,7 +210,7 @@ export const preparedOffer = (stored: StoredOffer, prepared: PreparedOffer): Con
   };
 };
 
-export const prepare = async (stored: StoredControlMessage, context: ControlContext): Promise<ControlMessage> => {
+export const prepare = async (stored: StoredControlMessage, context: ControlContext): Promise<PreparedMessage> => {
   if (stored.type === "ClaudeSetupBoxOffer" || stored.type === "ClaudeSetupBoxCode") {
     return (await context.prepareClaudeSetup(stored)).message;
   }
@@ -217,7 +219,7 @@ export const prepare = async (stored: StoredControlMessage, context: ControlCont
 };
 
 const spokenAt = (
-  message: ControlMessage,
+  message: PreparedMessage,
   connection: OpenConnection | Extract<ControlConnection, { phase: "Welcoming" }>,
 ): SpokenMessage => {
   const { protocolVersion } = connection;
@@ -229,9 +231,17 @@ const spokenAt = (
   }
   if (message.type === "TurnOffer" && message.model === undefined && connection.unnamedModel !== true)
     return { type: "TurnWithdrawn", turnId: message.turnId };
+  if ("notWantedTurnIds" in message && message.notWantedTurnIds !== undefined)
+    return { type: "TurnNotWanted", turnIds: message.notWantedTurnIds };
   if (message.type === "TurnOffer" && protocolVersion >= LIFECYCLE_CHANNEL_PROTOCOL) {
-    const { boxRetention: _retention, idleSeconds: _idle, maxIdleSeconds: _maxIdle, ...offer } = message;
-    return offer;
+    const {
+      boxRetention: _retention,
+      idleSeconds: _idle,
+      maxIdleSeconds: _maxIdle,
+      joinedTurnIds,
+      ...offer
+    }: TurnOffer & { joinedTurnIds?: string[] } = message;
+    return joinedTurnIds === undefined ? offer : { type: "TurnGo", offer, joinedTurnIds };
   }
   if (message.type === "TurnOffer" && protocolVersion < PERSONA_CHANNEL_PROTOCOL) {
     const { personaId: _persona, personaName: _name, ...offer } = message;
@@ -332,7 +342,7 @@ export const send = async (
   connection: ControlConnection,
   message: StoredControlMessage,
   context: ControlContext,
-  prepared?: ControlMessage,
+  prepared?: PreparedMessage,
   request?: SnapshotRequest,
 ): Promise<void> => {
   const frame = store(message, connection, context, request);
@@ -560,6 +570,8 @@ export const receive = async (
   if (envelope.type === "Hello") {
     return close(context.port, CloseCode.ProtocolError, "Hello arrived twice on one connection");
   }
+  if (envelope.type === "OrderTaken" || envelope.type === "LineTurns" || envelope.type === "OrderRefused")
+    return { connection, event: { kind: "None" } };
   const sent = envelope.ack > connection.acked ? context.ledger.sent() : connection.acked;
   if (envelope.ack > sent) {
     return close(

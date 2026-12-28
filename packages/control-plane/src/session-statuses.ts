@@ -13,7 +13,7 @@ type TenantDb = DurableDb<typeof tenantSchema>;
 
 export type ListedStatus = { createdAt: number; status: SessionStatus };
 
-const { prebuildRecords, queuedStarts, sessionRecords, sessionRecordTags, turnRecords } = tenantSchema;
+const { lineTurns, prebuildRecords, queuedStarts, sessionRecords, sessionRecordTags, turnRecords } = tenantSchema;
 const listed = SessionDetailsSchema.pick({ tags: true, openTurnIds: true }).shape;
 
 const iso = (at: number): string => new Date(at).toISOString();
@@ -90,7 +90,12 @@ const selectTurns = (db: TenantDb, { openTurnIds, lastTurnId, lastTurnState }: O
 type TurnRow = ReturnType<typeof selectTurns>[number];
 type Shown = { state: string; at: string };
 
-const statusOf = (row: OpenRow, turns: readonly TurnRow[], silentSince: ReadonlyMap<string, number>): SessionStatus => {
+const statusOf = (
+  row: OpenRow,
+  turns: readonly TurnRow[],
+  lined: number,
+  silentSince: ReadonlyMap<string, number>,
+): SessionStatus => {
   const shown = (state: string, at: number, onHost: string | null): Shown => {
     const heardAt = onHost === null ? undefined : silentSince.get(onHost);
     return heardAt === undefined ? { state, at: iso(at) } : { state: "Unknown", at: iso(Math.max(at, heardAt)) };
@@ -111,7 +116,7 @@ const statusOf = (row: OpenRow, turns: readonly TurnRow[], silentSince: Readonly
     repository,
     tags,
     lastTurn: { turnId: lastTurnId, state: lastTurn.state, changedAt: lastTurn.at, reason: last?.reason },
-    waitingTurns: behindFirst(turns),
+    waitingTurns: behindFirst(turns) + lined,
   });
 };
 
@@ -125,7 +130,7 @@ export const placedStatuses = (
   const rows = selectOpen(db, filter);
   return rows.map((row) => ({
     createdAt: row.createdAt,
-    status: statusOf(row, selectTurns(db, row), silentSince),
+    status: statusOf(row, selectTurns(db, row), db.$count(lineTurns, eq(lineTurns.sessionId, row.sessionId)), silentSince),
   }));
 };
 

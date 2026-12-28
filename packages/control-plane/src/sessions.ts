@@ -297,6 +297,14 @@ export const unplaced = (
     return neverPlaceableProblem({ reason: "NotReleased", image: first.image }, retry);
   }
   const detail = hosts.map(why).join(", ");
+  if (hosts.length === 1 && first?.reason === "NotOnline" && first.host.state === "Online") {
+    return refuse(409, {
+      code: "HostDegraded",
+      title: "Host gave no answer",
+      detail: `host ${first.host.name} did not take the prompt within 3 seconds, so it does not run`,
+      fix: `Check that tumpel-supervisor runs on that host and reaches the control plane, then ${retry}`,
+    });
+  }
   if (degradedOnly(hosts)) {
     return refuse(409, {
       code: "HostDegraded",
@@ -945,6 +953,14 @@ export const stopSession = async (
   if (stopped.kind === "Stopping") return ok(stopped.session);
   if (stopped.kind === "NotFound") return sessionNotFound(sessionId);
   if (stopped.kind === "Archived") return sessionArchived(sessionId, "stop");
+  if (stopped.kind === "CancelUnspoken") {
+    return refuse(409, {
+      code: "HostOffline",
+      title: "Host gave no answer",
+      detail: `host ${stopped.host} gave no answer within 3 seconds, so turn ${stopped.turnId} still runs`,
+      fix: "Check that tumpel-supervisor runs on that host and reaches the control plane, then stop the session again",
+    });
+  }
   return refuse(409, {
     code: "TurnInFlight",
     title: "A turn is running",

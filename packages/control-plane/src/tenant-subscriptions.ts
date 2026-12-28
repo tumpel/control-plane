@@ -28,6 +28,7 @@ import { subscriptionSettingsOf } from "./subscription-settings.ts";
 import { epochMillis } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";
+import type { LineTurn } from "./tenant-line.ts";
 import {
   everySubscription,
   inFlight,
@@ -42,6 +43,7 @@ import {
 import {
   type FragmentPrompt,
   type Launch,
+  type Lined,
   type OfferedPrompt,
   type ReleaseCode,
   type Session,
@@ -49,7 +51,6 @@ import {
   type TurnRow,
   type TurnSettled,
 } from "./tenant-sessions.ts";
-import { CollectedWork } from "./tenant-work.ts";
 import { capacityFailure, nonTransientPauseMessage, REPEATED_NON_TRANSIENT_FAILURE_LIMIT } from "./turn-failures.ts";
 import { takeResend } from "./turn-resend.ts";
 import { wakingSessions } from "./wake-records.ts";
@@ -169,7 +170,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
   private due: Set<string> | null = null;
   private released = new Map<string, ReleaseCode>();
   private subscriptionAlarmDirty = false;
-  protected readonly work = new CollectedWork(() => this.ctx.storage);
 
   protected takeSubscriptionAlarmDirty(): boolean {
     const dirty = this.subscriptionAlarmDirty;
@@ -461,6 +461,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       details.rateLimitWakes.length > 0 ||
       waking.has(sessionId) ||
       this.records.openTurns(session).some(inFlight) ||
+      this.line.of(sessionId).length > 0 ||
       this.work.wakes((subscriptionId) => this.records.subscription(subscriptionId)?.sessionId === sessionId)
     );
   }
@@ -692,7 +693,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
   protected override promptSource(turnId: string): string {
     const { subscription } = this.records.presentTurn(turnId).details;
     if (subscription === undefined) return super.promptSource(turnId);
-    return `the events of subscription ${subscription.subscriptionId}`;
+    return eventsOf(subscription.subscriptionId);
   }
 
   protected override resends(turn: TurnRow): boolean {
@@ -731,10 +732,20 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const delivery = details.subscription;
     if (delivery === undefined) return super.fragmentPrompt(turn);
     if (delivery.composed) return { kind: "Composed", prompt };
-    const row = this.subscriptionRow(delivery.subscriptionId);
+    return this.deliveryFragment(delivery.subscriptionId, turn.turn_id);
+  }
+
+  protected override lineFragment(lined: Lined): FragmentPrompt & { source: string } {
+    const { sender, turnId } = lined;
+    if (sender.kind !== "Subscription") return super.lineFragment(lined);
+    return { ...this.deliveryFragment(sender.subscriptionId, turnId), source: eventsOf(sender.subscriptionId) };
+  }
+
+  private deliveryFragment(subscriptionId: string, turnId: string): FragmentPrompt {
+    const row = this.subscriptionRow(subscriptionId);
     const batch = this.batch(row);
     if (batch.kind === "Malformed") return { kind: "Uncomposable" };
-    return { kind: "Composed", prompt: batch.prompt, commit: () => this.commitBatch(turn.turn_id, row, batch) };
+    return { kind: "Composed", prompt: batch.prompt, commit: () => this.commitBatch(turnId, row, batch) };
   }
 
   private batch(row: SubscriptionRecord): SavedBatch | { kind: "Malformed"; cause: string } {
@@ -763,14 +774,17 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }
 
   private commitBatch(turnId: string, { subscriptionId, details }: SubscriptionRecord, batch: SavedBatch): void {
-    const { failedDeliveryTurnId } = details;
+    const { failedDeliveryTurnId, idleSignalEventId } = details;
+    const idleWake = idleSignalEventId === undefined ? undefined : subscriptionId;
     const failed = failedDeliveryTurnId === undefined ? null : this.records.presentTurn(failedDeliveryTurnId);
     this.records.updateTurn(turnId, {
       prompt: batch.prompt,
       details: {
         subscription: { subscriptionId, composed: true, lastEventId: batch.lastEventId },
         idleWakeSubscriptionId:
-          this.records.presentTurn(turnId).details.idleWakeSubscriptionId ?? failed?.details.idleWakeSubscriptionId,
+          this.records.presentTurn(turnId).details.idleWakeSubscriptionId ??
+          failed?.details.idleWakeSubscriptionId ??
+          idleWake,
       },
     });
     this.records.updateSubscription(subscriptionId, { details: { failedDeliveryTurnId: undefined } });
@@ -826,18 +840,27 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return null;
   }
 
-  protected wakeQueued(subscriptionId: string, now: number): void {
-    if (this.records.subscription(subscriptionId) === null) return;
-    this.records.transaction(() => {
-      const turnId = this.deliverIfDue(subscriptionId, now);
-      if (turnId !== null && this.subscriptionRow(subscriptionId).details.idleSignalEventId !== undefined)
-        this.records.updateTurn(turnId, { details: { idleWakeSubscriptionId: subscriptionId } });
+  protected async wakeQueued(tenantId: string, subscriptionId: string, now: number): Promise<void> {
+    const row = this.records.subscription(subscriptionId);
+    if (row === null || !this.hasDelivery(row)) return;
+    const session = toSessionRow(this.records.presentSession(row.sessionId));
+    const line = await this.lineOf(tenantId, session, session);
+    if (line === null) {
+      this.records.transaction(() => this.deliverIfDue(subscriptionId, now));
+      return;
+    }
+    const sender = { kind: "Subscription" as const, subscriptionId };
+    const sent = await this.sendToLine(tenantId, line, session, { prompt: row.prompt }, sender, now, () => {
+      const current = this.records.subscription(subscriptionId);
+      return current !== null && this.hasDelivery(current) ? null : { kind: "NotFound" };
     });
+    if (sent.kind === "Unplaced") throw new Error(`host ${line} did not take the events of ${subscriptionId}`);
   }
 
   private hasDelivery(row: SubscriptionRecord): boolean {
     if (row.state !== "Active" || this.records.session(row.sessionId) === null || this.deliveriesOf(row).length > 0)
       return false;
+    if (this.linedDeliveries(row).length > 0) return false;
     if (row.details.failedDeliveryTurnId !== undefined) return true;
     const active = this.activeSubscriptions();
     return this.records.hasEventAfter(row.cursorEventId, listened(row), (event) => this.reaches(row, event, active));
@@ -855,20 +878,24 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return turn.turn_id;
   }
 
+  private linedDeliveries({ sessionId, subscriptionId }: SubscriptionRecord): LineTurn[] {
+    return this.line
+      .of(sessionId)
+      .filter(({ sender }) => sender.kind === "Subscription" && sender.subscriptionId === subscriptionId);
+  }
+
   private cancelDelivery(row: SubscriptionRecord, now: number): void {
+    const detail =
+      "the subscription that queued this turn was paused, completed, ended or deleted, so the turn never ran";
+    const lined = this.linedDeliveries(row).map((turn) => ({ ...turn, sender: { kind: "ControlPlane" as const } }));
+    this.endLine(lined, "Cancelled", detail, now);
     const resend = this.records.session(row.sessionId)?.details.resend;
     const resent = resend === undefined ? null : this.records.presentTurn(resend.turnId);
     if (resent?.details.subscription?.subscriptionId === row.subscriptionId) takeResend(this.records, resent);
     for (const { turnId, phase } of this.deliveriesOf(row)) {
       if (phase !== "Waiting") continue;
       this.records.updateTurn(turnId, { details: { subscription: undefined } });
-      this.cancelWaiting(
-        row.sessionId,
-        turnId,
-        "Cancelled",
-        "the subscription that queued this turn was paused, completed, ended or deleted, so the turn never ran",
-        now,
-      );
+      this.cancelWaiting(row.sessionId, turnId, "Cancelled", detail, now);
     }
   }
 

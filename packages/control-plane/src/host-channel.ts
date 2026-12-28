@@ -19,15 +19,23 @@ import type {
   BoxHold,
   BoxOrder,
   ControlEnvelope,
-  ControlMessage,
   Frame,
   HostDiskFree,
   HostMessage,
+  HostOrder,
   MetricBatch,
+  OrderAnswer,
+  PreparedMessage,
   StoredControlMessage,
   TurnSteer,
 } from "./channel/protocol.ts";
-import { ANTIGRAVITY_CHANNEL_PROTOCOL, STEER_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
+import {
+  ANTIGRAVITY_CHANNEL_PROTOCOL,
+  LINE_CHANNEL_PROTOCOL,
+  OrderAnswerSchema,
+  parseEnvelope,
+  STEER_CHANNEL_PROTOCOL,
+} from "./channel/protocol.ts";
 import { passedHard, type SoftLimitPass } from "./client-rate.ts";
 import { sha256Hex } from "./crypto.ts";
 import { hostChannelProtocols, hostGuestProtocols, hosts } from "./db/central-schema.ts";
@@ -37,6 +45,7 @@ import { migrateDurableObject } from "./durable-migrate";
 import { HOST_MIGRATIONS } from "./host-migrations.ts";
 import { type OfferSent, supportsAntigravityGuest } from "./hosts";
 import { problem } from "./http";
+import { newId } from "./id.ts";
 import type { Env } from "./index";
 import { LIMITS_MAX_AGE_MS, limitsInForce, type RateLimit, readHostLimits } from "./limits.ts";
 import { metricSink, operationalIndex, writeOperationalMetric, writeRateRefused } from "./metrics-sink.ts";
@@ -57,7 +66,8 @@ import type { SnapshotRequest } from "./tenant-records.ts";
 import type { HostReply } from "./tenant-sessions";
 import { splitTurnMemory } from "./turn-memory-metrics.ts";
 import { costTurnIds, stampTurnPoints } from "./turn-metrics.ts";
-import type { HostDoor } from "./work.ts";
+import { within } from "./within.ts";
+import type { HostDoor, HostOrders, OrderUnanswered } from "./work.ts";
 
 const CLOSE_REASON_LIMIT = 120;
 
@@ -113,10 +123,15 @@ const chunksOf = <T>(items: T[]): T[][] =>
     items.slice(index * STORAGE_KEYS_PER_CALL, (index + 1) * STORAGE_KEYS_PER_CALL),
   );
 
-const tenantRelevant = (beat: Heartbeat, heldTurnIds: string[], boxCapacity: number, framesSent: number): unknown => [
+const tenantRelevant = (
+  beat: Heartbeat,
+  heldTurnIds: string[],
+  heldSessionIds: string[],
+  boxCapacity: number, framesSent: number,
+): unknown => [
   framesSent,
   heldTurnIds.toSorted(),
-  beat.heldSessionIds.toSorted(),
+  heldSessionIds.toSorted(),
   beat.heldClaudeSetupIds.toSorted(),
   beat.reportedHealth,
   beat.reportedHealthDetail,
@@ -154,8 +169,11 @@ const reachedWakeDisk = (wakeDiskAvailableMib: number | undefined, diskFree: Hos
   diskFree.state === "Reported" &&
   diskFree.diskAvailableMib >= wakeDiskAvailableMib;
 
-export class HostChannel extends DurableObject<Env> {
+const unanswered = (detail: string): OrderUnanswered => ({ type: "OrderUnanswered", detail });
+
+export class HostChannel extends DurableObject<Env> implements HostOrders {
   private tenantId: string | undefined;
+  private readonly orders = new Map<string, (answer: OrderAnswer) => void>();
   private inbound: Promise<void> = Promise.resolve();
   private recording: Promise<void> = Promise.resolve();
   private readonly db: DurableDb<typeof hostSchema>;
@@ -211,7 +229,32 @@ export class HostChannel extends DurableObject<Env> {
     for (const steer of steers) this.port(socket).send(steer);
   }
 
-  send(message: StoredControlMessage, prepared?: ControlMessage): Promise<OfferSent> {
+  async order(_hostId: string, order: HostOrder, answerBy: string): Promise<OrderAnswer | OrderUnanswered> {
+    const socket = this.openSocket();
+    const connection = socket === undefined ? null : this.attachment(socket).connection;
+    if (socket === undefined || connection?.phase !== "Open" || connection.protocolVersion < LINE_CHANNEL_PROTOCOL)
+      return unanswered("the host has no connection now");
+    const left = Date.parse(answerBy) - Date.now();
+    if (left <= 0) return unanswered("the time for the order had passed before it could go out");
+    const orderId = newId();
+    const answer = Promise.withResolvers<OrderAnswer>();
+    this.orders.set(orderId, answer.resolve);
+    this.port(socket).send({ type: "Order", orderId, order });
+    return within(left, "the host", answer.promise)
+      .catch(() => unanswered("the host gave no answer in time"))
+      .finally(() => this.orders.delete(orderId));
+  }
+
+  private answersOrder(socket: WebSocket, message: string | ArrayBuffer): boolean {
+    if (this.orders.size === 0 || typeof message !== "string") return false;
+    if (this.attachment(socket).connection.phase !== "Open") return false;
+    const answer = parseEnvelope(OrderAnswerSchema, message);
+    if (!answer.ok) return false;
+    this.orders.get(answer.value.orderId)?.(answer.value);
+    return true;
+  }
+
+  send(message: StoredControlMessage, prepared?: PreparedMessage): Promise<OfferSent> {
     return this.deliver(message, prepared);
   }
 
@@ -225,7 +268,7 @@ export class HostChannel extends DurableObject<Env> {
 
   private async deliver(
     message: StoredControlMessage,
-    prepared?: ControlMessage,
+    prepared?: PreparedMessage,
     request?: SnapshotRequest,
   ): Promise<OfferSent> {
     const host = this.host();
@@ -368,6 +411,7 @@ export class HostChannel extends DurableObject<Env> {
   }
 
   override webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (this.answersOrder(socket, message)) return Promise.resolve();
     return this.inOrder(
       () => this.handle(socket, message),
       () => this.closeRevoked(socket),
@@ -558,12 +602,15 @@ export class HostChannel extends DurableObject<Env> {
     if (memory.length > 0)
       this.ctx.waitUntil(tenantApi(this.env.TENANT, tenantId).call("recordTurnMemory", { hostId, turns: memory }));
     const heldTurnIds = [...beat.heldTurnIds];
+    const heldSessionIds = [...beat.heldSessionIds];
     const ledger = control.unackedLedger(attachment.connection, context);
     for (const { message } of ledger.unacked) {
-      if (message.type === "TurnOffer") heldTurnIds.push(message.turnId);
+      if (message.type !== "TurnOffer") continue;
+      heldTurnIds.push(message.turnId);
+      if (message.joinedTurnIds !== undefined) heldSessionIds.push(message.sessionId);
     }
     const boxCapacity = boxCapacityOf(attachment);
-    const digest = await sha256Hex(JSON.stringify(tenantRelevant(beat, heldTurnIds, boxCapacity, ledger.sent)));
+    const digest = await sha256Hex(JSON.stringify(tenantRelevant(beat, heldTurnIds, heldSessionIds, boxCapacity, ledger.sent)));
     const before = this.attachment(socket);
     const diskRose = reachedWakeDisk(before.wakeDiskAvailableMib, beat.diskFree);
     const forward = nextForward(before.forwarded, digest, beat.diskFree, diskRose);
@@ -578,7 +625,7 @@ export class HostChannel extends DurableObject<Env> {
         reportedHealthDetail: beat.reportedHealthDetail,
         now,
         channelProtocol: attachment.connection.protocolVersion,
-        heldSessionIds: beat.heldSessionIds,
+        heldSessionIds,
         heldClaudeSetupIds: beat.heldClaudeSetupIds,
         heldTurnIds,
       });
@@ -711,6 +758,10 @@ export class HostChannel extends DurableObject<Env> {
     if (isSupervisorUpdate(message)) {
       if (message.type === "SupervisorUpdateStep" && message.phase === "WaitingForIdle") return { reply: null };
       await tenant.call("supervisorUpdate", { hostId, message });
+      return { reply: null };
+    }
+    if (message.type === "TurnReady") {
+      await this.env.TENANT.getByName(tenantId).turnReady(hostId, message);
       return { reply: null };
     }
     return tenant.call("hostMessage", { tenantId, hostId, message });
