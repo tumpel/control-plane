@@ -11,6 +11,21 @@ import {
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
 
+export const clockSchedules = sqliteTable(
+  "clock_schedules",
+  {
+    tenantId: text("tenant_id")
+      .notNull()
+      .references((): AnySQLiteColumn => tenants.tenantId),
+    name: text("name").notNull(),
+    timing: text("timing").notNull(),
+    work: text("work").notNull(),
+    ringId: text("ring_id").notNull(),
+    nextAt: text("next_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.tenantId, table.name] })],
+);
+
 export const deploymentLimits = sqliteTable("deployment_limits", {
   singleton: integer("singleton").primaryKey(),
   limits: text("limits").notNull(),
