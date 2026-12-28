@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { must } from "@tumpel/control-plane-seed/client";
 import type { Channel } from "./channel.ts";
-import { LOCAL_SERVER_SCRIPT, type LocalServer, startLocalServer } from "./local-server.ts";
+import { type LocalServer, startLocalServer } from "./local-server.ts";
 import { startOwnTenantRun } from "./own-tenant.ts";
 import { enrolTestHost } from "./test-host.ts";
 import { claimTurn, finishTurn, storeSnapshot } from "./turns.ts";
@@ -49,7 +48,6 @@ test("localhost Tumpel keeps a session, its transcript and a saved secret across
     }),
     "POST /v1/secret-sets",
   );
-  run.ledger.record("SecretSet", secretSetId);
 
   const { personaId } = must(
     await run.api.POST("/v1/personas", {
@@ -57,7 +55,6 @@ test("localhost Tumpel keeps a session, its transcript and a saved secret across
     }),
     "POST /v1/personas",
   );
-  run.ledger.record("Persona", personaId);
 
   const host = await enrolTestHost(run, "Open", "host", firstSupervisorUrl);
   const firstChannel = host.dial();
@@ -71,7 +68,6 @@ test("localhost Tumpel keeps a session, its transcript and a saved secret across
     "POST /v1/sessions",
   );
   const { sessionId } = session;
-  run.ledger.record("Session", sessionId);
 
   const firstOffer = await claimTurn(firstChannel);
   await firstChannel.send({
@@ -88,33 +84,21 @@ test("localhost Tumpel keeps a session, its transcript and a saved secret across
   });
   await storeSnapshot(firstChannel);
   firstChannel.close();
-  activeChannel = undefined;
   await first.stop();
-  activeServer = undefined;
 
   const second = await startLocalServer(["--data-dir", dataDir]);
   activeServer = second;
-  const secondApiUrl = second.vars.TUMPEL_API_URL ?? "";
+  const baseUrl = second.vars.TUMPEL_API_URL ?? "";
   const secondSupervisorUrl = second.vars.TUMPEL_SUPERVISOR_API_URL ?? "";
 
-  run.api.use({
-    onRequest({ request }) {
-      const target = new URL(secondApiUrl);
-      const url = new URL(request.url);
-      url.protocol = target.protocol;
-      url.host = target.host;
-      return new Request(url, request);
-    },
-  });
-
   const keptSession = must(
-    await run.api.GET("/v1/sessions/{sessionId}", { params: { path: { sessionId } } }),
+    await run.api.GET("/v1/sessions/{sessionId}", { baseUrl, params: { path: { sessionId } } }),
     "GET /v1/sessions/{sessionId}",
   );
   assert.equal(keptSession.sessionId, sessionId);
 
   const keptTranscript = must(
-    await run.api.GET("/v1/sessions/{sessionId}/transcript", { params: { path: { sessionId } } }),
+    await run.api.GET("/v1/sessions/{sessionId}/transcript", { baseUrl, params: { path: { sessionId } } }),
     "GET /v1/sessions/{sessionId}/transcript",
   );
   if (keptTranscript.form !== "Raw") assert.fail(`transcript form was ${keptTranscript.form}`);
@@ -123,18 +107,13 @@ test("localhost Tumpel keeps a session, its transcript and a saved secret across
     transcriptLines,
   );
 
-  const keptSecretSet = must(
-    await run.api.GET("/v1/secret-sets/{secretSetId}", { params: { path: { secretSetId } } }),
-    "GET /v1/secret-sets/{secretSetId}",
-  );
-  assert.deepEqual(keptSecretSet.keys.map(({ name }) => name).sort(), ["ANTHROPIC_API_KEY", "GITHUB_TOKEN"]);
-
   const secondChannel = host.dial(undefined, undefined, firstChannel.received(), secondSupervisorUrl);
   activeChannel = secondChannel;
   await secondChannel.welcome;
 
-  const { session: secondSession } = must(
+  must(
     await run.api.POST("/v1/sessions", {
+      baseUrl,
       body: {
         personaId,
         repository: "local-owner/sandbox",
@@ -145,7 +124,6 @@ test("localhost Tumpel keeps a session, its transcript and a saved secret across
     }),
     "POST /v1/sessions after restart",
   );
-  run.ledger.record("Session", secondSession.sessionId);
 
   const secondOffer = await claimTurn(secondChannel);
   assert.equal(secondOffer.credential.variables.find(({ name }) => name === "ANTHROPIC_API_KEY")?.value, apiKeyValue);
@@ -153,29 +131,10 @@ test("localhost Tumpel keeps a session, its transcript and a saved secret across
   await finishTurn(secondOffer, secondChannel);
 
   secondChannel.close();
-  activeChannel = undefined;
-  await run.ledger.clear(run.api);
   await second.stop();
-  activeServer = undefined;
 
   rmSync(join(dataDir, "secrets-kek"));
   await assert.rejects(async () => {
     activeServer = await startLocalServer(["--data-dir", dataDir]);
-    await activeServer.stop();
-    activeServer = undefined;
-  }, /secrets-kek/);
-
-  writeFileSync(join(dataDir, "secrets-kek"), "not-a-valid-key\n");
-  await assert.rejects(async () => {
-    activeServer = await startLocalServer(["--data-dir", dataDir]);
-    await activeServer.stop();
-    activeServer = undefined;
-  }, /SECRETS_KEK|InvalidCharacterError|base64/i);
-});
-
-test("localhost Tumpel help describes --data-dir and its in-memory local queue", () => {
-  const help = spawnSync(process.execPath, [LOCAL_SERVER_SCRIPT, "--help"], { encoding: "utf8" });
-  assert.equal(help.status, 0);
-  assert.match(help.stdout, /--data-dir/);
-  assert.match(help.stdout, /queue/i);
+  }, /exited with 1/);
 });

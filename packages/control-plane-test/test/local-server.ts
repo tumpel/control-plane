@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
-export const LOCAL_SERVER_SCRIPT = fileURLToPath(new URL("../../control-plane/local/serve.ts", import.meta.url));
+const LOCAL_SERVER_SCRIPT = fileURLToPath(new URL("../../control-plane/local/serve.ts", import.meta.url));
 const READY = "TUMPEL_API_URL";
 const STARTUP_SECONDS = 120;
 
@@ -12,19 +12,9 @@ export type LocalServer = {
   stop: () => Promise<void>;
 };
 
-export const startLocalServer = async (
-  args: string[] = [],
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<LocalServer> => {
+export const startLocalServer = async (args: string[] = []): Promise<LocalServer> => {
   const server = spawn(process.execPath, [LOCAL_SERVER_SCRIPT, ...args], {
-    stdio: ["ignore", "pipe", "pipe"],
-    env,
-  });
-  let stderr = "";
-  server.stderr.on("data", (chunk: Buffer) => {
-    const text = chunk.toString("utf8");
-    stderr += text;
-    process.stderr.write(text);
+    stdio: ["ignore", "pipe", "inherit"],
   });
   const vars = await new Promise<Record<string, string>>((resolve, reject) => {
     const variables: Record<string, string> = {};
@@ -42,7 +32,7 @@ export const startLocalServer = async (
     });
     server.once("exit", (code) => {
       clearTimeout(deadline);
-      reject(new Error(`the local control plane exited with ${code} before it printed ${READY}: ${stderr.trim()}`));
+      reject(new Error(`the local control plane exited with ${code} before it printed ${READY}`));
     });
   });
   const stop = async (): Promise<void> => {
