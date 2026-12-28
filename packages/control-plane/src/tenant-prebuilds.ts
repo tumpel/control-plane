@@ -633,7 +633,6 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       tenantId,
       last.map(({ imageDigest }) => imageDigest),
     );
-    await this.flushSnapshotDeletions(tenantId, now);
     return true;
   }
 

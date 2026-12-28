@@ -1,3 +1,5 @@
+import { withTimeout } from "./http.ts";
+
 export type JwtCheck = "token" | "keys" | "kid" | "signature" | "iss" | "aud" | "exp" | "nbf";
 
 export type VerifiedJwt =
@@ -59,16 +61,18 @@ const importKeys = async (jwks: Jwk[]): Promise<Map<string, CryptoKey>> =>
 const cachedKeys = (keysUrl: string): KeySource => {
   let current: { keys: Map<string, CryptoKey>; loadedAt: number } | null = null;
 
-  const fromOrigin = async (): Promise<Jwk[] | null> => {
-    const response = await fetch(keysUrl, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-    if (response.status === 404) return null;
-    if (!response.ok) {
-      throw new Error(
-        `the signing keys at ${keysUrl} answered ${response.status}; no token can be checked until it answers`,
-      );
-    }
-    return parseKeySet(keysUrl, await response.text());
-  };
+  const fromOrigin = (): Promise<Jwk[] | null> =>
+    withTimeout(FETCH_TIMEOUT_MS, async (signal) => {
+      const response = await fetch(keysUrl, { signal });
+      if (!response.ok) {
+        await response.body?.cancel();
+        if (response.status === 404) return null;
+        throw new Error(
+          `the signing keys at ${keysUrl} answered ${response.status}; no token can be checked until it answers`,
+        );
+      }
+      return parseKeySet(keysUrl, await response.text());
+    });
 
   const load = async (jwks: Jwk[] | null): Promise<Map<string, CryptoKey> | null> => {
     if (jwks === null) return null;

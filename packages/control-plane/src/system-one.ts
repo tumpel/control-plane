@@ -7,6 +7,7 @@ import {
 } from "@tumpel/schemas";
 import { z } from "zod";
 import { type Fetch, parseJson } from "./github.ts";
+import { withTimeout } from "./http.ts";
 import { errorText } from "./openrouter-oauth.ts";
 
 export type ArbiterProvider = z.infer<typeof ArbiterProviderSchema>;
@@ -94,13 +95,18 @@ export const askSystemOne = async (
   call: SystemOneCall,
   timeoutSeconds: number,
 ): Promise<SystemOneResult> => {
-  const result = await ask(fetcher, call, timeoutSeconds);
+  const result = await withTimeout(timeoutSeconds * 1000, (signal) => ask(fetcher, call, timeoutSeconds, signal));
   if (result.kind === "Ruled") return result;
   const redact = (text: string): string => text.replaceAll(call.key, REDACTED);
   return { ...result, detail: redact(result.detail), fix: redact(result.fix) };
 };
 
-const ask = async (fetcher: Fetch, call: SystemOneCall, timeoutSeconds: number): Promise<SystemOneResult> => {
+const ask = async (
+  fetcher: Fetch,
+  call: SystemOneCall,
+  timeoutSeconds: number,
+  signal: AbortSignal,
+): Promise<SystemOneResult> => {
   const url = `${call.base}/v1/systemone`;
   const asked = `${call.provider} model ${call.model}`;
   const response = await fetcher(url, {
@@ -118,7 +124,7 @@ const ask = async (fetcher: Fetch, call: SystemOneCall, timeoutSeconds: number):
       },
     }),
     redirect: "manual",
-    signal: AbortSignal.timeout(timeoutSeconds * 1000),
+    signal,
   }).catch(failed);
   if (response instanceof Error) {
     return {

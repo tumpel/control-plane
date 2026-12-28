@@ -122,7 +122,7 @@ import {
   type UnreadableSecretSet,
 } from "./secret-members.ts";
 import { DEFAULT_SECRET_SET_ORDER, secretSetCursor } from "./secret-set-list.ts";
-import type { SnapshotDeletionMessage } from "./session-archive.ts";
+import { queueSnapshotDeletions, type SnapshotDeletionMessage } from "./session-archive.ts";
 import {
   type LifecycleTimeouts,
   tenantTimeouts,
@@ -320,7 +320,8 @@ export class Tenant extends TenantSmartSubscriptions {
     this.takePushDirty();
     this.ctx.waitUntil(this.deliverPushes(tenantId));
     await this.finish();
-    if (!(await this.flushSnapshotDeletions(tenantId, now))) await this.armAlarm();
+    await queueSnapshotDeletions(this.ctx.storage, this.env.SESSION_ARCHIVE, tenantId, Date.now());
+    await this.armAlarm();
   }
 
   private checkTriggerStart(tenantId: string, trigger: Trigger, now: number): Outcome<HarnessCatalogEntry> {

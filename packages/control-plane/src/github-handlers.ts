@@ -110,7 +110,7 @@ import {
   unlinkTenantInstallation,
   webhookSecret,
 } from "./github-store.ts";
-import { json, problem, seeOther } from "./http";
+import { json, problem, seeOther, withTimeout } from "./http";
 import { type Caller, membershipsOfEmail, whoamiOf } from "./identity";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
@@ -1050,13 +1050,7 @@ const RELEASE_WORKFLOWS: ReadonlyMap<string, string> = new Map([
 ]);
 const RELEASE_DEADLINE_MS = 8_000;
 
-const handleWorkflowRun = async (
-  env: Env,
-  url: URL,
-  payload: unknown,
-  noContent: Response,
-  deadline: AbortSignal,
-): Promise<Response> => {
+const handleWorkflowRun = async (env: Env, url: URL, payload: unknown, noContent: Response): Promise<Response> => {
   const candidate = GitHubReleaseCandidateSchema.safeParse(payload);
   if (!candidate.success) return noContent;
   const { repository, workflow_run: run } = candidate.data;
@@ -1073,16 +1067,17 @@ const handleWorkflowRun = async (
   const { installation, workflow_run: head } = release.data;
   const app = await appKey(env.DB, keyStoreOf(env));
   if (app === null) return appMissing(url.origin);
-  const bounded: Fetch = (address, init) => fetcher(address, { ...init, signal: deadline });
   const target = `${RELEASE_TARGET.owner}/${RELEASE_TARGET.name}`;
-  const dispatched = await dispatchRelease(
-    bounded,
-    env.GITHUB_API_ORIGIN,
-    app,
-    installation.id,
-    repository.full_name,
-    head.head_sha,
-    Date.now(),
+  const dispatched = await withTimeout(RELEASE_DEADLINE_MS, (signal) =>
+    dispatchRelease(
+      (address, init) => fetcher(address, { ...init, signal }),
+      env.GITHUB_API_ORIGIN,
+      app,
+      installation.id,
+      repository.full_name,
+      head.head_sha,
+      Date.now(),
+    ),
   );
   if (dispatched.ok) return noContent;
   console.error(`ReleaseDispatchFailed: ${repository.full_name} ${head.head_sha} to ${target}: ${dispatched.detail}`);
@@ -1099,7 +1094,6 @@ const InstallationDeliverySchema = z.object({ installation: z.object({ id: z.int
 export const handleGitHubWebhook = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
   if (request.method !== "POST" || url.pathname !== WEBHOOK_PATH) return null;
   nameCall(env, request);
-  const deadline = AbortSignal.timeout(RELEASE_DEADLINE_MS);
   const secret = await webhookSecret(env.DB, keyStoreOf(env));
   if (secret === null) {
     return problem(404, {
@@ -1130,7 +1124,7 @@ export const handleGitHubWebhook = async (request: Request, url: URL, env: Env):
     const deliveryId = request.headers.get("x-github-delivery");
     return handleTriggerEvent(env, triggered.data, deliveryId, payload, noContent);
   }
-  if (event === "workflow_run") return handleWorkflowRun(env, url, payload, noContent, deadline);
+  if (event === "workflow_run") return handleWorkflowRun(env, url, payload, noContent);
   if (event !== "installation") return noContent;
   const delivery = GitHubInstallationEventSchema.safeParse(payload);
   if (!delivery.success) {
