@@ -50,7 +50,6 @@ test("the prompts for a busy session wait on its host, survive its restart, and 
   assert.equal((await before.next("TurnSteer")).prompt, "left");
   await finishTurn(first, before);
   before.close();
-  await before.closed;
 
   const channel = host.dial(undefined, undefined, before.received());
   after(() => channel.close());
