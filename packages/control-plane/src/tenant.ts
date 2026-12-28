@@ -29,7 +29,7 @@ import {
   type SQL,
   sql,
 } from "drizzle-orm";
-import type { z } from "zod";
+import { z } from "zod";
 import { backoff, errorOf } from "./backoff.ts";
 import { turnFailureDetail } from "./bounded-detail.ts";
 import {
@@ -271,6 +271,7 @@ type SecretSetRow = typeof tenantSchema.secretSets.$inferSelect;
 
 const USAGE_KEY = "usage";
 const RESET_INTERVAL_MS = 5_000;
+const FromHostSchema = z.object({ hostId: z.string() });
 
 type ClientRate = { kind: RateLimitKind; client: LimitClient; use: RateUse };
 type RatedCall = Pick<TenantInput<"admit">, "call" | "kind" | "budgets" | "now">;
@@ -847,10 +848,15 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
     try {
       if (!admits || this.eventsAppended) await this.finish();
     } catch (error: unknown) {
-      if (request.operation !== "hostMessage" || !(error instanceof WorkUnsent)) throw error;
-      return { result: { unprocessed: error.message } };
+      if (!(error instanceof WorkUnsent)) throw error;
+      if (this.sentByQueueHost(request)) return { result: { unprocessed: error.message } };
+      console.error(`WorkUnsent: tenant ${this.tenantName()} sends it again at its next call: ${error.message}`);
     }
     return response;
+  }
+
+  private sentByQueueHost({ operation, input }: TenantRequest): boolean {
+    return operation === "hostMessage" && this.work.takesFrom(FromHostSchema.parse(input).hostId);
   }
 
   async hostDoor(hostId: string, door?: HostDoor): Promise<void> {

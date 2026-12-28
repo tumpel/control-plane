@@ -83,6 +83,7 @@ test("behind the supervisor API a turn's end wakes its listener, calls a webhook
     }),
     "POST /v1/push-subscriptions",
   );
+  run.ledger.record("PushSubscription", pushSubscriptionId);
   const [pushed, taken] = [once(received, "push"), once(received, "webhook")];
 
   crewId = await start("Build", [crewTag]);

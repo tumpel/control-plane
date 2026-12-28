@@ -1768,7 +1768,9 @@ const handleHost = async (request: Request, url: URL, env: Env): Promise<Respons
   const channel = CHANNEL_PATH.exec(url.pathname);
   if (request.method === "GET" && channel?.[1]) {
     await nameOpenCall(env, request, channel);
-    return env.HOST.get(env.HOST.idFromName(decodeURIComponent(channel[1]))).fetch(request);
+    const dialled = new Request(request);
+    dialled.headers.delete("x-tumpel-door");
+    return env.HOST.get(env.HOST.idFromName(decodeURIComponent(channel[1]))).fetch(dialled);
   }
   const matched = HOST_PATH.exec(url.pathname);
   const action = matched?.[2];

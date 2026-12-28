@@ -442,14 +442,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   protected abstract callListeners(eventId: number, event: string, sessionId: string): void;
 
-  protected override handOverAgain(turnId: string): void {
-    const { sessionId, updatedAt: since } = this.records.presentTurn(turnId);
-    if (!this.usesQueue(sessionId)) return;
-    for (const { eventId, payload } of this.records.eventPage(0, { sessionId, since }, PAGE_LIMIT))
-      this.callListeners(eventId, String(payload.event), sessionId);
-    for (const { subscriptionId } of this.activeSubscriptions()) this.wake(subscriptionId, Date.now(), sessionId);
-  }
-
   protected goingOn(): Set<string> {
     return wakingSessions(durableDb(this.ctx.storage, tenantSchema));
   }

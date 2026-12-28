@@ -88,26 +88,6 @@ if (breaks.length > 0)
 console.log(`Dashboard ${dashboardCommit} reads the control plane's protocol ${served}.`);
 run("npm", ["run", "build"], dashboardSource);
 
-const queuesUrl = `https://api.cloudflare.com/client/v4/accounts/${accountId}/queues`;
-const queues = async (query, init = {}) => {
-  const answer = await fetch(`${queuesUrl}${query}`, {
-    ...init,
-    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (!answer.ok)
-    die(`${init.method ?? "GET"} queues${query} returned ${answer.status}. Check the token's Queues Write access.`);
-  return answer.json();
-};
-for (const work of ["work", "calls"]) {
-  for (const queue_name of [`tumpel-${work}-${STAGE}-dlq`, `tumpel-${work}-${STAGE}`]) {
-    const { result } = await queues(`?name=${queue_name}`);
-    if (result.some((queue) => queue.queue_name === queue_name)) continue;
-    await queues("", { method: "POST", body: JSON.stringify({ queue_name }) });
-    console.log(`Created queue ${queue_name}.`);
-  }
-}
-
 const config = join(CONTROL_PLANE, `wrangler.deploy-${randomUUID()}.jsonc`);
 writeFileSync(
   config,
