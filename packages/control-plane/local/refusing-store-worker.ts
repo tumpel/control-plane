@@ -49,6 +49,18 @@ export class Tenant extends LiveTenant {
     });
     this.env = { ...env, STORE: refusing };
   }
+
+  refuseNextQueued(): Promise<void> {
+    const { env } = this;
+    return new Promise((resolve) => {
+      const sendBatch = async (): Promise<never> => {
+        this.env = env;
+        resolve();
+        throw new Error("the queue refused the batch");
+      };
+      this.env = { ...env, SESSION_ARCHIVE: Object.assign(Object.create(env.SESSION_ARCHIVE), { sendBatch }) };
+    });
+  }
 }
 
 export class RecoveredTenant extends LiveTenant {

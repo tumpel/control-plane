@@ -20,6 +20,7 @@ type TenantAnswer = { result: Record<string, unknown> };
 type TenantStub = {
   handle(request: object): Promise<TenantAnswer>;
   refuseNextDelete(): Promise<void>;
+  refuseNextQueued(): Promise<void>;
   nextDeletion(storageKey: string): Promise<void>;
   deleteTriggerInNextStart(triggerId: string): Promise<void>;
 };
@@ -253,7 +254,7 @@ test("a suspend writes its session twice and one event, and an archive writes it
   const session = 1;
   const closedIndexes = 3;
   const discard = 1;
-  const queuedDeletion = 3;
+  const queuedDeletion = 2;
   assert.equal(due.written + suspended.written, suspend);
   assert.equal(archived.written, session + closedIndexes + event + discard + queuedDeletion);
   await rowsOf("alarm");
@@ -492,7 +493,7 @@ test("operations that interleave and finish in the order they started each repor
   assert.deepEqual({ first, second }, { first: alone, second: alone });
 });
 
-test("a push delivery reports its rows once it has stored the outcome of its request", async () => {
+test("a push that fails is not sent again, and reports its rows once it has stored the outcome", async () => {
   const now = Date.now();
   await call("createPushSubscription", {
     principalId: "principal",
@@ -515,9 +516,8 @@ test("a push delivery reports its rows once it has stored the outcome of its req
   });
 
   const delivery = await rowsOf("deliverPushes");
-  const [stored] = await store("SELECT attempts FROM push_event_deliveries");
-  assert.equal((stored as { attempts: number }).attempts, 1);
-  assert.ok(delivery.written >= 2, `the delivery stored two updates and reported ${delivery.written} rows`);
+  assert.deepEqual(await store("SELECT event_id FROM push_event_deliveries"), []);
+  assert.ok(delivery.written >= 2, `the delivery stored its failure and reported ${delivery.written} rows`);
 });
 
 test("a session that fails is pushed to the person who started it", async () => {
@@ -547,13 +547,10 @@ test("a session that fails is pushed to the person who started it", async () => 
   });
 
   await rowsOf("deliverPushes");
-  assert.deepEqual(
-    await store(`
-      SELECT attempts, json_extract(payload, '$.event') AS event FROM push_event_deliveries
-      JOIN push_subscriptions USING (push_subscription_id) JOIN push_events USING (event_id)
-      WHERE endpoint = '${endpoint}'`),
-    [{ attempts: 1, event: "SessionFailed" }],
-  );
+  const [failed] = await store(`
+    SELECT count(*) AS pushes FROM push_delivery_failures
+    JOIN push_subscriptions USING (push_subscription_id) WHERE endpoint = '${endpoint}'`);
+  assert.deepEqual(failed, { pushes: 1 });
 });
 
 test("changes to different secret sets of a prebuild configuration at the same moment all hold, each writes its own row, and a repeat writes none", async () => {
@@ -1165,6 +1162,29 @@ test("a refused delete of a replaced snapshot still ends the turn, and leaves th
   assert.deepEqual(await store("SELECT * FROM snapshot_deletions WHERE storage_key LIKE 'tenant/refused-%'"), [
     { storage_key: "tenant/refused-3/work/1", attempts: 3, retry_at: nextYear },
   ]);
+});
+
+test("a deletion the queue refuses stays as it was, and the alarm runs again by itself and sends it", async () => {
+  await storeSessions("unsent", 1, "Idle", "Completed");
+  const storageKey = "tenant/unsent-1/work/1";
+  const snapshot = { snapshotId: "unsent", boxId: "box-unsent-1", turnId: "turn-unsent-1", snapshotSeq: 1, storageKey };
+  await store(`
+    UPDATE session_records SET details = json_set(details, '$.snapshots',
+      json('${JSON.stringify([{ ...snapshot, sizeBytes: 8, createdAt: 1, updatedAt: 1 }])}'))
+    WHERE session_id = 'unsent-1'`);
+  const tenant = env.TENANT.getByName("tenant");
+  const queued = (): Promise<unknown[]> =>
+    store(`SELECT * FROM snapshot_deletions WHERE storage_key = '${storageKey}'`);
+
+  const refused = tenant.refuseNextQueued();
+  const deleted = tenant.nextDeletion(storageKey);
+  const now = Date.now();
+  const { archived } = await call("archiveSession", { sessionId: "unsent-1", now });
+  assert.equal((archived as { kind: string }).kind, "Archived");
+  await refused;
+  assert.deepEqual(await queued(), [{ storage_key: storageKey, attempts: 0, retry_at: now }]);
+  await deleted;
+  assert.deepEqual(await queued(), []);
 });
 
 test("a page of a long session's turns or handovers reads about its own rows, and one turn's handovers read that turn", async () => {

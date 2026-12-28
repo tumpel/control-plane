@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { base64Url, type Fetch, fromBase64Url, parseJson } from "./github.ts";
-import { problem, readStreamWithin } from "./http.ts";
+import { problem, readStreamWithin, withTimeout } from "./http.ts";
 
 export const CALLBACK_PATH = "/connectors/oauth/callback";
 export const STATE_PURPOSE = "tumpel-connector-state-v1";
@@ -89,31 +89,34 @@ type Answer = { ok: true; status: number; body: unknown } | { ok: false; detail:
 export const outbound = async (fetcher: Fetch, url: string, init: RequestInit, maxBytes?: number): Promise<Answer> => {
   const refused = refusedAddress(url);
   if (refused !== null) return { ok: false, detail: `the control plane never calls ${refused}` };
-  const response = await fetcher(url, {
-    ...init,
-    redirect: "manual",
-    signal: AbortSignal.timeout(PHASE_TIMEOUT_MS),
-    headers: { accept: "application/json", "user-agent": "tumpel", ...init.headers },
-  }).catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))));
-  if (response instanceof Error) {
-    return { ok: false, detail: `${url} did not answer within ${PHASE_TIMEOUT_MS / 1000} s: ${response.message}` };
-  }
-  if (response.status >= 300 && response.status < 400) {
-    return { ok: false, detail: `${url} answered a redirect, and the control plane follows none` };
-  }
-  const body =
-    maxBytes === undefined || response.body === null
-      ? response.text()
-      : readStreamWithin(response.body, maxBytes).then((bytes) =>
-          bytes === null ? null : new TextDecoder().decode(bytes),
-        );
-  const text = await body.catch((error: unknown) => ({
-    ok: false as const,
-    detail: `${url} response could not be read: ${error instanceof Error ? error.message : String(error)}`,
-  }));
-  if (text === null) return { ok: false, detail: `${url} response exceeds ${maxBytes} bytes` };
-  if (typeof text !== "string") return text;
-  return { ok: true, status: response.status, body: parseJson(text) };
+  return withTimeout(PHASE_TIMEOUT_MS, async (signal) => {
+    const response = await fetcher(url, {
+      ...init,
+      redirect: "manual",
+      signal,
+      headers: { accept: "application/json", "user-agent": "tumpel", ...init.headers },
+    }).catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))));
+    if (response instanceof Error) {
+      return { ok: false, detail: `${url} did not answer within ${PHASE_TIMEOUT_MS / 1000} s: ${response.message}` };
+    }
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel();
+      return { ok: false, detail: `${url} answered a redirect, and the control plane follows none` };
+    }
+    const body =
+      maxBytes === undefined || response.body === null
+        ? response.text()
+        : readStreamWithin(response.body, maxBytes).then((bytes) =>
+            bytes === null ? null : new TextDecoder().decode(bytes),
+          );
+    const text = await body.catch((error: unknown) => ({
+      ok: false as const,
+      detail: `${url} response could not be read: ${error instanceof Error ? error.message : String(error)}`,
+    }));
+    if (text === null) return { ok: false, detail: `${url} response exceeds ${maxBytes} bytes` };
+    if (typeof text !== "string") return text;
+    return { ok: true, status: response.status, body: parseJson(text) };
+  });
 };
 
 const ResourceMetadataSchema = z.object({

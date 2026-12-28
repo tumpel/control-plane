@@ -1,6 +1,7 @@
 import type { OpenRouterAuthorizationFailureReasonSchema, OpenRouterAuthorizationSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { type Fetch, parseJson } from "./github.ts";
+import { withTimeout } from "./http.ts";
 import { EXCHANGE_TIMEOUT_MS } from "./provider-connect.ts";
 
 export type OpenRouterAuthorization = z.infer<typeof OpenRouterAuthorizationSchema>;
@@ -94,45 +95,46 @@ export type KeyExchange =
   | { kind: "Refused"; detail: string }
   | { kind: "Failed"; detail: string };
 
-export const exchangeCode = async (
+export const exchangeCode = (
   fetcher: Fetch,
   openRouterOrigin: string,
   grant: { code: string; verifier: string },
-): Promise<KeyExchange> => {
-  const response = await fetcher(`${openRouterOrigin}/api/v1/auth/keys`, {
-    method: "POST",
-    headers: { accept: "application/json", "content-type": "application/json", "user-agent": "tumpel" },
-    body: JSON.stringify({ code: grant.code, code_verifier: grant.verifier, code_challenge_method: "S256" }),
-    signal: AbortSignal.timeout(EXCHANGE_TIMEOUT_MS),
-  }).catch(failed);
-  if (response instanceof Error) {
-    return {
-      kind: "Failed",
-      detail: `OpenRouter did not answer POST /api/v1/auth/keys within ${EXCHANGE_TIMEOUT_MS / 1000} s: ${response.message}; ${CONNECT_AGAIN}`,
-    };
-  }
-  const text = await response.text();
-  if (response.status === 403) {
-    return {
-      kind: "Refused",
-      detail: `OpenRouter answered POST /api/v1/auth/keys with 403: ${errorText(text)}; the code was spent, expired after 10 minutes or does not match this authorization's verifier, so ${CONNECT_AGAIN}`,
-    };
-  }
-  if (!response.ok) {
-    return {
-      kind: "Failed",
-      detail: `OpenRouter answered POST /api/v1/auth/keys with ${response.status}: ${errorText(text)}; ${CONNECT_AGAIN} once https://status.openrouter.ai is green`,
-    };
-  }
-  const minted = KeySchema.safeParse(parseJson(text));
-  if (!minted.success) {
-    return {
-      kind: "Failed",
-      detail: `OpenRouter answered POST /api/v1/auth/keys with ${response.status} and no key; ${CONNECT_AGAIN}`,
-    };
-  }
-  return { kind: "Key", key: minted.data.key };
-};
+): Promise<KeyExchange> =>
+  withTimeout(EXCHANGE_TIMEOUT_MS, async (signal) => {
+    const response = await fetcher(`${openRouterOrigin}/api/v1/auth/keys`, {
+      method: "POST",
+      headers: { accept: "application/json", "content-type": "application/json", "user-agent": "tumpel" },
+      body: JSON.stringify({ code: grant.code, code_verifier: grant.verifier, code_challenge_method: "S256" }),
+      signal,
+    }).catch(failed);
+    if (response instanceof Error) {
+      return {
+        kind: "Failed",
+        detail: `OpenRouter did not answer POST /api/v1/auth/keys within ${EXCHANGE_TIMEOUT_MS / 1000} s: ${response.message}; ${CONNECT_AGAIN}`,
+      };
+    }
+    const text = await response.text();
+    if (response.status === 403) {
+      return {
+        kind: "Refused",
+        detail: `OpenRouter answered POST /api/v1/auth/keys with 403: ${errorText(text)}; the code was spent, expired after 10 minutes or does not match this authorization's verifier, so ${CONNECT_AGAIN}`,
+      };
+    }
+    if (!response.ok) {
+      return {
+        kind: "Failed",
+        detail: `OpenRouter answered POST /api/v1/auth/keys with ${response.status}: ${errorText(text)}; ${CONNECT_AGAIN} once https://status.openrouter.ai is green`,
+      };
+    }
+    const minted = KeySchema.safeParse(parseJson(text));
+    if (!minted.success) {
+      return {
+        kind: "Failed",
+        detail: `OpenRouter answered POST /api/v1/auth/keys with ${response.status} and no key; ${CONNECT_AGAIN}`,
+      };
+    }
+    return { kind: "Key", key: minted.data.key };
+  });
 
 export const returnTo = (returnUrl: string, openRouterAuthorizationId: string): string => {
   const url = new URL(returnUrl);

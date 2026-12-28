@@ -54,8 +54,8 @@ const UBUNTU_SNAPSHOT = "https://snapshot.ubuntu.com/ubuntu";
 const GIT_VERSION = "2.43.0-1ubuntu7.5";
 const LIBCURL_VERSION = "8.5.0-2ubuntu10.16";
 const GH_VERSION = "2.103.3";
-const RECALL_VERSION = "0.44.0";
-const RECALL_SOURCE_DIGEST = "54e8b769057938388f074b72086b009ba050fca06869281edf859d51560ef749";
+const RECALL_VERSION = "0.47.0";
+const RECALL_SOURCE_DIGEST = "63336e295806bf837e1bf2cad4baeab81068ad6d4fec10cff30c3c1d35771229";
 const RECALL_PLUGIN_DIR = "/opt/tumpel/recall-plugin";
 const SHED_VERSION = "0.1.2";
 const FNM_VERSION = "1.39.0";
@@ -73,7 +73,7 @@ const PINS = {
     git: "ed3a35ddf6bc131de8153dcbb66ffacb62285504d4fbb9ee8f6ef0507b71b77e",
     libcurl: "f3993897876cd03ea10941c9b364965ff95d0226459f31f6c5f5b93562c80798",
     gh: "4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d",
-    recall: "63c2e089b8623b1a0e9711c658d60d9a6aa210ebc64d87f68e4a651110533212",
+    recall: "b551dd08290874b3b7a9c13f589b4c8fc7d0bda43aef403c49035bf3ff72f1f5",
     shed: "76719fe0223cc2baef531477ad6a13160bcda60894da0e5a251efe5ec5505022",
     ltsNode: "382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae",
     fnm: "7807664f39d39fc518da1c35ba0181e4b3267603c4b1dedeb4b5fc6ae440a224",
@@ -87,7 +87,7 @@ const PINS = {
     git: "10e1c3b8ae696529518a1b7e01b80caa1ee833d30845b684a1ef1b959bcd3a6c",
     libcurl: "057490ffc9901df7fe09913e381442fc7615bb972a1dc4198e38bcf840447e77",
     gh: "ee32df2323c8847f5fac6cb6b4b69ca75828e9329a8f22f677021f7b3306ce63",
-    recall: "a6409e67ca07b8d003f2e0855bb3a5e531c51dbee0be9944c18b1bc49c2f76ca",
+    recall: "a16c8d4de146bd8771735b14c016c71384e3bf8df94852b8f5eee752d800d4e8",
     shed: "7ca36d8d74a80468e630724638464857362f31e54c62e3010cfb4398d3f77972",
     ltsNode: "47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420",
     fnm: "4eaff58b2c5bf30d0934027572dd0b5bbb60d2a1af309230b53662d4b1d45599",

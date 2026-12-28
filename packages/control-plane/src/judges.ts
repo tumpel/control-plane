@@ -12,7 +12,7 @@ type Answer = { verdict: "Yes" | "No" } | { verdict: "Unsure"; detail: string };
 type Prompt = { prompt: string; goal?: string | undefined };
 export type JudgedTurn = { asked: Prompt[][]; transcript: string; lastAnswer: string };
 type ArbiterAnswer =
-  | { kind: "Ruled"; ruling: { pick: string; confidence: number } }
+  | { kind: "Ruled"; ruling: { pick: string; probabilities: { key: string; probability: number }[] } }
   | { kind: "NotFound" }
   | { kind: "CredentialMissing" | "Declined" | "ProviderFailed"; detail: string };
 export type AskArbiter = (
@@ -21,7 +21,7 @@ export type AskArbiter = (
 ) => Promise<ArbiterAnswer>;
 
 export const JUDGED_QUESTION = "Does this condition hold at the end of the transcript? ";
-const LEAST_CONFIDENCE = 0.7;
+const LEAST_PERCENT = 85;
 const CHOICES = [
   { key: "Yes", description: "The condition holds" },
   { key: "No", description: "The condition does not hold" },
@@ -30,7 +30,10 @@ const CHOICES = [
 const STATE_CHARS = 100_000;
 const ANSWER_CHARS = 20_000;
 export const MOST_PATTERN_STEPS = 5_000;
-const PROMPTS = ["What the session was asked to do first", "What its last turn was asked to do"];
+const PROMPTS = [
+  "The whole job: it is finished and its goal is met only once all of this is done, also what must wait or is left for later",
+  "What only its last turn was asked to do",
+];
 
 const asText = ({ prompt, goal }: Prompt): string => (goal === undefined ? prompt : `Goal: ${goal}\n${prompt}`);
 
@@ -53,11 +56,14 @@ const byArbiter = async (
 ): Promise<Answer> => {
   const question = `${JUDGED_QUESTION}${condition}`;
   const asked = await askArbiter(arbiterId, { question, state: stateOf(turn), choices: CHOICES });
-  if (asked.kind === "NotFound") return unsure(`your tenant owns no arbiter ${arbiterId}`);
+  if (asked.kind === "NotFound") return unsure("The arbiter of this condition was deleted.");
   if (asked.kind !== "Ruled") return unsure(asked.detail);
-  const { pick, confidence } = asked.ruling;
-  if (confidence < LEAST_CONFIDENCE)
-    return unsure(`the arbiter picked ${pick} with a confidence of ${confidence}, below ${LEAST_CONFIDENCE}`);
+  const { pick, probabilities } = asked.ruling;
+  const picked = probabilities.find(({ key }) => key === pick);
+  if (picked === undefined) throw new Error(`the ruling of arbiter ${arbiterId} gives its pick ${pick} no probability`);
+  const percent = Math.round(picked.probability * 100);
+  if (percent < LEAST_PERCENT)
+    return unsure(`The arbiter leaned to ${pick.toLowerCase()}, but it was only ${percent} percent sure.`);
   return { verdict: pick === "Yes" ? "Yes" : "No" };
 };
 

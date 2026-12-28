@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { ListEventsResultSchema, TenantEventSchema, WebhookDeliveryStatusSchema } from "@tumpel/schemas";
 import type { z } from "zod";
+import { withTimeout } from "./http.ts";
 import type { Env } from "./index.ts";
 import { keyStoreOf } from "./key-store.ts";
 import { tenantApi } from "./tenant-api.ts";
@@ -85,17 +86,19 @@ export class WebhookSender extends DurableObject<Env> {
       for (const event of events) {
         const body = JSON.stringify(event);
         const signature = await signWebhook(keyStoreOf(this.env), state.tenantId, body);
-        const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-        const response = await fetch(endpoint.url, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "tumpel-event-id": String(event.eventId),
-            "tumpel-signature": signature,
-          },
-          body,
-          signal,
-        }).catch((error: unknown) => (signal.aborted ? "The endpoint did not answer within 10 seconds" : error));
+        const response = await withTimeout(REQUEST_TIMEOUT_MS, (signal) =>
+          fetch(endpoint.url, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "tumpel-event-id": String(event.eventId),
+              "tumpel-signature": signature,
+            },
+            body,
+            signal,
+          }).catch((error: unknown) => (signal.aborted ? "The endpoint did not answer within 10 seconds" : error)),
+        );
+        if (response instanceof Response) await response.body?.cancel();
         if (!(response instanceof Response) || response.status < 200 || response.status >= 300) {
           const detail =
             response instanceof Response

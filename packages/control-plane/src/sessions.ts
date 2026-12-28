@@ -1294,18 +1294,11 @@ export const readTranscript = async (
       fix: "Read the transcript without compact",
     });
   }
-  const unreadable = (lineSeq: number) =>
-    refuse(422, {
-      code: "TranscriptLineUnreadable",
-      title: "Transcript line is not JSON",
-      detail: `line ${lineSeq} of session ${sessionId} is not JSON, so the transcript has no compact form from there`,
-      fix: "Read the transcript without compact",
-    });
   if (compactor !== null) {
     const prefix = transcriptPrefix(caller.tenantId, sessionId);
     for (const chunk of await compactChunks(env, prefix, cursor, query.turnId ?? null, maxBytes)) {
       const read = await readChunk(env, chunk.storageKey, { offset: 0, length: chunk.size });
-      const paged = pageOf(
+      page = pageOf(
         page,
         read.filter((line) => line.lineSeq > page.cursor),
         compactor,
@@ -1313,8 +1306,6 @@ export const readTranscript = async (
         maxBytes,
         withParts,
       );
-      if (!paged.ok) return unreadable(paged.lineSeq);
-      page = paged.page;
       if (page.full) break;
     }
     return ok(transcriptPage(page, true, cursor, sessionId));
@@ -1322,9 +1313,7 @@ export const readTranscript = async (
   let read = cursor;
   for (;;) {
     const fetched = (await linesOf(env, read)).filter((line) => line.lineSeq > page.cursor);
-    const paged = pageOf(page, fetched, null, limit, maxBytes);
-    if (!paged.ok) return unreadable(paged.lineSeq);
-    page = paged.page;
+    page = pageOf(page, fetched, null, limit, maxBytes);
     if (page.full || fetched.length === 0 || page.cursor >= read.lastLineSeq) {
       return ok(transcriptPage(page, false, read, sessionId));
     }

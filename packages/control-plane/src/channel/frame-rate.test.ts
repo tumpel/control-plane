@@ -5,12 +5,12 @@ import { admitFrame, frameRateAt } from "./frame-rate.ts";
 const NOON = Date.UTC(2026, 11, 23, 12);
 const FAST = { perMinute: 600, burst: 1 };
 
-test("every frame until the moment a refusal names is refused, also when its bucket fills before that", () => {
+test("every frame is refused until the moment its bucket holds one again, which is the moment a refusal names", () => {
   const { frames } = admitFrame(frameRateAt({ soft: FAST, hard: FAST }, null, NOON), "host", "BoxGone", NOON);
   const refused = admitFrame(frames, "host", "BoxGone", NOON);
-  assert.equal(refused.retryAt, NOON + 1_000);
-  assert.equal(admitFrame(refused.frames, "host", "BoxGone", NOON + 200).retryAt, NOON + 1_000);
-  assert.equal(admitFrame(refused.frames, "host", "BoxGone", NOON + 1_000).retryAt, null);
+  assert.equal(refused.retryAt, NOON + 100);
+  assert.equal(admitFrame(refused.frames, "host", "BoxGone", NOON + 99).retryAt, NOON + 100);
+  assert.equal(admitFrame(refused.frames, "host", "BoxGone", NOON + 100).retryAt, null);
 });
 
 test("a connection opened by the release before gets a full burst, and that release still reads its count", () => {

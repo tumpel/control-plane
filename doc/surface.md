@@ -10,7 +10,8 @@ Identity `(none)`, Devices `devices`, Members `member`, Invitations `invitation`
 `StaticConnectors_create` and `OAuthConnectors_create`
 the verbs `create-static` and `create-oauth`,
 `Sessions_listCredentialHandovers` the verb `handovers` and `Sessions_listStopFailures` the verb
-`stop-failures`. `Releases_current` needs no sign-in over REST and is listed because a signed-in
+`stop-failures`. The commands of `Events_list` and `Rulings_recordOutcome` take the verbs `wait` and `outcome`.
+`Releases_current` needs no sign-in over REST and is listed because a signed-in
 principal reads it too. The CLI's `transcript read` takes a turnId and reads that turn's lines of its
 session; `session get` also prints the session's stop failures.
 
@@ -26,12 +27,12 @@ nothing: the server cannot read your environment, so they return the config entr
 
 | Operation                                | MCP tool                                     | CLI command                                  |
 | ---------------------------------------- | -------------------------------------------- | -------------------------------------------- |
-| `Arbiters_create`                        | `tumpel_arbiter_create`                      | `(none)`                                     |
-| `Arbiters_delete`                        | `tumpel_arbiter_delete`                      | `(none)`                                     |
-| `Arbiters_get`                           | `tumpel_arbiter_get`                         | `(none)`                                     |
-| `Arbiters_list`                          | `tumpel_arbiter_list`                        | `(none)`                                     |
-| `Arbiters_rule`                          | `tumpel_arbiter_rule`                        | `(none)`                                     |
-| `Arbiters_update`                        | `tumpel_arbiter_update`                      | `(none)`                                     |
+| `Arbiters_create`                        | `tumpel_arbiter_create`                      | `tumpel arbiter create`                      |
+| `Arbiters_delete`                        | `tumpel_arbiter_delete`                      | `tumpel arbiter delete`                      |
+| `Arbiters_get`                           | `tumpel_arbiter_get`                         | `tumpel arbiter get`                         |
+| `Arbiters_list`                          | `tumpel_arbiter_list`                        | `tumpel arbiter list`                        |
+| `Arbiters_rule`                          | `tumpel_arbiter_rule`                        | `tumpel arbiter rule`                        |
+| `Arbiters_update`                        | `tumpel_arbiter_update`                      | `tumpel arbiter update`                      |
 | `ClaudeSetups_get`                       | `tumpel_claude_setup_get`                    | `tumpel claude-setup get`                    |
 | `ClaudeSetups_list`                      | `tumpel_claude_setup_list`                   | `tumpel claude-setup list`                   |
 | `ClaudeSetups_start`                     | `tumpel_claude_setup_start`                  | `tumpel claude-setup start`                  |
@@ -42,13 +43,13 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Connectors_get`                         | `tumpel_connector_get`                       | `tumpel connector get`                       |
 | `Connectors_list`                        | `tumpel_connector_list`                      | `tumpel connector list`                      |
 | `Connectors_update`                      | `tumpel_connector_update`                    | `tumpel connector update`                    |
-| `Crews_create`                           | `tumpel_crew_create`                         | `(none)`                                     |
-| `Crews_delete`                           | `tumpel_crew_delete`                         | `(none)`                                     |
-| `Crews_get`                              | `tumpel_crew_get`                            | `(none)`                                     |
-| `Crews_list`                             | `tumpel_crew_list`                           | `(none)`                                     |
-| `Crews_update`                           | `tumpel_crew_update`                         | `(none)`                                     |
-| `DeploymentLimitsOperations_get`         | `tumpel_deployment_limits_get`               | `(none)`                                     |
-| `DeploymentLimitsOperations_update`      | `tumpel_deployment_limits_set`               | `(none)`                                     |
+| `Crews_create`                           | `tumpel_crew_create`                         | `tumpel crew create`                         |
+| `Crews_delete`                           | `tumpel_crew_delete`                         | `tumpel crew delete`                         |
+| `Crews_get`                              | `tumpel_crew_get`                            | `tumpel crew get`                            |
+| `Crews_list`                             | `tumpel_crew_list`                           | `tumpel crew list`                           |
+| `Crews_update`                           | `tumpel_crew_update`                         | `tumpel crew update`                         |
+| `DeploymentLimitsOperations_get`         | `tumpel_deployment_limits_get`               | `tumpel deployment-limits get`               |
+| `DeploymentLimitsOperations_update`      | `tumpel_deployment_limits_set`               | `tumpel deployment-limits set`               |
 | `Devices_list`                           | `tumpel_devices_list`                        | `tumpel devices list`                        |
 | `Devices_revoke`                         | `tumpel_devices_revoke`                      | `tumpel devices revoke`                      |
 | `EnrolmentTokens_list`                   | `tumpel_host_list_tokens`                    | `tumpel host list-tokens`                    |
@@ -65,9 +66,9 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Hosts_get`                              | `tumpel_host_get`                            | `tumpel host get`                            |
 | `Hosts_list`                             | `tumpel_host_list`                           | `tumpel host list`                           |
 | `Hosts_listUsage`                        | `tumpel_host_list_usage`                     | `tumpel host list-usage`                     |
-| `Hosts_patch`                            | `tumpel_host_patch`                          | `(none)`                                     |
+| `Hosts_patch`                            | `tumpel_host_patch`                          | `tumpel host patch`                          |
 | `Hosts_patchLabels`                      | `tumpel_host_patch_labels`                   | `tumpel host patch-labels`                   |
-| `Hosts_remove`                           | `tumpel_host_remove`                         | `(none)`                                     |
+| `Hosts_remove`                           | `tumpel_host_remove`                         | `tumpel host remove`                         |
 | `Hosts_revoke`                           | `tumpel_host_revoke`                         | `tumpel host revoke`                         |
 | `Hosts_setLabels`                        | `tumpel_host_set_labels`                     | `tumpel host set-labels`                     |
 | `Identity_listTenants`                   | `tumpel_tenants`                             | `tumpel tenants`                             |
@@ -82,8 +83,8 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Metrics_catalog`                        | `tumpel_metrics_catalog`                     | `tumpel metrics catalog`                     |
 | `Metrics_query`                          | `tumpel_metrics_query`                       | `tumpel metrics query`                       |
 | `Metrics_turns`                          | `tumpel_metrics_turns`                       | `tumpel metrics turns`                       |
-| `MistralConnections_getSignIn`           | `tumpel_mistral_get_sign_in`                 | `(none)`                                     |
-| `MistralConnections_signIn`              | `tumpel_mistral_sign_in`                     | `(none)`                                     |
+| `MistralConnections_getSignIn`           | `tumpel_mistral_get_sign_in`                 | `tumpel mistral get-sign-in`                 |
+| `MistralConnections_signIn`              | `tumpel_mistral_sign_in`                     | `tumpel mistral sign-in`                     |
 | `OAuthConnectors_authorize`              | `tumpel_connector_authorize`                 | `tumpel connector authorize`                 |
 | `OAuthConnectors_create`                 | `tumpel_connector_create_oauth`              | `tumpel connector create-oauth`              |
 | `OAuthGrants_list`                       | `tumpel_oauth_grant_list`                    | `tumpel oauth-grant list`                    |
@@ -99,28 +100,28 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Personas_patchFile`                     | `tumpel_persona_patch_file`                  | `tumpel persona patch-file`                  |
 | `Personas_update`                        | `tumpel_persona_update`                      | `tumpel persona update`                      |
 | `Personas_uploadFile`                    | `tumpel_persona_upload_file`                 | `tumpel persona upload-file`                 |
-| `PrebuildConfigurations_create`          | `tumpel_prebuild_configuration_create`       | `(none)`                                     |
-| `PrebuildConfigurations_delete`          | `tumpel_prebuild_configuration_delete`       | `(none)`                                     |
-| `PrebuildConfigurations_get`             | `tumpel_prebuild_configuration_get`          | `(none)`                                     |
-| `PrebuildConfigurations_list`            | `tumpel_prebuild_configuration_list`         | `(none)`                                     |
-| `PrebuildConfigurations_setStatus`       | `tumpel_prebuild_configuration_set_status`   | `(none)`                                     |
-| `PrebuildConfigurations_update`          | `tumpel_prebuild_configuration_update`       | `(none)`                                     |
+| `PrebuildConfigurations_create`          | `tumpel_prebuild_configuration_create`       | `tumpel prebuild-configuration create`       |
+| `PrebuildConfigurations_delete`          | `tumpel_prebuild_configuration_delete`       | `tumpel prebuild-configuration delete`       |
+| `PrebuildConfigurations_get`             | `tumpel_prebuild_configuration_get`          | `tumpel prebuild-configuration get`          |
+| `PrebuildConfigurations_list`            | `tumpel_prebuild_configuration_list`         | `tumpel prebuild-configuration list`         |
+| `PrebuildConfigurations_setStatus`       | `tumpel_prebuild_configuration_set_status`   | `tumpel prebuild-configuration set-status`   |
+| `PrebuildConfigurations_update`          | `tumpel_prebuild_configuration_update`       | `tumpel prebuild-configuration update`       |
 | `PrebuildConfigurationSecretSets_attach` | `tumpel_prebuild_secret_set_attach`          | `(none)`                                     |
 | `PrebuildConfigurationSecretSets_detach` | `tumpel_prebuild_secret_set_detach`          | `(none)`                                     |
 | `Prebuilds_get`                          | `tumpel_prebuild_get`                        | `tumpel prebuild get`                        |
 | `Prebuilds_getFailure`                   | `tumpel_prebuild_failure`                    | `tumpel prebuild failure`                    |
 | `Prebuilds_list`                         | `tumpel_prebuild_list`                       | `tumpel prebuild list`                       |
 | `Prebuilds_preview`                      | `tumpel_prebuild_preview`                    | `tumpel prebuild preview`                    |
-| `PrebuildSettingsOperations_get`         | `tumpel_prebuild_settings_get`               | `(none)`                                     |
-| `PrebuildSettingsOperations_update`      | `tumpel_prebuild_settings_set`               | `(none)`                                     |
+| `PrebuildSettingsOperations_get`         | `tumpel_prebuild_settings_get`               | `tumpel prebuild-settings get`               |
+| `PrebuildSettingsOperations_update`      | `tumpel_prebuild_settings_set`               | `tumpel prebuild-settings set`               |
 | `PrebuildTemplates_get`                  | `tumpel_prebuild_template_get`               | `tumpel prebuild-template get`               |
-| `PrebuildTemplates_getPullRequest`       | `tumpel_prebuild_template_get_pull_request`  | `tumpel prebuild-template get-pull-request`  |
+| `PrebuildTemplates_getPullRequest`       | `tumpel_prebuild_template_get_pull_request`  | `(none)`                                     |
 | `PrebuildTemplates_list`                 | `tumpel_prebuild_template_list`              | `tumpel prebuild-template list`              |
 | `PrebuildTemplates_openPullRequest`      | `tumpel_prebuild_template_open_pull_request` | `tumpel prebuild-template open-pull-request` |
 | `Releases_current`                       | `tumpel_release_current`                     | `tumpel release current`                     |
-| `Rulings_get`                            | `tumpel_ruling_get`                          | `(none)`                                     |
-| `Rulings_list`                           | `tumpel_ruling_list`                         | `(none)`                                     |
-| `Rulings_recordOutcome`                  | `tumpel_ruling_record_outcome`               | `(none)`                                     |
+| `Rulings_get`                            | `tumpel_ruling_get`                          | `tumpel ruling get`                          |
+| `Rulings_list`                           | `tumpel_ruling_list`                         | `tumpel ruling list`                         |
+| `Rulings_recordOutcome`                  | `tumpel_ruling_record_outcome`               | `tumpel ruling outcome`                      |
 | `SecretSets_create`                      | `tumpel_secret_set_create`                   | `tumpel secret-set create`                   |
 | `SecretSets_delete`                      | `tumpel_secret_set_delete`                   | `tumpel secret-set delete`                   |
 | `SecretSets_get`                         | `tumpel_secret_set_get`                      | `tumpel secret-set get`                      |
@@ -129,24 +130,24 @@ nothing: the server cannot read your environment, so they return the config entr
 | `SecretSets_removeMember`                | `tumpel_secret_set_remove_member`            | `tumpel secret-set remove-member`            |
 | `SecretSets_setMember`                   | `tumpel_secret_set_set_member`               | `tumpel secret-set set-member`               |
 | `SecretSets_update`                      | `tumpel_secret_set_update`                   | `tumpel secret-set update`                   |
-| `SessionLifecycle_get`                   | `tumpel_session_lifecycle_get`               | `(none)`                                     |
-| `SessionLifecycle_set`                   | `tumpel_session_lifecycle_set`               | `(none)`                                     |
+| `SessionLifecycle_get`                   | `tumpel_session_lifecycle_get`               | `tumpel session-lifecycle get`               |
+| `SessionLifecycle_set`                   | `tumpel_session_lifecycle_set`               | `tumpel session-lifecycle set`               |
 | `Sessions_archive`                       | `tumpel_session_archive`                     | `tumpel session archive`                     |
-| `Sessions_bulkEdit`                      | `tumpel_session_bulk_edit`                   | `(none)`                                     |
+| `Sessions_bulkEdit`                      | `tumpel_session_bulk_edit`                   | `tumpel session bulk-edit`                   |
 | `Sessions_delete`                        | `tumpel_session_delete`                      | `tumpel session delete`                      |
 | `Sessions_get`                           | `tumpel_session_get`                         | `tumpel session get`                         |
 | `Sessions_list`                          | `tumpel_session_list`                        | `tumpel session list`                        |
 | `Sessions_listCredentialHandovers`       | `tumpel_session_handovers`                   | `tumpel session handovers`                   |
 | `Sessions_listStopFailures`              | `tumpel_session_stop_failures`               | `tumpel session stop-failures`               |
-| `Sessions_patch`                         | `tumpel_session_patch`                       | `(none)`                                     |
+| `Sessions_patch`                         | `tumpel_session_patch`                       | `tumpel session patch`                       |
 | `Sessions_patchTags`                     | `tumpel_session_patch_tags`                  | `tumpel session patch-tags`                  |
 | `Sessions_setTags`                       | `tumpel_session_set_tags`                    | `tumpel session set-tags`                    |
 | `Sessions_start`                         | `tumpel_session_start`                       | `tumpel session start`                       |
 | `Sessions_startFromIssue`                | `tumpel_session_start_from_issue`            | `tumpel session start-from-issue`            |
 | `Sessions_stop`                          | `tumpel_session_stop`                        | `tumpel session stop`                        |
-| `SessionStatuses_list`                   | `tumpel_session_statuses`                    | `(none)`                                     |
-| `SessionViews_read`                      | `tumpel_session_view`                        | `(none)`                                     |
-| `SmartSubscriptions_set`                 | `tumpel_session_set_smart_subscriptions`     | `(none)`                                     |
+| `SessionStatuses_list`                   | `tumpel_session_statuses`                    | `tumpel session statuses`                    |
+| `SessionViews_read`                      | `tumpel_session_view`                        | `tumpel session view`                        |
+| `SmartSubscriptions_set`                 | `tumpel_session_set_smart_subscriptions`     | `tumpel session set-smart-subscriptions`     |
 | `Snapshots_get`                          | `tumpel_snapshot_get`                        | `tumpel snapshot get`                        |
 | `Snapshots_list`                         | `tumpel_snapshot_list`                       | `tumpel snapshot list`                       |
 | `StaticConnectors_create`                | `tumpel_connector_create_static`             | `tumpel connector create-static`             |
@@ -158,8 +159,8 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Subscriptions_list`                     | `tumpel_subscription_list`                   | `tumpel subscription list`                   |
 | `Subscriptions_pause`                    | `tumpel_subscription_pause`                  | `tumpel subscription pause`                  |
 | `Subscriptions_resume`                   | `tumpel_subscription_resume`                 | `tumpel subscription resume`                 |
-| `SubscriptionSettingsOperations_get`     | `tumpel_subscription_settings_get`           | `(none)`                                     |
-| `SubscriptionSettingsOperations_set`     | `tumpel_subscription_settings_set`           | `(none)`                                     |
+| `SubscriptionSettingsOperations_get`     | `tumpel_subscription_settings_get`           | `tumpel subscription-settings get`           |
+| `SubscriptionSettingsOperations_set`     | `tumpel_subscription_settings_set`           | `tumpel subscription-settings set`           |
 | `TenantConfigs_apply`                    | `tumpel_config_apply`                        | `tumpel config apply`                        |
 | `TenantConfigs_plan`                     | `tumpel_config_plan`                         | `tumpel config plan`                         |
 | `Transcripts_read`                       | `tumpel_transcript_read`                     | `tumpel transcript read`                     |
@@ -167,8 +168,8 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Triggers_delete`                        | `tumpel_trigger_delete`                      | `tumpel trigger delete`                      |
 | `Triggers_get`                           | `tumpel_trigger_get`                         | `tumpel trigger get`                         |
 | `Triggers_list`                          | `tumpel_trigger_list`                        | `tumpel trigger list`                        |
-| `Triggers_pause`                         | `tumpel_trigger_pause`                       | `(none)`                                     |
-| `Triggers_resume`                        | `tumpel_trigger_resume`                      | `(none)`                                     |
+| `Triggers_pause`                         | `tumpel_trigger_pause`                       | `tumpel trigger pause`                       |
+| `Triggers_resume`                        | `tumpel_trigger_resume`                      | `tumpel trigger resume`                      |
 | `Triggers_test`                          | `tumpel_trigger_test`                        | `tumpel trigger test`                        |
 | `Triggers_update`                        | `tumpel_trigger_update`                      | `tumpel trigger update`                      |
 | `Turns_cancel`                           | `tumpel_turn_cancel`                         | `tumpel turn cancel`                         |
@@ -178,7 +179,7 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Turns_listSteers`                       | `tumpel_turn_list_steers`                    | `tumpel turn list-steers`                    |
 | `Turns_send`                             | `tumpel_turn_send`                           | `tumpel turn send`                           |
 | `Turns_steer`                            | `tumpel_turn_steer`                          | `tumpel turn steer`                          |
-| `WakeTriggers_set`                       | `tumpel_session_set_wake_triggers`           | `(none)`                                     |
+| `WakeTriggers_set`                       | `tumpel_session_set_wake_triggers`           | `tumpel session set-wake-triggers`           |
 
 CLI only: tenant operations with a CLI command and no MCP tool:
 
@@ -187,49 +188,10 @@ CLI only: tenant operations with a CLI command and no MCP tool:
 
 MCP only: tenant operations with an MCP tool and no CLI command:
 
-- `DeploymentLimitsOperations_get`: the pinned CLI has no tumpel deployment-limits get yet; it leaves this list when the CLI ships the command.
-- `DeploymentLimitsOperations_update`: the pinned CLI has no tumpel deployment-limits set yet; it leaves this list when the CLI ships the command.
-- `Crews_create`: the pinned CLI has no tumpel crew create yet; it leaves this list when the CLI ships the command.
-- `Crews_list`: the pinned CLI has no tumpel crew list yet; it leaves this list when the CLI ships the command.
-- `Crews_get`: the pinned CLI has no tumpel crew get yet; it leaves this list when the CLI ships the command.
-- `Crews_update`: the pinned CLI has no tumpel crew update yet; it leaves this list when the CLI ships the command.
-- `Crews_delete`: the pinned CLI has no tumpel crew delete yet; it leaves this list when the CLI ships the command.
-- `Hosts_remove`: the pinned CLI has no tumpel host remove yet; it leaves this list when the CLI ships the command.
-- `Hosts_patch`: the pinned CLI has no tumpel host patch yet; it leaves this list when the CLI ships the command.
 - `Personas_listMetadata`: MCP lists persona and file metadata through GET /v2/personas; the pinned CLI keeps the full v1 list.
-- `SessionStatuses_list`: the pinned CLI has no tumpel session statuses yet; it leaves this list when the CLI ships the command.
-- `SessionViews_read`: the pinned CLI has no tumpel session view yet; it leaves this list when the CLI ships the command.
-- `WakeTriggers_set`: the pinned CLI has no tumpel session set-wake-triggers yet; it leaves this list when the CLI ships the command.
-- `SmartSubscriptions_set`: the pinned CLI has no tumpel session set-smart-subscriptions yet; it leaves this list when the CLI ships the command.
-- `Triggers_pause`: the pinned CLI has no tumpel trigger pause yet; it leaves this list when the CLI ships the command.
-- `Triggers_resume`: the pinned CLI has no tumpel trigger resume yet; it leaves this list when the CLI ships the command.
-- `MistralConnections_signIn`: the pinned CLI has no tumpel mistral sign-in yet; it leaves this list when the CLI ships the command.
-- `Arbiters_create`: the pinned CLI has no tumpel arbiter create yet; it leaves this list when the CLI ships the command.
-- `Arbiters_list`: the pinned CLI has no tumpel arbiter list yet; it leaves this list when the CLI ships the command.
-- `Arbiters_get`: the pinned CLI has no tumpel arbiter get yet; it leaves this list when the CLI ships the command.
-- `Arbiters_update`: the pinned CLI has no tumpel arbiter update yet; it leaves this list when the CLI ships the command.
-- `Arbiters_delete`: the pinned CLI has no tumpel arbiter delete yet; it leaves this list when the CLI ships the command.
-- `Arbiters_rule`: the pinned CLI has no tumpel arbiter rule yet; it leaves this list when the CLI ships the command.
-- `Rulings_list`: the pinned CLI has no tumpel ruling list yet; it leaves this list when the CLI ships the command.
-- `Rulings_get`: the pinned CLI has no tumpel ruling get yet; it leaves this list when the CLI ships the command.
-- `Rulings_recordOutcome`: the pinned CLI has no tumpel ruling record-outcome yet; it leaves this list when the CLI ships the command.
-- `SessionLifecycle_get`: the pinned CLI has no tumpel session-lifecycle get yet; it leaves this list when the CLI ships the command.
-- `SessionLifecycle_set`: the pinned CLI has no tumpel session-lifecycle set yet; it leaves this list when the CLI ships the command.
-- `SubscriptionSettingsOperations_get`: the pinned CLI has no tumpel subscription-settings get yet; it leaves this list when the CLI ships the command.
-- `SubscriptionSettingsOperations_set`: the pinned CLI has no tumpel subscription-settings set yet; it leaves this list when the CLI ships the command.
-- `Sessions_patch`: the pinned CLI has no tumpel session patch yet; it leaves this list when the CLI ships the command.
-- `Sessions_bulkEdit`: the pinned CLI has no tumpel session bulk-edit yet; it leaves this list when the CLI ships the command.
-- `PrebuildConfigurations_create`: the pinned CLI has no tumpel prebuild-configuration create yet; it leaves this list when the CLI ships the command.
-- `PrebuildConfigurations_list`: the pinned CLI has no tumpel prebuild-configuration list yet; it leaves this list when the CLI ships the command.
-- `PrebuildConfigurations_get`: the pinned CLI has no tumpel prebuild-configuration get yet; it leaves this list when the CLI ships the command.
-- `PrebuildConfigurations_update`: the pinned CLI has no tumpel prebuild-configuration update yet; it leaves this list when the CLI ships the command.
-- `PrebuildConfigurations_setStatus`: the pinned CLI has no tumpel prebuild-configuration set-status yet; it leaves this list when the CLI ships the command.
-- `PrebuildConfigurations_delete`: the pinned CLI has no tumpel prebuild-configuration delete yet; it leaves this list when the CLI ships the command.
 - `PrebuildConfigurationSecretSets_attach`: the pinned CLI has no tumpel prebuild-secret-set attach yet; it leaves this list when the CLI ships the command.
 - `PrebuildConfigurationSecretSets_detach`: the pinned CLI has no tumpel prebuild-secret-set detach yet; it leaves this list when the CLI ships the command.
-- `PrebuildSettingsOperations_get`: the pinned CLI has no tumpel prebuild-settings get yet; it leaves this list when the CLI ships the command.
-- `PrebuildSettingsOperations_update`: the pinned CLI has no tumpel prebuild-settings set yet; it leaves this list when the CLI ships the command.
-- `MistralConnections_getSignIn`: the pinned CLI has no tumpel mistral get-sign-in yet; it leaves this list when the CLI ships the command.
+- `PrebuildTemplates_getPullRequest`: the pinned CLI has no tumpel prebuild-template get-pull-request yet; it leaves this list when the CLI ships the command.
 
 Allowlist: operations that are not tenant operations, with no tool or command:
 

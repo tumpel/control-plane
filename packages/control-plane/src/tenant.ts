@@ -30,7 +30,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { z } from "zod";
-import { errorOf } from "./backoff.ts";
+import { backoff, errorOf } from "./backoff.ts";
 import { turnFailureDetail } from "./bounded-detail.ts";
 import {
   idOf,
@@ -122,7 +122,7 @@ import {
   type UnreadableSecretSet,
 } from "./secret-members.ts";
 import { DEFAULT_SECRET_SET_ORDER, secretSetCursor } from "./secret-set-list.ts";
-import type { SnapshotDeletionMessage } from "./session-archive.ts";
+import { queueSnapshotDeletions, type SnapshotDeletionMessage } from "./session-archive.ts";
 import {
   type LifecycleTimeouts,
   tenantTimeouts,
@@ -320,7 +320,8 @@ export class Tenant extends TenantSmartSubscriptions {
     this.takePushDirty();
     this.ctx.waitUntil(this.deliverPushes(tenantId));
     await this.finish();
-    if (!(await this.flushSnapshotDeletions(tenantId, now))) await this.armAlarm();
+    await queueSnapshotDeletions(this.ctx.storage, this.env.SESSION_ARCHIVE, tenantId, Date.now());
+    await this.armAlarm();
   }
 
   private checkTriggerStart(tenantId: string, trigger: Trigger, now: number): Outcome<HarnessCatalogEntry> {
@@ -430,9 +431,8 @@ export class Tenant extends TenantSmartSubscriptions {
             throw error;
           });
     if (sent.kind === "Sent" || sent.kind === "Stranded" || sent.kind === "Unplaced") return;
-    const temporary = sent.kind === "Draining" || sent.kind === "ConnectorDisconnected";
-    if (temporary && due.attempts < DUE_SEND_RETRIES) {
-      due.retry(new Date(now + DUE_SEND_RETRY_BASE_MS * 2 ** due.attempts).toISOString());
+    if (sent.kind === "Draining" && due.attempts < DUE_SEND_RETRIES) {
+      due.retry(new Date(now + backoff(DUE_SEND_RETRY_BASE_MS, due.attempts)).toISOString());
       await this.armAlarm();
       return;
     }

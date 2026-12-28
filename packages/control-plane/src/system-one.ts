@@ -7,6 +7,7 @@ import {
 } from "@tumpel/schemas";
 import { z } from "zod";
 import { type Fetch, parseJson } from "./github.ts";
+import { withTimeout } from "./http.ts";
 import { errorText } from "./openrouter-oauth.ts";
 
 export type ArbiterProvider = z.infer<typeof ArbiterProviderSchema>;
@@ -82,6 +83,11 @@ export type SystemOneResult =
 
 const failed = (error: unknown): Error => (error instanceof Error ? error : new Error(String(error)));
 
+const unanswered = (error: Error, timeoutSeconds: number, detail: string): string =>
+  error.name === "TimeoutError"
+    ? `The arbiter gave no answer within ${timeoutSeconds} seconds.`
+    : `${detail}: ${error.message}`;
+
 const REDACTED = "[the arbiter's key]";
 
 export const askSystemOne = async (
@@ -89,13 +95,18 @@ export const askSystemOne = async (
   call: SystemOneCall,
   timeoutSeconds: number,
 ): Promise<SystemOneResult> => {
-  const result = await ask(fetcher, call, timeoutSeconds);
+  const result = await withTimeout(timeoutSeconds * 1000, (signal) => ask(fetcher, call, timeoutSeconds, signal));
   if (result.kind === "Ruled") return result;
   const redact = (text: string): string => text.replaceAll(call.key, REDACTED);
   return { ...result, detail: redact(result.detail), fix: redact(result.fix) };
 };
 
-const ask = async (fetcher: Fetch, call: SystemOneCall, timeoutSeconds: number): Promise<SystemOneResult> => {
+const ask = async (
+  fetcher: Fetch,
+  call: SystemOneCall,
+  timeoutSeconds: number,
+  signal: AbortSignal,
+): Promise<SystemOneResult> => {
   const url = `${call.base}/v1/systemone`;
   const asked = `${call.provider} model ${call.model}`;
   const response = await fetcher(url, {
@@ -113,12 +124,12 @@ const ask = async (fetcher: Fetch, call: SystemOneCall, timeoutSeconds: number):
       },
     }),
     redirect: "manual",
-    signal: AbortSignal.timeout(timeoutSeconds * 1000),
+    signal,
   }).catch(failed);
   if (response instanceof Error) {
     return {
       kind: "ProviderFailed",
-      detail: `${asked} did not answer POST ${url} within ${timeoutSeconds} s: ${response.message}`,
+      detail: unanswered(response, timeoutSeconds, `${asked} did not answer POST ${url} within ${timeoutSeconds} s`),
       fix: `ask again once ${call.provider} answers; arbiterCallSeconds in TUMPEL_SETTINGS bounds the call`,
     };
   }
@@ -126,7 +137,11 @@ const ask = async (fetcher: Fetch, call: SystemOneCall, timeoutSeconds: number):
   if (text instanceof Error) {
     return {
       kind: "ProviderFailed",
-      detail: `${asked} answered POST ${url} with ${response.status} but its body did not arrive within ${timeoutSeconds} s: ${text.message}`,
+      detail: unanswered(
+        text,
+        timeoutSeconds,
+        `${asked} answered POST ${url} with ${response.status} but its body did not arrive within ${timeoutSeconds} s`,
+      ),
       fix: `ask again once ${call.provider} answers; arbiterCallSeconds in TUMPEL_SETTINGS bounds the call`,
     };
   }

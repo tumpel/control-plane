@@ -8,6 +8,6 @@
 6. Validate external input once, at the boundary. External input is a request body, a channel frame, a config file, an environment variable or a third-party response. Inside the boundary, trust the parsed type.
 7. Every error a user or an operator sees states what failed and the fix. A user-facing failure is never a silent no-op.
 8. An auth failure (401 or 403) never becomes empty data. Only a real not-found becomes empty.
-9. Every phase has a time limit and a named failure.
+9. Every call has a timeout.
 
 TypeScript specifics are in `rules/typescript.md`. Rust specifics are in `rules/rust.md`.
