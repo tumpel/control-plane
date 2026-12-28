@@ -5,13 +5,13 @@ import { backoff } from "../../control-plane/src/backoff.ts";
 import { clockSchedules } from "../../control-plane/src/db/central-schema.ts";
 import { centralDb } from "../../control-plane/src/db/client.ts";
 import type {
-  ClockTiming,
   Schedule,
   ScheduleInput,
   ScheduleKey,
   ScheduleListInput,
   SchedulePage,
   ScheduleRefused,
+  ScheduleWhen,
   WorkMessage,
 } from "./contract.ts";
 
@@ -33,8 +33,8 @@ const TEN_TRIES = {
   timeout: "30 seconds",
 } as const;
 
-const nextMoment = (timing: ClockTiming, after: number): string => {
-  if (timing.kind === "Once") return new Date(timing.at).toISOString();
+const nextMoment = (timing: ScheduleWhen, after: number): string => {
+  if (timing.kind === "At") return new Date(timing.at).toISOString();
   return CronExpressionParser.parse(timing.expression, { currentDate: new Date(after), tz: timing.timeZone })
     .next()
     .toDate()
@@ -98,8 +98,8 @@ export class Ring extends WorkflowEntrypoint<Env, RingParams> {
     const due = await step.do("read the schedule", TEN_TRIES, async () => {
       const row = await db.select().from(clockSchedules).where(isRingOf(ring)).get();
       if (row === undefined) return null;
-      const timing: ClockTiming = JSON.parse(row.timing);
-      const following = timing.kind === "Once" ? null : nextMoment(timing, Math.max(Date.now(), Date.parse(nextAt)));
+      const timing: ScheduleWhen = JSON.parse(row.timing);
+      const following = timing.kind === "At" ? null : nextMoment(timing, Math.max(Date.now(), Date.parse(nextAt)));
       return { work: row.work, following };
     });
     if (due === null) return;

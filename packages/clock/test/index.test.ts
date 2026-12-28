@@ -93,14 +93,19 @@ const scheduled = async (input: ScheduleInput): Promise<Schedule> => {
 const namesListed = async (): Promise<string[]> =>
   (await clock.list({ tenantId: "tenant" })).items.map(({ name }) => name);
 
-test("a Once schedule calls back at its moment, not before, and is gone after it", async () => {
-  const at = new Date(Date.now() + 1500).toISOString();
-  await scheduled({ tenantId: "tenant", name: "once", timing: { kind: "Once", at }, work: work("once") });
+test("an At schedule calls back at its moment, not before, and is gone after it", async () => {
+  const moment = Date.now() + 1500;
+  const at = new Date(moment + 3_600_000).toISOString().replace("Z", "+01:00");
+  await scheduled({ tenantId: "tenant", name: "once", timing: { kind: "At", at }, work: work("once") });
   assert.deepEqual(await namesListed(), ["once"]);
 
   const { message, readAt } = await firstMessageOf("once");
-  assert.deepEqual(message, { workId: `once/${at}`, tenantId: "tenant", work: work("once") });
-  assert.ok(readAt >= Date.parse(at));
+  assert.deepEqual(message, {
+    workId: `once/${new Date(moment).toISOString()}`,
+    tenantId: "tenant",
+    work: work("once"),
+  });
+  assert.ok(readAt >= moment);
   while ((await namesListed()).includes("once")) await pause(50);
 });
 
@@ -108,12 +113,12 @@ test("a replaced schedule calls back only with the new work, a cancelled one nev
   const at = new Date(Date.now() + 1000).toISOString();
   const passed = "2026-01-01T00:00:00.000Z";
   const input = { tenantId: "tenant", name: "replaced", work: work("old") };
-  await scheduled({ ...input, timing: { kind: "Once", at } });
-  await scheduled({ ...input, name: "cancelled", timing: { kind: "Once", at } });
-  await scheduled({ ...input, timing: { kind: "Once", at: passed }, work: work("new") });
+  await scheduled({ ...input, timing: { kind: "At", at } });
+  await scheduled({ ...input, name: "cancelled", timing: { kind: "At", at } });
+  await scheduled({ ...input, timing: { kind: "At", at: passed }, work: work("new") });
   await clock.cancel({ tenantId: "tenant", name: "cancelled" });
 
-  await scheduled({ ...input, name: "last", timing: { kind: "Once", at: new Date(Date.now() + 2500).toISOString() } });
+  await scheduled({ ...input, name: "last", timing: { kind: "At", at: new Date(Date.now() + 2500).toISOString() } });
   await firstMessageOf("last");
   assert.deepEqual(
     (await messagesOf("replaced")).map(({ message }) => message),
