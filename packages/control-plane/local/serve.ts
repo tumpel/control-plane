@@ -1,12 +1,13 @@
-import { randomBytes } from "node:crypto";
 import { writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { createTestHarness, unstable_readConfig } from "wrangler";
+import { parseArgs } from "node:util";
+import { unstable_readConfig } from "wrangler";
 import { derivedId } from "../src/id.ts";
 import { baseManifestKey, CURRENT_RELEASE_KEY, kernelKey, rootfsKey } from "../src/releases.ts";
 import { listenAccessEdge } from "./access-edge.ts";
 import { type Bucket, listenBlockStore } from "./block-store.ts";
 import { listenGitHubStub } from "./github-stub.ts";
+import { createLocalHarness, localKek } from "./persistent-harness.ts";
 import { listenProviderStub } from "./provider-stub.ts";
 import { localBaseManifest, localRelease } from "./release.ts";
 import { listenRowCounter } from "./row-counter.ts";
@@ -15,6 +16,10 @@ const SUPERVISOR_API_HOST = "supervisor-api.localhost";
 
 type LocalEnv = { STORE: Bucket; RELEASES: Bucket; R2_BUCKET_NAME: string; RELEASES_BUCKET_NAME: string };
 
+const { values } = parseArgs({ allowPositionals: false, options: { "data-dir": { type: "string" } } });
+const dataDir = values["data-dir"];
+if (dataDir !== undefined && dataDir.trim() === "") throw new Error("--data-dir requires a folder path");
+
 const worker = Promise.withResolvers<URL>();
 const buckets = Promise.withResolvers<Record<string, Bucket>>();
 const edge = await listenAccessEdge(worker.promise);
@@ -22,7 +27,7 @@ const supervisorApi = await listenAccessEdge(worker.promise, SUPERVISOR_API_HOST
 const blockStore = await listenBlockStore(buckets.promise);
 const gitHub = await listenGitHubStub();
 const providers = await listenProviderStub();
-const harness = createTestHarness({
+const harness = createLocalHarness(dataDir, {
   root: fileURLToPath(new URL("..", import.meta.url)),
   workers: [
     {
@@ -39,7 +44,7 @@ const harness = createTestHarness({
         OPENROUTER_ORIGIN: providers,
         MISTRAL_CONSOLE_ORIGIN: providers,
       },
-      secrets: { SECRETS_KEK: randomBytes(32).toString("base64") },
+      secrets: { SECRETS_KEK: localKek(dataDir) },
     },
     {
       config: {
