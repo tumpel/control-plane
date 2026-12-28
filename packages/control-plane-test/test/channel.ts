@@ -7,7 +7,9 @@ export type ControlMessage = Schemas["Channel.ControlMessage"];
 export type HostMessage = Schemas["Channel.HostMessage"];
 type ControlEnvelope = Schemas["Channel.ControlEnvelope"];
 type HostEnvelope = Schemas["Channel.HostEnvelope"];
-type Pushed = ControlMessage | Extract<ControlEnvelope, { type: "TurnSteer" }>;
+type Order = Extract<ControlEnvelope, { type: "Order" }>;
+type OrderAnswer = Extract<HostEnvelope, { orderId: string }>;
+type Pushed = ControlMessage | Order["order"];
 
 const HELLO_CONTEXT = "tumpel-channel-hello-v1";
 const USAGE = {
@@ -24,11 +26,31 @@ export type Held = { sessionIds: string[]; turnIds: string[]; claudeSetupIds?: s
 
 export type Health = Pick<Extract<HostEnvelope, { type: "Heartbeat" }>, "health" | "healthDetail">;
 
+type WaitingTurn = Extract<HostMessage, { type: "TurnReady" }>["waiting"][number];
+
+export type HostLine = { answers: boolean; turns: Map<string, WaitingTurn & { sessionId: string }> };
+
+export const newLine = (): HostLine => ({ answers: true, turns: new Map() });
+
+const answerTo = ({ orderId, order }: Order, { turns }: HostLine): OrderAnswer => {
+  if (order.type === "LineRead") {
+    const waiting = order.turnIds.flatMap((turnId) => turns.get(turnId) ?? []);
+    return { type: "LineTurns", orderId, waiting: waiting.map(({ sessionId: _, ...turn }) => turn) };
+  }
+  if (order.type === "TurnStart") {
+    const { turnId, sessionId, prompt, goal } = order;
+    turns.set(turnId, { turnId, sessionId, prompt, ...(goal === undefined ? {} : { goal }) });
+  }
+  if (order.type === "TurnStop") for (const turnId of order.turnIds) turns.delete(turnId);
+  return { type: "OrderTaken", orderId };
+};
+
 export type Channel = {
   welcome: Promise<Extract<ControlEnvelope, { type: "Welcome" }>>;
   closed: Promise<{ code: number; reason: string }>;
   next<T extends Pushed["type"]>(type: T): Promise<Extract<Pushed, { type: T }>>;
   send(message: HostMessage): Promise<void>;
+  ready(sessionId: string, boxId?: string): Promise<void>;
   beat(held: Held, memoryAvailableMib?: number, telemetry?: Schemas["MetricBatch"], health?: Health): Promise<void>;
   received(): number;
   unacked(): HostMessage[];
@@ -47,6 +69,7 @@ type Dialled = {
   boxCapacity?: number;
   protocolVersion?: number;
   door?: string | undefined;
+  line?: HostLine;
 };
 
 const DialSocket = WebSocket as unknown as new (url: URL, init: { headers: Record<string, string> }) => WebSocket;
@@ -63,6 +86,7 @@ export const dial = ({
   boxCapacity = 2,
   protocolVersion = ChannelProtocol.Version,
   door,
+  line = newLine(),
 }: Dialled): Channel => {
   const url = new URL(`/v1/hosts/${hostId}/channel`, origin);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -76,7 +100,16 @@ export const dial = ({
   let sent = 0;
   const unacked = new Map<number, { message: HostMessage; frame: PromiseWithResolvers<void> }>();
   const write = (envelope: HostEnvelope): void => socket.send(JSON.stringify(envelope));
+  const send = (message: HostMessage): Promise<void> => {
+    sent += 1;
+    const frame = Promise.withResolvers<void>();
+    unacked.set(sent, { message, frame });
+    write({ type: "Frame", seq: sent, ack: cursor, message });
+    return frame.promise;
+  };
   const arrive = (message: Pushed): void => {
+    if (message.type === "TurnGo") for (const turnId of message.joinedTurnIds) line.turns.delete(turnId);
+    if (message.type === "TurnNotWanted") for (const turnId of message.turnIds) line.turns.delete(turnId);
     const waiter = waiting.findIndex(({ type }) => type === message.type);
     if (waiter === -1) inbox.push(message);
     else waiting.splice(waiter, 1)[0]?.resolve(message);
@@ -116,6 +149,10 @@ export const dial = ({
         ?.frame.reject(new Error(`the control plane refused frame ${envelope.seq}: ${envelope.reason}`));
     }
     if (envelope.type === "TurnSteer") arrive(envelope);
+    if (envelope.type === "Order" && line.answers) {
+      write(answerTo(envelope, line));
+      arrive(envelope.order);
+    }
     if (envelope.type !== "Frame") return;
     cursor = envelope.seq;
     arrive(envelope.message);
@@ -133,12 +170,12 @@ export const dial = ({
         if (message !== undefined && matches(message)) return resolve(message);
         waiting.push({ type, resolve: (arrived) => matches(arrived) && resolve(arrived) });
       }),
-    send: (message) => {
-      sent += 1;
-      const frame = Promise.withResolvers<void>();
-      unacked.set(sent, { message, frame });
-      write({ type: "Frame", seq: sent, ack: cursor, message });
-      return frame.promise;
+    send,
+    ready: (sessionId, boxId) => {
+      const waiting = [...line.turns.values()]
+        .filter((turn) => turn.sessionId === sessionId)
+        .map(({ sessionId: _, ...turn }) => turn);
+      return send({ type: "TurnReady", sessionId, ...(boxId === undefined ? {} : { boxId }), waiting });
     },
     beat: (
       { sessionIds, turnIds, claudeSetupIds = [] },
