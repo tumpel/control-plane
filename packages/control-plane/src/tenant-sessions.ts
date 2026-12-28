@@ -242,7 +242,6 @@ import {
   toMember,
   unreadableSecretSet,
 } from "./secret-members.ts";
-import { queueSnapshotDeletions } from "./session-archive.ts";
 import {
   type LifecycleStep,
   type LifecycleTimeouts,
@@ -272,7 +271,7 @@ import {
 } from "./snapshot-keys.ts";
 import { storageFailed } from "./storage.ts";
 import { clearSupersededFailure, forgetSupervisorUpdates, type SupervisorUpdateMessage } from "./supervisor-updates";
-import { armTenantAlarm } from "./tenant-alarm.ts";
+import { armTenantAlarm, ringTenantAlarm } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult, Unprocessed } from "./tenant-api.ts";
 import { type NewTenantEvent, storedPayload } from "./tenant-events.ts";
 import {
@@ -1152,10 +1151,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         ...(step === null ? [] : [step.dueAt]),
       ];
     });
-  }
-
-  protected flushSnapshotDeletions(tenantId: string, now: number): Promise<void> {
-    return queueSnapshotDeletions(this.ctx.storage, this.env.SESSION_ARCHIVE, tenantId, now);
   }
 
   private sessionRow(sessionId: string): SessionRow | null {
@@ -5180,8 +5175,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.queueLegacyPacks(tenantId, storageKeys, now);
       return storageKeys;
     });
+    if (storageKeys.length > 0) await ringTenantAlarm(this.ctx.storage, now);
     for (const { hostId, boxId } of discards) await this.host(hostId).send({ type: "BoxDiscard", sessionId, boxId });
-    if (storageKeys.length > 0) await this.flushSnapshotDeletions(tenantId, now);
     return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };
   }
 
@@ -5283,7 +5278,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.queueDeletions(undeleted, now);
       return this.queueLegacyPacks(tenantId, replaced, now) || undeleted.length > 0;
     });
-    if (queued) await this.flushSnapshotDeletions(tenantId, now);
+    if (queued) await ringTenantAlarm(this.ctx.storage, now);
   }
 
   private replacedSnapshots(sessionId: string): string[] {
@@ -7398,10 +7393,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return notStored("Rejected");
     }
     const { now, next, queued } = outcome;
-    if (queued) {
-      await this.armAlarm();
-      await this.flushSnapshotDeletions(tenantId, now);
-    }
+    if (queued) await ringTenantAlarm(this.ctx.storage, now);
     if (next !== null) await this.startWaiting(tenantId, request.sessionId, next);
     if (this.sessionRow(session.session_id)?.state === "Stopping") {
       await this.stopBox(tenantId, session);

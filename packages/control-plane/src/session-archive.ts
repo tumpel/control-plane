@@ -37,15 +37,7 @@ export const queueSnapshotDeletions = async (
       .all()
       .map(({ storageKey }) => storageKey);
     if (keys.length === 0) return;
-    const refused = await queue
-      .sendBatch(keys.map((storageKey) => ({ body: { tenantId, storageKey } })))
-      .then(() => null, errorOf);
-    if (refused !== null) {
-      console.error(
-        `queueing ${keys.length} snapshot deletions of tenant ${tenantId} failed, its next alarm sends them: ${refused.message}`,
-      );
-      return;
-    }
+    await queue.sendBatch(keys.map((storageKey) => ({ body: { tenantId, storageKey } })));
     db.delete(snapshotDeletions).where(inArray(snapshotDeletions.storageKey, keys)).run();
   }
 };
@@ -65,7 +57,7 @@ export const deleteSnapshots = async (batch: MessageBatch, env: Env): Promise<vo
           console.error(
             `deleting snapshot ${body.storageKey} failed on attempt ${message.attempts}, retrying: ${errorOf(error).message}`,
           );
-          message.retry();
+          message.retry({ delaySeconds: 60 * 2 ** (message.attempts - 1) });
         },
       );
   }

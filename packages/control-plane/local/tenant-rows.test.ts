@@ -254,9 +254,10 @@ test("a suspend writes its session twice and one event, and an archive writes it
   const session = 1;
   const closedIndexes = 3;
   const discard = 1;
-  const queuedDeletion = 3;
+  const queuedDeletion = 2;
   assert.equal(due.written + suspended.written, suspend);
   assert.equal(archived.written, session + closedIndexes + event + discard + queuedDeletion);
+  await rowsOf("alarm");
   points.length = 0;
 });
 
@@ -1167,7 +1168,7 @@ test("a refused delete of a replaced snapshot still ends the turn, and leaves th
   ]);
 });
 
-test("a deletion the queue refuses stays as it was, and goes with the tenant's next alarm", async () => {
+test("a deletion the queue refuses stays as it was, and the alarm runs again by itself and sends it", async () => {
   await storeSessions("unsent", 1, "Idle", "Completed");
   const storageKey = "tenant/unsent-1/work/1";
   const snapshot = { snapshotId: "unsent", boxId: "box-unsent-1", turnId: "turn-unsent-1", snapshotSeq: 1, storageKey };
@@ -1179,17 +1180,13 @@ test("a deletion the queue refuses stays as it was, and goes with the tenant's n
   const queued = (): Promise<unknown[]> =>
     store(`SELECT * FROM snapshot_deletions WHERE storage_key = '${storageKey}'`);
 
-  await tenant.refuseNextQueued();
+  const refused = tenant.refuseNextQueued();
+  const deleted = tenant.nextDeletion(storageKey);
   const now = Date.now();
   const { archived } = await call("archiveSession", { sessionId: "unsent-1", now });
   assert.equal((archived as { kind: string }).kind, "Archived");
+  await refused;
   assert.deepEqual(await queued(), [{ storage_key: storageKey, attempts: 0, retry_at: now }]);
-
-  const deleted = tenant.nextDeletion(storageKey);
-  await store(`
-    UPDATE session_records SET details = json_set(details, '$.due', json_object('step', 'Archive', 'dueAt', 1))
-    WHERE session_id = 'resting-2'`);
-  await subscribe("elsewhere-1", "TurnCompleted", ["unsent"]);
   await deleted;
   assert.deepEqual(await queued(), []);
 });

@@ -377,7 +377,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     if (this.pushing !== null) return this.pushing;
     const deliver = async (): Promise<void> => {
       try {
-        await this.sendPushes(tenantId, Date.now());
+        if (!(await this.sendPushes(tenantId, Date.now()))) return;
       } finally {
         this.pushing = null;
       }
@@ -442,7 +442,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     });
   }
 
-  private async sendPushes(tenantId: string, now: number): Promise<void> {
+  private async sendPushes(tenantId: string, now: number): Promise<boolean> {
     this.adoptLegacyPushes(now);
     const db = durableDb(this.ctx.storage, tenantSchema);
     const rows = db
@@ -470,7 +470,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       .orderBy(pushEventDeliveries.eventId, pushEventDeliveries.pushSubscriptionId)
       .limit(PUSH_ALARM_BATCH)
       .all();
-    if (rows.length === 0) return;
+    if (rows.length === 0) return false;
     this.records.transaction(() => {
       for (const row of rows) {
         db.update(pushEventDeliveries)
@@ -491,6 +491,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       }
       await this.deliverPush(tenantId, row, keys);
     }
+    return true;
   }
 
   private async deliverPush(
