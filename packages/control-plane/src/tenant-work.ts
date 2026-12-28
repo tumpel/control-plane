@@ -1,8 +1,8 @@
+import type { DurableObjectStorage, Queue } from "@cloudflare/workers-types/index.ts";
 import { and, eq, ne } from "drizzle-orm";
 import { errorOf } from "./backoff.ts";
 import { type DurableStorage, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
-import { newId } from "./id.ts";
 import { within } from "./within.ts";
 import type { HostDoor, Work, WorkMessage } from "./work.ts";
 
@@ -23,7 +23,7 @@ const unsentPrefix = (name: QueueName): string => `unsentWork/${name}/`;
 export class CollectedWork {
   private readonly storage: () => WorkStorage;
   private readonly doors = new Map<string, boolean>();
-  private readonly sending = new Map<QueueName, Promise<void>>();
+  private readonly sending = new Map<string, Promise<void>>();
 
   constructor(storage: () => WorkStorage) {
     this.storage = storage;
@@ -60,40 +60,37 @@ export class CollectedWork {
 
   add(workId: string, work: Work): void {
     const name = work.type === "WakeSubscription" ? "WORK" : "CALLS";
-    this.storage().kv.put<Unsent>(`${unsentPrefix(name)}${newId()}`, { workId, work });
+    this.storage().kv.put<Unsent>(`${unsentPrefix(name)}${workId}`, { workId, work });
   }
 
-  wakes(isOurs: (subscriptionId: string) => boolean): boolean {
-    for (const [, { work }] of this.storage().kv.list<Unsent>({ prefix: unsentPrefix("WORK") }))
-      if (work.type === "WakeSubscription" && isOurs(work.subscriptionId)) return true;
-    return false;
+  wakes(subscriptionId: string): boolean {
+    const prefix = `${unsentPrefix("WORK")}${subscriptionId}/`;
+    return [...this.storage().kv.list({ prefix, limit: 1 })].length > 0;
   }
 
   async send(queues: WorkQueues, tenantId: string): Promise<void> {
     await Promise.all(QUEUE_NAMES.map((name) => this.handOver(name, queues[name], tenantId)));
   }
 
-  private unsent(name: QueueName): [string, Unsent][] {
-    return [...this.storage().kv.list<Unsent>({ prefix: unsentPrefix(name), limit: MESSAGES_PER_SEND })];
-  }
-
   private async handOver(name: QueueName, queue: Queue<WorkMessage>, tenantId: string): Promise<void> {
-    if (this.unsent(name).length === 0) return;
-    const sending = this.sending.get(name) ?? this.sendAll(name, queue, tenantId);
-    this.sending.set(name, sending);
-    await within(SEND_TIMEOUT_MS, "the work queue", sending).catch((error: unknown) => {
+    const waiting = [...this.storage().kv.list<Unsent>({ prefix: unsentPrefix(name) })];
+    if (waiting.length === 0) return;
+    const underway = new Set(waiting.flatMap(([key]) => this.sending.get(key) ?? []));
+    const unsent = waiting.filter(([key]) => !this.sending.has(key));
+    const sent = within(SEND_TIMEOUT_MS, "the work queue", this.sendAll(queue, unsent, tenantId)).finally(() => {
+      for (const [key] of unsent) this.sending.delete(key);
+    });
+    for (const [key] of unsent) this.sending.set(key, sent);
+    await Promise.all([sent, ...underway]).catch((error: unknown) => {
       throw new WorkUnsent(`the queue did not take the work of this change: ${errorOf(error).message}`);
     });
   }
 
-  private async sendAll(name: QueueName, queue: Queue<WorkMessage>, tenantId: string): Promise<void> {
-    try {
-      for (let unsent = this.unsent(name); unsent.length > 0; unsent = this.unsent(name)) {
-        await queue.sendBatch(unsent.map(([, each]) => ({ body: { ...each, tenantId } })));
-        for (const [key] of unsent) this.storage().kv.delete(key);
-      }
-    } finally {
-      this.sending.delete(name);
+  private async sendAll(queue: Queue<WorkMessage>, unsent: [string, Unsent][], tenantId: string): Promise<void> {
+    for (let start = 0; start < unsent.length; start += MESSAGES_PER_SEND) {
+      const batch = unsent.slice(start, start + MESSAGES_PER_SEND);
+      await queue.sendBatch(batch.map(([, each]) => ({ body: { ...each, tenantId } })));
+      for (const [key] of batch) this.storage().kv.delete(key);
     }
   }
 }
