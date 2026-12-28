@@ -5,9 +5,9 @@ import { type CallEnd, type OutsideCall, type TenantWork, taken, type Work } fro
 
 interface Env {
   TENANT: { getByName(tenantId: string): TenantWork };
+  TRIES: number;
 }
 
-const TRIES = 10;
 const FIRST_RETRY_SECONDS = 5;
 const CALL_TIMEOUT_MS = 10_000;
 const TENANT_TIMEOUT_MS = 30_000;
@@ -35,14 +35,14 @@ const perform = async (tenant: TenantWork, work: Work, lastTry: boolean): Promis
 export default {
   async queue({ messages }, env): Promise<void> {
     for (const message of messages) {
+      const { workId, tenantId, work } = WorkMessageSchema.parse(message.body);
       try {
-        const { workId, tenantId, work } = WorkMessageSchema.parse(message.body);
-        await perform(env.TENANT.getByName(tenantId), work, message.attempts >= TRIES).catch((error: unknown) => {
-          throw new Error(`${work.type} ${workId} of tenant ${tenantId}: ${errorOf(error).message}`);
-        });
+        await perform(env.TENANT.getByName(tenantId), work, message.attempts >= env.TRIES);
         message.ack();
       } catch (error: unknown) {
-        console.error(`WorkFailed: try ${message.attempts} of ${TRIES}: ${errorOf(error).message}`);
+        console.error(
+          `WorkFailed: try ${message.attempts} of ${env.TRIES} of ${work.type} ${workId} of tenant ${tenantId}: ${errorOf(error).message}`,
+        );
         message.retry({ delaySeconds: backoff(FIRST_RETRY_SECONDS, message.attempts - 1) });
       }
     }

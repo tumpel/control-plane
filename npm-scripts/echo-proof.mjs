@@ -173,8 +173,8 @@ const main = async () => {
   const { old, next, deploy, receiver, supervisor, clientId, clientSecret, repositoryToken, callerEnv, echoEnv } =
     settings();
   process.env.TUMPEL_API_URL = old;
-  const { api: signedOut, done, must, signIn } = await import("@tumpel/control-plane-seed/client");
-  const { remove } = await import("@tumpel/control-plane-seed/run");
+  const { api: signedOut, must, signIn } = await import("@tumpel/control-plane-seed/client");
+  const { Ledger, remove } = await import("@tumpel/control-plane-seed/run");
   const limited = { onRequest: ({ request }) => new Request(request, { signal: AbortSignal.timeout(REQUEST_MS) }) };
   signedOut.use(limited);
   mkdirSync(STATE, { recursive: true, mode: 0o700 });
@@ -227,18 +227,7 @@ const main = async () => {
     fail(`the proof tenant has another host online: ${list}; stop its supervisor, wait 2 minutes and run this again`);
   };
 
-  const removeListeners = async () => {
-    for (const { webhookEndpointId, url } of await every("/v1/webhook-endpoints", {}))
-      if (new URL(url).pathname === WEBHOOK_PATH) await remove(api, "WebhookEndpoint", webhookEndpointId);
-    for (const { pushSubscriptionId, endpoint } of await every("/v1/push-subscriptions", {})) {
-      if (new URL(endpoint).pathname !== PUSH_PATH) continue;
-      const path = "/v1/push-subscriptions/{pushSubscriptionId}";
-      done(await api.DELETE(path, { params: { path: { pushSubscriptionId } } }), `DELETE ${path}`);
-    }
-  };
-
   const clear = async () => {
-    await removeListeners();
     for (const { hostId } of await named("/v1/hosts", HOST)) await remove(api, "Host", hostId);
     for (const { personaId } of await named("/v1/personas", PERSONA)) {
       for (const { sessionId } of await every("/v1/sessions", { personaId, limit: 50 }))
@@ -493,6 +482,7 @@ const main = async () => {
 
   const runListeners = async (endpoint, personaId) => {
     const calls = await listen();
+    const listeners = new Ledger();
     try {
       must(
         await api.PATCH("/v1/personas/{personaId}", { params: { path: { personaId } }, body: { tumpelMcp: true } }),
@@ -511,8 +501,12 @@ const main = async () => {
       const crew = sessionAt(endpoint, personaId);
       const turnId = await crew.start("wait", [CREW_TAG]);
       await crew.shows(turnId, "wait");
-      await post("/v1/webhook-endpoints", undefined, { url: `${receiver}${WEBHOOK_PATH}`, events: ["TurnCompleted"] });
-      await post("/v1/push-subscriptions", undefined, {
+      const { webhookEndpointId } = await post("/v1/webhook-endpoints", undefined, {
+        url: `${receiver}${WEBHOOK_PATH}`,
+        events: ["TurnCompleted"],
+      });
+      listeners.record("WebhookEndpoint", webhookEndpointId);
+      const { pushSubscriptionId } = await post("/v1/push-subscriptions", undefined, {
         endpoint: `${receiver}${PUSH_PATH}`,
         events: ["SessionAtRest"],
         keys: {
@@ -520,6 +514,7 @@ const main = async () => {
           auth: randomBytes(16).toString("base64url"),
         },
       });
+      listeners.record("PushSubscription", pushSubscriptionId);
       await crew.steer(turnId, "end");
 
       const woken = await waitFor("the wake of the session that listens", TURN_SECONDS, async () => {
@@ -545,6 +540,7 @@ const main = async () => {
       );
     } finally {
       calls.close();
+      await listeners.clear(api);
     }
   };
 

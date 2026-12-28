@@ -58,6 +58,7 @@ const harness = createTestHarness({
       },
     },
     { configPath: "../work/wrangler.jsonc" },
+    { configPath: "../clock/wrangler.jsonc" },
   ],
 });
 const { url } = await harness.listen();

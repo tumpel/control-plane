@@ -3,7 +3,7 @@ import { after, type TestContext, test } from "node:test";
 import { type Channel, type HostLine, newLine } from "../../control-plane-test/test/channel.ts";
 import { goTurn, type TurnOffer } from "../../control-plane-test/test/turns.ts";
 import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
-import { env, harness, openTenant, planFor, RESULT } from "./hosted-tenant.ts";
+import { env, harness, openTenant, planFor, RESULT, supervisorApi } from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
@@ -16,7 +16,7 @@ type Turn = { turnId: string; sessionId: string; state: string; reason?: string;
 const openLine = async (t: TestContext, id: string, line: HostLine = newLine()) => {
   const opened = await openTenant(id, [id]);
   const { call, connect, start } = opened;
-  let channel = await connect(id, [], 0, "SupervisorApi", line);
+  let channel = await connect(id, [], 0, { origin: supervisorApi, line });
   t.after(() => channel.close());
   const turnOf = async (turnId: string) => ((await call("getTurn", { turnId })) as { turn: Turn }).turn;
   const turnsOf = async (sessionId: string) =>
@@ -54,7 +54,7 @@ const openLine = async (t: TestContext, id: string, line: HostLine = newLine()) 
       await env.HOST.getByName(id).untilClosed();
     },
     reconnect: async (held: string[] = [], received = channel.received()): Promise<Channel> => {
-      channel = await connect(id, held, received, "SupervisorApi", line);
+      channel = await connect(id, held, received, { origin: supervisorApi, line });
       return channel;
     },
   };

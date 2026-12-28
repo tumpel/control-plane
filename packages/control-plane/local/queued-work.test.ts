@@ -3,16 +3,16 @@ import { createECDH, randomBytes } from "node:crypto";
 import { after, type TestContext, test } from "node:test";
 import { CloseCode } from "@tumpel/schemas";
 import type { Channel, HostMessage } from "../../control-plane-test/test/channel.ts";
-import type { HostDoor, SendPush } from "../src/work.ts";
-import { env, harness, openTenant, planFor, RESULT } from "./hosted-tenant.ts";
+import type { SendPush } from "../src/work.ts";
+import { type Address, env, harness, openTenant, planFor, RESULT, supervisorApi } from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
-const openListeners = async (t: TestContext, id: string, door?: HostDoor) => {
+const openListeners = async (t: TestContext, id: string) => {
   const opened = await openTenant(id, [id]);
   const { call, store, runTurn, connect } = opened;
   await store("UPDATE personas SET tumpel_mcp = 1");
-  let channel = await connect(id, [], 0, door);
+  let channel = await connect(id, [], 0, { origin: supervisorApi });
   t.after(() => channel.close());
   await runTurn("lead", id, 64);
   await runTurn("crew", id, 64);
@@ -26,7 +26,7 @@ const openListeners = async (t: TestContext, id: string, door?: HostDoor) => {
     principalId: "principal",
     subscription: {
       endpoint: `https://push.invalid/${id}`,
-      events: ["SessionAtRest"],
+      events: ["SessionAtRest", "SubscriptionPaused"],
       keys: {
         p256dh: createECDH("prime256v1").generateKeys().toString("base64url"),
         auth: randomBytes(16).toString("base64url"),
@@ -40,7 +40,7 @@ const openListeners = async (t: TestContext, id: string, door?: HostDoor) => {
     webhookEndpointId: endpoint.webhookEndpointId,
     pushSubscriptionId: device.pushSubscriptionId,
     channel: () => channel,
-    reconnect: async (through?: HostDoor): Promise<void> => {
+    reconnect: async (through: Address): Promise<void> => {
       channel = await connect(id, ["lead", "crew"], channel.received(), through);
     },
   };
@@ -67,29 +67,49 @@ for (const [state, ended, kinds] of [
   ["Failed", failed, ["CallWebhook", "WakeSubscription"]],
 ] as const) {
   test(`a queue that refuses the work of a ${state} turn gets it when the host sends the end again`, async (t) => {
-    const { tenant, turnOf, channel, reconnect } = await openListeners(t, `refused-${state}`, "SupervisorApi");
+    const { tenant, store, channel, reconnect } = await openListeners(t, `refused-${state}`);
     const refused = channel();
     const end = await ended(refused);
     await tenant().takeQueued();
     await tenant().failNext("Queue", 2);
     void refused.send(end);
     assert.equal((await refused.closed).code, CloseCode.StoreFailed);
-    assert.equal((await turnOf("crew")).state, state);
+    assert.deepEqual(await store("SELECT state FROM turn_records WHERE turn_id = 'crew'"), [{ state }]);
     assert.deepEqual(await tenant().takeQueued(), []);
+    await assert.rejects(tenant().reset());
 
-    await reconnect("SupervisorApi");
+    await reconnect({ origin: supervisorApi });
     await Promise.all(refused.unacked().map(channel().send));
     const queued = await tenant().takeQueued();
     assert.deepEqual([...new Set(queued.map(({ work }) => work.type))].toSorted(), kinds);
+    assert.equal(new Set(queued.map(({ workId }) => workId)).size, queued.length);
   });
 }
 
+test("a person's call is answered while the queue refuses its work, and the next call hands that work over", async (t) => {
+  const { tenant, call, turnOf, subscriptionId } = await openListeners(t, "person");
+  await tenant().takeQueued();
+  await tenant().failNext("Queue");
+  await call("pauseSubscription", {
+    subscriptionId,
+    message: "wait",
+    caller: { kind: "Person", principalId: "principal" },
+    now: Date.now(),
+  });
+  assert.deepEqual(await tenant().takeQueued(), []);
+  await turnOf("lead");
+  assert.deepEqual(
+    (await tenant().takeQueued()).map(({ work }) => work.type),
+    ["SendPush"],
+  );
+});
+
 test("a host that goes back to the old address puts nothing on the queue any more", async (t) => {
-  const { tenant, store, channel, reconnect } = await openListeners(t, "returned", "SupervisorApi");
+  const { tenant, store, channel, reconnect } = await openListeners(t, "returned");
   const doorOf = async () => (await store("SELECT behind_supervisor_api AS door FROM host_reports"))[0];
   assert.deepEqual(await doorOf(), { door: 1 });
   channel().close();
-  await reconnect();
+  await reconnect({ headers: { "x-tumpel-door": "SupervisorApi" } });
   assert.deepEqual(await doorOf(), { door: 0 });
   await tenant().takeQueued();
   await channel().send(await completed(channel()));
@@ -97,7 +117,7 @@ test("a host that goes back to the old address puts nothing on the queue any mor
 });
 
 test("a push is a failure after its last try, and a device the push service forgot gets no more", async (t) => {
-  const { tenant, call, channel, pushSubscriptionId } = await openListeners(t, "pushes", "SupervisorApi");
+  const { tenant, call, channel, pushSubscriptionId } = await openListeners(t, "pushes");
   await channel().send(await completed(channel()));
   const sent = (await tenant().takeQueued()).find(({ work }) => work.type === "SendPush");
   assert.ok(sent);
@@ -117,7 +137,7 @@ test("a push is a failure after its last try, and a device the push service forg
 });
 
 test("waking a session whose events are all read gives it no second turn", async (t) => {
-  const { tenant, call, channel, subscriptionId } = await openListeners(t, "twice", "SupervisorApi");
+  const { tenant, call, channel, subscriptionId } = await openListeners(t, "twice");
   await channel().send(await completed(channel()));
   const turns = async () => ((await call("listTurns", { sessionId: "lead", limit: 50 })) as { turns: [] }).turns.length;
   assert.equal(await turns(), 1);

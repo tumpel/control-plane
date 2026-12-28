@@ -13,7 +13,7 @@ import { personaFileKey } from "../src/persona-files.ts";
 import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { mintTurnToken, TURN_TOKEN_SIGNING_PURPOSE } from "../src/turn-token.ts";
-import type { HostDoor, TenantWork, WorkMessage } from "../src/work.ts";
+import type { TenantWork, WorkMessage } from "../src/work.ts";
 import { localRelease } from "./release.ts";
 
 type LocalEnv = {
@@ -47,6 +47,8 @@ type Turn = {
   lineCount: number;
   boxMemory?: { reservedMib: number; usedMib?: number };
 };
+
+export type Address = { origin?: string; headers?: Record<string, string>; line?: HostLine };
 
 type Session = { sessionId: string; state: string; boxMemoryMib: number };
 
@@ -82,6 +84,7 @@ arbiterServer.unref();
 arbiterServer.on("connection", (socket) => socket.unref());
 const arbiterOrigin = `http://127.0.0.1:${(arbiterServer.address() as AddressInfo).port}`;
 
+const SUPERVISOR_API_HOST = "localhost";
 const root = fileURLToPath(new URL("..", import.meta.url));
 const config = unstable_readConfig({ config: `${root}/wrangler.jsonc` });
 export const harness = createTestHarness({
@@ -108,6 +111,13 @@ export const harness = createTestHarness({
         SECRETS_KEK,
       },
     },
+    {
+      config: {
+        ...unstable_readConfig({ config: `${root}/../supervisor-api/wrangler.jsonc` }),
+        triggers: { crons: [] },
+        routes: [`${SUPERVISOR_API_HOST}/*`],
+      },
+    },
   ],
 });
 const worker = harness.getWorker();
@@ -115,6 +125,7 @@ const keys = generateKeyPairSync("ed25519");
 const publicKey = Buffer.from(keys.publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
 
 const origin = (await harness.listen()).url.href;
+export const supervisorApi = origin.replace(new URL(origin).hostname, SUPERVISOR_API_HOST);
 await worker.applyD1Migrations("DB");
 export const env = (await worker.getEnv()) as LocalEnv;
 
@@ -186,22 +197,8 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
     assert.deepEqual(await store("SELECT count(*) AS queued FROM queued_starts"), [{ queued: count }]);
   };
 
-  const connect = async (
-    hostId: string,
-    turnIds: string[],
-    received = 0,
-    door?: HostDoor,
-    line?: HostLine,
-  ): Promise<Channel> => {
-    const channel = dial({
-      origin,
-      hostId,
-      key: keys.privateKey,
-      boxCapacity: QUEUED,
-      received,
-      door,
-      ...(line === undefined ? {} : { line }),
-    });
+  const connect = async (hostId: string, turnIds: string[], received = 0, address: Address = {}): Promise<Channel> => {
+    const channel = dial({ origin, hostId, key: keys.privateKey, boxCapacity: QUEUED, received, ...address });
     await channel.welcome;
     await channel.beat({ sessionIds: turnIds, turnIds });
     return channel;

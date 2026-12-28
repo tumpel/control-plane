@@ -8,6 +8,7 @@
   "durable_objects": {
     "bindings": [{ "name": "TENANT", "class_name": "Tenant", "script_name": "tumpel-control-plane" }]
   },
+  "vars": { "TRIES": 10 },
   "queues": {
     "consumers": [
       {
@@ -29,6 +30,7 @@
       "durable_objects": {
         "bindings": [{ "name": "TENANT", "class_name": "Tenant", "script_name": "tumpel-control-plane-dev" }]
       },
+      "vars": { "TRIES": 10 },
       "queues": {
         "consumers": [
           {

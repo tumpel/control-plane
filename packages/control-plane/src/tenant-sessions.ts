@@ -1125,8 +1125,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected abstract settleRest(sessionIds: string[]): void;
 
-  protected abstract handOverAgain(turnId: string): void;
-
   protected abstract storedConnectorToken(connectorId: string, now: number): Promise<string | null>;
 
   protected abstract setupBuild(sessionId: string): SetupBuild | null;
@@ -7164,10 +7162,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async cancelConfirmed(tenantId: string, { turn_id: turnId }: TurnRow): Promise<void> {
     const turn = this.records.presentTurn(turnId);
-    if (!turn.details.cancelRequested) {
-      if (turn.state === "Failed") this.handOverAgain(turnId);
-      return;
-    }
+    if (!turn.details.cancelRequested) return;
     this.records.updateTurn(turnId, { details: { cancelRequested: false } });
     if (turn.state !== "Failed" || turn.details.failure?.reason !== "Evicted") return;
     const session = this.sessionRow(turn.sessionId);
@@ -7227,10 +7222,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const { turn, session } = offered;
     const discard: HostReply = { type: "BoxDiscard", sessionId: session.session_id, boxId: turn.box_id };
     const reason = cloneFailureOf(message.cause, message.detail);
-    if (turn.state === "Failed" && turn.reason === reason) {
-      this.handOverAgain(turn.turn_id);
-      return discard;
-    }
+    if (turn.state === "Failed" && turn.reason === reason) return discard;
     if (!IN_FLIGHT.includes(turn.state)) return null;
     const detail =
       reason === "RepositoryCloneFailed" ? this.cloneFailureDetail(session, message.detail) : message.detail;
@@ -7322,10 +7314,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return refused(`host ${hostId} sent ${message.type} for turn ${message.turnId}, which is not offered to it`);
     }
     const matches = turn.host_id === hostId && turn.box_id === message.boxId;
-    if (matches && turn.state === "Running") {
-      this.handOverAgain(turn.turn_id);
-      return { type: "TurnClaimed", turnId: turn.turn_id };
-    }
+    if (matches && turn.state === "Running") return { type: "TurnClaimed", turnId: turn.turn_id };
     if (!matches || turn.state !== "Offered" || turn.offer_sent !== 1) {
       const session = this.sessionRow(turn.session_id);
       if (session?.box_id !== message.boxId || session.state === "Stopped" || session.state === "Archived") {
@@ -7847,9 +7836,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       request = openRequest() ?? orders.find(isAnswered);
     }
     if (request === undefined) {
-      const details = this.records.withSnapshot(message.snapshotId)?.details;
-      const ended = [...(details?.snapshots ?? []), ...(details?.snapshotFailures ?? [])].find(isAnswered);
-      if (ended !== undefined) this.handOverAgain(ended.turnId);
       if (message.type === "SnapshotFailed") return null;
       return answered();
     }
