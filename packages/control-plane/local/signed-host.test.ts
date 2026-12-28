@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import type { Channel } from "../../control-plane-test/test/channel.ts";
+import type { Channel, HostMessage } from "../../control-plane-test/test/channel.ts";
 import { completeTurn, goTurn } from "../../control-plane-test/test/turns.ts";
 import { env, harness, openTenant, RESULT, supervisorApi } from "./hosted-tenant.ts";
 
@@ -73,14 +73,15 @@ test("a message about what is on another host is refused and changes nothing", a
   const everything = () => store("SELECT * FROM turn_records JOIN session_records USING (session_id)");
   const before = await everything();
   const now = new Date().toISOString();
-  for (const message of [
+  const messages: HostMessage[] = [
     { type: "TurnLines", turnId, firstLineSeq: 1, lines: [RESULT] },
     { type: "TurnComplete", turnId, lastLineSeq: 0, completedAt: now },
     { type: "TurnFailed", turnId, reason: "HarnessExited", detail: "ended", failedAt: now },
     { type: "TurnReady", sessionId, waiting: [{ turnId, prompt }] },
     { type: "RestoreChunks", turnId, part: 0, chunks: [] },
     { type: "BoxGone", sessionId, boxId },
-  ] as const)
+  ];
+  for (const message of messages)
     await assert.rejects(stranger.send(message), /messages got 422.*InvalidRequest/, message.type);
   assert.deepEqual(await everything(), before);
 });

@@ -15,6 +15,7 @@ import type { TenantRequest, TenantResponse } from "../src/tenant-api.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { mintTurnToken, TURN_TOKEN_SIGNING_PURPOSE } from "../src/turn-token.ts";
 import { listenGitHubStub } from "./github-stub.ts";
+import { supervisorApiAt } from "./supervisor-api.ts";
 
 type LocalTenant = {
   ring(): Promise<void>;
@@ -100,6 +101,7 @@ export const openWorker = async (edgeLimit: number, vars: Record<string, unknown
           vars: { RECORDER_ORIGIN: await listenRecorder(points) },
         },
       },
+      supervisorApiAt(),
     ],
   });
   const worker = harness.getWorker();

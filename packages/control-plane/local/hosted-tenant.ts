@@ -16,6 +16,7 @@ import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts"
 import { mintTurnToken, TURN_TOKEN_SIGNING_PURPOSE } from "../src/turn-token.ts";
 import type { TenantWork, WorkMessage } from "../src/work.ts";
 import { localRelease } from "./release.ts";
+import { supervisorApiAt } from "./supervisor-api.ts";
 import { vapidSecrets, vapidVars } from "./vapid.ts";
 
 type LocalEnv = {
@@ -127,13 +128,7 @@ export const harness = createTestHarness({
         ...vapidSecrets,
       },
     },
-    {
-      config: {
-        ...unstable_readConfig({ config: `${root}/../supervisor-api/wrangler.jsonc` }),
-        triggers: { crons: [] },
-        routes: [`${SUPERVISOR_API_HOST}/*`],
-      },
-    },
+    supervisorApiAt(SUPERVISOR_API_HOST),
     {
       config: {
         ...work,

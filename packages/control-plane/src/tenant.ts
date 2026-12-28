@@ -949,11 +949,11 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       console.error(`MessageRefused: host ${hostId} (${message.type}): ${reply.reason}`);
       return { kind: "Refused", detail: reply.reason };
     }
-    const asked = message.type === "TurnReady" ? ["TurnGo", "TurnNotWanted"] : null;
-    const at = next.findIndex(({ type }) => asked?.includes(type) ?? true);
+    const ready = message.type === "TurnReady";
+    const at = next.findIndex(({ type }) => !ready || type === "TurnGo" || type === "TurnNotWanted");
     const [follows] = at === -1 ? [] : next.splice(at, 1);
     for (const order of openOrdersOf(next)) this.ctx.waitUntil(this.line.order(hostId, order, Date.now()));
-    if (asked !== null && follows === undefined)
+    if (ready && follows === undefined)
       throw new Error(`the session of the turn that host ${hostId} asked for is not free yet`);
     const ends = message.type === "TurnComplete" || message.type === "TurnFailed";
     const does = reply ?? follows ?? (ends ? await this.snapshotAskedOf(message.turnId) : undefined);

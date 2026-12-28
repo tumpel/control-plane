@@ -8,6 +8,7 @@ import { turnSnapshotIdOf } from "../src/id.ts";
 import { tenantApi } from "../src/tenant-api.ts";
 import { emptySessionDetails, emptyTurnDetails, type SnapshotRequest } from "../src/tenant-records.ts";
 import { listenGitHubStub } from "./github-stub.ts";
+import { supervisorApiAt } from "./supervisor-api.ts";
 
 type HostStub = {
   closeHandled(): Promise<void>;
@@ -65,6 +66,7 @@ export const harness = createTestHarness({
         SECRETS_KEK,
       },
     },
+    supervisorApiAt(),
   ],
 });
 

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { createTestHarness, unstable_readConfig } from "wrangler";
+import { createTestHarness } from "wrangler";
 import { derivedId } from "../src/id.ts";
 import { baseManifestKey, CURRENT_RELEASE_KEY, kernelKey, rootfsKey } from "../src/releases.ts";
 import { listenAccessEdge } from "./access-edge.ts";
@@ -10,6 +10,7 @@ import { listenGitHubStub } from "./github-stub.ts";
 import { listenProviderStub } from "./provider-stub.ts";
 import { localBaseManifest, localRelease } from "./release.ts";
 import { listenRowCounter } from "./row-counter.ts";
+import { supervisorApiAt } from "./supervisor-api.ts";
 import { vapidSecrets, vapidVars } from "./vapid.ts";
 
 const SUPERVISOR_API_HOST = "supervisor-api.localhost";
@@ -43,15 +44,7 @@ const harness = createTestHarness({
       },
       secrets: { SECRETS_KEK: randomBytes(32).toString("base64"), ...vapidSecrets },
     },
-    {
-      config: {
-        ...unstable_readConfig({
-          config: fileURLToPath(new URL("../../supervisor-api/wrangler.jsonc", import.meta.url)),
-        }),
-        triggers: { crons: [] },
-        routes: [`${SUPERVISOR_API_HOST}/*`],
-      },
-    },
+    supervisorApiAt(SUPERVISOR_API_HOST),
     { configPath: "../work/wrangler.jsonc" },
     { configPath: "../clock/wrangler.jsonc" },
   ],
