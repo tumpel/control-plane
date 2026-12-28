@@ -48,7 +48,12 @@ type Turn = {
   boxMemory?: { reservedMib: number; usedMib?: number };
 };
 
-export type Address = { origin?: string; headers?: Record<string, string>; line?: HostLine };
+export type Address = {
+  origin?: string;
+  headers?: Record<string, string>;
+  line?: HostLine;
+  protocolVersion?: number;
+};
 
 type Session = { sessionId: string; state: string; boxMemoryMib: number };
 

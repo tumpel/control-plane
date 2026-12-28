@@ -27,6 +27,7 @@ import {
   type Ledger,
   type LedgerStore,
   LIFECYCLE_CHANNEL_PROTOCOL,
+  LINE_CHANNEL_PROTOCOL,
   type MetricBatch,
   PERSONA_CHANNEL_PROTOCOL,
   type Port,
@@ -230,6 +231,9 @@ const spokenAt = (
       return { type: "ClaudeSetupBoxDiscard", claudeSetupId: message.claudeSetupId, boxId: message.boxId };
   }
   if (message.type === "TurnOffer" && message.model === undefined && connection.unnamedModel !== true)
+    return { type: "TurnWithdrawn", turnId: message.turnId };
+  const goes = message.type === "TurnOffer" && "joinedTurnIds" in message;
+  if ((goes || message.type === "TurnWithdrawn") && protocolVersion < LINE_CHANNEL_PROTOCOL)
     return { type: "TurnWithdrawn", turnId: message.turnId };
   if ("notWantedTurnIds" in message && message.notWantedTurnIds !== undefined)
     return { type: "TurnNotWanted", turnIds: message.notWantedTurnIds };

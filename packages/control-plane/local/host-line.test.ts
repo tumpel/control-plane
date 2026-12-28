@@ -3,7 +3,7 @@ import { after, type TestContext, test } from "node:test";
 import { type Channel, type HostLine, newLine } from "../../control-plane-test/test/channel.ts";
 import { goTurn, type TurnOffer } from "../../control-plane-test/test/turns.ts";
 import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
-import { env, harness, openTenant, planFor, RESULT, supervisorApi } from "./hosted-tenant.ts";
+import { type Address, env, harness, openTenant, planFor, RESULT, supervisorApi } from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
@@ -53,8 +53,12 @@ const openLine = async (t: TestContext, id: string, line: HostLine = newLine()) 
       channel.close();
       await env.HOST.getByName(id).untilClosed();
     },
-    reconnect: async (held: string[] = [], received = channel.received()): Promise<Channel> => {
-      channel = await connect(id, held, received, { origin: supervisorApi, line });
+    reconnect: async (
+      held: string[] = [],
+      received = channel.received(),
+      address: Address = { origin: supervisorApi },
+    ): Promise<Channel> => {
+      channel = await connect(id, held, received, { ...address, line });
       return channel;
     },
   };
@@ -205,3 +209,30 @@ test("the events of a subscription wait in the line and arrive when their turn r
   assert.equal(line.turns.size, 1);
   assert.match((await goTurn(channel(), lead.sessionId, lead.sessionId)).prompt, new RegExp(ran.turnId));
 });
+
+for (const [address, from] of [
+  ["old", {}],
+  ["new", { origin: supervisorApi }],
+] as const) {
+  test(`a host that comes back on version 63 at the ${address} address before it confirmed its answers comes online`, async (t) => {
+    const { channel, startNow, turnOf, disconnect, reconnect } = await openLine(t, `back-${address}`);
+    const { sessionId } = await startNow();
+    const received = channel().received();
+    const unknown = "0190a0a0-0000-7000-8000-000000000003";
+    await Promise.all([
+      channel().ready(sessionId),
+      channel().send({ type: "TurnReady", sessionId: unknown, waiting: [{ turnId: unknown, prompt: "gone" }] }),
+    ]);
+    const { turnId } = (await channel().next("TurnGo")).offer;
+    await disconnect();
+
+    const back = await reconnect([], received, { ...from, protocolVersion: 63 });
+    const withdrawn = [await back.next("TurnWithdrawn"), await back.next("TurnWithdrawn")];
+    assert.deepEqual(
+      withdrawn.map((each) => each.turnId),
+      [turnId, unknown],
+    );
+    await back.beat({ sessionIds: [], turnIds: [] });
+    assert.equal((await turnOf(turnId)).state, "Failed");
+  });
+}
