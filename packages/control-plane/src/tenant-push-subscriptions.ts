@@ -21,6 +21,7 @@ import { CREATED_ORDER, keyset, orderedBy, PAGE_LIMIT, pageOf, searched } from "
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";
 import { TenantTriggers } from "./tenant-triggers.ts";
+import { type CallEnd, NOTHING_TO_DO, type NothingToDo, type OutsideCall, type SendPush, taken } from "./work.ts";
 
 export type PushSubscription = z.infer<typeof PushSubscriptionSchema>;
 type PushSubscriptionCreate = z.infer<typeof CreatePushSubscriptionInputSchema>["subscription"];
@@ -41,6 +42,12 @@ type PushWakeRow = {
 type PushOutcome = { kind: "Delivered" } | { kind: "Failed"; detail: string; retire: boolean } | { kind: "Abandoned" };
 
 type PreparedPush = { kind: "Ready"; payload: Awaited<ReturnType<typeof buildPushPayload>> };
+
+const pushHeaders = (payload: PreparedPush["payload"]): Headers => {
+  const headers = new Headers(payload.headers);
+  headers.delete("content-length");
+  return headers;
+};
 
 const PUSHED_EVENTS = [
   "SubscriptionPaused",
@@ -76,6 +83,17 @@ const retiredAt = sqlExpression<
   number | null
 >`coalesce(${pushSubscriptionRetirements.retiredAt}, ${pushSubscriptions.disabledAt})`;
 
+const pushFailure = (end: CallEnd): { detail: string; retire: boolean } => {
+  const answer = end.kind === "Answered" ? `HTTP ${end.status}` : end.detail;
+  if (end.kind === "Answered" && (end.status === 404 || end.status === 410)) {
+    return {
+      detail: `the push service answered ${answer}; this registration can no longer receive pushes`,
+      retire: true,
+    };
+  }
+  return { detail: `the push service did not take the notification: ${answer}`, retire: false };
+};
+
 const authContext = (pushSubscriptionId: string): string => `push-subscription/${pushSubscriptionId}/auth`;
 
 const registrationMatches = (row: PushWakeRow) =>
@@ -88,6 +106,36 @@ const registrationMatches = (row: PushWakeRow) =>
 
 const deliveryMatches = (row: PushWakeRow) =>
   and(eq(pushEventDeliveries.eventId, row.eventId), eq(pushEventDeliveries.pushSubscriptionId, row.pushSubscriptionId));
+
+type FailedPush = { pushSubscriptionId: string; eventId: number };
+
+const insertFailure = (
+  db: TenantDb,
+  { pushSubscriptionId, eventId }: FailedPush,
+  detail: string,
+  failedAt: number,
+  retired: boolean,
+  retire: boolean,
+): void => {
+  if (!retired) {
+    db.insert(pushDeliveryFailures)
+      .values({ pushSubscriptionId, eventId, detail, failedAt })
+      .onConflictDoUpdate({
+        target: [pushDeliveryFailures.pushSubscriptionId, pushDeliveryFailures.eventId],
+        set: { detail, failedAt },
+      })
+      .run();
+  }
+  if (retire) {
+    db.insert(pushSubscriptionRetirements)
+      .values({ pushSubscriptionId, retiredAt: failedAt })
+      .onConflictDoNothing()
+      .run();
+  }
+};
+
+const logFailure = ({ pushSubscriptionId, eventId }: FailedPush, detail: string): void =>
+  console.error(`PushDeliveryFailed: push subscription ${pushSubscriptionId} dropped event ${eventId}: ${detail}`);
 
 const dropSettledEvent = (db: TenantDb, eventId: number): void => {
   db.delete(pushEvents)
@@ -627,24 +675,18 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
   ): Promise<PushOutcome> {
     if (current === undefined) return { kind: "Abandoned" };
     if (current.retiredAt !== null) return { kind: "Failed", detail: PUSH_RETIRED_DETAIL, retire: false };
-    const headers = new Headers(payload.headers);
-    headers.delete("content-length");
+    const headers = pushHeaders(payload);
     const response = await withTimeout(PUSH_SEND_TIMEOUT_MS, (signal) =>
       fetch(row.endpoint, { ...payload, headers, signal }).catch((error: unknown) =>
         signal.aborted ? "no answer within 10 seconds" : error,
       ),
     );
     if (response instanceof Response) await response.body?.cancel();
-    if (response instanceof Response && (response.status === 404 || response.status === 410)) {
-      return {
-        kind: "Failed",
-        detail: `the push service answered HTTP ${response.status}; this registration can no longer receive pushes`,
-        retire: true,
-      };
-    }
-    if (response instanceof Response && response.ok) return { kind: "Delivered" };
-    const answer = response instanceof Response ? `HTTP ${response.status}` : errorOf(response).message;
-    return { kind: "Failed", detail: `the push service did not take the notification: ${answer}`, retire: false };
+    const end: CallEnd =
+      response instanceof Response
+        ? { kind: "Answered", status: response.status }
+        : { kind: "Unanswered", detail: errorOf(response).message };
+    return taken(end) ? { kind: "Delivered" } : { kind: "Failed", ...pushFailure(end) };
   }
 
   private failPush(row: PushWakeRow, detail: string, failedAt: number, retire = false): void {
@@ -674,33 +716,10 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         .all();
       if (deleted.length === 0) return false;
       dropSettledEvent(db, row.eventId);
-      if (current.retiredAt === null) {
-        db.insert(pushDeliveryFailures)
-          .values({
-            pushSubscriptionId: row.pushSubscriptionId,
-            eventId: row.eventId,
-            detail: bounded,
-            failedAt,
-          })
-          .onConflictDoUpdate({
-            target: [pushDeliveryFailures.pushSubscriptionId, pushDeliveryFailures.eventId],
-            set: { detail: bounded, failedAt },
-          })
-          .run();
-      }
-      if (retire) {
-        db.insert(pushSubscriptionRetirements)
-          .values({ pushSubscriptionId: row.pushSubscriptionId, retiredAt: failedAt })
-          .onConflictDoNothing()
-          .run();
-      }
+      insertFailure(db, row, bounded, failedAt, current.retiredAt !== null, retire);
       return true;
     });
-    if (failed) {
-      console.error(
-        `PushDeliveryFailed: push subscription ${row.pushSubscriptionId} dropped event ${row.eventId}: ${bounded}`,
-      );
-    }
+    if (failed) logFailure(row, bounded);
   }
 
   private completePush(row: PushWakeRow): void {
@@ -720,29 +739,11 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
 
   protected override appendEvent(event: NewTenantEvent, now: number): number {
     const eventId = super.appendEvent(event, now);
-    if (!isPushed(event)) return eventId;
+    if (!isPushed(event) || this.usesQueue(event.sessionId)) return eventId;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const session = this.sessionOrStart(event.sessionId);
     if (session === null) return eventId;
-    const targets = db
-      .select({ pushSubscriptionId: pushSubscriptions.pushSubscriptionId })
-      .from(pushSubscriptions)
-      .innerJoin(
-        pushSubscriptionEvents,
-        eq(pushSubscriptionEvents.pushSubscriptionId, pushSubscriptions.pushSubscriptionId),
-      )
-      .leftJoin(
-        pushSubscriptionRetirements,
-        eq(pushSubscriptionRetirements.pushSubscriptionId, pushSubscriptions.pushSubscriptionId),
-      )
-      .where(
-        and(
-          eq(pushSubscriptions.principalId, session.principal_id),
-          eq(pushSubscriptionEvents.event, event.event),
-          isNull(retiredAt),
-        ),
-      )
-      .all();
+    const targets = this.pushTargets(event.event, session.principal_id);
     if (targets.length === 0) return eventId;
     db.insert(pushEvents)
       .values({
@@ -764,6 +765,98 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     }
     this.pushDirty = true;
     return eventId;
+  }
+
+  private pushTargets(event: string, principalId: string): { pushSubscriptionId: string }[] {
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select({ pushSubscriptionId: pushSubscriptions.pushSubscriptionId })
+      .from(pushSubscriptions)
+      .innerJoin(
+        pushSubscriptionEvents,
+        eq(pushSubscriptionEvents.pushSubscriptionId, pushSubscriptions.pushSubscriptionId),
+      )
+      .leftJoin(
+        pushSubscriptionRetirements,
+        eq(pushSubscriptionRetirements.pushSubscriptionId, pushSubscriptions.pushSubscriptionId),
+      )
+      .where(
+        and(eq(pushSubscriptions.principalId, principalId), eq(pushSubscriptionEvents.event, event), isNull(retiredAt)),
+      )
+      .all();
+  }
+
+  protected override callListeners(eventId: number, event: string, sessionId: string): void {
+    super.callListeners(eventId, event, sessionId);
+    const session = this.sessionOrStart(sessionId);
+    if (session === null || !isPushed({ event })) return;
+    for (const { pushSubscriptionId } of this.pushTargets(event, session.principal_id))
+      this.work.add(`${pushSubscriptionId}/${eventId}`, { type: "SendPush", pushSubscriptionId, eventId });
+  }
+
+  private pushRow({ pushSubscriptionId, eventId }: SendPush): PushWakeRow | null {
+    const [event] = this.records.eventPage(eventId - 1, {}, 1);
+    if (event?.eventId !== eventId || event.sessionId === undefined) return null;
+    const session = this.sessionOrStart(event.sessionId);
+    if (session === null) return null;
+    const device = durableDb(this.ctx.storage, tenantSchema)
+      .select({
+        endpoint: pushSubscriptions.endpoint,
+        p256dh: pushSubscriptions.p256dh,
+        authSealed: pushSubscriptions.authSealed,
+        retiredAt,
+      })
+      .from(pushSubscriptions)
+      .leftJoin(
+        pushSubscriptionRetirements,
+        eq(pushSubscriptionRetirements.pushSubscriptionId, pushSubscriptions.pushSubscriptionId),
+      )
+      .where(
+        and(
+          eq(pushSubscriptions.pushSubscriptionId, pushSubscriptionId),
+          eq(pushSubscriptions.principalId, session.principal_id),
+          isNull(retiredAt),
+        ),
+      )
+      .get();
+    if (device === undefined) return null;
+    return {
+      ...device,
+      eventId,
+      pushSubscriptionId,
+      principalId: session.principal_id,
+      payload: JSON.stringify(event.payload),
+      eventCreatedAt: event.createdAt,
+      repository: session.repository,
+    };
+  }
+
+  protected async pushCall(tenantId: string, work: SendPush): Promise<OutsideCall | NothingToDo> {
+    const row = this.pushRow(work);
+    if (row === null) return NOTHING_TO_DO;
+    const prepared = await Promise.all([this.dataKey(), vapidPrivateKey(this.env.VAPID_PRIVATE_KEY)])
+      .then(([dataKey, privateKey]) => this.preparePush(tenantId, row, { dataKey, privateKey }))
+      .catch((error: unknown) => ({ kind: "Failed" as const, detail: errorOf(error).message }));
+    if (prepared.kind === "Ready") {
+      const { payload } = prepared;
+      const headers = Object.fromEntries(pushHeaders(payload));
+      return { kind: "OutsideCall", url: row.endpoint, headers, body: new Uint8Array(payload.body) };
+    }
+    if (prepared.kind === "Failed") this.recordPushFailure(work, prepared.detail, false);
+    return NOTHING_TO_DO;
+  }
+
+  protected pushCallEnded(work: SendPush, end: CallEnd, lastTry: boolean): void {
+    if (taken(end) || this.pushRow(work) === null) return;
+    const { detail, retire } = pushFailure(end);
+    if (retire || lastTry) this.recordPushFailure(work, detail, retire);
+  }
+
+  private recordPushFailure(push: SendPush, detail: string, retire: boolean): void {
+    const bounded = boundedTo(PushNotificationSchema.shape.body.maxLength, detail);
+    this.records.transaction(() =>
+      insertFailure(durableDb(this.ctx.storage, tenantSchema), push, bounded, Date.now(), false, retire),
+    );
+    logFailure(push, bounded);
   }
 
   private pushSubscription(tenantId: string, pushSubscriptionId: string): PushSubscription {

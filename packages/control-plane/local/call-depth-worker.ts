@@ -1,4 +1,5 @@
 import { HostChannel as LiveHostChannel, Tenant as LiveTenant } from "../src/index.ts";
+import type { WorkMessage } from "../src/work.ts";
 
 export * from "../src/index.ts";
 export { default } from "../src/index.ts";
@@ -14,7 +15,7 @@ const wallClock = Date.now;
 let passed = 0;
 Date.now = () => wallClock() + passed;
 
-type Failure = "Depth" | "Read" | "Lookup";
+type Failure = "Depth" | "Read" | "Lookup" | "Queue";
 type Step = "Lookup" | "Fleet" | "Wake";
 type Reset = { messageType: string; when: "Before" | "After" };
 
@@ -103,6 +104,7 @@ export class HostChannel extends LiveHostChannel {
 export class Tenant extends LiveTenant {
   private readonly requests = new OpenRequests();
   private readonly handling = new Set<Promise<unknown>>();
+  private queued: WorkMessage[] = [];
   private failure: Failure | null = null;
   private failures = 0;
   private resets: Reset | null = null;
@@ -127,7 +129,13 @@ export class Tenant extends LiveTenant {
     const HOST = this.requests.callsTo(env.HOST, async (method) => {
       if (method === "raiseWake") await this.reach("Wake");
     });
-    this.env = { ...env, DB, STORE, HOST };
+    const queue = new Proxy(env.WORK, {
+      get: () => async (messages: { body: WorkMessage }[]) => {
+        if (this.fails("Queue")) throw new Error("the queue is full");
+        this.queued.push(...messages.map(({ body }) => body));
+      },
+    });
+    this.env = { ...env, DB, STORE, HOST, WORK: queue, CALLS: queue };
   }
 
   private slowed(query: string, statement: D1PreparedStatement): D1PreparedStatement {
@@ -169,6 +177,12 @@ export class Tenant extends LiveTenant {
   failNext(failure: Failure, failures = 1): void {
     this.failure = failure;
     this.failures = failures;
+  }
+
+  takeQueued(): WorkMessage[] {
+    const { queued } = this;
+    this.queued = [];
+    return queued;
   }
 
   resetOn(reset: Reset): void {

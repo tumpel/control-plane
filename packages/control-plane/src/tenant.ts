@@ -29,7 +29,7 @@ import {
   type SQL,
   sql,
 } from "drizzle-orm";
-import type { z } from "zod";
+import { z } from "zod";
 import { backoff, errorOf } from "./backoff.ts";
 import { turnFailureDetail } from "./bounded-detail.ts";
 import {
@@ -159,11 +159,21 @@ import {
 } from "./tenant-sessions";
 import { TenantSmartSubscriptions } from "./tenant-smart-subscriptions.ts";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
+import { WorkUnsent } from "./tenant-work.ts";
 import { groupTurnMemory, listTurnMemory, recordTurnMemory } from "./turn-memory.ts";
 import { type DueResend, dueResends, pendingResend, retryResend, takeResend } from "./turn-resend.ts";
 import { uniquely } from "./unique-write.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
+import type {
+  HostDoor,
+  NothingToDo,
+  OutsideCall,
+  OutsideCallEnd,
+  OutsideWork,
+  TenantWork,
+  WakeSubscription,
+} from "./work.ts";
 
 export type PersonaWrite = TenantInput<"createPersona">["persona"];
 export type PersonaChange = TenantInput<"updatePersona">["persona"];
@@ -261,11 +271,12 @@ type SecretSetRow = typeof tenantSchema.secretSets.$inferSelect;
 
 const USAGE_KEY = "usage";
 const RESET_INTERVAL_MS = 5_000;
+const FromHostSchema = z.object({ hostId: z.string() });
 
 type ClientRate = { kind: RateLimitKind; client: LimitClient; use: RateUse };
 type RatedCall = Pick<TenantInput<"admit">, "call" | "kind" | "budgets" | "now">;
 
-export class Tenant extends TenantSmartSubscriptions {
+export class Tenant extends TenantSmartSubscriptions implements TenantWork {
   private readonly cursors: { readonly rowsRead: number; readonly rowsWritten: number }[];
   private readonly tenantDb: DurableDb<typeof tenantSchema>;
   private savedUsage: SavedCounter[] = [];
@@ -834,8 +845,50 @@ export class Tenant extends TenantSmartSubscriptions {
     if (!admits) this.expireSubscriptions(Date.now());
     const response = await serveTenantRequest(request, this.operations, () => this.resetOntoDeployedCode());
     await this.meterUsage(null);
-    if (!admits || this.eventsAppended) await this.finish();
+    try {
+      if (!admits || this.eventsAppended) await this.finish();
+    } catch (error: unknown) {
+      if (!(error instanceof WorkUnsent)) throw error;
+      if (this.sentByQueueHost(request)) return { result: { unprocessed: error.message } };
+      console.error(`WorkUnsent: tenant ${this.tenantName()} sends it again at its next call: ${error.message}`);
+    }
     return response;
+  }
+
+  private sentByQueueHost({ operation, input }: TenantRequest): boolean {
+    return operation === "hostMessage" && this.work.takesFrom(FromHostSchema.parse(input).hostId);
+  }
+
+  async hostDoor(hostId: string, door?: HostDoor): Promise<void> {
+    await this.serveWork("hostDoor", async () => this.work.setDoor(hostId, door));
+  }
+
+  async wakeSubscription({ subscriptionId }: WakeSubscription): Promise<void> {
+    await this.serveWork("wakeSubscription", async () => {
+      this.wakeQueued(subscriptionId, Date.now());
+      await this.finish();
+    });
+  }
+
+  outsideCall(work: OutsideWork): Promise<OutsideCall | NothingToDo> {
+    const tenantId = this.tenantName();
+    return this.serveWork("outsideCall", () =>
+      work.type === "CallWebhook" ? this.webhookCall(tenantId, work) : this.pushCall(tenantId, work),
+    );
+  }
+
+  async outsideCallEnded({ work, end, lastTry }: OutsideCallEnd): Promise<void> {
+    await this.serveWork("outsideCallEnded", async () => {
+      if (work.type === "CallWebhook") this.webhookCallEnded(this.tenantName(), work, end);
+      else this.pushCallEnded(work, end, lastTry);
+    });
+  }
+
+  private async serveWork<Answer>(operation: string, serve: () => Promise<Answer>): Promise<Answer> {
+    await this.opened;
+    const held = this.heldRefusal();
+    if (held !== null) throw held;
+    return reportingRows(this.env, this.tenantName(), { operation }, serve);
   }
 
   async deleteSnapshot({ storageKey }: SnapshotDeletionMessage): Promise<void> {
@@ -858,6 +911,7 @@ export class Tenant extends TenantSmartSubscriptions {
     if (pushDirty) this.ctx.waitUntil(this.deliverPushes(tenantId));
     const judged = this.takeTurnsToJudge();
     if (judged.length > 0) this.ctx.waitUntil(this.judgeTurns(tenantId, judged));
+    await this.work.send(this.env, tenantId);
   }
 
   private tenantName(): string {
@@ -1210,6 +1264,7 @@ export class Tenant extends TenantSmartSubscriptions {
     }),
     hostHello: async ({ tenantId, hostId, boxCapacity, usage, diskFree, now, channelProtocol, heldTurnIds }) => {
       await this.hostHello(tenantId, hostId, { boxCapacity, channelProtocol, usage, diskFree, now }, heldTurnIds);
+      this.work.storeDoor(hostId);
       await this.failUncarriedSetups(hostId, channelProtocol, now);
       return { wakeDiskAvailableMib: this.wakeDisk(tenantId, hostId) };
     },

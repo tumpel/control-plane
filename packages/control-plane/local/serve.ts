@@ -10,6 +10,7 @@ import { listenGitHubStub } from "./github-stub.ts";
 import { listenProviderStub } from "./provider-stub.ts";
 import { localBaseManifest, localRelease } from "./release.ts";
 import { listenRowCounter } from "./row-counter.ts";
+import { vapidSecrets, vapidVars } from "./vapid.ts";
 
 const SUPERVISOR_API_HOST = "supervisor-api.localhost";
 
@@ -38,8 +39,9 @@ const harness = createTestHarness({
         GITHUB_WEB_ORIGIN: gitHub.origin,
         OPENROUTER_ORIGIN: providers,
         MISTRAL_CONSOLE_ORIGIN: providers,
+        ...vapidVars,
       },
-      secrets: { SECRETS_KEK: randomBytes(32).toString("base64") },
+      secrets: { SECRETS_KEK: randomBytes(32).toString("base64"), ...vapidSecrets },
     },
     {
       config: {
@@ -50,6 +52,8 @@ const harness = createTestHarness({
         routes: [`${SUPERVISOR_API_HOST}/*`],
       },
     },
+    { configPath: "../work/wrangler.jsonc" },
+    { configPath: "../clock/wrangler.jsonc" },
   ],
 });
 const { url } = await harness.listen();

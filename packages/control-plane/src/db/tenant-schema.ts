@@ -307,6 +307,7 @@ export const hostReports = sqliteTable("host_reports", {
   reportedHealth: text("reported_health").notNull().default(sql`'Healthy'`),
   suspendedDiskMib: integer("suspended_disk_mib").notNull().default(sql`0`),
   details: text("details").notNull().default(sql`'{}'`),
+  behindSupervisorApi: integer("behind_supervisor_api").notNull().default(sql`0`),
 });
 
 export const hostWelcomes = sqliteTable("host_welcomes", {

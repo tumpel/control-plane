@@ -302,6 +302,7 @@ import { handleTriggers } from "./triggers.ts";
 import { TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
 import type { WebhookSender } from "./webhook-sender.ts";
 import { handleWebhooks } from "./webhooks.ts";
+import type { WorkMessage } from "./work.ts";
 import { noRelease, personaFiles, repositoryTokenUser } from "./write-checks.ts";
 
 export { EventChannel } from "./event-channel.ts";
@@ -331,6 +332,8 @@ export interface Env extends SignerEnv, MetricSinkEnv {
   RELEASES: R2Bucket;
   SESSION_ARCHIVE: Queue<SnapshotDeletionMessage>;
   SESSION_ARCHIVE_QUEUE: string;
+  WORK: Queue<WorkMessage>;
+  CALLS: Queue<WorkMessage>;
   TUMPEL_SETTINGS: unknown;
   OPERATOR_TENANT_ID?: string;
   TUMPEL_RECOVERY?: unknown;
@@ -1765,7 +1768,9 @@ const handleHost = async (request: Request, url: URL, env: Env): Promise<Respons
   const channel = CHANNEL_PATH.exec(url.pathname);
   if (request.method === "GET" && channel?.[1]) {
     await nameOpenCall(env, request, channel);
-    return env.HOST.get(env.HOST.idFromName(decodeURIComponent(channel[1]))).fetch(request);
+    const dialled = new Request(request);
+    dialled.headers.delete("x-tumpel-door");
+    return env.HOST.get(env.HOST.idFromName(decodeURIComponent(channel[1]))).fetch(dialled);
   }
   const matched = HOST_PATH.exec(url.pathname);
   const action = matched?.[2];

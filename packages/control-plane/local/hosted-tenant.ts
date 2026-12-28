@@ -13,14 +13,17 @@ import { personaFileKey } from "../src/persona-files.ts";
 import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { mintTurnToken, TURN_TOKEN_SIGNING_PURPOSE } from "../src/turn-token.ts";
+import type { TenantWork, WorkMessage } from "../src/work.ts";
 import { localRelease } from "./release.ts";
+import { vapidSecrets, vapidVars } from "./vapid.ts";
 
 type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown> } };
   TENANT: {
-    getByName(name: string): {
+    getByName(name: string): TenantWork & {
       handle(request: object): Promise<object>;
-      failNext(failure: "Depth" | "Read" | "Lookup", failures?: number): Promise<void>;
+      failNext(failure: "Depth" | "Read" | "Lookup" | "Queue", failures?: number): Promise<void>;
+      takeQueued(): Promise<WorkMessage[]>;
       resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
       hold(step: "Lookup" | "Fleet" | "Wake"): Promise<void>;
       reached(): Promise<void>;
@@ -30,6 +33,8 @@ type LocalEnv = {
       ring(): Promise<void>;
     };
   };
+  WORK: { send(message: WorkMessage): Promise<unknown> };
+  CALLS: { send(message: WorkMessage): Promise<unknown> };
   HOST: { getByName(name: string): { untilClosed(): Promise<void> } };
   RELEASES: { put(key: string, value: Uint8Array): Promise<unknown> };
   STORE: {
@@ -45,6 +50,8 @@ type Turn = {
   lineCount: number;
   boxMemory?: { reservedMib: number; usedMib?: number };
 };
+
+export type Address = { origin?: string; headers?: Record<string, string> };
 
 type Session = { sessionId: string; state: string; boxMemoryMib: number };
 
@@ -79,8 +86,13 @@ arbiterServer.unref();
 arbiterServer.on("connection", (socket) => socket.unref());
 const arbiterOrigin = `http://127.0.0.1:${(arbiterServer.address() as AddressInfo).port}`;
 
+const SUPERVISOR_API_HOST = "localhost";
 const root = fileURLToPath(new URL("..", import.meta.url));
 const config = unstable_readConfig({ config: `${root}/wrangler.jsonc` });
+const work = unstable_readConfig({ config: `${root}/../work/wrangler.jsonc` });
+const consumers: { queue: string; dead_letter_queue?: string }[] = work.queues.consumers ?? [];
+export const QUEUE_TRIES = 2;
+const DEAD_LETTERS = "dead-letters";
 export const harness = createTestHarness({
   root,
   workers: [
@@ -91,6 +103,7 @@ export const harness = createTestHarness({
         triggers: { crons: [] },
       },
       vars: {
+        ...vapidVars,
         API_ORIGIN: "http://api.localhost",
         DASHBOARD_ORIGIN: "http://dashboard.localhost",
         SYSTEM_ONE_BASE: { TypeSafe: arbiterOrigin, OpenRouter: arbiterOrigin },
@@ -103,6 +116,31 @@ export const harness = createTestHarness({
         RELEASES_ACCESS_KEY_ID: "key",
         RELEASES_SECRET_ACCESS_KEY: "secret",
         SECRETS_KEK,
+        ...vapidSecrets,
+      },
+    },
+    {
+      config: {
+        ...unstable_readConfig({ config: `${root}/../supervisor-api/wrangler.jsonc` }),
+        triggers: { crons: [] },
+        routes: [`${SUPERVISOR_API_HOST}/*`],
+      },
+    },
+    {
+      config: {
+        ...work,
+        triggers: { crons: [] },
+        vars: { TRIES: QUEUE_TRIES },
+        queues: { consumers: consumers.map((consumer) => ({ ...consumer, max_retries: QUEUE_TRIES - 1 })) },
+      },
+    },
+    {
+      config: {
+        name: DEAD_LETTERS,
+        main: "local/dead-letters.ts",
+        compatibility_date: work.compatibility_date,
+        kv_namespaces: [{ binding: "READ", id: "read" }],
+        queues: { consumers: consumers.map((consumer) => ({ queue: consumer.dead_letter_queue ?? "" })) },
       },
     },
   ],
@@ -112,8 +150,13 @@ const keys = generateKeyPairSync("ed25519");
 const publicKey = Buffer.from(keys.publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
 
 const origin = (await harness.listen()).url.href;
+export const supervisorApi = origin.replace(new URL(origin).hostname, SUPERVISOR_API_HOST);
 await worker.applyD1Migrations("DB");
 export const env = (await worker.getEnv()) as LocalEnv;
+const { READ } = (await harness.getWorker(DEAD_LETTERS).getEnv()) as {
+  READ: { get(workId: string): Promise<string | null> };
+};
+export const isDead = async (workId: string): Promise<boolean> => (await READ.get(workId)) !== null;
 
 const SESSION_DETAILS = {
   ...emptySessionDetails,
@@ -183,8 +226,8 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
     assert.deepEqual(await store("SELECT count(*) AS queued FROM queued_starts"), [{ queued: count }]);
   };
 
-  const connect = async (hostId: string, turnIds: string[], received = 0): Promise<Channel> => {
-    const channel = dial({ origin, hostId, key: keys.privateKey, boxCapacity: QUEUED, received });
+  const connect = async (hostId: string, turnIds: string[], received = 0, address: Address = {}): Promise<Channel> => {
+    const channel = dial({ origin, hostId, key: keys.privateKey, boxCapacity: QUEUED, received, ...address });
     await channel.welcome;
     await channel.beat({ sessionIds: turnIds, turnIds });
     return channel;
