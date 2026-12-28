@@ -16,6 +16,7 @@ import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts"
 import { mintTurnToken, TURN_TOKEN_SIGNING_PURPOSE } from "../src/turn-token.ts";
 import type { TenantWork, WorkMessage } from "../src/work.ts";
 import { localRelease } from "./release.ts";
+import { vapidSecrets, vapidVars } from "./vapid.ts";
 
 type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown> } };
@@ -33,6 +34,8 @@ type LocalEnv = {
       ring(): Promise<void>;
     };
   };
+  WORK: { send(message: WorkMessage): Promise<unknown> };
+  CALLS: { send(message: WorkMessage): Promise<unknown> };
   HOST: { getByName(name: string): { untilClosed(): Promise<void> } };
   RELEASES: { put(key: string, value: Uint8Array): Promise<unknown> };
   STORE: {
@@ -94,6 +97,10 @@ const arbiterOrigin = `http://127.0.0.1:${(arbiterServer.address() as AddressInf
 const SUPERVISOR_API_HOST = "localhost";
 const root = fileURLToPath(new URL("..", import.meta.url));
 const config = unstable_readConfig({ config: `${root}/wrangler.jsonc` });
+const work = unstable_readConfig({ config: `${root}/../work/wrangler.jsonc` });
+const consumers: { queue: string; dead_letter_queue?: string }[] = work.queues.consumers ?? [];
+export const QUEUE_TRIES = 2;
+const DEAD_LETTERS = "dead-letters";
 export const harness = createTestHarness({
   root,
   workers: [
@@ -104,6 +111,7 @@ export const harness = createTestHarness({
         triggers: { crons: [] },
       },
       vars: {
+        ...vapidVars,
         API_ORIGIN: "http://api.localhost",
         DASHBOARD_ORIGIN: "http://dashboard.localhost",
         SYSTEM_ONE_BASE: { TypeSafe: arbiterOrigin, OpenRouter: arbiterOrigin },
@@ -116,6 +124,7 @@ export const harness = createTestHarness({
         RELEASES_ACCESS_KEY_ID: "key",
         RELEASES_SECRET_ACCESS_KEY: "secret",
         SECRETS_KEK,
+        ...vapidSecrets,
       },
     },
     {
@@ -123,6 +132,23 @@ export const harness = createTestHarness({
         ...unstable_readConfig({ config: `${root}/../supervisor-api/wrangler.jsonc` }),
         triggers: { crons: [] },
         routes: [`${SUPERVISOR_API_HOST}/*`],
+      },
+    },
+    {
+      config: {
+        ...work,
+        triggers: { crons: [] },
+        vars: { TRIES: QUEUE_TRIES },
+        queues: { consumers: consumers.map((consumer) => ({ ...consumer, max_retries: QUEUE_TRIES - 1 })) },
+      },
+    },
+    {
+      config: {
+        name: DEAD_LETTERS,
+        main: "local/dead-letters.ts",
+        compatibility_date: work.compatibility_date,
+        kv_namespaces: [{ binding: "READ", id: "read" }],
+        queues: { consumers: consumers.map((consumer) => ({ queue: consumer.dead_letter_queue ?? "" })) },
       },
     },
   ],
@@ -135,6 +161,10 @@ const origin = (await harness.listen()).url.href;
 export const supervisorApi = origin.replace(new URL(origin).hostname, SUPERVISOR_API_HOST);
 await worker.applyD1Migrations("DB");
 export const env = (await worker.getEnv()) as LocalEnv;
+const { READ } = (await harness.getWorker(DEAD_LETTERS).getEnv()) as {
+  READ: { get(workId: string): Promise<string | null> };
+};
+export const isDead = async (workId: string): Promise<boolean> => (await READ.get(workId)) !== null;
 
 const SESSION_DETAILS = {
   ...emptySessionDetails,

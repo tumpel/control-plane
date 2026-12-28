@@ -1,12 +1,36 @@
+import "../../control-plane-test/npm-scripts/receiver-certificate.mjs";
 import assert from "node:assert/strict";
 import { createECDH, randomBytes } from "node:crypto";
 import { after, type TestContext, test } from "node:test";
+import { setTimeout as pause } from "node:timers/promises";
 import { CloseCode } from "@tumpel/schemas";
 import type { Channel, HostMessage } from "../../control-plane-test/test/channel.ts";
+import { listenReceiver } from "../../control-plane-test/test/receiver.ts";
 import type { SendPush } from "../src/work.ts";
-import { type Address, env, harness, openTenant, planFor, RESULT, supervisorApi } from "./hosted-tenant.ts";
+import {
+  type Address,
+  env,
+  harness,
+  isDead,
+  openTenant,
+  planFor,
+  QUEUE_TRIES,
+  RESULT,
+  supervisorApi,
+} from "./hosted-tenant.ts";
+
+const posts: string[] = [];
+const refusing = new Set<string>();
+const receiverOrigin = await listenReceiver(({ path }) => {
+  posts.push(path);
+  return refusing.has(path) ? 500 : 204;
+});
 
 after(() => harness.close());
+
+const until = async (holds: () => Promise<boolean>): Promise<void> => {
+  while (!(await holds())) await pause(100);
+};
 
 const openListeners = async (t: TestContext, id: string) => {
   const opened = await openTenant(id, [id]);
@@ -19,13 +43,13 @@ const openListeners = async (t: TestContext, id: string) => {
   const { subscription } = await planFor(call, "lead", { events: ["TurnCompleted", "TurnFailed"] });
   assert.ok(subscription);
   const { endpoint } = (await call("createWebhookEndpoint", {
-    endpoint: { url: "https://webhook.invalid/", events: ["TurnCompleted", "TurnFailed"] },
+    endpoint: { url: `${receiverOrigin}/webhook/${id}`, events: ["TurnCompleted", "TurnFailed"] },
     now: 1,
   })) as { endpoint: { webhookEndpointId: string } };
   const { subscription: device } = (await call("createPushSubscription", {
     principalId: "principal",
     subscription: {
-      endpoint: `https://push.invalid/${id}`,
+      endpoint: `${receiverOrigin}/push/${id}`,
       events: ["SessionAtRest", "SubscriptionPaused"],
       keys: {
         p256dh: createECDH("prime256v1").generateKeys().toString("base64url"),
@@ -85,6 +109,59 @@ for (const [state, ended, kinds] of [
     assert.equal(new Set(queued.map(({ workId }) => workId)).size, queued.length);
   });
 }
+
+test("a queue that took its work does not get it again when the other queue refused", async (t) => {
+  const { tenant, channel, reconnect } = await openListeners(t, "half");
+  const refused = channel();
+  const end = await completed(refused);
+  const kindsTaken = async () => new Set((await tenant().takeQueued()).map(({ work }) => work.type));
+  await tenant().takeQueued();
+  await tenant().failNext("Queue");
+  void refused.send(end);
+  await refused.closed;
+  assert.deepEqual(await kindsTaken(), new Set(["CallWebhook", "SendPush"]));
+  await reconnect({ origin: supervisorApi });
+  await Promise.all(refused.unacked().map(channel().send));
+  assert.deepEqual(await kindsTaken(), new Set(["WakeSubscription"]));
+});
+
+test("the Worker wakes the session, and gives up a call that keeps failing after its last try", async (t) => {
+  const { tenant, call, channel, webhookEndpointId, pushSubscriptionId } = await openListeners(t, "worker");
+  const [webhook, push] = ["/webhook/worker", "/push/worker"];
+  for (const path of [webhook, push]) refusing.add(path);
+  await channel().send(await completed(channel()));
+  const queued = await tenant().takeQueued();
+  const sent = (type: string) => {
+    const message = queued.find(({ work }) => work.type === type);
+    assert.ok(message);
+    return message;
+  };
+  const webhookStatus = async () =>
+    ((await call("getWebhookEndpoint", { webhookEndpointId })) as { endpoint: { status: object } }).endpoint.status;
+  const pushStatus = async () =>
+    (
+      (await call("listPushSubscriptions", { principalId: "principal" })) as {
+        subscriptions: { pushSubscriptionId: string; status: { delivery: string } }[];
+      }
+    ).subscriptions.find((each) => each.pushSubscriptionId === pushSubscriptionId)?.status.delivery;
+
+  const calls = [sent("CallWebhook"), sent("SendPush")];
+  await Promise.all([env.WORK.send(sent("WakeSubscription")), ...calls.map((message) => env.CALLS.send(message))]);
+  await until(async () => {
+    const { turns } = (await call("listTurns", { sessionId: "lead", limit: 50 })) as { turns: object[] };
+    return turns.length === 2;
+  });
+  await until(async () => (await Promise.all(calls.map(({ workId }) => isDead(workId)))).every(Boolean));
+  for (const path of [webhook, push]) assert.equal(posts.filter((each) => each === path).length, QUEUE_TRIES);
+  const { delivery, detail } = (await webhookStatus()) as { delivery: string; detail: string };
+  assert.deepEqual({ delivery, detail }, { delivery: "Failing", detail: "HTTP 500" });
+  assert.equal(await pushStatus(), "Failed");
+
+  refusing.delete(webhook);
+  await env.CALLS.send(sent("CallWebhook"));
+  await until(async () => ((await webhookStatus()) as { delivery: string }).delivery === "Delivering");
+  assert.equal(posts.filter((each) => each === webhook).length, QUEUE_TRIES + 1);
+});
 
 test("a person's call is answered while the queue refuses its work, and the next call hands that work over", async (t) => {
   const { tenant, call, turnOf, subscriptionId } = await openListeners(t, "person");
