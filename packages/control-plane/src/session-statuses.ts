@@ -1,5 +1,5 @@
 import { SessionStatusSchema } from "@tumpel/schemas";
-import { and, desc, eq, exists, inArray, lt, ne, notExists, type SQL, sql } from "drizzle-orm";
+import { and, count, desc, eq, exists, inArray, lt, ne, notExists, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
 import type { DurableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
@@ -122,6 +122,9 @@ const statusOf = (
 
 const behindFirst = (turns: readonly { state: string }[]): number => turns.filter(inFlight).slice(1).length;
 
+const countLined = (db: TenantDb, sessionId: string): number =>
+  db.select({ turns: count() }).from(lineTurns).where(eq(lineTurns.sessionId, sessionId)).get()?.turns ?? 0;
+
 export const placedStatuses = (
   db: TenantDb,
   filter: StatusFilter,
@@ -130,7 +133,7 @@ export const placedStatuses = (
   const rows = selectOpen(db, filter);
   return rows.map((row) => ({
     createdAt: row.createdAt,
-    status: statusOf(row, selectTurns(db, row), db.$count(lineTurns, eq(lineTurns.sessionId, row.sessionId)), silentSince),
+    status: statusOf(row, selectTurns(db, row), countLined(db, row.sessionId), silentSince),
   }));
 };
 

@@ -71,6 +71,7 @@ import type {
   ReportedUsage,
   SnapshotDownload,
   StoredControlMessage,
+  TurnReady,
 } from "./channel/protocol.ts";
 import {
   ANTIGRAVITY_CHANNEL_PROTOCOL,
@@ -275,6 +276,7 @@ import { clearSupersededFailure, forgetSupervisorUpdates, type SupervisorUpdateM
 import { armTenantAlarm, ringTenantAlarm } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult, Unprocessed } from "./tenant-api.ts";
 import { type NewTenantEvent, storedPayload } from "./tenant-events.ts";
+import { type Given, HostLine, type LineTurn, PROMPT_ON_HOST } from "./tenant-line.ts";
 import {
   bootOf,
   emptySessionDetails,
@@ -301,6 +303,7 @@ import {
   UNKNOWN_SESSION_STATES,
   withBoot,
 } from "./tenant-records.ts";
+import { CollectedWork } from "./tenant-work.ts";
 import {
   chunkKey,
   chunksAfter,
@@ -453,6 +456,7 @@ export type SessionStarted<T> =
   | Started<T>
   | z.infer<typeof SessionTagsOverLimitSchema>
   | SecretSetUnionRefused
+  | Extract<Sent, { kind: "Unplaced" }>
   | { kind: "CredentialRefused"; personaId: string; refusal: CredentialRefusal | ModelRefusal };
 
 type ImageLookup = { kind: "Read"; image: ImageAvailability } | ReleaseUnreadable;
@@ -655,7 +659,7 @@ const linesIn = (tail: RunningTail): number => (tail.span === null ? 0 : tail.sp
 
 type StoredSnapshotRow = Pick<StoredSnapshot, "snapshotId" | "snapshotSeq" | "storageKey">;
 
-const toSessionRow = (session: SessionRecord): SessionRow => ({
+export const toSessionRow = (session: SessionRecord): SessionRow => ({
   session_id: session.sessionId,
   name: session.details.name ?? null,
   principal_id: session.principalId,
@@ -738,7 +742,7 @@ const RECALL_ENDPOINT_VARIABLE = "RECALL_ENDPOINT";
 const IN_FLIGHT = ["Offered", "Running"];
 const MIB = 1024 ** 2;
 
-export type TenantHostMessage = Exclude<HostMessage, SupervisorUpdateMessage>;
+export type TenantHostMessage = Exclude<HostMessage, SupervisorUpdateMessage | TurnReady>;
 export type SessionHostMessage = Exclude<TenantHostMessage, { type: "ClaudeSetupBoxUrl" | "ClaudeSetupBoxFailed" }>;
 type RestoreChunks = Extract<SessionHostMessage, { type: "RestoreChunks" }>;
 type CloneFailed = Extract<SessionHostMessage, { type: "TurnRepositoryCloneFailed" }>;
@@ -1014,7 +1018,7 @@ const LINED_START = {
   failureDetail: "this session waits in the line of its host, and starts there once the control plane reads that line",
 } as const;
 
-type Lined = LineTurn & { prompt: string; goal?: string | undefined };
+export type Lined = LineTurn & { prompt: string; goal?: string | undefined };
 
 const calledModelOf = (model: string): RunModel => ({ model, model_source: "Call" });
 

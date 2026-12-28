@@ -50,6 +50,7 @@ import {
   TenantSessions,
   type TurnRow,
   type TurnSettled,
+  toSessionRow,
 } from "./tenant-sessions.ts";
 import { capacityFailure, nonTransientPauseMessage, REPEATED_NON_TRANSIENT_FAILURE_LIMIT } from "./turn-failures.ts";
 import { takeResend } from "./turn-resend.ts";
@@ -67,6 +68,8 @@ type Completed = z.infer<typeof CompleteSubscriptionResultSchema>["completed"];
 
 type Delivery = NonNullable<TurnDetails["subscription"]>;
 type SavedBatch = { kind: "Saved"; prompt: string; lastEventId: number };
+
+const eventsOf = (subscriptionId: string): string => `the events of subscription ${subscriptionId}`;
 
 const DELIVERY_FAILURE_LIMIT = 3;
 const START_REFUSAL_LIMIT = 10;

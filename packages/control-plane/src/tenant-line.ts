@@ -117,9 +117,10 @@ export class HostLine {
     since: number,
     storePrompts: (waiting: Extract<OrderAnswer, { type: "LineTurns" }>["waiting"]) => void,
   ): Promise<void> {
-    const byHost = Map.groupBy(this.left.splice(0), ({ hostId }) => hostId);
+    const left = this.left.splice(0);
     await Promise.all(
-      [...byHost].map(async ([hostId, turns]) => {
+      [...new Set(left.map(({ hostId }) => hostId))].map(async (hostId) => {
+        const turns = left.filter((turn) => turn.hostId === hostId);
         for (let start = 0; start < turns.length; start += TURNS_PER_ORDER) {
           const turnIds = turns.slice(start, start + TURNS_PER_ORDER).map(({ turnId }) => turnId);
           const read = await this.order(hostId, { type: "LineRead", turnIds }, since);

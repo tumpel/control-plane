@@ -18,6 +18,7 @@ import {
   type Hello,
   HelloVersionSchema,
   type HostDiskFree,
+  type HostEnvelope,
   HostEnvelopeBeforeDiskFreeSchema,
   HostEnvelopeSchema,
   type HostMessage,
@@ -554,7 +555,7 @@ export const receive = async (
   }
   const version = helloVersion(connection, text, context);
   if (typeof version !== "number") return version;
-  const parsed = parseEnvelope(
+  const parsed = parseEnvelope<HostEnvelope>(
     version < DISK_FREE_CHANNEL_PROTOCOL ? HostEnvelopeBeforeDiskFreeSchema : HostEnvelopeSchema,
     text,
   );
