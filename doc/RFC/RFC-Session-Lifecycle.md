@@ -47,7 +47,7 @@ The cost: a session that waits past its timeouts wakes slower, and an Archived s
 - FR-7. A tenant owner reads and sets the tenant timeouts and the persona timeouts through the config file, the API, MCP and the dashboard. Every value reads back on every surface.
 - FR-8. Under memory pressure, a host evicts Idle sessions before Running sessions. Eviction takes an Idle session to Suspended.
 - FR-9. When a host evicts a Running session, its turn fails with a reason that names the eviction. The session keeps its transcript for the next turn.
-- FR-10. A new turn waits in the host's line while the host still lacks room after every eviction it can make.
+- FR-10. When a host lacks room after every eviction it can make, a new turn waits on that host.
 
 ## Non-functional requirements
 

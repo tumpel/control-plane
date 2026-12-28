@@ -21,7 +21,7 @@ stateDiagram-v2
   Archived --> Running: turn sent
 ```
 
-Each step after Idle runs on its own timer, and the tenant sets each one: Idle to Suspended, Suspended to Stopped and Stopped to Archived. The implementation spec picks the defaults. Each session has its own schedule at the clock ([RFC System Design](../RFC/RFC-System-Design.md)), which rings for its next step, so nothing sweeps. Before each step, Tumpel emits an event to the session's crew that names the step and when it happens. That event gives a foreman grace time to step in.
+Each step after Idle runs on its own timer, and the tenant sets each one: Idle to Suspended, Suspended to Stopped and Stopped to Archived. The implementation spec picks the defaults. Each session has its own schedule at the clock ([RFC System Design](../RFC/RFC-System-Design.md)), and that schedule starts its next step. Before each step, Tumpel emits an event to the session's crew that names the step and when it happens. That event gives a foreman grace time to step in.
 
 A host that needs the room can evict an Idle session before its idle timer runs out. Eviction moves the session on down the same path, and every step sends its grace event first.
 

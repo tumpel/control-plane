@@ -19,7 +19,7 @@ An arbiter sends the job's prompt, its goal and the end of its transcript to a m
 ## A judge never holds back the news of a stop
 
 - The end of a turn and the mark that its verdicts are due are stored in one transaction. The verdicts and the removal of that mark are one transaction too, so a turn gets one set of verdicts.
-- A judge has one attempt. Every failure becomes the verdict unsure with its cause, and the foreman looks for itself. There is no second attempt: when the queue hands out the same work again, the tenant stores unsure. Asking again would bill the arbiter again, and a judge that itself brings its worker down would hold back the stop for ever.
+- A judge is asked once. Every failure becomes the verdict unsure with its cause, and the foreman looks for itself. When the queue hands out the same work again, the tenant stores unsure. So each question to an arbiter is paid once, and the foreman hears about the stop also when a judge brings its worker down.
 - A job whose turn is being judged counts as going on. When the verdicts are stored, the tenant checks whether the job is at rest, so the foreman hears the verdicts and the stop in one turn.
 - When the conditions go, for example because the job is archived, the pending verdict goes with them, and the tenant checks at once whether the job is at rest.
 - A failed turn is never judged. It wakes the foreman by itself.
@@ -46,6 +46,6 @@ A judge gets a condition and plain text: the prompts, the end of the transcript 
 
 A new kind of judge is one variant in the contract and one function.
 
-A regular expression uses the RE2 syntax. An ordinary JavaScript expression can take a time that grows exponentially with the text, and it would hold the worker that judges for that long. The price is that a pattern has no lookahead, lookbehind or backreferences.
+A regular expression uses the RE2 syntax, which has no lookahead, lookbehind or backreferences.
 
-RE2 takes a time that grows with the text times the size of the compiled pattern, and a short pattern with large repeat counts compiles to a large one. So the patterns of one job have a largest size together, and a pattern reads at most the last 20,000 characters of the answer. The size is as large as measurements allow: the slowest list then takes about half of the processor time that one piece of work gets.
+RE2 takes a time that grows with the text times the size of the compiled pattern, and a short pattern with large repeat counts compiles to a large one. So the patterns of one job have a largest size together, and a pattern reads at most the last 20,000 characters of the answer. At the largest size, the slowest list takes about half of the processor time that one piece of work gets.
