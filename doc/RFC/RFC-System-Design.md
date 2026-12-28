@@ -30,7 +30,7 @@ Two words look alike. The line is the turns that wait on a host. Lines are what 
 
 ## Summary
 
-People use the control plane API. It handles each request while the caller waits. A start, a steer or a stop goes straight to the host, and the person has an answer within three seconds.
+People use the control plane API. It handles each request while the caller waits. A start, a steer and a stop of a running turn go straight to the host. A waiting turn can be stopped without its host. Each time the person has an answer within three seconds.
 
 Hosts use the supervisor API. It checks each request by itself, stores what the host sent and answers "stored".
 
@@ -47,7 +47,7 @@ The parts talk through contracts written in TypeSpec. Each part does one thing, 
 ## Functional requirements
 
 - FR-1. The answer to a person's request says how the request ended.
-- FR-2. A host answers a start, a steer or a stop within three seconds, counted from the person's request. After three seconds the request fails with one message.
+- FR-2. A start, a steer or a stop has its answer within three seconds, counted from the person's request. After three seconds the request fails with one message.
 - FR-3. A turn that a host has taken runs once its session is free and the host has room. A restart of the host keeps its line.
 - FR-4. The turns of one session run in the order they came. Prompts that wait for the same session run as one turn.
 - FR-5. The control plane stores what a host sends before it answers "stored". A message that arrives twice gets the same answer and counts once.
@@ -126,7 +126,7 @@ Once enrolled, the host signs every request with a private key that stays on the
 
 The supervisor API writes transcript lines to files itself. Before it does, it checks in the database that the turn runs on the host that signed the request, for the tenant of that host. It refuses the lines of any other turn and stores nothing of them. It passes every other message to the tenant object, which makes the same check. Every message says which turn, transcript line, snapshot or box it is about.
 
-A host keeps a message on its disk until it hears "stored". After ten tries it waits, and sends the message again once it is connected again. A host is connected while its reports are answered and its connection for orders is open. It sends the messages of one session one after another, and sessions run side by side. A host is online when Tumpel heard from it in the last thirty seconds.
+A host keeps a message on its disk until it hears "stored". After ten tries without an answer it treats its connection as lost, opens a new one and starts again. So no transcript line, end of a turn or snapshot gets lost. A host is connected while its reports are answered and its connection for orders is open. It sends the messages of one session one after another, and sessions run side by side. A host is online when Tumpel heard from it in the last thirty seconds.
 
 ### Orders to a host
 
@@ -155,7 +155,7 @@ What runs behind the internal contracts depends on where Tumpel runs. On Cloudfl
 
 The control plane picks a host for a turn once. It takes the host that has the session's box or disk, then one with room, then the one with the shortest line. The host writes the turn to disk before it says "taken". From then on the turn stays on that host.
 
-The oldest turn whose session is free goes first. When it doesn't fit, the host suspends idle sessions, the oldest first, until it does. A waiting turn never ends a running one. With no idle session left it waits, and the turns behind it wait too.
+The oldest turn whose session is free goes first. When it doesn't fit, the host makes room itself, with the oldest sessions first. It suspends idle ones, and when its disk is short it deletes the disks of suspended ones. It only clears a session whose last snapshot is stored. A waiting turn never ends a running one. With nothing left to clear it waits, and the turns behind it wait too.
 
 Before a turn runs, the host asks the control plane for a yes. A turn that was stopped or that lost its permission gets a no. A yes brings the secrets and links that the turn needs, so a waiting turn holds no secrets.
 
@@ -249,7 +249,7 @@ sequenceDiagram
 
 When three seconds pass without an answer, the person reads that the start failed. That turn never runs, because the control plane says no to a turn it doesn't know.
 
-When the host hears nothing after "may it run?", it asks again, ten times at most. After that the turn stays in the line, and the host asks again once it is connected again. The same question gets the same answer, so a turn starts once. When every host is offline, the start fails at once and says so.
+When the host hears nothing after "may it run?", it asks again, ten times at most. Then it also treats its connection as lost, opens a new one and starts again. The turn stays in the line until the host has an answer. The same question gets the same answer, so a turn starts once. When every host is offline, the start fails at once and says so.
 
 ### Steering
 
@@ -296,7 +296,7 @@ sequenceDiagram
   T-->>H: stored
 ```
 
-The host sends the number of the last transcript line, here 812. When the row knows fewer lines, some are missing, and the turn fails with that reason. When the snapshot can't be stored, the turn fails with that reason too.
+The host sends the number of the last transcript line, here 812. When the row knows fewer lines, some are missing, and the turn fails with that reason. When the snapshot can't be stored, the turn fails with that reason too. The work stays in the box until a later snapshot holds it.
 
 The work for the listeners is on the queue before the host hears "stored". When the queue refuses it, the host sends its message again, and the work goes on the queue then.
 
@@ -326,7 +326,7 @@ The tenant object answers the person once the clock has the schedule. The clock 
 
 ## Costs
 
-An idle host costs one small request every ten seconds and one silent connection. A turn costs a fixed number of rows, one file for each batch of transcript lines, and one message for each listener. A schedule costs one row until its time comes. Everything that waits is stored, so waiting takes no computing time (tenet 9).
+An idle host costs one small request every ten seconds and one silent connection. A turn costs a fixed number of rows, one file for its prompt, one for each steer, one for each batch of transcript lines, and one message for each listener. A schedule costs one row until its time comes. Everything that waits is stored, so waiting takes no computing time (tenet 9).
 
 ## FAQ
 
