@@ -18,7 +18,7 @@ export type AccessEdge = {
   close: () => void;
 };
 
-export const listenAccessEdge = async (upstream: Promise<URL>): Promise<AccessEdge> => {
+export const listenAccessEdge = async (upstream: Promise<URL>, workerHost?: string): Promise<AccessEdge> => {
   const keys = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const jwk = { ...keys.publicKey.export({ format: "jwk" }), kid: KID, alg: "RS256", use: "sig" };
   const clientId = newId();
@@ -51,7 +51,7 @@ export const listenAccessEdge = async (upstream: Promise<URL>): Promise<AccessEd
       "cf-access-jwt-assertion": _forged,
       ...forwarded
     } = incoming;
-    const pinned = { ...forwarded, host: new URL(origin).host };
+    const pinned = { ...forwarded, host: workerHost ?? new URL(origin).host };
     const person = new RegExp(`(?:^|;\\s*)${COOKIE}=([^;]+)`).exec(incoming.cookie ?? "")?.[1];
     if (id === undefined && secret === undefined && person !== undefined) {
       return { ...pinned, "cf-access-jwt-assertion": person };

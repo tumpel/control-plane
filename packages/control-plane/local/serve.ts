@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { createTestHarness } from "wrangler";
+import { createTestHarness, unstable_readConfig } from "wrangler";
 import { derivedId } from "../src/id.ts";
 import { baseManifestKey, CURRENT_RELEASE_KEY, kernelKey, rootfsKey } from "../src/releases.ts";
 import { listenAccessEdge } from "./access-edge.ts";
@@ -11,11 +11,14 @@ import { listenProviderStub } from "./provider-stub.ts";
 import { localBaseManifest, localRelease } from "./release.ts";
 import { listenRowCounter } from "./row-counter.ts";
 
+const SUPERVISOR_API_HOST = "supervisor-api.localhost";
+
 type LocalEnv = { STORE: Bucket; RELEASES: Bucket; R2_BUCKET_NAME: string; RELEASES_BUCKET_NAME: string };
 
 const worker = Promise.withResolvers<URL>();
 const buckets = Promise.withResolvers<Record<string, Bucket>>();
 const edge = await listenAccessEdge(worker.promise);
+const supervisorApi = await listenAccessEdge(worker.promise, SUPERVISOR_API_HOST);
 const blockStore = await listenBlockStore(buckets.promise);
 const gitHub = await listenGitHubStub();
 const providers = await listenProviderStub();
@@ -37,6 +40,15 @@ const harness = createTestHarness({
         MISTRAL_CONSOLE_ORIGIN: providers,
       },
       secrets: { SECRETS_KEK: randomBytes(32).toString("base64") },
+    },
+    {
+      config: {
+        ...unstable_readConfig({
+          config: fileURLToPath(new URL("../../supervisor-api/wrangler.jsonc", import.meta.url)),
+        }),
+        triggers: { crons: [] },
+        routes: [`${SUPERVISOR_API_HOST}/*`],
+      },
     },
   ],
 });
@@ -60,6 +72,7 @@ console.log(`TUMPEL_PROOF_CLIENT_ID=${edge.clientId}`);
 console.log(`TUMPEL_PROOF_CLIENT_SECRET=${edge.clientSecret}`);
 console.log(`TUMPEL_PROOF_TENANT_ID=${await derivedId("tenant", edge.clientId)}`);
 console.log(`TUMPEL_GITHUB_WEBHOOK_SECRET=${gitHub.webhookSecret}`);
+console.log(`TUMPEL_SUPERVISOR_API_URL=${supervisorApi.origin}`);
 console.log(`TUMPEL_API_URL=${edge.origin}`);
 
 setInterval(() => {
