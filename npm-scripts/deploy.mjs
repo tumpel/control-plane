@@ -143,11 +143,12 @@ try {
 } finally {
   unlinkSync(config);
 }
-wrangler(SUPERVISOR_API, ["deploy"]);
-const clockConfig = writeDeployConfig(CLOCK);
-try {
-  wrangler(CLOCK, ["deploy", "--config", clockConfig]);
-} finally {
-  unlinkSync(clockConfig);
+for (const worker of [SUPERVISOR_API, CLOCK]) {
+  const workerConfig = writeDeployConfig(worker);
+  try {
+    wrangler(worker, ["deploy", "--config", workerConfig]);
+  } finally {
+    unlinkSync(workerConfig);
+  }
 }
 console.log(`Deployed ${apiOrigin} and ${dashboardOrigin}.`);
