@@ -26,7 +26,7 @@ const REQUEST_MS = 30_000;
 const TURN_SECONDS = 180;
 const CONNECT_SECONDS = 90;
 const DEPLOY_SECONDS = 1800;
-const RECONNECT_SECONDS = 300;
+const CODE_UPDATE_SECONDS = 300;
 
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 const ISO_TIME = /\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|[+-]\d{2}:\d{2})/g;
@@ -146,7 +146,7 @@ const TURNS = [
     },
   },
   {
-    name: "wait, a deploy, the steer end",
+    name: "wait, a deploy, a restart of the echo, the steer end",
     ends: ["Completed"],
     deploys: true,
     run: async (on) => {
@@ -295,10 +295,10 @@ const main = async () => {
       fail(`enrolling at ${next} ended with ${enrolled.status}: ${enrolled.stderr.trim().split("\n").at(-1)}`);
   };
 
-  const connected = async (endpoint, from, seconds, what) => {
+  const connected = async (endpoint, from) => {
     const hostId = ownHostId();
     const line = `connected to ${endpoint.replace(/^http/, "ws")}/v1/hosts/${hostId}/channel`;
-    await waitFor(what, seconds, async () => {
+    await waitFor(`the echo connecting to ${endpoint}`, CONNECT_SECONDS, async () => {
       if (echo.failed) fail(`${supervisor} did not start: ${echo.failed.message}`);
       if (echo.exitCode !== null || echo.signalCode !== null)
         fail(`the echo ended by itself with ${echo.exitCode ?? echo.signalCode}`);
@@ -324,7 +324,7 @@ const main = async () => {
     });
     closeSync(log);
     echo = child;
-    await connected(endpoint, from, CONNECT_SECONDS, `the echo connecting to ${endpoint}`);
+    await connected(endpoint, from);
   };
 
   const stopEcho = async () => {
@@ -395,9 +395,11 @@ const main = async () => {
         await startEcho(endpoint);
       },
       deploy: async () => {
-        const from = logged(ECHO_LOG).length;
         await runDeploy();
-        await connected(endpoint, from, RECONNECT_SECONDS, "the deploy dropping the echo's line and the echo's return");
+        await pause(CODE_UPDATE_SECONDS * 1000, undefined, { signal: interrupted }).catch(() =>
+          interrupted.throwIfAborted(),
+        );
+        await on.restart();
       },
       record: async () => {
         const turns = await every("/v1/sessions/{sessionId}/turns", { order: "CreatedAscending" }, { sessionId });
