@@ -17,8 +17,14 @@ export const startLocalServer = async (
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<LocalServer> => {
   const server = spawn(process.execPath, [LOCAL_SERVER_SCRIPT, ...args], {
-    stdio: ["ignore", "pipe", "inherit"],
+    stdio: ["ignore", "pipe", "pipe"],
     env,
+  });
+  let stderr = "";
+  server.stderr.on("data", (chunk: Buffer) => {
+    const text = chunk.toString("utf8");
+    stderr += text;
+    process.stderr.write(text);
   });
   const vars = await new Promise<Record<string, string>>((resolve, reject) => {
     const variables: Record<string, string> = {};
@@ -36,7 +42,7 @@ export const startLocalServer = async (
     });
     server.once("exit", (code) => {
       clearTimeout(deadline);
-      reject(new Error(`the local control plane exited with ${code} before it printed ${READY}`));
+      reject(new Error(`the local control plane exited with ${code} before it printed ${READY}: ${stderr.trim()}`));
     });
   });
   const stop = async (): Promise<void> => {

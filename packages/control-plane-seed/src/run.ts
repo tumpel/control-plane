@@ -104,10 +104,10 @@ export const scopePrefix = (file: string): string =>
 
 export type Run = { prefix: string; api: Api; ledger: Ledger };
 
-export const startRun = async (file: string, approver?: Approver): Promise<Run> => {
+export const startRun = async (file: string, approver?: Approver, baseUrl?: string): Promise<Run> => {
   const prefix = scopePrefix(file);
   const deviceName = `${prefix}device`;
-  const api = await signIn(deviceName, approver);
+  const api = await signIn(deviceName, approver, baseUrl);
   const ledger = new Ledger();
   const devices = must(await api.GET("/v1/devices", { params: { query: { search: deviceName } } }), "GET /v1/devices");
   const device = devices.items.find(({ name }) => name === deviceName);

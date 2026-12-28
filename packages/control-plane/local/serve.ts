@@ -1,6 +1,5 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { once } from "node:events";
 import {
   existsSync,
   mkdirSync,
@@ -129,12 +128,43 @@ const dev: StartWorkerInput["dev"] = {
   },
 };
 
+const errorCauseOf = (event: unknown): unknown =>
+  typeof event === "object" && event !== null && "type" in event && event.type === "error" && "cause" in event
+    ? event.cause
+    : event;
+
 const start = async (config: string, bindings?: StartWorkerInput["bindings"]) => {
   const devEnv = new unstable_DevEnv();
-  const reloaded = once(devEnv, "reloadComplete");
-  const started = await devEnv.startWorker({ config, ...(bindings === undefined ? {} : { bindings }), dev });
-  await Promise.all([started.ready, reloaded]);
-  return started;
+  const ready = Promise.withResolvers<void>();
+  const cleanup = (): void => {
+    devEnv.off("error", onFail);
+    devEnv.off("buildFailed", onFail);
+    devEnv.off("reloadComplete", onReload);
+  };
+  const onFail = (event: unknown): void => {
+    cleanup();
+    ready.reject(errorCauseOf(event));
+  };
+  const onReload = (): void => {
+    cleanup();
+    ready.resolve();
+  };
+  devEnv.once("error", onFail);
+  devEnv.once("buildFailed", onFail);
+  devEnv.once("reloadComplete", onReload);
+  return Promise.all([
+    devEnv.startWorker({ config, ...(bindings === undefined ? {} : { bindings }), dev }),
+    ready.promise,
+  ])
+    .then(async ([started]) => {
+      await started.ready;
+      return started;
+    })
+    .catch(async (error: unknown) => {
+      cleanup();
+      await devEnv.teardown();
+      throw error;
+    });
 };
 
 const controlPlaneBindings: NonNullable<StartWorkerInput["bindings"]> = {
