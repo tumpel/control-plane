@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, type TestContext, test } from "node:test";
 import { type Channel, type HostLine, type HostMessage, newLine } from "../../control-plane-test/test/channel.ts";
-import { goTurn, type TurnOffer } from "../../control-plane-test/test/turns.ts";
+import { claimTurn, goTurn, type TurnOffer } from "../../control-plane-test/test/turns.ts";
 import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
 import { type Address, env, harness, openTenant, planFor, RESULT, supervisorApi } from "./hosted-tenant.ts";
 
@@ -364,4 +364,91 @@ test("a box above the plain memory budget of a host stays out of its line and is
   const above = await start({ boxMemoryMib: 18_000 }, Date.now());
   assert.equal((await channel().next("TurnOffer")).sessionId, above.sessionId);
   assert.equal(line.turns.size, 1);
+});
+
+test("an event that a silent host doesn't take waits in the control plane until the listener is free", async (t) => {
+  const { tenant, call, channel, startNow, complete, disconnect, reconnect } = await openLine(t, "unheard");
+  const lead = await startNow();
+  const leading = await goTurn(channel(), lead.sessionId);
+  const { subscription } = await planFor(call, lead.sessionId, { events: ["TurnCompleted"] });
+  assert.ok(subscription);
+  const crew = await startNow();
+  const ran = await goTurn(channel(), crew.sessionId);
+  await complete(ran);
+  const received = channel().received();
+  await disconnect();
+  await tenant().wakeSubscription({ type: "WakeSubscription", subscriptionId: subscription.subscriptionId });
+  const back = await reconnect([leading.turnId], received);
+  await complete(leading);
+  const offer = await back.next("TurnOffer");
+  assert.equal(offer.sessionId, lead.sessionId);
+  assert.match(offer.prompt, new RegExp(ran.turnId));
+});
+
+for (const [address, from] of [
+  ["old", {}],
+  ["new", { origin: supervisorApi }],
+] as const) {
+  test(`a session whose waiting turn ended with its host below version 64 takes prompts and events at the ${address} address`, async (t) => {
+    const { tenant, call, channel, startNow, send, complete, turnOf, disconnect, reconnect } = await openLine(
+      t,
+      `below-${address}`,
+    );
+    const lead = await startNow();
+    const leading = await goTurn(channel(), lead.sessionId);
+    const { turn: lost } = await send(lead.sessionId, "lost");
+    const received = channel().received();
+    await disconnect();
+    const back = await reconnect([leading.turnId], received, { ...from, protocolVersion: 63 });
+    assert.equal((await turnOf(lost.turnId)).reason, "HostDropped");
+    assert.equal((await send(lead.sessionId, "again")).kind, "Sent");
+    await complete(leading);
+    const again = await claimTurn(back);
+    assert.match(again.prompt, /again/);
+    await complete(again);
+
+    const { subscription } = await planFor(call, lead.sessionId, { events: ["TurnCompleted"] });
+    assert.ok(subscription);
+    await startNow();
+    const ran = await claimTurn(back);
+    await complete(ran);
+    await tenant().wakeSubscription({ type: "WakeSubscription", subscriptionId: subscription.subscriptionId });
+    const woken = await back.next("TurnOffer");
+    assert.equal(woken.sessionId, lead.sessionId);
+    assert.match(woken.prompt, new RegExp(ran.turnId));
+  });
+}
+
+test("a prompt that its host refuses comes back with the reason of the host", async (t) => {
+  const { store, call, channel, line, startNow, send } = await openLine(t, "full");
+  const { sessionId } = await startNow();
+  await goTurn(channel(), sessionId);
+  line.refusal = "this host cannot write its line; free disk on the host";
+  assert.equal((await send(sessionId, "later")).kind, "Unplaced");
+  const filter = { events: ["StartRefused"], sessionId: null, triggerId: null, afterEventId: 0 };
+  const { listed } = (await call("listEvents", filter)) as {
+    listed: { page: { events: { event: string; refusal?: { detail: string } }[] } };
+  };
+  assert.equal(
+    listed.page.events.find(({ event }) => event === "StartRefused")?.refusal?.detail,
+    "host full did not take the prompt, so it does not run: this host cannot write its line; free disk on the host",
+  );
+  assert.deepEqual(await store("SELECT count(*) AS lined FROM line_turns"), [{ lined: 0 }]);
+});
+
+test("a stop ends within three seconds when its host goes silent halfway", async (t) => {
+  const { call, channel, line, startNow, send, turnOf } = await openLine(t, "halfway");
+  const { sessionId } = await startNow();
+  await goTurn(channel(), sessionId);
+  const { turn } = await send(sessionId, "later");
+  const silent = channel()
+    .next("TurnStop")
+    .then(() => {
+      line.answers = false;
+    });
+  const asked = Date.now() - 2_000;
+  await call("stopSession", { sessionId, cancelledBy: "a person", now: asked });
+  assert.ok(Date.now() - asked < ANSWER_MS + LATE_MS);
+  await silent;
+  assert.equal((await turnOf(turn.turnId)).reason, "Cancelled");
 });

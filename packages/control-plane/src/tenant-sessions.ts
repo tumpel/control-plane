@@ -465,7 +465,7 @@ export type Sent =
   | { kind: "Sent"; turn: Turn }
   | { kind: "Draining" }
   | { kind: "Stranded"; missingTurnIds: string[] }
-  | { kind: "Unplaced"; hosts: Unplaceable[] }
+  | { kind: "Unplaced"; hosts: Unplaceable[]; refusal?: string }
   | { kind: "ConnectorDisconnected"; names: string[] }
   | ReleaseUnreadable
   | { kind: "NotFound" }
@@ -3497,7 +3497,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.armAlarm();
     const lined = `host ${host} was revoked while the turn waited in its line, so the turn never ran; send it again`;
     this.endLine(this.line.on(hostId), "HostRevoked", lined, now);
-    await this.tellHosts(now);
+    await this.tellHosts();
     if (!gone) await this.moveDrained(tenantId, hostId, now);
     if (gone || this.drainDue(hostId, now)) return this.finishRevoke(tenantId, hostId, now);
   }
@@ -4286,7 +4286,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         this.insertQueuedStart(sessionId, turnId, { ...queued, input: kept, name: this.newName() }, now, LINED_START);
         return null;
       });
-      if (given.kind === "Unanswered") return this.unanswered(tenantId, line);
+      if (given.kind === "Unanswered") return this.unanswered(tenantId, line, given.answer);
       refused = given.stored;
       if (refused === null) {
         const session = this.presentSession(tenantId, sessionId);
@@ -4457,7 +4457,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     this.startEnded(sessionId, "SessionArchived", now);
     const { cancelledStartDeliveries, queuedStarts, triggers } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
-    this.line.leave(this.line.of(sessionId));
+    this.line.leave(this.line.of(sessionId), now);
     const queued = this.queuedStartRow("session_id", sessionId);
     if (queued !== null) this.forgetFailedTries(queued.turn_id);
     const startedBy = queued?.start.input.startedBy;
@@ -4920,11 +4920,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.pickLine(this.takingHosts(runs, hosts, usages), usages, image.image, nextBoxSizeOf(session), sessionId);
   }
 
-  private async unanswered(tenantId: string, hostId: string): Promise<Extract<Sent, { kind: "Unplaced" }>> {
+  private async unanswered(
+    tenantId: string,
+    hostId: string,
+    answer: Extract<Given<never>, { kind: "Unanswered" }>["answer"],
+  ): Promise<Extract<Sent, { kind: "Unplaced" }>> {
     const host = (await this.hostRecords(tenantId)).find((each) => each.hostId === hostId);
     if (host === undefined)
       throw new Error(`tenant ${tenantId} gave an order to host ${hostId}, which it does not list`);
-    return { kind: "Unplaced", hosts: [{ kind: "Unplaceable", host, reason: "NotOnline" }] };
+    const refusal = answer.type === "OrderRefused" ? answer.detail : undefined;
+    return { kind: "Unplaced", hosts: [{ kind: "Unplaceable", host, reason: "NotOnline" }], refusal };
   }
 
   private startInLine<Refusal>(
@@ -4971,7 +4976,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }),
     );
     if (given.kind === "Unanswered") {
-      const refused = await this.unanswered(tenantId, hostId);
+      const refused = await this.unanswered(tenantId, hostId, given.answer);
       if (this.records.session(sessionId) !== null) onRefused({ hostId }, session, refused);
       return refused;
     }
@@ -5097,7 +5102,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected endLine(turns: LineTurn[], reason: TurnFailureReason, detail: string, now: number): void {
     if (turns.length === 0) return;
     this.records.transaction(() => {
-      this.line.leave(turns);
+      this.line.leave(turns, now);
       for (const { turnId, sessionId, hostId, sender, createdAt } of turns) {
         const session = this.records.session(sessionId);
         if (session === null) continue;
@@ -5154,8 +5159,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
   }
 
-  protected tellHosts(since: number): Promise<void> {
-    return this.line.tellHosts(since, (waiting) => this.storePrompts(waiting));
+  protected tellHosts(): Promise<void> {
+    return this.line.tellHosts((waiting) => this.storePrompts(waiting));
   }
 
   private async offerElsewhere(tenantId: string, session: SessionRow, turn: TurnRow): Promise<void> {
@@ -5443,7 +5448,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected async cancelTurn(tenantId: string, turnId: string, cancelledBy: string, now: number): Promise<CancelTurn> {
     const cancelled = this.cancelStored(tenantId, turnId, cancelledBy, now);
-    await this.tellHosts(now);
+    await this.tellHosts();
     const turn = this.getTurn(tenantId, turnId);
     return cancelled.kind === "Cancelled" && turn !== null ? { kind: "Cancelled", turn } : cancelled;
   }
@@ -5483,7 +5488,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const db = durableDb(this.ctx.storage, tenantSchema);
     if (cancelsStart) this.deleteCancelledStart(turn.sessionId, now);
     else {
-      this.line.leave(this.line.of(turn.sessionId).filter((each) => each.turnId === turnId));
+      this.line.leave(
+        this.line.of(turn.sessionId).filter((each) => each.turnId === turnId),
+        now,
+      );
       db.delete(queuedStartSends).where(eq(queuedStartSends.turnId, turnId)).run();
       const latest = db
         .select({ createdAt: max(queuedStartSends.createdAt) })

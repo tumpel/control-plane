@@ -28,15 +28,17 @@ export type Health = Pick<Extract<HostEnvelope, { type: "Heartbeat" }>, "health"
 
 type WaitingTurn = Extract<HostMessage, { type: "TurnReady" }>["waiting"][number];
 
-export type HostLine = { answers: boolean; turns: Map<string, WaitingTurn & { sessionId: string }> };
+export type HostLine = { answers: boolean; refusal?: string; turns: Map<string, WaitingTurn & { sessionId: string }> };
 
 export const newLine = (): HostLine => ({ answers: true, turns: new Map() });
 
-const answerTo = ({ orderId, order }: Order, { turns }: HostLine): OrderAnswer => {
+const answerTo = ({ orderId, order }: Order, { turns, refusal }: HostLine): OrderAnswer => {
   if (order.type === "LineRead") {
     const waiting = order.turnIds.flatMap((turnId) => turns.get(turnId) ?? []);
     return { type: "LineTurns", orderId, waiting: waiting.map(({ sessionId: _, ...turn }) => turn) };
   }
+  if (order.type === "TurnStart" && refusal !== undefined)
+    return { type: "OrderRefused", orderId, reason: "LineNotStored", detail: refusal };
   if (order.type === "TurnStart") {
     const { turnId, sessionId, prompt, goal } = order;
     turns.set(turnId, { turnId, sessionId, prompt, ...(goal === undefined ? {} : { goal }) });
