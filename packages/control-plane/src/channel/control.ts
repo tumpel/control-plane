@@ -10,7 +10,6 @@ import {
   CHANNEL_PROTOCOL_NEWEST,
   CHANNEL_PROTOCOL_OLDEST,
   type ControlEnvelope,
-  type ControlMessage,
   DISK_FREE_CHANNEL_PROTOCOL,
   decodeBase64,
   diskFreeOf,

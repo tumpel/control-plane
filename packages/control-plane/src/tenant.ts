@@ -32,6 +32,7 @@ import {
 import type { z } from "zod";
 import { backoff, errorOf } from "./backoff.ts";
 import { turnFailureDetail } from "./bounded-detail.ts";
+import type { TurnReady } from "./channel/protocol.ts";
 import {
   idOf,
   type LimitClient,
@@ -42,7 +43,6 @@ import {
   unused,
   useRate,
 } from "./client-rate.ts";
-import type { TurnReady } from "./channel/protocol.ts";
 import type { ConfigWrite } from "./configs.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";

@@ -115,7 +115,9 @@ export type StoredClaudeSetupCode = Pick<ClaudeSetupBoxCode, "type" | "claudeSet
 export type StoredControlMessage =
   | Exclude<
       ControlMessage,
-      { type: "TurnOffer" | "TurnWithdrawn" | "TurnGo" | "TurnNotWanted" | "ClaudeSetupBoxOffer" | "ClaudeSetupBoxCode" }
+      {
+        type: "TurnOffer" | "TurnWithdrawn" | "TurnGo" | "TurnNotWanted" | "ClaudeSetupBoxOffer" | "ClaudeSetupBoxCode";
+      }
     >
   | (TurnWithdrawn & OutOfLine)
   | StoredOffer

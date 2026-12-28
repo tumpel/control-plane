@@ -1,4 +1,4 @@
-import { and, asc, count, eq } from "drizzle-orm";
+import { type and, asc, count, eq } from "drizzle-orm";
 import type { HostOrder, OrderAnswer } from "./channel/protocol.ts";
 import { type DurableStorage, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";

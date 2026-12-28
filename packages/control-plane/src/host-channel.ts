@@ -127,7 +127,8 @@ const tenantRelevant = (
   beat: Heartbeat,
   heldTurnIds: string[],
   heldSessionIds: string[],
-  boxCapacity: number, framesSent: number,
+  boxCapacity: number,
+  framesSent: number,
 ): unknown => [
   framesSent,
   heldTurnIds.toSorted(),
@@ -168,6 +169,12 @@ const reachedWakeDisk = (wakeDiskAvailableMib: number | undefined, diskFree: Hos
   wakeDiskAvailableMib !== undefined &&
   diskFree.state === "Reported" &&
   diskFree.diskAvailableMib >= wakeDiskAvailableMib;
+
+const unackedOffers = ({ unacked }: ReturnType<typeof control.unackedLedger>) =>
+  unacked.flatMap(({ message }) => (message.type === "TurnOffer" ? [message] : []));
+
+const goingOffers = (ledger: ReturnType<typeof control.unackedLedger>) =>
+  unackedOffers(ledger).filter(({ joinedTurnIds }) => joinedTurnIds !== undefined);
 
 const unanswered = (detail: string): OrderUnanswered => ({ type: "OrderUnanswered", detail });
 
@@ -275,7 +282,8 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
     if (host === null) throw new Error(`a ${message.type} reached a host object that was never registered`);
     if (host.revoked === 1) return "Offline";
     const needed = control.CONTROL_MESSAGE_VERSIONS[message.type];
-    const onlyOpen = message.type === "TurnOffer" || needed > ChannelProtocol.Oldest;
+    const answersReady = message.type === "TurnOffer" && message.joinedTurnIds !== undefined;
+    const onlyOpen = !answersReady && (message.type === "TurnOffer" || needed > ChannelProtocol.Oldest);
     if (onlyOpen && this.openSocket() === undefined) return "Offline";
     if (this.openSocket() === undefined) {
       await control.send({ phase: "Closed" }, message, this.context(null, host, null), undefined, request);
@@ -523,7 +531,10 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
     if (event.kind === "Heartbeat") return this.heartbeat(socket, host.hostId, event, now, attachment, context);
     if (event.kind !== "Welcomed") return;
     const welcomed = event.channelProtocol < control.HOLDS_CHANNEL_PROTOCOL ? control.welcome(null, context) : null;
-    const [, wakeDiskAvailableMib] = await Promise.all([welcomed, this.hello(socket, host.hostId, event, now)]);
+    const [, wakeDiskAvailableMib] = await Promise.all([
+      welcomed,
+      this.hello(socket, host.hostId, event, now, context),
+    ]);
     socket.serializeAttachment({ ...this.attachment(socket), wakeDiskAvailableMib });
   }
 
@@ -601,16 +612,13 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
     this.ctx.waitUntil(recorded);
     if (memory.length > 0)
       this.ctx.waitUntil(tenantApi(this.env.TENANT, tenantId).call("recordTurnMemory", { hostId, turns: memory }));
-    const heldTurnIds = [...beat.heldTurnIds];
-    const heldSessionIds = [...beat.heldSessionIds];
     const ledger = control.unackedLedger(attachment.connection, context);
-    for (const { message } of ledger.unacked) {
-      if (message.type !== "TurnOffer") continue;
-      heldTurnIds.push(message.turnId);
-      if (message.joinedTurnIds !== undefined) heldSessionIds.push(message.sessionId);
-    }
+    const heldTurnIds = [...beat.heldTurnIds, ...unackedOffers(ledger).map(({ turnId }) => turnId)];
+    const heldSessionIds = [...beat.heldSessionIds, ...goingOffers(ledger).map(({ sessionId }) => sessionId)];
     const boxCapacity = boxCapacityOf(attachment);
-    const digest = await sha256Hex(JSON.stringify(tenantRelevant(beat, heldTurnIds, heldSessionIds, boxCapacity, ledger.sent)));
+    const digest = await sha256Hex(
+      JSON.stringify(tenantRelevant(beat, heldTurnIds, heldSessionIds, boxCapacity, ledger.sent)),
+    );
     const before = this.attachment(socket);
     const diskRose = reachedWakeDisk(before.wakeDiskAvailableMib, beat.diskFree);
     const forward = nextForward(before.forwarded, digest, beat.diskFree, diskRose);
@@ -676,6 +684,7 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
     hostId: string,
     welcomed: control.Welcomed,
     now: number,
+    context: control.ControlContext,
   ): Promise<number | undefined> {
     await this.heard(socket, now);
     const db = centralDb(this.env.DB);
@@ -719,6 +728,7 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
     ]);
     const tenantId = await this.tenantOf(hostId);
     await this.tellDoor(tenantId, hostId, this.attachment(socket).door);
+    const going = goingOffers(control.unackedLedger(this.attachment(socket).connection, context));
     const { wakeDiskAvailableMib } = await tenantApi(this.env.TENANT, tenantId).call("hostHello", {
       tenantId,
       hostId,
@@ -727,7 +737,7 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
       diskFree: welcomed.diskFree,
       now,
       channelProtocol: welcomed.channelProtocol,
-      heldTurnIds: welcomed.heldTurnIds,
+      heldTurnIds: [...welcomed.heldTurnIds, ...going.map(({ turnId }) => turnId)],
     });
     return wakeDiskAvailableMib;
   }
