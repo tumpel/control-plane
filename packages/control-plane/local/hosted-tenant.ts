@@ -13,7 +13,7 @@ import { personaFileKey } from "../src/persona-files.ts";
 import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { mintTurnToken, TURN_TOKEN_SIGNING_PURPOSE } from "../src/turn-token.ts";
-import type { TenantWork, WorkMessage } from "../src/work.ts";
+import type { DueWork, TenantWork, WorkMessage } from "../src/work.ts";
 import { localRelease } from "./release.ts";
 import { vapidSecrets, vapidVars } from "./vapid.ts";
 
@@ -22,8 +22,10 @@ type LocalEnv = {
   TENANT: {
     getByName(name: string): TenantWork & {
       handle(request: object): Promise<object>;
-      failNext(failure: "Depth" | "Read" | "Lookup" | "Queue", failures?: number): Promise<void>;
+      failNext(failure: "Depth" | "Read" | "Lookup" | "Queue" | "Clock", failures?: number): Promise<void>;
       takeQueued(): Promise<WorkMessage[]>;
+      takeTold(): Promise<{ name: string; at?: string; cron?: string; work?: DueWork }[]>;
+      alarmAt(): Promise<number | null>;
       resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
       hold(step: "Lookup" | "Fleet" | "Wake"): Promise<void>;
       reached(): Promise<void>;
@@ -100,6 +102,7 @@ export const harness = createTestHarness({
       config: {
         ...config,
         main: "local/call-depth-worker.ts",
+        services: [],
         triggers: { crons: [] },
       },
       vars: {

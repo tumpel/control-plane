@@ -960,7 +960,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
     const tenantId = this.tenantName();
     await this.advanceDrains(tenantId, Date.now());
     await this.offerDue(tenantId);
-    await this.settleHostless(tenantId);
     const subscriptionDirty = this.takeSubscriptionAlarmDirty();
     const pushDirty = this.takePushDirty();
     const lifecycleDirty = this.takeLifecycleAlarmDirty();
@@ -1350,6 +1349,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
     hostHello: async ({ tenantId, hostId, boxCapacity, usage, diskFree, now, channelProtocol, heldTurnIds }) => {
       await this.hostHello(tenantId, hostId, { boxCapacity, channelProtocol, usage, diskFree, now }, heldTurnIds);
       this.work.storeDoor(hostId);
+      await this.settleHostless(tenantId);
       await this.failUncarriedSetups(hostId, channelProtocol, now);
       return { wakeDiskAvailableMib: this.wakeDisk(tenantId, hostId) };
     },
@@ -1362,6 +1362,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
     },
     hostGone: async ({ tenantId, hostId, heardAt }) => {
       await this.hostGone(tenantId, hostId, Date.parse(heardAt));
+      await this.settleHostless(tenantId);
       return {};
     },
     hostAdmissionRaised: async ({ tenantId, hostId }) => {

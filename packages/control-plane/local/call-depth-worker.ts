@@ -1,5 +1,5 @@
 import { HostChannel as LiveHostChannel, Tenant as LiveTenant } from "../src/index.ts";
-import type { WorkMessage } from "../src/work.ts";
+import type { Clock, WorkMessage } from "../src/work.ts";
 
 export * from "../src/index.ts";
 export { default } from "../src/index.ts";
@@ -15,7 +15,8 @@ const wallClock = Date.now;
 let passed = 0;
 Date.now = () => wallClock() + passed;
 
-type Failure = "Depth" | "Read" | "Lookup" | "Queue";
+type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Clock";
+type Told = { name: string; at?: string; cron?: string; work?: WorkMessage["work"] };
 type Step = "Lookup" | "Fleet" | "Wake";
 type Reset = { messageType: string; when: "Before" | "After" };
 
@@ -105,6 +106,7 @@ export class Tenant extends LiveTenant {
   private readonly requests = new OpenRequests();
   private readonly handling = new Set<Promise<unknown>>();
   private queued: WorkMessage[] = [];
+  private told: Told[] = [];
   private failure: Failure | null = null;
   private failures = 0;
   private resets: Reset | null = null;
@@ -135,7 +137,18 @@ export class Tenant extends LiveTenant {
         this.queued.push(...messages.map(({ body }) => body));
       },
     });
-    this.env = { ...env, DB, STORE, HOST, WORK: queue, CALLS: queue };
+    const tell = (told: Told): void => {
+      if (this.fails("Clock")) throw new Error("the clock is down");
+      this.told.push(told);
+    };
+    const CLOCK: Clock = {
+      schedule: async ({ tenantId, name, timing, work }) => {
+        tell({ name, work, ...(timing.kind === "At" ? { at: timing.at } : { cron: timing.expression }) });
+        return { tenantId, name, timing, nextAt: new Date().toISOString() };
+      },
+      cancel: async ({ name }) => tell({ name }),
+    };
+    this.env = { ...env, DB, STORE, HOST, WORK: queue, CALLS: queue, CLOCK };
   }
 
   private slowed(query: string, statement: D1PreparedStatement): D1PreparedStatement {
@@ -183,6 +196,16 @@ export class Tenant extends LiveTenant {
     const { queued } = this;
     this.queued = [];
     return queued;
+  }
+
+  takeTold(): Told[] {
+    const { told } = this;
+    this.told = [];
+    return told;
+  }
+
+  alarmAt(): Promise<number | null> {
+    return this.ctx.storage.getAlarm();
   }
 
   resetOn(reset: Reset): void {

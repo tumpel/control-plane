@@ -55,6 +55,7 @@ export const harness = createTestHarness({
       config: {
         ...unstable_readConfig({ config: `${root}/wrangler.jsonc` }),
         main: "local/clocked-worker.ts",
+        services: [],
         triggers: { crons: [] },
       },
       vars: { DASHBOARD_ORIGIN: "http://dashboard.localhost", GITHUB_API_ORIGIN: gitHub.origin },

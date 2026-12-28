@@ -57,6 +57,7 @@ export const harness = createTestHarness({
       config: {
         ...config,
         main: "local/clocked-worker.ts",
+        services: [],
         triggers: { crons: [] },
         vars: {
           ...config.vars,
