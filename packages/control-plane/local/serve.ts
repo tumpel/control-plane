@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import {
@@ -15,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { unstable_DevEnv } from "wrangler";
+import { unstable_DevEnv, unstable_splitSqlQuery } from "wrangler";
 import { importKeyEncryptionKey } from "../src/envelope.ts";
 import { derivedId } from "../src/id.ts";
 import { baseManifestKey, CURRENT_RELEASE_KEY, kernelKey, rootfsKey } from "../src/releases.ts";
@@ -27,9 +26,7 @@ import { localBaseManifest, localRelease } from "./release.ts";
 import { listenRowCounter } from "./row-counter.ts";
 import { vapidSecrets, vapidVars } from "./vapid.ts";
 
-const WRANGLER = fileURLToPath(new URL("../../../node_modules/.bin/wrangler", import.meta.url));
-const configOf = (worker: string): string => fileURLToPath(new URL(`../../${worker}/wrangler.jsonc`, import.meta.url));
-const CONTROL_PLANE_CONFIG = configOf("control-plane");
+const MIGRATIONS = fileURLToPath(new URL("../migrations", import.meta.url));
 const USAGE = [
   "Usage: node packages/control-plane/local/serve.ts [--data-dir <folder>]",
   "",
@@ -72,15 +69,6 @@ const temporaryDir = mkdtempSync(join(tmpdir(), "tumpel-local-"));
 process.on("exit", () => rmSync(temporaryDir, { recursive: true, force: true }));
 const stateDir = dataDir ?? join(temporaryDir, "state");
 
-const migrated = spawnSync(
-  WRANGLER,
-  ["d1", "migrations", "apply", "DB", "--local", "--persist-to", stateDir, "--config", CONTROL_PLANE_CONFIG],
-  { stdio: ["ignore", "ignore", "pipe"], encoding: "utf8" },
-);
-if (migrated.status !== 0) {
-  throw new Error(`wrangler d1 migrations apply failed (${migrated.status}): ${migrated.stderr}`);
-}
-
 const worker = Promise.withResolvers<URL>();
 const supervisorWorker = Promise.withResolvers<URL>();
 const buckets = Promise.withResolvers<Record<string, Bucket>>();
@@ -105,9 +93,9 @@ const vars = {
 };
 
 type StartWorkerInput = Parameters<unstable_DevEnv["startWorker"]>[0];
+type StartedWorker = Awaited<ReturnType<unstable_DevEnv["startWorker"]>>;
 
 const dev: StartWorkerInput["dev"] = {
-  persist: stateDir,
   registry: join(temporaryDir, "registry"),
   server: { hostname: "127.0.0.1", port: 0 },
   inspector: false,
@@ -124,27 +112,53 @@ const fail = (event: unknown): never => {
   process.exit(1);
 };
 
-const start = async (config: string, bindings: StartWorkerInput["bindings"] = {}) => {
+const start = async (name: string, bindings: StartWorkerInput["bindings"] = {}): Promise<StartedWorker> => {
   const devEnv = new unstable_DevEnv();
   devEnv.on("error", fail);
   devEnv.on("buildFailed", fail);
   const reloaded = once(devEnv, "reloadComplete");
-  const started = await devEnv.startWorker({ config, bindings, dev });
+  const started = await devEnv.startWorker({
+    config: fileURLToPath(new URL(`../../${name}/wrangler.jsonc`, import.meta.url)),
+    bindings,
+    dev: { ...dev, persist: join(stateDir, name) },
+  });
   await reloaded;
   return started;
 };
 
-const work = await start(configOf("work"));
-const controlPlane = await start(CONTROL_PLANE_CONFIG, {
+const miniflareOf = ({ raw, config }: StartedWorker) => {
+  const mf = raw.runtimes[0]?.mf;
+  if (mf === undefined) throw new Error(`${config.name} runtime did not expose Miniflare`);
+  return mf;
+};
+
+const migrate = async (started: StartedWorker): Promise<void> => {
+  const db = await miniflareOf(started).getD1Database("DB", started.config.name);
+  await db.prepare("CREATE TABLE IF NOT EXISTS local_migrations (name TEXT PRIMARY KEY)").run();
+  const { results } = await db.prepare("SELECT name FROM local_migrations").all<{ name: string }>();
+  const applied = new Set(results.map(({ name }) => name));
+  const files = readdirSync(MIGRATIONS).filter((name) => name.endsWith(".sql") && !applied.has(name));
+  for (const name of files.sort()) {
+    const statements = unstable_splitSqlQuery(readFileSync(join(MIGRATIONS, name), "utf8"));
+    await db.batch([
+      ...statements.map((statement) => db.prepare(statement)),
+      db.prepare("INSERT INTO local_migrations (name) VALUES (?)").bind(name),
+    ]);
+  }
+};
+
+const work = await start("work");
+const controlPlane = await start("control-plane", {
   ...Object.fromEntries(Object.entries(vars).map(([name, value]) => [name, { type: "plain_text", value }])),
   SECRETS_KEK: { type: "secret_text", value: kek },
   VAPID_PRIVATE_KEY: { type: "secret_text", value: vapidSecrets.VAPID_PRIVATE_KEY },
 });
-const supervisor = await start(configOf("supervisor-api"));
-const clock = await start(configOf("clock"));
+await migrate(controlPlane);
+const supervisor = await start("supervisor-api");
+const clock = await start("clock");
+await migrate(clock);
 
-const mf = controlPlane.raw.runtimes[0]?.mf;
-if (mf === undefined) throw new Error("control-plane runtime did not expose Miniflare");
+const mf = miniflareOf(controlPlane);
 const workerName = controlPlane.config.name;
 const env = await mf.getBindings<LocalEnv>(workerName);
 const release = localRelease();
