@@ -1,0 +1,160 @@
+import assert from "node:assert/strict";
+import { after, before, test } from "node:test";
+import { setTimeout as pause } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { createTestHarness, type TestHarness } from "wrangler";
+import type {
+  Schedule,
+  ScheduleInput,
+  ScheduleKey,
+  ScheduleListInput,
+  SchedulePage,
+  ScheduleRefused,
+  WorkMessage,
+} from "../src/contract.ts";
+
+interface Clock {
+  schedule(input: ScheduleInput): Promise<Schedule | ScheduleRefused>;
+  cancel(key: ScheduleKey): Promise<void>;
+  list(input: ScheduleListInput): Promise<SchedulePage>;
+}
+
+interface Statement {
+  bind(...values: unknown[]): Statement;
+  run(): Promise<unknown>;
+  first<Row>(): Promise<Row>;
+}
+
+interface ReaderEnv {
+  CLOCK: Clock;
+  READ: { list(): Promise<{ keys: { name: string }[] }>; get(key: string): Promise<string> };
+}
+
+interface ClockEnv {
+  DB: { prepare(query: string): Statement };
+  RING: { create(options: { id: string; params: unknown }): Promise<unknown> };
+}
+
+let harness: TestHarness;
+let clock: Clock;
+let reader: ReaderEnv;
+let inside: ClockEnv;
+
+before(async () => {
+  harness = createTestHarness({
+    root: fileURLToPath(new URL("..", import.meta.url)),
+    workers: [
+      { configPath: "wrangler.jsonc", env: "dev" },
+      {
+        config: {
+          name: "work-reader",
+          main: "test/work-reader.ts",
+          compatibility_date: "2026-10-01",
+          services: [{ binding: "CLOCK", service: "tumpel-clock-dev", entrypoint: "Clock" }],
+          kv_namespaces: [{ binding: "READ", id: "read" }],
+          queues: { consumers: [{ queue: "tumpel-work-dev", max_batch_timeout: 0 }] },
+        },
+      },
+    ],
+  });
+  await harness.listen();
+  await harness.getWorker("tumpel-clock-dev").applyD1Migrations("DB");
+  inside = await harness.getWorker<ClockEnv>("tumpel-clock-dev").getEnv();
+  await inside.DB.prepare(
+    "INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('tenant', 't', 1, 1)",
+  ).run();
+  reader = await harness.getWorker<ReaderEnv>("work-reader").getEnv();
+  clock = reader.CLOCK;
+});
+
+after(() => harness?.close());
+
+const work = (triggerId: string) => ({ type: "TriggerDue" as const, triggerId });
+
+const messagesOf = async (name: string): Promise<{ message: WorkMessage; readAt: number }[]> => {
+  const { keys } = await reader.READ.list();
+  const all = await Promise.all(keys.map(async (key) => JSON.parse(await reader.READ.get(key.name))));
+  return all.filter(({ message }) => message.workId.startsWith(`${name}/`));
+};
+
+const firstMessageOf = async (name: string): Promise<{ message: WorkMessage; readAt: number }> => {
+  const [first] = await messagesOf(name);
+  if (first !== undefined) return first;
+  await pause(50);
+  return firstMessageOf(name);
+};
+
+const scheduled = async (input: ScheduleInput): Promise<Schedule> => {
+  const answer = await clock.schedule(input);
+  assert.ok("nextAt" in answer, JSON.stringify(answer));
+  return answer;
+};
+
+const namesListed = async (): Promise<string[]> =>
+  (await clock.list({ tenantId: "tenant" })).items.map(({ name }) => name);
+
+test("a Once schedule calls back at its moment, not before, and is gone after it", async () => {
+  const at = new Date(Date.now() + 1500).toISOString();
+  await scheduled({ tenantId: "tenant", name: "once", timing: { kind: "Once", at }, work: work("once") });
+  assert.deepEqual(await namesListed(), ["once"]);
+
+  const { message, readAt } = await firstMessageOf("once");
+  assert.deepEqual(message, { workId: `once/${at}`, tenantId: "tenant", work: work("once") });
+  assert.ok(readAt >= Date.parse(at));
+  while ((await namesListed()).includes("once")) await pause(50);
+});
+
+test("a replaced schedule calls back only with the new work, a cancelled one never", async () => {
+  const at = new Date(Date.now() + 1000).toISOString();
+  const passed = "2026-01-01T00:00:00.000Z";
+  const input = { tenantId: "tenant", name: "replaced", work: work("old") };
+  await scheduled({ ...input, timing: { kind: "Once", at } });
+  await scheduled({ ...input, name: "cancelled", timing: { kind: "Once", at } });
+  await scheduled({ ...input, timing: { kind: "Once", at: passed }, work: work("new") });
+  await clock.cancel({ tenantId: "tenant", name: "cancelled" });
+
+  await scheduled({ ...input, name: "last", timing: { kind: "Once", at: new Date(Date.now() + 2500).toISOString() } });
+  await firstMessageOf("last");
+  assert.deepEqual(
+    (await messagesOf("replaced")).map(({ message }) => message),
+    [{ workId: `replaced/${passed}`, tenantId: "tenant", work: work("new") }],
+  );
+  assert.deepEqual(await messagesOf("cancelled"), []);
+});
+
+test("after a gap a Cron schedule calls back once and goes on from now", async () => {
+  const timing = { kind: "Cron" as const, expression: "0 7 1 1 *", timeZone: "Europe/Amsterdam" };
+  const key = { tenantId: "tenant", name: "cron" };
+  const { nextAt } = await scheduled({ ...key, timing, work: work("cron") });
+  assert.match(nextAt, /-01-01T06:00:00\.000Z$/);
+
+  const missed = "2020-01-01T06:00:00.000Z";
+  const { ringId } = await inside.DB.prepare(
+    "UPDATE clock_schedules SET next_at = ? WHERE name = 'cron' RETURNING ring_id AS ringId",
+  )
+    .bind(missed)
+    .first<{ ringId: string }>();
+  await inside.RING.create({ id: `${ringId}-${Date.parse(missed)}`, params: { ...key, ringId, nextAt: missed } });
+
+  assert.equal((await firstMessageOf("cron")).message.workId, `cron/${missed}`);
+  assert.deepEqual((await clock.list({ tenantId: "tenant" })).items, [{ ...key, timing, nextAt }]);
+  assert.equal((await messagesOf("cron")).length, 1);
+});
+
+test("a schedule without a next moment is refused, and a list goes on after its cursor", async () => {
+  for (const [expression, timeZone] of [
+    ["0 0 30 2 *", "UTC"],
+    ["0 0 * * *", "Mars/Base"],
+  ] as const) {
+    const timing = { kind: "Cron" as const, expression, timeZone };
+    const answer = await clock.schedule({ tenantId: "tenant", name: "refused", timing, work: work("refused") });
+    assert.equal("kind" in answer && answer.kind, "ScheduleRefused");
+  }
+
+  const timing = { kind: "Cron" as const, expression: "0 0 1 1 *", timeZone: "UTC" };
+  for (const name of ["page/a", "page/b"]) await scheduled({ tenantId: "tenant", name, timing, work: work(name) });
+  const first = await clock.list({ tenantId: "tenant", after: "page/", limit: 1 });
+  assert.deepEqual([first.items.map(({ name }) => name), first.nextCursor], [["page/a"], "page/a"]);
+  const second = await clock.list({ tenantId: "tenant", after: "page/a", limit: 1 });
+  assert.equal(second.items[0]?.name, "page/b");
+});

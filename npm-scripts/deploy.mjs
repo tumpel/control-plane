@@ -142,4 +142,5 @@ try {
   unlinkSync(config);
 }
 wrangler(SUPERVISOR_API, ["deploy"]);
+wrangler(join(ROOT, "packages", "clock"), ["deploy"]);
 console.log(`Deployed ${apiOrigin} and ${dashboardOrigin}.`);

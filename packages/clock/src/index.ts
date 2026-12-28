@@ -1,0 +1,125 @@
+import { WorkerEntrypoint, WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
+import { CronExpressionParser } from "cron-parser";
+import { and, asc, eq, gt } from "drizzle-orm";
+import { backoff } from "../../control-plane/src/backoff.ts";
+import { clockSchedules } from "../../control-plane/src/db/central-schema.ts";
+import { centralDb } from "../../control-plane/src/db/client.ts";
+import type {
+  ClockTiming,
+  Schedule,
+  ScheduleInput,
+  ScheduleKey,
+  ScheduleListInput,
+  SchedulePage,
+  ScheduleRefused,
+  WorkMessage,
+} from "./contract.ts";
+
+type RingParams = ScheduleKey & { ringId: string; nextAt: string };
+
+interface Env {
+  DB: D1Database;
+  WORK: Queue<WorkMessage>;
+  RING: Workflow<RingParams>;
+}
+
+const PAGE_LIMIT = 100;
+const TEN_TRIES = {
+  retries: {
+    limit: 9,
+    delay: ({ ctx }: { ctx: { attempt: number } }) => backoff(10_000, ctx.attempt - 1),
+    backoff: "constant",
+  },
+  timeout: "30 seconds",
+} as const;
+
+const nextMoment = (timing: ClockTiming, after: number): string => {
+  if (timing.kind === "Once") return new Date(timing.at).toISOString();
+  return CronExpressionParser.parse(timing.expression, { currentDate: new Date(after), tz: timing.timeZone })
+    .next()
+    .toDate()
+    .toISOString();
+};
+
+const startRing = (env: Env, ring: RingParams): Promise<unknown> =>
+  env.RING.createBatch({ instances: [{ id: `${ring.ringId}-${Date.parse(ring.nextAt)}`, params: ring }] });
+
+const isSchedule = ({ tenantId, name }: ScheduleKey) =>
+  and(eq(clockSchedules.tenantId, tenantId), eq(clockSchedules.name, name));
+
+const isRingOf = (ring: RingParams) => and(isSchedule(ring), eq(clockSchedules.ringId, ring.ringId));
+
+export class Clock extends WorkerEntrypoint<Env> {
+  async schedule({ tenantId, name, timing, work }: ScheduleInput): Promise<Schedule | ScheduleRefused> {
+    let nextAt: string;
+    try {
+      nextAt = nextMoment(timing, Date.now());
+    } catch (error) {
+      return { kind: "ScheduleRefused", detail: `${name} has no next moment: ${String(error)}` };
+    }
+    const ring = { ringId: crypto.randomUUID(), nextAt };
+    const stored = { timing: JSON.stringify(timing), work: JSON.stringify(work), ...ring };
+    await centralDb(this.env.DB)
+      .insert(clockSchedules)
+      .values({ tenantId, name, ...stored })
+      .onConflictDoUpdate({ target: [clockSchedules.tenantId, clockSchedules.name], set: stored });
+    await startRing(this.env, { tenantId, name, ...ring });
+    return { tenantId, name, timing, nextAt };
+  }
+
+  async cancel(key: ScheduleKey): Promise<void> {
+    await centralDb(this.env.DB).delete(clockSchedules).where(isSchedule(key));
+  }
+
+  async list({ tenantId, after, limit = PAGE_LIMIT }: ScheduleListInput): Promise<SchedulePage> {
+    const rows = await centralDb(this.env.DB)
+      .select()
+      .from(clockSchedules)
+      .where(
+        and(eq(clockSchedules.tenantId, tenantId), after === undefined ? undefined : gt(clockSchedules.name, after)),
+      )
+      .orderBy(asc(clockSchedules.name))
+      .limit(limit + 1);
+    const items = rows
+      .slice(0, limit)
+      .map(({ name, timing, nextAt }) => ({ tenantId, name, timing: JSON.parse(timing), nextAt }));
+    return { items, nextCursor: rows.length > limit ? (items.at(-1)?.name ?? null) : null };
+  }
+}
+
+export class Ring extends WorkflowEntrypoint<Env, RingParams> {
+  override async run({ payload: ring }: WorkflowEvent<RingParams>, step: WorkflowStep): Promise<void> {
+    const db = centralDb(this.env.DB);
+    const { tenantId, name, nextAt } = ring;
+
+    const wait = await step.do("measure the wait", TEN_TRIES, async () => Math.max(0, Date.parse(nextAt) - Date.now()));
+    await step.sleep("wait", wait);
+
+    const due = await step.do("read the schedule", TEN_TRIES, async () => {
+      const row = await db.select().from(clockSchedules).where(isRingOf(ring)).get();
+      if (row === undefined) return null;
+      const timing: ClockTiming = JSON.parse(row.timing);
+      const following = timing.kind === "Once" ? null : nextMoment(timing, Math.max(Date.now(), Date.parse(nextAt)));
+      return { work: row.work, following };
+    });
+    if (due === null) return;
+
+    const { work, following } = due;
+    if (following !== null) {
+      await step.do("start the next ring", TEN_TRIES, async () => {
+        await startRing(this.env, { ...ring, nextAt: following });
+        await db.update(clockSchedules).set({ nextAt: following }).where(isRingOf(ring));
+      });
+    }
+    await step.do("put the work on the queue", TEN_TRIES, async () => {
+      await this.env.WORK.send({ workId: `${name}/${nextAt}`, tenantId, work: JSON.parse(work) });
+    });
+    if (following === null) {
+      await step.do("forget the schedule", TEN_TRIES, async () => {
+        await db.delete(clockSchedules).where(isRingOf(ring));
+      });
+    }
+  }
+}
+
+export default { fetch: () => new Response(null, { status: 404 }) } satisfies ExportedHandler<Env>;
