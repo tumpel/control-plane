@@ -502,6 +502,7 @@ export type SteerSent =
   | { kind: "Sent"; steer: Steer }
   | { kind: "NotFound" }
   | { kind: "NotRunning"; state: Turn["state"] }
+  | { kind: "HostSilent"; host: string }
   | { kind: "Unsupported"; detail: string };
 
 export type CancelTurn =
@@ -1119,6 +1120,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private readonly dispatchingOffers = new Map<string, DispatchingOffer>();
   private readonly offeringTurns = new Set<string>();
   protected readonly work = new CollectedWork(() => this.ctx.storage);
+  private readonly unansweredReadies = new Map<string, { hostId: string; ready: TurnReady }>();
   protected readonly line = new HostLine(
     () => this.ctx.storage,
     (hostId) => this.host(hostId),
@@ -5039,18 +5041,30 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected async turnReadyOn(tenantId: string, hostId: string, ready: TurnReady): Promise<void> {
     const { sessionId, waiting } = ready;
+    this.unansweredReadies.delete(sessionId);
     const turnIds = waiting.map(({ turnId }) => turnId);
     await this.line.stored(turnIds);
     this.storePrompts(waiting);
     const [turnId] = turnIds;
     if (turnId === undefined) throw new Error(`host ${hostId} asked for no turn of session ${sessionId}`);
-    if (this.line.turn(turnId)?.hostId === hostId && !(await this.takeFromLine(tenantId, hostId, turnId, ready)))
+    if (this.line.turn(turnId)?.hostId === hostId && !(await this.takeFromLine(tenantId, hostId, turnId, ready))) {
+      if (this.sessionBusy(sessionId)) this.unansweredReadies.set(sessionId, { hostId, ready });
       return;
+    }
     const turn = this.turnRow(turnId);
     const goes = turn !== null && this.awaitsClaim(turn, hostId, turn.box_id);
     if (goes && (await this.goFromLine(tenantId, hostId, turn, ready.boxId))) return;
     const notWanted = turnIds.filter((each) => this.line.turn(each)?.hostId !== hostId);
     await this.host(hostId).send({ type: "TurnWithdrawn", turnId, notWantedTurnIds: notWanted });
+  }
+
+  private sessionBusy(sessionId: string): boolean {
+    return ["Running", "Stopping"].includes(this.sessionOrStart(sessionId)?.state ?? "");
+  }
+
+  protected async answerReadies(tenantId: string): Promise<void> {
+    for (const [sessionId, { hostId, ready }] of this.unansweredReadies)
+      if (!this.sessionBusy(sessionId)) await this.turnReadyOn(tenantId, hostId, ready);
   }
 
   private async takeFromLine(
@@ -5390,10 +5404,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (given.kind === "Taken") return { kind: "Sent", steer: given.stored };
       if (given.answer.type === "OrderRefused" && given.answer.reason === "NotRunning")
         return { kind: "NotRunning", state: "Running" };
-      return {
-        kind: "Unsupported",
-        detail: `the turn did not get this steer: ${"detail" in given.answer ? given.answer.detail : given.answer.type}`,
-      };
+      if (given.answer.type === "OrderRefused") return { kind: "Unsupported", detail: given.answer.detail };
+      return { kind: "HostSilent", host: await this.hostName(tenantId, running.host_id) };
     }
     if (!running.takes_steers)
       return {
