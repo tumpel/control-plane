@@ -128,6 +128,7 @@ test("a rebuild that the previous release left waiting runs once at its time, an
     await store(`INSERT INTO prebuild_key_reads (prebuild_configuration_id, started_by, due_at, rebuild)
       SELECT prebuild_configuration_id, '{"kind":"Merge","deliveryId":"waiting"}', ${dueAt}, 1
       FROM prebuild_configurations WHERE repository = 'local-user/sandbox'`);
+    await assert.rejects(tenant().restart());
   };
   await leave();
   await env.RELEASES.put(DEPLOY_DRAIN_KEY, new Uint8Array());
