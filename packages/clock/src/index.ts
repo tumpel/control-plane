@@ -27,6 +27,7 @@ const PAGE_LIMIT = 100;
 const ALREADY_STARTED = 10405;
 const USUAL_STORE_MS = 1_000;
 const LONGEST_STORE_MS = 60_000;
+const ACCEPT_TIMEOUT_MS = 10_000;
 const TEN_TRIES = {
   retries: {
     limit: 9,
@@ -61,11 +62,16 @@ export class Clock extends WorkerEntrypoint<Env> {
     }
     const ring = { ringId: crypto.randomUUID(), nextAt };
     const stored = { timing: JSON.stringify(timing), work: JSON.stringify(work), ...ring };
-    await startRing(this.env, { tenantId, name, ...ring });
-    await centralDb(this.env.DB)
-      .insert(clockSchedules)
-      .values({ tenantId, name, ...stored })
-      .onConflictDoUpdate({ target: [clockSchedules.tenantId, clockSchedules.name], set: stored });
+    const accepted = startRing(this.env, { tenantId, name, ...ring }).then(() =>
+      centralDb(this.env.DB)
+        .insert(clockSchedules)
+        .values({ tenantId, name, ...stored })
+        .onConflictDoUpdate({ target: [clockSchedules.tenantId, clockSchedules.name], set: stored }),
+    );
+    const tooLate = scheduler.wait(ACCEPT_TIMEOUT_MS).then(() => {
+      throw new Error(`${name} was not stored within ${ACCEPT_TIMEOUT_MS} ms. Schedule it again.`);
+    });
+    await Promise.race([accepted, tooLate]);
     return { tenantId, name, timing, nextAt };
   }
 
