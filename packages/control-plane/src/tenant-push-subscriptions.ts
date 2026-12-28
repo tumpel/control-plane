@@ -8,7 +8,7 @@ import {
 import { and, desc, eq, exists, inArray, isNull, lte, ne, notExists, sql as sqlExpression } from "drizzle-orm";
 import { v5 as uuidV5 } from "uuid";
 import type { z } from "zod";
-import { errorOf, retryableStatus } from "./backoff.ts";
+import { errorOf } from "./backoff.ts";
 import { boundedTo } from "./bounded-detail.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
@@ -35,15 +35,10 @@ type PushWakeRow = {
   payload: string;
   eventCreatedAt: number;
   repository: string;
-  attempts: number;
   retiredAt: number | null;
 };
 
-type PushOutcome =
-  | { kind: "Delivered" }
-  | { kind: "Retry"; detail: string }
-  | { kind: "Failed"; detail: string; retire: boolean }
-  | { kind: "Abandoned" };
+type PushOutcome = { kind: "Delivered" } | { kind: "Failed"; detail: string; retire: boolean } | { kind: "Abandoned" };
 
 type PreparedPush = { kind: "Ready"; payload: Awaited<ReturnType<typeof buildPushPayload>> };
 
@@ -61,8 +56,6 @@ const isPushed = <E extends { event: string }>(event: E): event is Extract<E, Pu
 
 const PUSH_SUBSCRIPTION_NAMESPACE = uuidV5("tumpel:push-subscription", uuidV5.URL);
 const PUSH_TTL_SECONDS = 86_400;
-const PUSH_RETRIES = 10;
-const PUSH_RETRY_BASE_MS = 30_000;
 const PUSH_ALARM_BATCH = 16;
 const PUSH_SEND_TIMEOUT_MS = 10_000;
 const SQL_PARAMETER_LIMIT = 100;
@@ -94,11 +87,7 @@ const registrationMatches = (row: PushWakeRow) =>
   );
 
 const deliveryMatches = (row: PushWakeRow) =>
-  and(
-    eq(pushEventDeliveries.eventId, row.eventId),
-    eq(pushEventDeliveries.pushSubscriptionId, row.pushSubscriptionId),
-    eq(pushEventDeliveries.attempts, row.attempts),
-  );
+  and(eq(pushEventDeliveries.eventId, row.eventId), eq(pushEventDeliveries.pushSubscriptionId, row.pushSubscriptionId));
 
 const dropSettledEvent = (db: TenantDb, eventId: number): void => {
   db.delete(pushEvents)
@@ -456,7 +445,6 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         payload: pushEvents.payload,
         eventCreatedAt: pushEvents.eventCreatedAt,
         repository: pushEvents.repository,
-        attempts: pushEventDeliveries.attempts,
         retiredAt,
       })
       .from(pushEventDeliveries)
@@ -526,7 +514,6 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       outcome = prepared;
     }
     if (outcome.kind === "Delivered") this.completePush(row);
-    else if (outcome.kind === "Retry") this.retryPush(tenantId, row, outcome.detail, Date.now());
     else if (outcome.kind === "Failed") this.failPush(row, outcome.detail, Date.now(), outcome.retire);
     else this.redeliver(row);
   }
@@ -644,7 +631,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     headers.delete("content-length");
     const response = await withTimeout(PUSH_SEND_TIMEOUT_MS, (signal) =>
       fetch(row.endpoint, { ...payload, headers, signal }).catch((error: unknown) =>
-        signal.aborted ? "The push service did not answer within 10 seconds" : error,
+        signal.aborted ? "no answer within 10 seconds" : error,
       ),
     );
     if (response instanceof Response) await response.body?.cancel();
@@ -656,44 +643,8 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       };
     }
     if (response instanceof Response && response.ok) return { kind: "Delivered" };
-    const detail = response instanceof Response ? `HTTP ${response.status}` : errorOf(response).message;
-    const retryable = !(response instanceof Response) || retryableStatus(response.status);
-    if (retryable && row.attempts < PUSH_RETRIES) return { kind: "Retry", detail };
-    return {
-      kind: "Failed",
-      detail: retryable
-        ? `the push service still failed after ${PUSH_RETRIES} retries: ${detail}`
-        : `the push service answered ${detail}, which no retry changes`,
-      retire: false,
-    };
-  }
-
-  private retryPush(tenantId: string, row: PushWakeRow, detail: string, failedAt: number): void {
-    const attempts = row.attempts + 1;
-    const bounded = boundedTo(PushNotificationSchema.shape.body.maxLength, detail);
-    const updated = this.records.transaction(() => {
-      const db = durableDb(this.ctx.storage, tenantSchema);
-      const current = db
-        .select({ pushSubscriptionId: pushSubscriptions.pushSubscriptionId })
-        .from(pushSubscriptions)
-        .where(registrationMatches(row))
-        .get();
-      if (current === undefined) {
-        db.update(pushEventDeliveries).set({ dueAt: Date.now() }).where(deliveryMatches(row)).run();
-        return [];
-      }
-      return db
-        .update(pushEventDeliveries)
-        .set({ attempts, dueAt: failedAt + PUSH_RETRY_BASE_MS * 2 ** row.attempts })
-        .where(deliveryMatches(row))
-        .returning({ eventId: pushEventDeliveries.eventId })
-        .all();
-    });
-    if (updated.length > 0) {
-      console.error(
-        `PushDeliveryFailed: push subscription ${row.pushSubscriptionId} of tenant ${tenantId} did not take event ${row.eventId}: ${bounded}; retry ${attempts} of ${PUSH_RETRIES} is stored`,
-      );
-    }
+    const answer = response instanceof Response ? `HTTP ${response.status}` : errorOf(response).message;
+    return { kind: "Failed", detail: `the push service did not take the notification: ${answer}`, retire: false };
   }
 
   private failPush(row: PushWakeRow, detail: string, failedAt: number, retire = false): void {

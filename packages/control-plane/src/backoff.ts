@@ -1,3 +1,4 @@
-export const retryableStatus = (status: number): boolean => status === 408 || status === 429 || status >= 500;
+export const backoff = (base: number, retries: number): number =>
+  Math.round(base * 2 ** retries * (0.5 + Math.random() / 2));
 
 export const errorOf = (error: unknown): Error => (error instanceof Error ? error : new Error(String(error)));

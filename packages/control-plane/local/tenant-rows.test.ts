@@ -493,7 +493,7 @@ test("operations that interleave and finish in the order they started each repor
   assert.deepEqual({ first, second }, { first: alone, second: alone });
 });
 
-test("a push delivery reports its rows once it has stored the outcome of its request", async () => {
+test("a push that fails is not sent again, and reports its rows once it has stored the outcome", async () => {
   const now = Date.now();
   await call("createPushSubscription", {
     principalId: "principal",
@@ -516,9 +516,8 @@ test("a push delivery reports its rows once it has stored the outcome of its req
   });
 
   const delivery = await rowsOf("deliverPushes");
-  const [stored] = await store("SELECT attempts FROM push_event_deliveries");
-  assert.equal((stored as { attempts: number }).attempts, 1);
-  assert.ok(delivery.written >= 2, `the delivery stored two updates and reported ${delivery.written} rows`);
+  assert.deepEqual(await store("SELECT event_id FROM push_event_deliveries"), []);
+  assert.ok(delivery.written >= 2, `the delivery stored its failure and reported ${delivery.written} rows`);
 });
 
 test("a session that fails is pushed to the person who started it", async () => {
@@ -548,13 +547,10 @@ test("a session that fails is pushed to the person who started it", async () => 
   });
 
   await rowsOf("deliverPushes");
-  assert.deepEqual(
-    await store(`
-      SELECT attempts, json_extract(payload, '$.event') AS event FROM push_event_deliveries
-      JOIN push_subscriptions USING (push_subscription_id) JOIN push_events USING (event_id)
-      WHERE endpoint = '${endpoint}'`),
-    [{ attempts: 1, event: "SessionFailed" }],
-  );
+  const [failed] = await store(`
+    SELECT count(*) AS pushes FROM push_delivery_failures
+    JOIN push_subscriptions USING (push_subscription_id) WHERE endpoint = '${endpoint}'`);
+  assert.deepEqual(failed, { pushes: 1 });
 });
 
 test("changes to different secret sets of a prebuild configuration at the same moment all hold, each writes its own row, and a repeat writes none", async () => {
