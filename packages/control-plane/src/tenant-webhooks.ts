@@ -8,10 +8,13 @@ import type { z } from "zod";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { newId } from "./id.ts";
+import { keyStoreOf } from "./key-store.ts";
 import { CREATED_ORDER, keyset, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
-import type { NewTenantEvent } from "./tenant-events.ts";
+import { type NewTenantEvent, tenantEvent } from "./tenant-events.ts";
 import { TenantSubscriptions } from "./tenant-subscriptions.ts";
+import { signWebhook } from "./webhook-signing.ts";
+import { type CallEnd, type CallWebhook, NOTHING_TO_DO, type NothingToDo, type OutsideCall, taken } from "./work.ts";
 
 export type WebhookEndpoint = z.infer<typeof WebhookEndpointSchema>;
 type WebhookEndpointCreate = z.infer<typeof CreateWebhookEndpointInputSchema>["endpoint"];
@@ -147,15 +150,58 @@ export abstract class TenantWebhooks extends TenantSubscriptions {
 
   protected override appendEvent(event: NewTenantEvent, now: number): number {
     const eventId = super.appendEvent(event, now);
-    const wakes = durableDb(this.ctx.storage, tenantSchema)
+    if ("sessionId" in event && event.sessionId !== undefined && this.usesQueue(event.sessionId)) return eventId;
+    for (const { webhookEndpointId, startEventId } of this.endpointsFor(event.event))
+      this.webhookWakes.set(webhookEndpointId, startEventId);
+    return eventId;
+  }
+
+  private endpointsFor(event: string) {
+    return durableDb(this.ctx.storage, tenantSchema)
       .select({ webhookEndpointId: webhookEndpoints.webhookEndpointId, startEventId: webhookEndpoints.startEventId })
       .from(webhookEndpoints)
       .innerJoin(webhookEndpointEvents, eq(webhookEndpointEvents.webhookEndpointId, webhookEndpoints.webhookEndpointId))
-      .where(eq(webhookEndpointEvents.event, event.event))
+      .where(eq(webhookEndpointEvents.event, event))
       .orderBy(webhookEndpoints.createdAt, webhookEndpoints.webhookEndpointId)
       .all();
-    for (const wake of wakes) this.webhookWakes.set(wake.webhookEndpointId, wake.startEventId);
-    return eventId;
+  }
+
+  protected override callListeners(eventId: number, event: string, _sessionId: string): void {
+    for (const { webhookEndpointId } of this.endpointsFor(event))
+      this.work.add(`${webhookEndpointId}/${eventId}`, { type: "CallWebhook", webhookEndpointId, eventId });
+  }
+
+  protected async webhookCall(
+    tenantId: string,
+    { webhookEndpointId, eventId }: CallWebhook,
+  ): Promise<OutsideCall | NothingToDo> {
+    const endpoint = this.getWebhookEndpoint(tenantId, webhookEndpointId);
+    const [event] = this.records.eventPage(eventId - 1, {}, 1);
+    if (endpoint === null || event?.eventId !== eventId) return NOTHING_TO_DO;
+    const body = JSON.stringify(tenantEvent(tenantId, event));
+    const headers = {
+      "content-type": "application/json",
+      "tumpel-event-id": String(eventId),
+      "tumpel-signature": await signWebhook(keyStoreOf(this.env), tenantId, body),
+    };
+    return { kind: "OutsideCall", url: endpoint.url, headers, body: new Uint8Array(new TextEncoder().encode(body)) };
+  }
+
+  protected webhookCallEnded(tenantId: string, { webhookEndpointId, eventId }: CallWebhook, end: CallEnd): void {
+    const endpoint = this.getWebhookEndpoint(tenantId, webhookEndpointId);
+    if (endpoint === null) return;
+    const failing = endpoint.status.delivery === "Failing";
+    if (taken(end)) {
+      if (failing) this.setWebhookEndpointStatus(webhookEndpointId, { delivery: "Delivering" });
+      return;
+    }
+    const detail = end.kind === "Answered" ? `HTTP ${end.status}` : end.detail;
+    console.error(
+      `WebhookDeliveryFailed: webhook endpoint ${webhookEndpointId} of tenant ${tenantId} did not take event ${eventId}: ${detail}`,
+    );
+    if (failing) return;
+    const failingSince = new Date().toISOString();
+    this.setWebhookEndpointStatus(webhookEndpointId, { delivery: "Failing", detail, failingSince });
   }
 
   protected takeWebhookWakes(): { webhookEndpointId: string; cursorEventId: number }[] {
