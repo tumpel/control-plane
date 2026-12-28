@@ -5,6 +5,11 @@
   "compatibility_date": "2026-10-01",
   "workers_dev": true,
   "observability": { "enabled": true },
+  "services": [{ "binding": "CONTROL_PLANE", "service": "tumpel-control-plane" }],
+  "durable_objects": {
+    "bindings": [{ "name": "HOST", "class_name": "HostChannel", "script_name": "tumpel-control-plane" }]
+  },
+  "ratelimits": [{ "name": "EDGE_GUARD", "namespace_id": "1005", "simple": { "limit": 30000, "period": 60 } }],
   "env": {
     "dev": {
       "services": [{ "binding": "CONTROL_PLANE", "service": "tumpel-control-plane-dev" }],
