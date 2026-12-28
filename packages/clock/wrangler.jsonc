@@ -1,0 +1,32 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "tumpel-clock",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": false,
+  "observability": { "enabled": true },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tumpel",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "../control-plane/migrations"
+    }
+  ],
+  "queues": { "producers": [{ "binding": "WORK", "queue": "tumpel-work-prod" }] },
+  "workflows": [{ "name": "tumpel-clock", "binding": "RING", "class_name": "Ring" }],
+  "env": {
+    "dev": {
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "tumpel",
+          "database_id": "00000000-0000-0000-0000-000000000000",
+          "migrations_dir": "../control-plane/migrations"
+        }
+      ],
+      "queues": { "producers": [{ "binding": "WORK", "queue": "tumpel-work-dev" }] },
+      "workflows": [{ "name": "tumpel-clock-dev", "binding": "RING", "class_name": "Ring" }]
+    }
+  }
+}

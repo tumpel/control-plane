@@ -55,6 +55,7 @@ const harness = createLocalHarness(dataDir, {
         routes: [`${SUPERVISOR_API_HOST}/*`],
       },
     },
+    { configPath: "../clock/wrangler.jsonc" },
   ],
 });
 const { url } = await harness.listen();
