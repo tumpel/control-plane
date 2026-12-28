@@ -6,7 +6,7 @@ import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
-import { type Channel, dial, type HostMessage } from "../../control-plane-test/test/channel.ts";
+import { type Channel, dial, type HostLine, type HostMessage } from "../../control-plane-test/test/channel.ts";
 import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
 import { keyStoreOf } from "../src/key-store.ts";
 import { personaFileKey } from "../src/persona-files.ts";
@@ -185,8 +185,22 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
     assert.deepEqual(await store("SELECT count(*) AS queued FROM queued_starts"), [{ queued: count }]);
   };
 
-  const connect = async (hostId: string, turnIds: string[], received = 0, door?: HostDoor): Promise<Channel> => {
-    const channel = dial({ origin, hostId, key: keys.privateKey, boxCapacity: QUEUED, received, door });
+  const connect = async (
+    hostId: string,
+    turnIds: string[],
+    received = 0,
+    door?: HostDoor,
+    line?: HostLine,
+  ): Promise<Channel> => {
+    const channel = dial({
+      origin,
+      hostId,
+      key: keys.privateKey,
+      boxCapacity: QUEUED,
+      received,
+      door,
+      ...(line === undefined ? {} : { line }),
+    });
     await channel.welcome;
     await channel.beat({ sessionIds: turnIds, turnIds });
     return channel;

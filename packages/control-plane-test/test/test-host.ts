@@ -3,7 +3,11 @@ import { apiUrl, must } from "@tumpel/control-plane-seed/client";
 import type { Run } from "@tumpel/control-plane-seed/run";
 import { type Channel, dial, type GuestRange, type HostLine, newLine } from "./channel.ts";
 
-export type TestHost = { hostId: string; line: HostLine; dial(key?: KeyObject, guest?: GuestRange, received?: number): Channel };
+export type TestHost = {
+  hostId: string;
+  line: HostLine;
+  dial(key?: KeyObject, guest?: GuestRange, received?: number): Channel;
+};
 
 export const enrolTestHost = async (
   run: Run,

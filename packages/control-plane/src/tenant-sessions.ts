@@ -6058,12 +6058,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     ...filter
   }: TenantInput<"listSessionStatuses">): TenantResult<"listSessionStatuses"> {
     const db = durableDb(this.ctx.storage, tenantSchema);
+    const stale = this.staleHosts();
     const queued = queuedStartIds(db, filter).map((sessionId) => {
-      const read = this.queuedRead(tenantId, sessionId);
+      const read = this.queuedRead(tenantId, sessionId, stale);
       if (read === null) throw new Error(`queued start ${sessionId} vanished while its status was read`);
       return queuedStatus(read);
     });
-    const listed = [...placedStatuses(db, filter, this.staleHosts()), ...queued].sort(
+    const listed = [...placedStatuses(db, filter, stale), ...queued].sort(
       (a, b) => b.createdAt - a.createdAt || (a.status.sessionId < b.status.sessionId ? 1 : -1),
     );
     const items = listed.slice(0, filter.limit);
