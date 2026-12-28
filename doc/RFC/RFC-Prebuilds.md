@@ -27,7 +27,6 @@ Prebuilds don't help today. They only build when a person starts one, so after e
 - **BR-7. Fresh without effort.** As an Owner, I need prebuilds to rebuild when the dependencies or base image change, so nobody starts them by hand.
 - **BR-8. Stay in control.** As an Owner, I expect to pause, rebuild or remove prebuilds, so I control builds and storage.
 - **BR-9. Act on a refusal.** As an agent, I want a refusal to name the reason and the way out, so I can retry without the prebuild.
-- **BR-10. Ride out host faults.** As a developer, I expect sessions to keep starting when a host fails mid-build, so I keep working.
 
 ## Proposal
 
@@ -38,8 +37,6 @@ The Owner picks the branch that prebuilds come from. They attach the secret sets
 When a session's dependencies differ from the prebuild, the agent reads that in its first prompt. It installs them when its work needs them. That work stays in the session.
 
 Each repository shows one status that says whether its prebuild works. While the prebuild is broken, Tumpel refuses a new session. The refusal says why, and tells the developer to start without the prebuild.
-
-When a host fails during a build, sessions keep starting and Tumpel builds again.
 
 The work touches the dashboard, session start, the merge and release triggers, and the prebuild contract in tumpel/protocol.
 
@@ -61,7 +58,7 @@ The work touches the dashboard, session start, the merge and release triggers, a
 - **FR-9. Eligible repositories.** Only an onboarded repository whose build branch has a working devcontainer config with a cache key gets prebuilds.
 - **FR-10. Build sources.** Prebuilds come only from builds that onboarding, a merge, an Owner's activate or a new base image starts.
 - **FR-11. Automatic builds.** With automatic builds on, a merge into the build branch that changes the key files starts a build.
-- **FR-12. Failed key.** A merge whose key files match the last build that failed by itself starts nothing.
+- **FR-12. Failed key.** A merge that matches the failed key starts nothing.
 - **FR-13. Automatic builds off.** With automatic builds off, merges start no builds.
 - **FR-14. Base image rebuilds.** With base image rebuilds on, each new base image starts a build.
 
@@ -80,8 +77,8 @@ The work touches the dashboard, session start, the merge and release triggers, a
 ### Status and control
 
 - **FR-24. Five statuses.** Anyone in the tenant sees one of five statuses for a configuration: Pending, Active, Inactive, Failing or Failed.
-- **FR-25. Failing.** A build that fails by itself, or a session that finds its base image gone, moves the status to Failing with the reason.
-- **FR-26. Failure run.** Every build failing by itself counts towards a run of failures, including builds an Owner started.
+- **FR-25. Failing.** A build failing by itself, or a session that finds its base image gone, moves the status to Failing with the reason.
+- **FR-26. Failure run.** Every build that fails by itself counts towards the failure run, including an Owner's.
 - **FR-27. Failed.** The failure that brings the run to the tenant's failure limit moves the status to Failed. A Failed configuration starts no automatic builds.
 - **FR-28. Reset.** A successful build or an Owner's activate resets the run.
 - **FR-29. Owner sets status.** Only an Owner sets the status, and only to Active or Inactive.
@@ -100,9 +97,7 @@ The work touches the dashboard, session start, the merge and release triggers, a
 
 ### Host faults
 
-- **FR-36. Status stays.** A host fault changes neither the status nor the failure run. Sessions on a Pending or Active repository keep starting.
-- **FR-37. Build again.** Tumpel repeats that build by itself, whatever the two build settings say.
-- **FR-38. Limited tries.** The wait grows with each fault. After a fixed number of tries, Tumpel stops and an Owner takes over.
+- **FR-36. Host fault.** A host fault fails the build, and changes neither the status nor the failure run. The failure says that an Owner sets the configuration Active to build again.
 
 ## Non-functional requirements
 
@@ -115,7 +110,6 @@ The work touches the dashboard, session start, the merge and release triggers, a
 - **OR-2. Failure detail.** A Failing configuration shows its reason and, when one exists, the failed key. (BR-2)
 - **OR-3. Clean refusals.** A refused start leaves no session behind. (BR-2)
 - **OR-4. Clean offboarding.** Offboarding stops any running build and deletes the failure records. (BR-8)
-- **OR-5. Fault detail.** A build that a host fault ended shows when Tumpel tries again, or what to repair after the last try. (BR-10)
 
 ## Out of scope
 
@@ -178,11 +172,7 @@ A developer gets the fastest start the prebuild allows. The agent starts without
 
 ### Builds
 
-Builds run only when they can produce something new. Tumpel ignores merges while a configuration is Inactive or Failed. A merge that finds the config missing, the cache key missing or the config refused sets Failing with that reason. It boots no box. With automatic builds off, a Failing configuration waits for an Owner. A new base image rebuilds every Active, Pending or Failing configuration that has the rebuild setting on. Setting Active builds the branch head. When that config cannot build, the activate sets Failing without booting a box. The stored failed key stops a broken config from rebuilding on every merge. The failure limit stops a flaky build from running forever. (FR-10 to FR-14, FR-26 to FR-28, FR-30)
-
-### Host faults
-
-Tumpel waits one minute before the first rebuild. The wait doubles with each further fault or refused try. After ten tries, about 17 hours of waiting, Tumpel stops. This is the written plan tenet 1 asks for. Appendix F lists the faults and the rules. (BR-10, FR-36 to FR-38, OR-5)
+Builds run only when they can produce something new. Tumpel ignores merges while a configuration is Inactive or Failed. A merge that finds the config missing, the cache key missing or the config refused sets Failing with that reason. A new base image rebuilds every Active, Pending or Failing configuration that has the rebuild setting on. Setting Active attempts one build of the branch head. When that config cannot build, the activate sets Failing without booting a box. Since a host fault says nothing about the repository, the status stays and sessions keep the older prebuild. A build on an offline host stays open until the host returns or a person revokes it. (FR-10 to FR-14, FR-26 to FR-28, FR-30, FR-36)
 
 ### Tenant limits
 
@@ -235,7 +225,7 @@ Tenet 1 says a failure fails once, loudly, with a reason. A broken prebuild stop
 
 ### What happens if my build loses its host?
 
-Sessions start as before, because the repository has nothing to fix. Tumpel tries up to ten more times. Then the failed build says what to repair before an Owner sets Active.
+The build fails, and sessions start as before. An Owner sets Active to build again. The next merge builds too, when automatic builds are on and the key files differ from the newest prebuild's.
 
 ### What happens when my pull request changes the lockfile?
 
@@ -591,7 +581,7 @@ sequenceDiagram
   T->>T: set Active
 ```
 
-Onboarding refuses before it stores anything when the config fails the check. A host fault keeps the configuration Pending while Tumpel builds again.
+Onboarding refuses before it stores anything when the config fails the check. A host fault keeps the configuration Pending.
 
 #### Session start
 
@@ -651,8 +641,7 @@ sequenceDiagram
         H-->>T: layer stored
         T->>T: set Active, delete older layers
       else host fault
-        H-->>T: failure
-        T->>T: keep status, build again after a wait
+        T->>T: fail the build, keep the status
       else build fails by itself, run below the failure limit
         H-->>T: failure
         T->>T: store failed key, set Failing
@@ -664,7 +653,7 @@ sequenceDiagram
   end
 ```
 
-When the rebuild setting is on, a base image release starts the same build from "start build". To rebuild after a host fault, Tumpel enters this flow again at "read config and named files".
+When the rebuild setting is on, a base image release starts the same build from "start build".
 
 #### Manual control
 
@@ -681,8 +670,7 @@ sequenceDiagram
     H-->>T: layer stored
     T->>T: stay Active, delete older layers
   else host fault
-    H-->>T: failure
-    T->>T: stay Active, build again after a wait
+    T->>T: fail the build, stay Active
   else build fails by itself
     H-->>T: failure
     T->>T: store failed key, set Failing
@@ -751,33 +739,6 @@ The merged contract changes in these places. Tumpel drops every prebuild reposit
 - Secret set: a named group of secrets that the install can use.
 - Owner: the tenant role that onboards repositories and sets their prebuild status.
 - No-prebuild flag: a session start choice that skips the prebuild.
-- Host fault: a build failure that the host, its storage or the network causes.
+- Host fault: a build failure that the host, its storage or its network causes.
 - Failed key: the cache key of the build that last failed by itself.
 - Failure limit: the run of builds failing by themselves at which a configuration becomes Failed.
-
-### Appendix F: Host faults and what follows
-
-Tumpel sorts every failed build by its cause.
-
-| What went wrong                                                         | Cause        |
-| ----------------------------------------------------------------------- | ------------ |
-| Tumpel evicts the box because its host runs short of memory             | Host fault   |
-| The host returns without the box, or a person revokes the host          | Host fault   |
-| No host takes the build, or the host cannot boot its box                | Host fault   |
-| The box stalls before its first output, or its connection drops         | Host fault   |
-| Storage or the network fails, also during the clone                     | Host fault   |
-| The host cannot store the finished layer                                | Host fault   |
-| The install fails, or runs out of its box's memory, disk or time        | Build itself |
-| GitHub refuses the clone, or a credential is refused                    | Build itself |
-| The build needs an image that is missing, or a tool its host cannot run | Build itself |
-| The layer is too large, or the box cannot pack it                       | Build itself |
-| A person cancels the build                                              | Build itself |
-
-These rules hold for the tries that follow a host fault:
-
-- Every try reads the newest commit on the build branch. A config that broke in the meantime sets Failing.
-- A try counts even when it cannot start: no host can build it, a deploy holds back new sessions, or Tumpel cannot read the repository.
-- A newer build request, from a merge, a base image or an Owner, ends the wait. Setting Inactive cancels the rebuild.
-- An activate or a successful build starts the count again.
-- After the last try, the status stays. Later merges and base images still start builds, with a new count.
-- While a host is offline, its build stays open. The fault counts once the host returns without the box or a person revokes it.
