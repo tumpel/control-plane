@@ -205,6 +205,24 @@ test("a turn that a deploy still holds at the last try is given up, and its sess
   assert.equal((await eventsOf(job.sessionId)).at(-1), "SessionAtRest");
 });
 
+test("a session that waits until its write limit resets is woken once when that time rings", async (t) => {
+  const { tenant, store, told, ring, foreman, reconnect, claimOffer, turnsOf } = await openClocked(t, "limit", {});
+  const now = await tenant().pass(0);
+  const wakeAt = new Date(now + MINUTE).toISOString();
+  const wakes = [{ wakeAt, action: "write", refusedAt: new Date(now).toISOString(), attempts: 0 }];
+  await store(
+    `UPDATE session_records SET details = json_set(details, '$.rateLimitWakes', json('${JSON.stringify(wakes)}'))`,
+  );
+  await reconnect([foreman], MOVED);
+  const { work, at } = (await told()).get(`limit-wake/${foreman}`) ?? {};
+  assert.equal(at, wakeAt);
+  await tenant().pass(MINUTE);
+  await ring(work);
+  await ring(work);
+  assert.match((await claimOffer()).prompt, /hard limit for writes/);
+  assert.equal(await turnsOf(foreman), 2);
+});
+
 test("a prebuild key is read when its time rings, and one that waits for a build rings again when that build stops", async (t) => {
   const { tenant, call, store, told, ring, startJob, complete, channel } = await openClocked(t, "keys");
   const job = await startJob({});
@@ -232,4 +250,13 @@ test("a prebuild key is read when its time rings, and one that waits for a build
   const { work } = (await told()).get("key-read/configuration") ?? {};
   await ring(work);
   assert.equal(await waiting(), 0);
+});
+
+test("a snapshot that has to go later is put on the deletion queue at once, and no alarm is set for it", async (t) => {
+  const { tenant, store, sessionOf, foreman } = await openClocked(t, "deletions");
+  const retryAt = (await tenant().pass(0)) + MINUTE;
+  await store(`INSERT INTO snapshot_deletions (storage_key, attempts, retry_at) VALUES ('gone', 0, ${retryAt})`);
+  await sessionOf(foreman);
+  assert.deepEqual(await store("SELECT storage_key FROM snapshot_deletions"), []);
+  assert.equal(await tenant().alarmAt(), null);
 });
