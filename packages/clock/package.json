@@ -10,7 +10,6 @@
   },
   "dependencies": {
     "@tumpel/internal": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.101/tumpel-internal-2.0.0-rc.101.tgz",
-    "cron-parser": "^5.10.7",
     "drizzle-orm": "^0.45.4",
     "zod": "^4.6.7"
   },

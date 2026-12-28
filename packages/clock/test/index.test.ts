@@ -27,6 +27,7 @@ interface Statement {
 
 interface ReaderEnv {
   CLOCK: Clock;
+  REFUSING_CLOCK: Clock;
   READ: { list(): Promise<{ keys: { name: string }[] }>; get(key: string): Promise<string> };
 }
 
@@ -50,7 +51,11 @@ before(async () => {
           name: "work-reader",
           main: "test/work-reader.ts",
           compatibility_date: "2026-10-01",
-          services: [{ binding: "CLOCK", service: "tumpel-clock-dev", entrypoint: "Clock" }],
+          services: [
+            { binding: "CLOCK", service: "tumpel-clock-dev", entrypoint: "Clock" },
+            { binding: "REFUSING_CLOCK", service: "work-reader", entrypoint: "RefusingClock" },
+          ],
+          d1_databases: [{ binding: "DB", database_id: "00000000-0000-0000-0000-000000000000" }],
           kv_namespaces: [{ binding: "READ", id: "read" }],
           queues: { consumers: [{ queue: "tumpel-work-dev", max_batch_timeout: 0 }] },
         },
@@ -162,4 +167,13 @@ test("a schedule without a next moment is refused, and a list goes on after its 
   assert.deepEqual([first.items.map(({ name }) => name), first.nextCursor], [["page/a"], "page/a"]);
   const second = await clock.list({ tenantId: "tenant", after: "page/a", limit: 1 });
   assert.equal(second.items[0]?.name, "page/b");
+});
+
+test("a schedule whose ring does not start fails its caller", async () => {
+  const timing = { kind: "At" as const, at: "2030-01-01T00:00:00Z" };
+  await assert.rejects(
+    async () =>
+      reader.REFUSING_CLOCK.schedule({ tenantId: "tenant", name: "unstarted", timing, work: work("unstarted") }),
+    /did not start: internal error \(10001\)/,
+  );
 });

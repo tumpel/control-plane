@@ -1,9 +1,9 @@
 import { WorkerEntrypoint, WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
-import { CronExpressionParser } from "cron-parser";
 import { and, asc, eq, gt } from "drizzle-orm";
 import { backoff } from "../../control-plane/src/backoff.ts";
 import { clockSchedules } from "../../control-plane/src/db/central-schema.ts";
 import { centralDb } from "../../control-plane/src/db/client.ts";
+import { nextScheduleDue } from "../../control-plane/src/tenant-schedules.ts";
 import type {
   Schedule,
   ScheduleInput,
@@ -24,6 +24,7 @@ interface Env {
 }
 
 const PAGE_LIMIT = 100;
+const ALREADY_STARTED = 10405;
 const TEN_TRIES = {
   retries: {
     limit: 9,
@@ -33,16 +34,15 @@ const TEN_TRIES = {
   timeout: "30 seconds",
 } as const;
 
-const nextMoment = (timing: ScheduleWhen, after: number): string => {
-  if (timing.kind === "At") return new Date(timing.at).toISOString();
-  return CronExpressionParser.parse(timing.expression, { currentDate: new Date(after), tz: timing.timeZone })
-    .next()
-    .toDate()
-    .toISOString();
-};
+const nextMoment = (timing: ScheduleWhen, after: number): string =>
+  timing.kind === "At" ? new Date(timing.at).toISOString() : nextScheduleDue(timing, after);
 
-const startRing = (env: Env, ring: RingParams): Promise<unknown> =>
-  env.RING.createBatch({ instances: [{ id: `${ring.ringId}-${Date.parse(ring.nextAt)}`, params: ring }] });
+const startRing = async (env: Env, ring: RingParams): Promise<void> => {
+  const id = `${ring.ringId}-${Date.parse(ring.nextAt)}`;
+  const { errors } = await env.RING.createBatch({ instances: [{ id, params: ring }] });
+  const refused = errors.find(({ code }) => code !== ALREADY_STARTED);
+  if (refused !== undefined) throw new Error(`Ring ${id} did not start: ${refused.message} (${refused.code})`);
+};
 
 const isSchedule = ({ tenantId, name }: ScheduleKey) =>
   and(eq(clockSchedules.tenantId, tenantId), eq(clockSchedules.name, name));
