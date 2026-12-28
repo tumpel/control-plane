@@ -26,9 +26,8 @@ export const storeWake = (
 
 const dueAtOf = ({ dueAt, wakeAt }: DueWake): string => dueAt ?? wakeAt;
 
-export const dueWakes = (records: TenantRecords, now: string): DueWake[] =>
-  records
-    .openSessions()
+export const dueWakes = (records: TenantRecords, now: string, only?: string): DueWake[] =>
+  (only === undefined ? records.openSessions() : records.sessions([only]))
     .flatMap(({ sessionId, principalId, details }) =>
       details.rateLimitWakes.map((wake) => ({ ...wake, sessionId, principalId })),
     )

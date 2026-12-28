@@ -5,9 +5,8 @@ export type DueResend = { turn: TurnRecord; attempts: number };
 export const pendingResend = (records: TenantRecords, { sessionId, turnId }: TurnRecord): boolean =>
   records.session(sessionId)?.details.resend?.turnId === turnId;
 
-export const dueResends = (records: TenantRecords, now: string): DueResend[] =>
-  records
-    .openSessions()
+export const dueResends = (records: TenantRecords, now: string, only?: string): DueResend[] =>
+  (only === undefined ? records.openSessions() : records.sessions([only]))
     .flatMap(({ details: { resend } }) => (resend === undefined || resend.resendAt > now ? [] : [resend]))
     .sort((a, b) => (a.resendAt < b.resendAt ? -1 : 1))
     .map(({ turnId, attempts }) => ({ turn: records.presentTurn(turnId), attempts }));

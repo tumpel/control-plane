@@ -159,13 +159,15 @@ import {
 } from "./tenant-sessions";
 import { TenantSmartSubscriptions } from "./tenant-smart-subscriptions.ts";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
-import { WorkUnsent } from "./tenant-work.ts";
+import { SEND_TIMEOUT_MS, WorkUnsent, workUnsent } from "./tenant-work.ts";
 import { groupTurnMemory, listTurnMemory, recordTurnMemory } from "./turn-memory.ts";
 import { type DueResend, dueResends, pendingResend, retryResend, takeResend } from "./turn-resend.ts";
 import { uniquely } from "./unique-write.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
+import { within } from "./within.ts";
 import type {
+  DueWork,
   HostDoor,
   NothingToDo,
   OutsideCall,
@@ -223,9 +225,12 @@ const DEFAULT_SECRET_SET = "Default";
 const DUE_SEND_RETRIES = 10;
 const DUE_SEND_RETRY_BASE_MS = 30_000;
 
+type Ring = { only: string; lastTry: boolean };
+
 type DueSend = {
   sender: SentBy;
   attempts: number;
+  ring: Ring | undefined;
   take: () => boolean;
   retry: (at: string) => void;
   sendFailed?: (error: unknown) => void;
@@ -286,6 +291,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
   private readonly clientRates = new Map<string, ClientRate>();
   private readonly startedAt = Date.now();
   private readonly opened: Promise<void>;
+  private readonly handedOver = new Set<string>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     const cursors: { readonly rowsRead: number; readonly rowsWritten: number }[] = [];
@@ -345,18 +351,21 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
     });
   }
 
-  private async resendDue(tenantId: string, now: number): Promise<void> {
-    const due = dueResends(this.records, new Date(now).toISOString());
+  private async resendDue(tenantId: string, now: number, ring?: Ring): Promise<void> {
+    const due = dueResends(this.records, new Date(now).toISOString(), ring?.only);
     if (due.length === 0) return;
     let hosts: Promise<TenantInput<"sendTurn">["hosts"]> | undefined;
     for (const resend of due) {
       if (!pendingResend(this.records, resend.turn) || this.deliverAgain(resend.turn, now)) continue;
       await this.armAlarm(resend.turn.turnId);
       hosts ??= this.hostRecords(tenantId);
+      const sendFailed = (error: unknown): void => {
+        if (ring === undefined || ring.lastTry) this.resendFailed(resend, error);
+      };
       await hosts.then(
-        (records) => this.resend(tenantId, resend, records, now, (error) => this.resendFailed(resend, error)),
+        (records) => this.resend(tenantId, resend, records, now, sendFailed, ring),
         (error: unknown) => {
-          this.resendFailed(resend, error);
+          sendFailed(error);
           throw error;
         },
       );
@@ -379,6 +388,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
     hosts: TenantInput<"sendTurn">["hosts"],
     now: number,
     sendFailed: (error: unknown) => void,
+    ring: Ring | undefined,
   ): Promise<void> {
     const { turn, attempts } = resend;
     const { goal } = turn.details;
@@ -387,14 +397,15 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
     await this.sendDue(tenantId, turn.sessionId, send, caller, hosts, now, {
       sender,
       attempts,
+      ring,
       take: () => takeResend(this.records, turn),
       retry: (at) => retryResend(this.records, resend, at),
       sendFailed,
     });
   }
 
-  private async wakeDue(tenantId: string, now: number): Promise<void> {
-    const due = dueWakes(this.records, new Date(now).toISOString());
+  private async wakeDue(tenantId: string, now: number, ring?: Ring): Promise<void> {
+    const due = dueWakes(this.records, new Date(now).toISOString(), ring?.only);
     if (due.length === 0) return;
     const hosts = await this.hostRecords(tenantId);
     for (const wake of due) {
@@ -403,6 +414,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
       await this.sendDue(tenantId, wake.sessionId, send, caller, hosts, now, {
         sender: { kind: "ControlPlane" },
         attempts: wake.attempts,
+        ring,
         take: () => takeWake(this.records, wake),
         retry: (at) => retryWake(this.records, wake, at),
       });
@@ -442,7 +454,9 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
             throw error;
           });
     if (sent.kind === "Sent" || sent.kind === "Stranded" || sent.kind === "Unplaced") return;
-    if (sent.kind === "Draining" && due.attempts < DUE_SEND_RETRIES) {
+    if (sent.kind === "Draining" && due.ring?.lastTry === false)
+      throw new Error(`the host of session ${sessionId} is being emptied`);
+    if (sent.kind === "Draining" && due.ring === undefined && due.attempts < DUE_SEND_RETRIES) {
       due.retry(new Date(now + backoff(DUE_SEND_RETRY_BASE_MS, due.attempts)).toISOString());
       await this.armAlarm();
       return;
@@ -846,7 +860,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
     const response = await serveTenantRequest(request, this.operations, () => this.resetOntoDeployedCode());
     await this.meterUsage(null);
     try {
-      if (!admits || this.eventsAppended) await this.finish();
+      if (!admits || this.eventsAppended || this.clock.untold()) await this.finish();
     } catch (error: unknown) {
       if (!(error instanceof WorkUnsent)) throw error;
       if (this.sentByQueueHost(request)) return { result: { unprocessed: error.message } };
@@ -860,7 +874,51 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
   }
 
   async hostDoor(hostId: string, door?: HostDoor): Promise<void> {
-    await this.serveWork("hostDoor", async () => this.work.setDoor(hostId, door));
+    await this.serveWork("hostDoor", async () => {
+      this.work.setDoor(hostId, door);
+      if (door === undefined) this.handedOver.delete(hostId);
+      else if (!this.handedOver.has(hostId)) this.handOver(hostId);
+      await this.armAlarm();
+      await this.clock.tell(this.env.CLOCK, this.tenantName());
+    });
+  }
+
+  private handOver(hostId: string): void {
+    for (const session of this.records.openSessions(hostId)) this.sessionStored(null, session);
+    this.noteDrain(hostId);
+    this.handedOver.add(hostId);
+  }
+
+  async due(work: DueWork, lastTry: boolean): Promise<void> {
+    await this.serveWork("due", async () => {
+      await this.takeDue(this.tenantName(), work, lastTry, Date.now());
+      await this.finish();
+    });
+  }
+
+  private async takeDue(tenantId: string, work: DueWork, lastTry: boolean, now: number): Promise<void> {
+    switch (work.type) {
+      case "TriggerDue":
+        if (this.getTrigger(tenantId, work.triggerId) === null) return this.clock.cancel(work);
+        return this.fireDueSchedules(
+          tenantId,
+          now,
+          (trigger) => this.checkTriggerStart(tenantId, trigger, now),
+          work.triggerId,
+        );
+      case "SessionStepDue":
+        return this.takeDueSteps(tenantId, now, work.sessionId);
+      case "ResendDue":
+        return this.resendDue(tenantId, now, { only: work.sessionId, lastTry });
+      case "LimitWakeDue":
+        return this.wakeDue(tenantId, now, { only: work.sessionId, lastTry });
+      case "SubscriptionDue":
+        return this.expireSubscriptions(now);
+      case "HostDrainDue":
+        return this.revokeDue(tenantId, now, work.hostId);
+      case "KeyReadDue":
+        return this.takeDueKeyReads(tenantId, now, work.prebuildConfigurationId);
+    }
   }
 
   async wakeSubscription({ subscriptionId }: WakeSubscription): Promise<void> {
@@ -902,6 +960,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
     const tenantId = this.tenantName();
     await this.advanceDrains(tenantId, Date.now());
     await this.offerDue(tenantId);
+    await this.settleHostless(tenantId);
     const subscriptionDirty = this.takeSubscriptionAlarmDirty();
     const pushDirty = this.takePushDirty();
     const lifecycleDirty = this.takeLifecycleAlarmDirty();
@@ -911,7 +970,33 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
     if (pushDirty) this.ctx.waitUntil(this.deliverPushes(tenantId));
     const judged = this.takeTurnsToJudge();
     if (judged.length > 0) this.ctx.waitUntil(this.judgeTurns(tenantId, judged));
-    await this.work.send(this.env, tenantId);
+    await Promise.all([
+      this.work.send(this.env, tenantId),
+      this.clock.tell(this.env.CLOCK, tenantId),
+      this.clock.keepsHostless() ? this.sendDeletions(tenantId) : undefined,
+    ]);
+  }
+
+  private async settleHostless(tenantId: string): Promise<void> {
+    const moved = this.work.tenantMoved();
+    if (moved === this.clock.keepsHostless()) return;
+    this.clock.keepHostless(moved);
+    if (!moved) return this.armAlarm();
+    this.noteSchedules(tenantId);
+    this.noteKeyReads();
+  }
+
+  private sendDeletions(tenantId: string): Promise<void> {
+    const queued = queueSnapshotDeletions(
+      this.ctx.storage,
+      this.env.SESSION_ARCHIVE,
+      tenantId,
+      Date.now(),
+      Number.MAX_SAFE_INTEGER,
+    );
+    return within(SEND_TIMEOUT_MS, "the deletion queue", queued).catch(
+      workUnsent("the queue did not take the snapshot deletions of this change"),
+    );
   }
 
   private tenantName(): string {

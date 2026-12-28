@@ -96,6 +96,7 @@ const writeDeployConfig = (cwd) => {
   return path;
 };
 const config = writeDeployConfig(CONTROL_PLANE);
+const clockConfig = writeDeployConfig(CLOCK);
 try {
   wrangler(DASHBOARD, [
     "deploy",
@@ -105,6 +106,7 @@ try {
     `API_ORIGIN:${apiOrigin}`,
   ]);
   wrangler(CONTROL_PLANE, ["d1", "migrations", "apply", "DB", "--remote", "--config", config]);
+  wrangler(CLOCK, ["deploy", "--config", clockConfig]);
   const dashboardRedirects = JSON.stringify([`${dashboardOrigin}/auth/callback`]);
   wrangler(CONTROL_PLANE, [
     "d1",
@@ -142,13 +144,8 @@ try {
   ]);
 } finally {
   unlinkSync(config);
+  unlinkSync(clockConfig);
 }
 wrangler(SUPERVISOR_API, ["deploy"]);
 wrangler(join(ROOT, "packages", "work"), ["deploy"]);
-const clockConfig = writeDeployConfig(CLOCK);
-try {
-  wrangler(CLOCK, ["deploy", "--config", clockConfig]);
-} finally {
-  unlinkSync(clockConfig);
-}
 console.log(`Deployed ${apiOrigin} and ${dashboardOrigin}.`);

@@ -23,8 +23,9 @@ const post = async ({ url, headers, body }: OutsideCall): Promise<CallEnd> => {
 };
 
 const perform = async (tenant: TenantWork, work: Work, lastTry: boolean): Promise<void> => {
-  if (work.type === "TriggerDue") throw new Error(`nothing fires trigger ${work.triggerId} from the queue`);
   if (work.type === "WakeSubscription") return within(TENANT_TIMEOUT_MS, "the tenant", tenant.wakeSubscription(work));
+  if (work.type !== "CallWebhook" && work.type !== "SendPush")
+    return within(TENANT_TIMEOUT_MS, "the tenant", tenant.due(work, lastTry));
   const call = await within(TENANT_TIMEOUT_MS, "the tenant", tenant.outsideCall(work));
   if (call.kind === "NothingToDo") return;
   const end = await post(call);

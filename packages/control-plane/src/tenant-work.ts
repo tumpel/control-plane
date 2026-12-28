@@ -11,12 +11,18 @@ type WorkStorage = DurableStorage & Pick<DurableObjectStorage, "kv">;
 type QueueName = keyof WorkQueues;
 type Unsent = { workId: string; work: Work };
 
-const SEND_TIMEOUT_MS = 10_000;
+export const SEND_TIMEOUT_MS = 10_000;
 const MESSAGES_PER_SEND = 100;
 const QUEUE_NAMES: readonly QueueName[] = ["WORK", "CALLS"];
 const { hostReports } = tenantSchema;
 
 export class WorkUnsent extends Error {}
+
+export const workUnsent =
+  (refusal: string) =>
+  (error: unknown): never => {
+    throw new WorkUnsent(`${refusal}: ${errorOf(error).message}`);
+  };
 
 const unsentPrefix = (name: QueueName): string => `unsentWork/${name}/`;
 
@@ -58,6 +64,14 @@ export class CollectedWork {
     return door;
   }
 
+  tenantMoved(): boolean {
+    const hosts = durableDb(this.storage(), tenantSchema)
+      .select({ moved: hostReports.behindSupervisorApi, present: hostReports.present })
+      .from(hostReports)
+      .all();
+    return hosts.some(({ moved }) => moved === 1) && !hosts.some(({ moved, present }) => moved === 0 && present === 1);
+  }
+
   add(workId: string, work: Work): void {
     const name = work.type === "WakeSubscription" ? "WORK" : "CALLS";
     this.storage().kv.put<Unsent>(`${unsentPrefix(name)}${workId}`, { workId, work });
@@ -81,9 +95,7 @@ export class CollectedWork {
       for (const [key] of unsent) this.sending.delete(key);
     });
     for (const [key] of unsent) this.sending.set(key, sent);
-    await Promise.all([sent, ...underway]).catch((error: unknown) => {
-      throw new WorkUnsent(`the queue did not take the work of this change: ${errorOf(error).message}`);
-    });
+    await Promise.all([sent, ...underway]).catch(workUnsent("the queue did not take the work of this change"));
   }
 
   private async sendAll(queue: Queue<WorkMessage>, unsent: [string, Unsent][], tenantId: string): Promise<void> {

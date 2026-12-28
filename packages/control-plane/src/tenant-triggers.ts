@@ -334,14 +334,30 @@ export abstract class TenantTriggers extends TenantWebhooks {
               .delete(wakeSchedules)
               .where(scheduled)
               .returning({
+                triggerId: wakeSchedules.triggerId,
                 sessionId: wakeSchedules.sessionId,
                 woke: sql`${wakeSchedules.state} = 'Armed' AND ${wakesSession}`.mapWith(Boolean),
               })
               .all();
+      for (const { triggerId } of schedules) this.noteSchedule(triggerId, null);
       for (const { sessionId } of [...removed, ...schedules.filter(({ woke }) => woke)])
         this.wakeGone(sessionId, Date.now());
       return removed.length + schedules.length;
     });
+  }
+
+  private noteSchedule(triggerId: string, when: ScheduleWhen | null): void {
+    if (!this.clock.keepsHostless()) return;
+    const work = { type: "TriggerDue" as const, triggerId };
+    if (when === null) this.clock.cancel(work);
+    else this.clock.schedule(work, when);
+  }
+
+  protected noteSchedules(tenantId: string): void {
+    for (const { triggerId } of this.armedSchedules()) {
+      const { source } = this.presentTrigger(tenantId, triggerId);
+      if (source.kind === "Schedule") this.noteSchedule(triggerId, source.when);
+    }
   }
 
   private wakeGone(sessionId: string, now: number): void {
@@ -508,6 +524,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if ((pause && source.state.kind === "Paused") || (!pause && source.state.kind === "Armed")) return current;
     this.records.transaction(() => {
       this.setScheduleState(triggerId, pause ? null : nextScheduleDue(source.when, now), now);
+      this.noteSchedule(triggerId, pause ? null : source.when);
       if (pause && current.sessionId !== undefined) this.wakeGone(current.sessionId, now);
     });
     return this.presentTrigger(tenantId, triggerId);
@@ -589,6 +606,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
         dueAt: nextScheduleDue(when, now),
         details: { ...shared, wakes: handover === undefined ? "Session" : "Handover", when, repository },
       });
+      this.noteSchedule(triggerId, when);
       return;
     }
     const wake = wakeOf({ sessionId, wakeName: name, name }, source, shared, now);
@@ -762,7 +780,13 @@ export abstract class TenantTriggers extends TenantWebhooks {
 
   private removeStarting(triggerId: string): { source: string } | undefined {
     const db = this.db();
-    return db.delete(triggers).where(eq(triggers.triggerId, triggerId)).returning({ source: triggers.source }).get();
+    const removed = db
+      .delete(triggers)
+      .where(eq(triggers.triggerId, triggerId))
+      .returning({ source: triggers.source })
+      .get();
+    if (removed?.source === "Schedule") this.noteSchedule(triggerId, null);
+    return removed;
   }
 
   protected deleteConfigTrigger(triggerId: string): TriggerRouteDelta {
@@ -822,21 +846,11 @@ export abstract class TenantTriggers extends TenantWebhooks {
     tenantId: string,
     now: number,
     check: (trigger: Trigger) => Outcome<HarnessCatalogEntry>,
+    only?: string,
   ): Promise<void> {
-    const db = this.db();
-    const dueBy = new Date(now).toISOString();
-    const due = [
-      ...db
-        .select({ triggerId: triggerScheduleDues.triggerId, dueAt: triggerScheduleDues.dueAt })
-        .from(triggerScheduleDues)
-        .where(lte(triggerScheduleDues.dueAt, dueBy))
-        .all(),
-      ...db
-        .select({ triggerId: wakeSchedules.triggerId, dueAt: wakeSchedules.dueAt })
-        .from(wakeSchedules)
-        .where(and(eq(wakeSchedules.state, "Armed"), lte(wakeSchedules.dueAt, dueBy)))
-        .all(),
-    ].sort((a, b) => (a.dueAt === b.dueAt ? a.triggerId.localeCompare(b.triggerId) : a.dueAt.localeCompare(b.dueAt)));
+    const due = this.armedSchedules({ dueBy: new Date(now).toISOString(), only }).sort((a, b) =>
+      a.dueAt === b.dueAt ? a.triggerId.localeCompare(b.triggerId) : a.dueAt.localeCompare(b.dueAt),
+    );
     for (const row of due) {
       const trigger = this.getTrigger(tenantId, row.triggerId);
       if (trigger === null || trigger.source.kind !== "Schedule") continue;
@@ -844,6 +858,23 @@ export abstract class TenantTriggers extends TenantWebhooks {
       if (source.state.kind !== "Armed" || source.state.nextRunAt !== row.dueAt) continue;
       await this.fireSchedule(trigger, row.dueAt, now, check);
     }
+  }
+
+  private armedSchedules({ dueBy, only }: { dueBy?: string; only?: string | undefined } = {}): {
+    triggerId: string;
+    dueAt: string;
+  }[] {
+    const db = this.db();
+    const wanted = ({ triggerId, dueAt }: typeof triggerScheduleDues | typeof wakeSchedules): SQL | undefined =>
+      and(dueBy === undefined ? undefined : lte(dueAt, dueBy), only === undefined ? undefined : eq(triggerId, only));
+    return [
+      ...db.select().from(triggerScheduleDues).where(wanted(triggerScheduleDues)).all(),
+      ...db
+        .select({ triggerId: wakeSchedules.triggerId, dueAt: wakeSchedules.dueAt })
+        .from(wakeSchedules)
+        .where(and(eq(wakeSchedules.state, "Armed"), wanted(wakeSchedules)))
+        .all(),
+    ];
   }
 
   protected async triggerFired(
@@ -1197,6 +1228,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
         continue;
       }
       this.setScheduleState(triggerId, null, now);
+      this.noteSchedule(triggerId, null);
       const wake = wakeSchedule(this.db(), triggerId);
       const wakes = wake?.details.wakes === "Session";
       if (wakes) this.wakeGone(settled.sessionId, now);
@@ -1247,6 +1279,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
 
   private clearScheduleRows(triggerId: string, previous: StoredSchedule, keepPause = false): void {
     const db = this.db();
+    this.noteSchedule(triggerId, null);
     db.delete(tenantSchema.triggerScheduleFailures)
       .where(eq(tenantSchema.triggerScheduleFailures.triggerId, triggerId))
       .run();
@@ -1287,6 +1320,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       db.insert(tenantSchema.triggerScheduleDues)
         .values({ triggerId, dueAt: nextScheduleDue(when, now) })
         .run();
+      this.noteSchedule(triggerId, when);
     }
     if (repository !== undefined) {
       db.insert(tenantSchema.triggerStartRepositories).values({ triggerId, repository }).run();
