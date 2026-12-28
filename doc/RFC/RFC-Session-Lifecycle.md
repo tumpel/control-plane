@@ -47,7 +47,7 @@ The cost: a session that waits past its timeouts wakes slower, and an Archived s
 - FR-7. A tenant owner reads and sets the tenant timeouts and the persona timeouts through the config file, the API, MCP and the dashboard. Every value reads back on every surface.
 - FR-8. Under memory pressure, a host evicts Idle sessions before Running sessions. Eviction takes an Idle session to Suspended.
 - FR-9. When a host evicts a Running session, its turn fails with a reason that names the eviction. The session keeps its transcript for the next turn.
-- FR-10. When a host lacks room after every eviction it can make, a new turn waits on that host.
+- FR-10. A new turn makes room by evicting only Idle sessions. Otherwise it waits on its host.
 
 ## Non-functional requirements
 
@@ -55,7 +55,7 @@ The cost: a session that waits past its timeouts wakes slower, and an Archived s
 - NFR-2. Each step writes a fixed, small number of rows per session (tenet 10).
 - NFR-3. Only the control plane deletes session files (ADR 011).
 - NFR-4. Every timeout comes from the built-in defaults, the tenant or the persona. No timeout lives as a constant in code.
-- NFR-5. The control plane owns every lifecycle decision, the eviction order included. The supervisor carries out the step it receives (tenet 2).
+- NFR-5. The control plane owns every lifecycle decision, also the order of evictions under memory pressure. The supervisor carries out the step it receives (tenet 2). Only to make room for a waiting turn does a host suspend its Idle sessions itself, the oldest first.
 
 ## Out of scope
 
@@ -83,7 +83,8 @@ A host under memory pressure evicts in this order:
 
 1. Idle sessions, the oldest first.
 2. Running sessions, the youngest first, because they have the least context to lose. Tumpel least wants to evict a Running session, so this is the last resort.
-3. When it still lacks room, the new turn waits in the host's line ([RFC System Design](RFC-System-Design.md)).
+
+Only a host that runs short of memory evicts a Running session. A waiting turn makes room with Idle sessions only, and otherwise waits in the host's line ([RFC System Design](RFC-System-Design.md)).
 
 ## FAQ
 

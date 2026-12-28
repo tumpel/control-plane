@@ -16,7 +16,7 @@ Tumpel runs agent sessions on machines that its tenants own. Such a machine is a
 
 On each host a program, the supervisor, runs every session in a box of its own. Everything that Tumpel itself runs is the control plane. It decides which host runs a turn, and it stores how each turn went.
 
-Two kinds of callers reach the control plane. People, and the agents that act for them, want an answer at once. Hosts report all day and send everything that an agent prints. Each kind has an API of its own.
+The control plane has two main kinds of callers. People, and the agents that act for them, want an answer at once. Hosts report all day and send everything that an agent prints. Each kind has an API of its own.
 
 Two words look alike. The line is the turns that wait on a host. Lines are what an agent prints, and together they are the transcript.
 
@@ -34,7 +34,7 @@ People use the control plane API. It handles each request while the caller waits
 
 Hosts use the supervisor API. It checks each request by itself, stores what the host sent and answers "stored".
 
-Behind both APIs, each tenant has one tenant object. It holds the tenant's data and makes every decision about it, one at a time.
+Behind both APIs, each tenant has one tenant object. It holds the tenant's database and makes every decision about the tenant, one at a time.
 
 Work that waits has three places:
 
@@ -52,7 +52,7 @@ The parts talk through contracts written in TypeSpec. Each part does one thing, 
 - FR-4. The turns of one session run in the order they came. Prompts that wait for the same session run as one turn.
 - FR-5. The control plane stores what a host sends before it answers "stored". A message that arrives twice gets the same answer and counts once.
 - FR-6. A turn reads Completed once all its transcript lines and the snapshot after it are stored.
-- FR-7. Every listener hears about the end of a turn separately. A listener is a session, a webhook, a device or a judge.
+- FR-7. Every listener hears about the end of a turn separately. A listener is a session, a webhook, a device or a judge. A session that set conditions on the turn hears after the judge, as [ADR 012](../adr/012-conditions-judged-after-a-turn.md) describes.
 - FR-8. Scheduled work starts at its time or shortly after. When Tumpel was down at that time, the work starts once afterwards.
 - FR-9. A person can read a transcript from any point, also while the turn runs.
 - FR-10. A person can read and stop a turn that waits.
@@ -60,13 +60,14 @@ The parts talk through contracts written in TypeSpec. Each part does one thing, 
 ## Non-functional requirements
 
 - NFR-1. Every call has a timeout.
-- NFR-2. Every retry waits a growing, random delay. Work on the queue gets ten tries. A host tries until it has an answer.
+- NFR-2. Every retry waits a growing, random delay and stops after ten tries. A host never gives up on its connection.
 - NFR-3. Each handler does one thing.
 - NFR-4. Any copy of the supervisor API can answer any request. Everything it must remember is in storage.
 - NFR-5. The database holds a fixed, small number of rows for each host, session and turn (tenet 10).
 - NFR-6. The sign-in of hosts and the sign-in of people have separate code.
 - NFR-7. Every contract is written in TypeSpec, in Tumpel's own words (tenet 5).
 - NFR-8. The host keeps the order of its line. The control plane makes every decision about a turn (tenet 2).
+- NFR-9. A host can change only what is its own: its boxes, and the turns it runs with their transcript lines and snapshots.
 
 ## Operational requirements
 
@@ -98,18 +99,19 @@ flowchart TB
   T --> Q[[Queue]]
   C --> Q
   Q --> W[Workers]
+  W --> T
   W --> O([Webhooks,<br/>devices, judges])
 ```
 
 ### The control plane API
 
-This API serves the dashboard, the CLI, the MCP server and the sessions themselves. It checks who calls, has the tenant object make the change, and answers. People who watch a session get its events and transcript lines live.
+This API serves the dashboard, the CLI, the MCP server and the sessions themselves. It checks who calls, has the tenant object make the change, and answers. People who watch a session get its events and transcript lines live. The API also takes the webhooks that GitHub and connectors send. Each one that matches a trigger gives a session a turn.
 
 Every request is finished when its answer goes out. A failure gives one message, and the person decides what comes next (tenet 1).
 
 ### The supervisor API
 
-This is the only API for hosts. The host opens every connection itself, and needs only a way out to the internet.
+Only hosts use this API, and it is the only one they use. It is stateless. For each request it checks which host calls and what that host may do. It has the fact stored at once, and the work that follows goes on the queue. The host opens every connection itself, and needs only a way out to the internet.
 
 | A host sends | It gets back |
 | --- | --- |
@@ -118,17 +120,19 @@ This is the only API for hosts. The host opens every connection itself, and need
 | a message, such as transcript lines or the end of a turn | "stored", and what to do next |
 | a request for its orders | a connection on which each order arrives |
 
-The host signs every request with a private key that stays on the host, and Tumpel holds the public key. When a copy of the API restarts in the middle of a turn, the host sends its request again.
+Once enrolled, the host signs every request with a private key that stays on the host, and Tumpel holds the public key. When a copy of the API restarts in the middle of a turn, the host sends its request again.
 
-The supervisor API writes transcript lines to files itself. It passes every other message to the tenant object, which checks it. Every message says which turn, transcript line, snapshot or box it is about.
+### What a host sends
 
-A host keeps a message on its disk until it hears "stored". It sends the messages of one session one after another, and sessions run side by side. A host is online when Tumpel heard from it in the last thirty seconds.
+The supervisor API writes transcript lines to files itself. Before it does, it checks in the database that the turn runs on the host that signed the request, for the tenant of that host. It refuses the lines of any other turn and stores nothing of them. It passes every other message to the tenant object, which makes the same check. Every message says which turn, transcript line, snapshot or box it is about.
+
+A host keeps a message on its disk until it hears "stored". After ten tries it waits, and sends the message again once it is connected again. A host is connected while its reports are answered and its connection for orders is open. It sends the messages of one session one after another, and sessions run side by side. A host is online when Tumpel heard from it in the last thirty seconds.
 
 ### Orders to a host
 
 An order tells a host what to do, such as start a turn or remove a box. For each host, one small object holds the connection for its orders. It passes an order on, waits for the answer and stores nothing.
 
-When that connection is missing, a start, a steer or a stop fails for the person at once. An order about a box follows from what is stored, so the answer to each report repeats it until the host has done it.
+When that connection is missing, a start or a steer fails for the person at once, and so does a stop of a turn that runs. A turn that waits can be stopped without its host. An order about a box follows from what is stored, so the answer to each report repeats it until the host has done it.
 
 ### The internal contracts
 
@@ -145,15 +149,15 @@ Each contract says what one part can ask of another.
 
 The control plane API, the supervisor API and the internal contracts are three separate specs. An internal contract speaks of turns, hosts and work. Each part can be tested and replaced on its own.
 
-What runs behind the internal contracts depends on where Tumpel runs.
+What runs behind the internal contracts depends on where Tumpel runs. On Cloudflare, a Workflow keeps the time for the clock. On a self-hosted setup, a container with cron can do the same.
 
 ### The line on the host
 
 The control plane picks a host for a turn once. It takes the host that has the session's box or disk, then one with room, then the one with the shortest line. The host writes the turn to disk before it says "taken". From then on the turn stays on that host.
 
-The oldest turn whose session is free goes first. When it doesn't fit, idle sessions make room in the order of [RFC Session Lifecycle](RFC-Session-Lifecycle.md), and the turns behind it wait.
+The oldest turn whose session is free goes first. When it doesn't fit, the host suspends idle sessions, the oldest first, until it does. A waiting turn never ends a running one. With no idle session left it waits, and the turns behind it wait too.
 
-Before a turn runs, the host asks the control plane for a yes. A turn that was stopped or that lost its permission gets a no. A yes brings the secrets and links that the turn needs, so secrets reach a host when the turn runs.
+Before a turn runs, the host asks the control plane for a yes. A turn that was stopped or that lost its permission gets a no. A yes brings the secrets and links that the turn needs, so a waiting turn holds no secrets.
 
 The database knows which turns wait on which host. The prompt is on the host, and Tumpel asks for it when somebody reads the turn. When the host doesn't answer, the turn reads Unknown and says which host holds the prompt.
 
@@ -161,7 +165,7 @@ The database knows which turns wait on which host. The prompt is on the host, an
 
 After an event, the tenant object stores the fact. Then it puts one message on the queue for each listener. A worker takes one message and does that one thing: wake a session, call a webhook, notify a device, ask a judge or delete a file. A webhook that hangs delays only itself.
 
-Each message carries the id of its work. A second message with the same id does nothing. Work inside Tumpel, calls to the outside and deletions each have a queue of their own.
+Each message carries the id of its work. Inside Tumpel, a second message with the same id does nothing. A webhook or a notification can go out twice, because a call without an answer may have arrived. Work inside Tumpel, calls to the outside and deletions each have a queue of their own.
 
 A queue hands out work in any order, so two webhooks can arrive in another order than their events. Each webhook carries the number of its event. The number tells the order and shows a repeat.
 
@@ -209,12 +213,12 @@ Work comes due at its time or after it. The part that gets the work checks first
 | --- | --- |
 | The tenant's database | sessions, turns and how they ended, which turn waits on which host, events, triggers, subscriptions, due times, the last report of each host |
 | The central database | what sign-in and routing need, the public key of each host, the schedules of the clock, one row for each turn's transcript |
-| Files | transcript lines, snapshots, the texts that judges read |
+| Files | prompts, transcript lines, snapshots, the texts that judges read |
 | The disk of a host | its line, and the messages that Tumpel hasn't stored yet |
 
-The database holds facts. Every file has a name that follows from a row.
+The database holds metadata only: ids, states, times, sizes and counts. Longer text is a file, such as a prompt or a transcript. Tumpel finds every file through the database: a row gives its name, or the name of the manifest that lists it.
 
-Each batch of transcript lines is one file, numbered 1, 2, 3 within its turn. The turn's row says how many files there are and how far the transcript goes. Reading, following and deleting a transcript each start from that row.
+Each batch of transcript lines is one file, numbered 1, 2, 3 within its turn. The turn's row says how many files there are and how far the transcript goes. The tenant object makes that row when the turn starts, with the host that runs it, and closes it when the turn ends. A closed row takes no more lines. Reading, following and deleting a transcript each start from that row.
 
 ## How work travels
 
@@ -245,7 +249,7 @@ sequenceDiagram
 
 When three seconds pass without an answer, the person reads that the start failed. That turn never runs, because the control plane says no to a turn it doesn't know.
 
-When the host hears nothing after "may it run?", it asks again. The same question gets the same answer, so a turn starts once. When every host is offline, the start fails at once and says so.
+When the host hears nothing after "may it run?", it asks again, ten times at most. After that the turn stays in the line, and the host asks again once it is connected again. The same question gets the same answer, so a turn starts once. When every host is offline, the start fails at once and says so.
 
 ### Steering
 
@@ -267,7 +271,7 @@ sequenceDiagram
   S->>T: store: Delivered
 ```
 
-"Taken" means that the host has the steer. The steer reads Delivered once the agent has read it. The host refuses a steer when the turn has ended or when the agent takes no steers, and the person reads that reason. Stopping a turn goes the same way.
+"Taken" means that the host has the steer. The steer reads Delivered once the agent has read it. The host refuses a steer when the turn has ended or when the agent takes no steers, and the person reads that reason. Stopping a turn that runs goes the same way.
 
 ### The end of a turn
 
@@ -332,7 +336,7 @@ Its line stays on its disk and goes on when the host is back. A turn that ran re
 
 ### What happens to the line of a host that is being emptied?
 
-Each waiting turn gets a no and reads Failed. Its prompt is stored with it.
+Each waiting turn gets a no and reads Failed. Its prompt is stored as a file.
 
 ### Can a waiting turn go to another host?
 
@@ -360,7 +364,7 @@ A waiting turn is in the list of turns, with its host. The clock lists its sched
 
 ## Appendix: Contracts in TypeSpec
 
-What a host can ask of the supervisor API:
+What an enrolled host can ask of the supervisor API:
 
 ```typespec
 @route("/v1/hosts/{hostId}")
@@ -377,7 +381,7 @@ interface HostRequests {
     ...HostPath,
     ...SignedByHost,
     @body body: HostMessage,
-  ): MessageStored | ProblemResponse;
+  ): MessageStored | MessageStoredWithReply | ProblemResponse;
 
   @route("/orders")
   @get orders(
@@ -395,9 +399,15 @@ model SignedByHost {
   signature: Token;
 }
 
-@doc("reply is what the host does next.")
+@doc("The host has nothing to do next.")
 model MessageStored {
-  reply?: ControlMessage;
+  type: "MessageStored";
+}
+
+@doc("reply is what the host does next.")
+model MessageStoredWithReply {
+  type: "MessageStoredWithReply";
+  reply: ControlMessage;
 }
 ```
 
@@ -405,8 +415,8 @@ How the control plane gives an order. The caller passes a `HostOrder`, and the p
 
 ```typespec
 interface HostOrders {
-  @doc("Waits three seconds at most, and tries once.")
-  order(hostId: EntityId, order: unknown):
+  @doc("Waits until answerBy, three seconds after the person's request, and tries once.")
+  order(hostId: EntityId, order: unknown, answerBy: utcDateTime):
     | OrderTaken
     | LineTurns
     | OrderRefused
@@ -460,7 +470,10 @@ model CallWebhook {
 CREATE TABLE turn_transcripts (
   turn_id TEXT PRIMARY KEY,
   tenant_id TEXT NOT NULL,
+  host_id TEXT NOT NULL,
   session_id TEXT NOT NULL,
+  harness TEXT NOT NULL,
+  is_open INTEGER NOT NULL CHECK (is_open IN (0, 1)),
   first_line_seq INTEGER NOT NULL,
   last_line_seq INTEGER NOT NULL,
   file_count INTEGER NOT NULL,
@@ -487,7 +500,7 @@ CREATE TABLE turn_transcripts (
 | Line | The turns that wait on one host, in order. |
 | Lines | What an agent prints. Together they are the transcript. |
 | Snapshot | A stored copy of the work in a box, made after every turn. |
-| Tenant object | The one place that holds the data of one tenant and decides about it. |
+| Tenant object | The one place that decides about a tenant. It holds the tenant's database. |
 | Event | Something that happened, such as the end of a turn. |
 | Listener | A session, webhook, device or judge that hears about an event. |
 | Subscription | A session's request to hear about events. They reach it in a turn. |
