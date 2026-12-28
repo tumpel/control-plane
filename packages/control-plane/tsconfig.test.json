@@ -16,6 +16,7 @@
   "exclude": [
     "local/call-depth-worker.ts",
     "local/clocked-worker.ts",
+    "local/dead-letters.ts",
     "local/migrated-object.ts",
     "local/refusing-store-worker.ts"
   ]

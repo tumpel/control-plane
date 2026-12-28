@@ -49,6 +49,7 @@ import {
   type TurnRow,
   type TurnSettled,
 } from "./tenant-sessions.ts";
+import { CollectedWork } from "./tenant-work.ts";
 import { capacityFailure, nonTransientPauseMessage, REPEATED_NON_TRANSIENT_FAILURE_LIMIT } from "./turn-failures.ts";
 import { takeResend } from "./turn-resend.ts";
 import { wakingSessions } from "./wake-records.ts";
@@ -168,6 +169,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
   private due: Set<string> | null = null;
   private released = new Map<string, ReleaseCode>();
   private subscriptionAlarmDirty = false;
+  protected readonly work = new CollectedWork(() => this.ctx.storage);
 
   protected takeSubscriptionAlarmDirty(): boolean {
     const dirty = this.subscriptionAlarmDirty;
@@ -317,7 +319,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
             startRefusalsInARow: 0,
           },
         });
-        this.deliverIfDue(subscriptionId, now);
+        this.wake(subscriptionId, now);
       });
     }
     return { kind: "Changed", subscription: this.presentSubscription(tenantId, subscriptionId) };
@@ -415,12 +417,13 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   protected deliverTriggerRefusal(sessionId: string, eventId: number, now: number): void {
     this.records.addressEvent(eventId, sessionId);
-    for (const { subscriptionId } of this.activeSubscriptions(sessionId)) this.deliverIfDue(subscriptionId, now);
+    for (const { subscriptionId } of this.activeSubscriptions(sessionId)) this.wake(subscriptionId, now);
   }
 
   protected override appendEvent(event: NewTenantEvent, now: number): number {
     const eventId = super.appendEvent(event, now);
     if (!("sessionId" in event) || event.sessionId === undefined) return eventId;
+    if (this.usesQueue(event.sessionId)) this.callListeners(eventId, event.event, event.sessionId);
     if (event.event === "SessionFailed") {
       for (const row of this.records.openSubscriptions(event.sessionId)) this.end(row, event.event, now);
     }
@@ -428,9 +431,16 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (event.event === "SessionIdle") this.matchOwnIdle(eventId, event, now);
     if (event.event === "TurnJudged")
       for (const { subscriptionId } of this.activeSubscriptions(event.foremanSessionId))
-        this.deliverIfDue(subscriptionId, now);
+        this.wake(subscriptionId, now, event.sessionId);
     return eventId;
   }
+
+  protected usesQueue(sessionId: string): boolean {
+    const session = this.records.session(sessionId);
+    return session !== null && this.work.takesFrom(session.hostId);
+  }
+
+  protected abstract callListeners(eventId: number, event: string, sessionId: string): void;
 
   protected goingOn(): Set<string> {
     return wakingSessions(durableDb(this.ctx.storage, tenantSchema));
@@ -442,7 +452,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
       details.resend !== undefined ||
       details.rateLimitWakes.length > 0 ||
       waking.has(sessionId) ||
-      this.records.openTurns(session).some(inFlight)
+      this.records.openTurns(session).some(inFlight) ||
+      this.activeSubscriptions(sessionId).some(({ subscriptionId }) => this.work.wakes(subscriptionId))
     );
   }
 
@@ -540,7 +551,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       const { subscriptionId } = subscription;
       if (woken.includes(subscriptionId) || this.crewGoesOn(subscription, waking)) continue;
       this.records.updateSubscription(subscriptionId, { details: { idleSignalEventId: eventId } });
-      const wakeTurnId = this.deliverIfDue(subscriptionId, now);
+      const wakeTurnId = this.wake(subscriptionId, now);
       if (wakeTurnId !== null)
         this.records.updateTurn(wakeTurnId, { details: { idleWakeSubscriptionId: subscriptionId } });
     }
@@ -608,7 +619,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const eventId = this.appendEvent({ event: "CapacityAvailable", hostId, code }, now);
     for (const { subscriptionId } of fitting) {
       this.records.updateSubscription(subscriptionId, { details: { roomSignalEventId: eventId, roomWait: undefined } });
-      this.deliverIfDue(subscriptionId, now);
+      this.wake(subscriptionId, now);
     }
   }
 
@@ -652,7 +663,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
         });
       }
       if (state !== "Active" || this.countStartRefusal(subscriptionId, now)) continue;
-      if (details.events.includes("StartRefused")) this.deliverIfDue(subscriptionId, now);
+      if (details.events.includes("StartRefused")) this.wake(subscriptionId, now);
     }
   }
 
@@ -684,7 +695,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const { subscription } = turn.details;
     if (subscription === undefined) return false;
     this.records.transaction(() => {
-      if (takeResend(this.records, turn)) this.deliverIfDue(subscription.subscriptionId, now);
+      if (takeResend(this.records, turn)) this.wake(subscription.subscriptionId, now);
     });
     return true;
   }
@@ -782,7 +793,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const oldest = this.oldestEventId();
     for (const row of this.activeSubscriptions(sessionId))
       if (row.cursorEventId < oldest - 1) this.pause(row, { kind: "ByRequest", message: EVENTS_LOST }, now);
-      else this.deliverIfDue(row.subscriptionId, now);
+      else this.wake(row.subscriptionId, now);
   }
 
   protected override startEnded(sessionId: string, reason: "SessionArchived" | "SessionFailed", now: number): void {
@@ -799,15 +810,35 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return this.records.oldestEventId() ?? this.records.lastEventId() + 1;
   }
 
+  private wake(subscriptionId: string, now: number, aboutSessionId?: string): string | null {
+    const row = this.subscriptionRow(subscriptionId);
+    if (!this.usesQueue(aboutSessionId ?? row.sessionId)) return this.deliverIfDue(subscriptionId, now);
+    if (this.hasDelivery(row))
+      this.work.add(`${subscriptionId}/${this.records.lastEventId()}`, { type: "WakeSubscription", subscriptionId });
+    return null;
+  }
+
+  protected wakeQueued(subscriptionId: string, now: number): void {
+    if (this.records.subscription(subscriptionId) === null) return;
+    this.records.transaction(() => {
+      const turnId = this.deliverIfDue(subscriptionId, now);
+      if (turnId !== null && this.subscriptionRow(subscriptionId).details.idleSignalEventId !== undefined)
+        this.records.updateTurn(turnId, { details: { idleWakeSubscriptionId: subscriptionId } });
+    });
+  }
+
+  private hasDelivery(row: SubscriptionRecord): boolean {
+    if (row.state !== "Active" || this.records.session(row.sessionId) === null || this.deliveriesOf(row).length > 0)
+      return false;
+    if (row.details.failedDeliveryTurnId !== undefined) return true;
+    const active = this.activeSubscriptions();
+    return this.records.hasEventAfter(row.cursorEventId, listened(row), (event) => this.reaches(row, event, active));
+  }
+
   private deliverIfDue(subscriptionId: string, now: number): string | null {
     const row = this.subscriptionRow(subscriptionId);
-    const session = this.records.session(row.sessionId);
-    if (row.state !== "Active" || session === null || this.deliveriesOf(row).length > 0) return null;
-    if (row.details.failedDeliveryTurnId === undefined) {
-      const active = this.activeSubscriptions();
-      if (!this.records.hasEventAfter(row.cursorEventId, listened(row), (event) => this.reaches(row, event, active)))
-        return null;
-    }
+    if (!this.hasDelivery(row)) return null;
+    const session = this.records.presentSession(row.sessionId);
     const turn = this.newTurn(session, session.hostId, session.boxId, { prompt: row.prompt }, now, {
       kind: "Subscription",
       subscriptionId,
@@ -877,7 +908,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (holdsDelivery(settled)) return;
     for (const { subscriptionId, details } of this.activeSubscriptions(settled.sessionId))
       if (details.failedDeliveryTurnId !== undefined && this.lackedCapacity(details.failedDeliveryTurnId))
-        this.deliverIfDue(subscriptionId, now);
+        this.wake(subscriptionId, now);
   }
 
   private lackedCapacity(turnId: string): boolean {
@@ -937,7 +968,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       this.pause(row, { kind: "DeliveryFailed", turnId: settled.turnId }, now);
       return;
     }
-    this.deliverIfDue(subscriptionId, now);
+    this.wake(subscriptionId, now);
   }
 
   private matchCrew(event: NewTenantEvent, sessionId: string, now: number): void {
@@ -957,7 +988,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       const wakes = always
         ? this.hearsOf(subscription, sessionId, tags, subscribed)
         : ofCrew && details.events.includes(event.event);
-      if (wakes) this.deliverIfDue(subscriptionId, now);
+      if (wakes) this.wake(subscriptionId, now, sessionId);
     }
   }
 

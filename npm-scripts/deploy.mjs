@@ -143,6 +143,7 @@ try {
 } finally {
   unlinkSync(config);
 }
+wrangler(join(ROOT, "packages", "work"), ["deploy"]);
 for (const worker of [SUPERVISOR_API, CLOCK]) {
   const workerConfig = writeDeployConfig(worker);
   try {
