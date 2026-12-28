@@ -290,6 +290,7 @@ export type EventFilter = {
   names?: readonly string[];
   sessionId?: string | undefined;
   triggerId?: string | undefined;
+  since?: number;
 };
 
 export const StoredEventSchema = z.strictObject({
@@ -644,7 +645,11 @@ export class TenantRecords {
     return this.eventPage(0, {}, 1)[0]?.eventId ?? this.unit?.events[0]?.eventId;
   }
 
-  eventPage(afterEventId: number, { names = [], sessionId, triggerId }: EventFilter, limit: number): StoredEvent[] {
+  eventPage(
+    afterEventId: number,
+    { names = [], sessionId, triggerId, since }: EventFilter,
+    limit: number,
+  ): StoredEvent[] {
     const entry = (path: string): SQL => sql`json_extract(entry.value, ${path})`;
     return this.db()
       .select({ event: sql<string>`entry.value` })
@@ -655,6 +660,7 @@ export class TenantRecords {
           gt(eventPages.lastEventId, afterEventId),
           gt(entry("$.eventId"), afterEventId),
           gte(entry("$.createdAt"), this.eventsKeptSince()),
+          since === undefined ? undefined : and(gte(eventPages.createdAt, since), gte(entry("$.createdAt"), since)),
           names.length === 0 ? undefined : inJsonList(entry("$.payload.event"), names),
           sessionId === undefined
             ? undefined

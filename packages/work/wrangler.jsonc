@@ -1,0 +1,50 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "tumpel-work",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": false,
+  "observability": { "enabled": true },
+  "durable_objects": {
+    "bindings": [{ "name": "TENANT", "class_name": "Tenant", "script_name": "tumpel-control-plane" }]
+  },
+  "queues": {
+    "consumers": [
+      {
+        "queue": "tumpel-work-prod",
+        "max_batch_size": 1,
+        "max_retries": 9,
+        "dead_letter_queue": "tumpel-work-prod-dlq"
+      },
+      {
+        "queue": "tumpel-calls-prod",
+        "max_batch_size": 1,
+        "max_retries": 9,
+        "dead_letter_queue": "tumpel-calls-prod-dlq"
+      }
+    ]
+  },
+  "env": {
+    "dev": {
+      "durable_objects": {
+        "bindings": [{ "name": "TENANT", "class_name": "Tenant", "script_name": "tumpel-control-plane-dev" }]
+      },
+      "queues": {
+        "consumers": [
+          {
+            "queue": "tumpel-work-dev",
+            "max_batch_size": 1,
+            "max_retries": 9,
+            "dead_letter_queue": "tumpel-work-dev-dlq"
+          },
+          {
+            "queue": "tumpel-calls-dev",
+            "max_batch_size": 1,
+            "max_retries": 9,
+            "dead_letter_queue": "tumpel-calls-dev-dlq"
+          }
+        ]
+      }
+    }
+  }
+}

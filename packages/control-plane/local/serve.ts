@@ -50,6 +50,7 @@ const harness = createTestHarness({
         routes: [`${SUPERVISOR_API_HOST}/*`],
       },
     },
+    { configPath: "../work/wrangler.jsonc" },
   ],
 });
 const { url } = await harness.listen();
