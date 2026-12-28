@@ -1,0 +1,126 @@
+import assert from "node:assert/strict";
+import { createECDH, randomBytes } from "node:crypto";
+import { after, type TestContext, test } from "node:test";
+import { CloseCode } from "@tumpel/schemas";
+import type { Channel, HostMessage } from "../../control-plane-test/test/channel.ts";
+import type { HostDoor, SendPush } from "../src/work.ts";
+import { env, harness, openTenant, planFor, RESULT } from "./hosted-tenant.ts";
+
+after(() => harness.close());
+
+const openListeners = async (t: TestContext, id: string, door?: HostDoor) => {
+  const opened = await openTenant(id, [id]);
+  const { call, store, runTurn, connect } = opened;
+  await store("UPDATE personas SET tumpel_mcp = 1");
+  let channel = await connect(id, [], 0, door);
+  t.after(() => channel.close());
+  await runTurn("lead", id, 64);
+  await runTurn("crew", id, 64);
+  const { subscription } = await planFor(call, "lead", { events: ["TurnCompleted", "TurnFailed"] });
+  assert.ok(subscription);
+  const { endpoint } = (await call("createWebhookEndpoint", {
+    endpoint: { url: "https://webhook.invalid/", events: ["TurnCompleted", "TurnFailed"] },
+    now: 1,
+  })) as { endpoint: { webhookEndpointId: string } };
+  const { subscription: device } = (await call("createPushSubscription", {
+    principalId: "principal",
+    subscription: {
+      endpoint: `https://push.invalid/${id}`,
+      events: ["SessionAtRest"],
+      keys: {
+        p256dh: createECDH("prime256v1").generateKeys().toString("base64url"),
+        auth: randomBytes(16).toString("base64url"),
+      },
+    },
+    now: 1,
+  })) as { subscription: { pushSubscriptionId: string } };
+  return {
+    ...opened,
+    subscriptionId: subscription.subscriptionId,
+    webhookEndpointId: endpoint.webhookEndpointId,
+    pushSubscriptionId: device.pushSubscriptionId,
+    channel: () => channel,
+    reconnect: async (through?: HostDoor): Promise<void> => {
+      channel = await connect(id, ["lead", "crew"], channel.received(), through);
+    },
+  };
+};
+
+const failed = async (): Promise<HostMessage> => ({
+  type: "TurnFailed",
+  turnId: "crew",
+  reason: "HarnessExited",
+  detail: "ended",
+  failedAt: new Date().toISOString(),
+});
+
+const completed = async (channel: Channel): Promise<HostMessage> => {
+  await channel.send({ type: "TurnLines", turnId: "crew", firstLineSeq: 1, lines: [RESULT] });
+  await channel.send({ type: "TurnComplete", turnId: "crew", lastLineSeq: 1, completedAt: new Date().toISOString() });
+  const { snapshotId, storageKey } = await channel.next("SnapshotRequest");
+  await env.STORE.put(storageKey, "snapshot");
+  return { type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) };
+};
+
+for (const [state, ended, kinds] of [
+  ["Completed", completed, ["CallWebhook", "SendPush", "WakeSubscription"]],
+  ["Failed", failed, ["CallWebhook", "WakeSubscription"]],
+] as const) {
+  test(`a queue that refuses the work of a ${state} turn gets it when the host sends the end again`, async (t) => {
+    const { tenant, turnOf, channel, reconnect } = await openListeners(t, `refused-${state}`, "SupervisorApi");
+    const refused = channel();
+    const end = await ended(refused);
+    await tenant().takeQueued();
+    await tenant().failNext("Queue", 2);
+    void refused.send(end);
+    assert.equal((await refused.closed).code, CloseCode.StoreFailed);
+    assert.equal((await turnOf("crew")).state, state);
+    assert.deepEqual(await tenant().takeQueued(), []);
+
+    await reconnect("SupervisorApi");
+    await Promise.all(refused.unacked().map(channel().send));
+    const queued = await tenant().takeQueued();
+    assert.deepEqual([...new Set(queued.map(({ work }) => work.type))].toSorted(), kinds);
+  });
+}
+
+test("a host that goes back to the old address puts nothing on the queue any more", async (t) => {
+  const { tenant, store, channel, reconnect } = await openListeners(t, "returned", "SupervisorApi");
+  const doorOf = async () => (await store("SELECT behind_supervisor_api AS door FROM host_reports"))[0];
+  assert.deepEqual(await doorOf(), { door: 1 });
+  channel().close();
+  await reconnect();
+  assert.deepEqual(await doorOf(), { door: 0 });
+  await tenant().takeQueued();
+  await channel().send(await completed(channel()));
+  assert.deepEqual(await tenant().takeQueued(), []);
+});
+
+test("a push is a failure after its last try, and a device the push service forgot gets no more", async (t) => {
+  const { tenant, call, channel, pushSubscriptionId } = await openListeners(t, "pushes", "SupervisorApi");
+  await channel().send(await completed(channel()));
+  const sent = (await tenant().takeQueued()).find(({ work }) => work.type === "SendPush");
+  assert.ok(sent);
+  const work = sent.work as SendPush;
+  const statusOf = async () => {
+    const { subscriptions } = (await call("listPushSubscriptions", { principalId: "principal" })) as {
+      subscriptions: { pushSubscriptionId: string; status: { delivery: string } }[];
+    };
+    return subscriptions.find((each) => each.pushSubscriptionId === pushSubscriptionId)?.status.delivery;
+  };
+  await tenant().outsideCallEnded({ work, end: { kind: "Answered", status: 500 }, lastTry: false });
+  assert.equal(await statusOf(), "Delivering");
+  await tenant().outsideCallEnded({ work, end: { kind: "Answered", status: 500 }, lastTry: true });
+  assert.equal(await statusOf(), "Failed");
+  await tenant().outsideCallEnded({ work, end: { kind: "Answered", status: 410 }, lastTry: false });
+  assert.equal((await tenant().outsideCall(work)).kind, "NothingToDo");
+});
+
+test("waking a session whose events are all read gives it no second turn", async (t) => {
+  const { tenant, call, channel, subscriptionId } = await openListeners(t, "twice", "SupervisorApi");
+  await channel().send(await completed(channel()));
+  const turns = async () => ((await call("listTurns", { sessionId: "lead", limit: 50 })) as { turns: [] }).turns.length;
+  assert.equal(await turns(), 1);
+  for (const _ of [1, 2]) await tenant().wakeSubscription({ type: "WakeSubscription", subscriptionId });
+  assert.equal(await turns(), 2);
+});

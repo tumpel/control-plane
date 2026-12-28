@@ -13,14 +13,16 @@ import { personaFileKey } from "../src/persona-files.ts";
 import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { mintTurnToken, TURN_TOKEN_SIGNING_PURPOSE } from "../src/turn-token.ts";
+import type { HostDoor, TenantWork, WorkMessage } from "../src/work.ts";
 import { localRelease } from "./release.ts";
 
 type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown> } };
   TENANT: {
-    getByName(name: string): {
+    getByName(name: string): TenantWork & {
       handle(request: object): Promise<object>;
-      failNext(failure: "Depth" | "Read" | "Lookup", failures?: number): Promise<void>;
+      failNext(failure: "Depth" | "Read" | "Lookup" | "Queue", failures?: number): Promise<void>;
+      takeQueued(): Promise<WorkMessage[]>;
       resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
       hold(step: "Lookup" | "Fleet" | "Wake"): Promise<void>;
       reached(): Promise<void>;
@@ -183,8 +185,8 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
     assert.deepEqual(await store("SELECT count(*) AS queued FROM queued_starts"), [{ queued: count }]);
   };
 
-  const connect = async (hostId: string, turnIds: string[], received = 0): Promise<Channel> => {
-    const channel = dial({ origin, hostId, key: keys.privateKey, boxCapacity: QUEUED, received });
+  const connect = async (hostId: string, turnIds: string[], received = 0, door?: HostDoor): Promise<Channel> => {
+    const channel = dial({ origin, hostId, key: keys.privateKey, boxCapacity: QUEUED, received, door });
     await channel.welcome;
     await channel.beat({ sessionIds: turnIds, turnIds });
     return channel;

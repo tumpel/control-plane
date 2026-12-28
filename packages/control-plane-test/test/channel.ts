@@ -46,6 +46,7 @@ type Dialled = {
   received?: number;
   boxCapacity?: number;
   protocolVersion?: number;
+  door?: string | undefined;
 };
 
 const helloBytes = (nonce: string, hostId: string): Buffer =>
@@ -59,10 +60,11 @@ export const dial = ({
   received = 0,
   boxCapacity = 2,
   protocolVersion = ChannelProtocol.Version,
+  door,
 }: Dialled): Channel => {
   const url = new URL(`/v1/hosts/${hostId}/channel`, origin);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  const socket = new WebSocket(url);
+  const socket = new WebSocket(url, door === undefined ? undefined : { headers: { "x-tumpel-door": door } });
   const welcome = Promise.withResolvers<Extract<ControlEnvelope, { type: "Welcome" }>>();
   const closed = Promise.withResolvers<{ code: number; reason: string }>();
   const inbox: Pushed[] = [];

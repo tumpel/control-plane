@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createTestHarness, unstable_readConfig } from "wrangler";
@@ -22,6 +22,11 @@ const supervisorApi = await listenAccessEdge(worker.promise, SUPERVISOR_API_HOST
 const blockStore = await listenBlockStore(buckets.promise);
 const gitHub = await listenGitHubStub();
 const providers = await listenProviderStub();
+const vapid = generateKeyPairSync("ec", {
+  namedCurve: "P-256",
+  publicKeyEncoding: { type: "spki", format: "der" },
+  privateKeyEncoding: { type: "pkcs8", format: "pem" },
+});
 const harness = createTestHarness({
   root: fileURLToPath(new URL("..", import.meta.url)),
   workers: [
@@ -38,8 +43,10 @@ const harness = createTestHarness({
         GITHUB_WEB_ORIGIN: gitHub.origin,
         OPENROUTER_ORIGIN: providers,
         MISTRAL_CONSOLE_ORIGIN: providers,
+        VAPID_PUBLIC_KEY: vapid.publicKey.subarray(-65).toString("base64url"),
+        VAPID_SUBJECT: "mailto:push@localhost",
       },
-      secrets: { SECRETS_KEK: randomBytes(32).toString("base64") },
+      secrets: { SECRETS_KEK: randomBytes(32).toString("base64"), VAPID_PRIVATE_KEY: vapid.privateKey },
     },
     {
       config: {
