@@ -25,15 +25,20 @@ interface Statement {
   first<Row>(): Promise<Row>;
 }
 
+interface Rings {
+  create(options: { id: string; params: unknown }): Promise<unknown>;
+}
+
 interface ReaderEnv {
   CLOCK: Clock;
   REFUSING_CLOCK: Clock;
+  REFUSING_RING: Rings;
   READ: { list(): Promise<{ keys: { name: string }[] }>; get(key: string): Promise<string> };
 }
 
 interface ClockEnv {
   DB: { prepare(query: string): Statement };
-  RING: { create(options: { id: string; params: unknown }): Promise<unknown> };
+  RING: Rings;
 }
 
 let harness: TestHarness;
@@ -57,7 +62,11 @@ before(async () => {
           ],
           d1_databases: [{ binding: "DB", database_id: "00000000-0000-0000-0000-000000000000" }],
           kv_namespaces: [{ binding: "READ", id: "read" }],
-          queues: { consumers: [{ queue: "tumpel-work-dev", max_batch_timeout: 0 }] },
+          queues: {
+            producers: [{ binding: "WORK", queue: "tumpel-work-dev" }],
+            consumers: [{ queue: "tumpel-work-dev", max_batch_timeout: 0 }],
+          },
+          workflows: [{ binding: "REFUSING_RING", name: "refusing-ring", class_name: "RefusingRing" }],
         },
       },
     ],
@@ -169,11 +178,34 @@ test("a schedule without a next moment is refused, and a list goes on after its 
   assert.equal(second.items[0]?.name, "page/b");
 });
 
-test("a schedule whose ring does not start fails its caller", async () => {
-  const timing = { kind: "At" as const, at: "2030-01-01T00:00:00Z" };
+test("a replacement whose ring does not start fails its caller and leaves the earlier schedule", async () => {
+  const key = { tenantId: "tenant", name: "kept" };
+  const at = new Date(Date.now() + 1500).toISOString();
+  await scheduled({ ...key, timing: { kind: "At", at }, work: work("kept") });
   await assert.rejects(
     async () =>
-      reader.REFUSING_CLOCK.schedule({ tenantId: "tenant", name: "unstarted", timing, work: work("unstarted") }),
+      reader.REFUSING_CLOCK.schedule({
+        ...key,
+        timing: { kind: "At", at: "2030-01-01T00:00:00Z" },
+        work: work("unstarted"),
+      }),
     /did not start: internal error \(10001\)/,
   );
+  assert.deepEqual((await firstMessageOf("kept")).message, {
+    workId: `kept/${at}`,
+    tenantId: "tenant",
+    work: work("kept"),
+  });
+});
+
+test("a Cron ring calls back even when the next ring does not start", async () => {
+  const key = { tenantId: "tenant", name: "last-ring" };
+  const timing = { kind: "Cron" as const, expression: "0 0 1 1 *", timeZone: "UTC" };
+  await scheduled({ ...key, timing, work: work("last-ring") });
+  const { ringId } = await inside.DB.prepare(
+    "SELECT ring_id AS ringId FROM clock_schedules WHERE name = 'last-ring'",
+  ).first<{ ringId: string }>();
+  const nextAt = "2020-01-01T00:00:00.000Z";
+  await reader.REFUSING_RING.create({ id: ringId, params: { ...key, ringId, nextAt } });
+  assert.equal((await firstMessageOf("last-ring")).message.workId, `last-ring/${nextAt}`);
 });
