@@ -13,6 +13,14 @@ const LATE_MS = 1_500;
 
 type Turn = { turnId: string; sessionId: string; state: string; reason?: string; prompt: string; detail?: string };
 
+const failure = (turnId: string, reason: "Cancelled" | "HarnessExited" | "StorageFailed"): HostMessage => ({
+  type: "TurnFailed",
+  turnId,
+  reason,
+  detail: "ended",
+  failedAt: new Date().toISOString(),
+});
+
 const openLine = async (t: TestContext, id: string, line: HostLine = newLine()) => {
   const opened = await openTenant(id, [id]);
   const { call, connect, start } = opened;
@@ -253,26 +261,107 @@ test("the same end of a turn a second time changes nothing, also when the next t
   const { turn: next } = await send(sessionId, "next");
   const { turn: stopped } = await send(sessionId, "stopped");
   await cancel(stopped.turnId);
-  const end = (id: string, reason: "HarnessExited" | "Cancelled"): HostMessage => ({
-    type: "TurnFailed",
-    turnId: id,
-    reason,
-    detail: "ended",
-    failedAt: new Date().toISOString(),
-  });
-  await channel().send(end(turnId, "HarnessExited"));
+  await channel().send(failure(turnId, "HarnessExited"));
   const ended = await turnOf(turnId);
-  await channel().send(end(turnId, "HarnessExited"));
+  await channel().send(failure(turnId, "HarnessExited"));
   assert.deepEqual(await turnOf(turnId), ended);
   assert.equal((await goTurn(channel(), sessionId, boxId)).turnId, next.turnId);
   for (const again of [
-    end(turnId, "HarnessExited"),
-    end(stopped.turnId, "Cancelled"),
-    end(stopped.turnId, "Cancelled"),
+    failure(turnId, "HarnessExited"),
+    failure(stopped.turnId, "Cancelled"),
+    failure(stopped.turnId, "Cancelled"),
   ])
     await channel().send(again);
   assert.deepEqual(await turnOf(turnId), ended);
   assert.equal((await turnOf(stopped.turnId)).reason, "Cancelled");
   assert.equal((await turnOf(next.turnId)).state, "Running");
   assert.equal((await sessionOf(sessionId)).state, "Running");
+});
+
+test("a waiting turn that its host lost ends when the host connects, and the others keep their place", async (t) => {
+  const { channel, line, startNow, send, turnOf, disconnect, reconnect } = await openLine(t, "lossy");
+  const { sessionId } = await startNow();
+  await goTurn(channel(), sessionId);
+  const { turn: kept } = await send(sessionId, "kept");
+  const { turn: lost } = await send(sessionId, "lost");
+  await disconnect();
+  line.turns.delete(lost.turnId);
+  const back = await reconnect([sessionId]);
+  const ended = await turnOf(lost.turnId);
+  assert.deepEqual([ended.state, ended.reason], ["Failed", "HostDropped"]);
+  assert.match(ended.detail ?? "", /came back without this turn/);
+  assert.equal((await turnOf(kept.turnId)).prompt, "kept");
+  await back.send(failure(lost.turnId, "StorageFailed"));
+  assert.equal((await turnOf(lost.turnId)).reason, "HostDropped");
+});
+
+test("the waiting turns of a host that comes back below version 64 end at once", async (t) => {
+  const { channel, startNow, send, turnOf, turnsOf, disconnect, reconnect } = await openLine(t, "downgraded");
+  const { sessionId } = await startNow();
+  const received = channel().received();
+  await goTurn(channel(), sessionId);
+  const { turn } = await send(sessionId, "later");
+  const unstarted = await startNow();
+  await disconnect();
+  await reconnect([sessionId], received, { protocolVersion: 63 });
+  assert.equal((await turnOf(turn.turnId)).reason, "HostDropped");
+  assert.deepEqual(
+    (await turnsOf(unstarted.sessionId)).map(({ state, reason }) => [state, reason]),
+    [["Failed", "HostDropped"]],
+  );
+});
+
+test("a waiting turn that its host reports failed ends with the host's reason", async (t) => {
+  const { store, channel, startNow, send, turnOf, turnsOf, sessionOf } = await openLine(t, "damaged");
+  const running = await startNow();
+  await goTurn(channel(), running.sessionId);
+  const { turn } = await send(running.sessionId, "later");
+  const { sessionId } = await startNow();
+  const [first] = await turnsOf(sessionId);
+  assert.ok(first);
+  const { turn: second } = await send(sessionId, "second");
+  await channel().send(failure(second.turnId, "StorageFailed"));
+  assert.deepEqual(
+    (await turnsOf(sessionId)).map(({ turnId, state }) => [turnId, state]),
+    [[first.turnId, "Offered"]],
+  );
+  for (const turnId of [turn.turnId, first.turnId, first.turnId])
+    await channel().send(failure(turnId, "StorageFailed"));
+  assert.equal((await turnOf(turn.turnId)).reason, "StorageFailed");
+  assert.equal((await turnOf(first.turnId)).reason, "StorageFailed");
+  assert.equal((await sessionOf(running.sessionId)).state, "Running");
+  assert.deepEqual(await store("SELECT count(*) AS lined FROM line_turns"), [{ lined: 0 }]);
+});
+
+test("the events of a subscription whose waiting turn is lost come with its next turn", async (t) => {
+  const { tenant, call, channel, line, startNow, complete, disconnect, reconnect } = await openLine(t, "relisten");
+  const lead = await startNow();
+  await complete(await goTurn(channel(), lead.sessionId));
+  const { subscription } = await planFor(call, lead.sessionId, { events: ["TurnCompleted"] });
+  assert.ok(subscription);
+  const crew = await startNow();
+  const ran = await goTurn(channel(), crew.sessionId);
+  await complete(ran);
+  const wake = { type: "WakeSubscription" as const, subscriptionId: subscription.subscriptionId };
+  await tenant().wakeSubscription(wake);
+  await disconnect();
+  line.turns.clear();
+  await tenant().takeQueued();
+  const back = await reconnect([lead.sessionId, crew.sessionId]);
+  assert.ok((await tenant().takeQueued()).some(({ work }) => work.type === "WakeSubscription"));
+  await tenant().wakeSubscription(wake);
+  assert.match((await goTurn(back, lead.sessionId)).prompt, new RegExp(ran.turnId));
+});
+
+test("a box above the plain memory budget of a host stays out of its line and is offered as before", async (t) => {
+  const { channel, line, start } = await openLine(t, "large");
+  await env.DB.prepare("UPDATE hosts SET memory_oversubscription_percent = 25 WHERE host_id = 'large'").run();
+  const within = await start({ boxMemoryMib: 16_384 }, Date.now());
+  assert.deepEqual(
+    [...line.turns.values()].map(({ sessionId }) => sessionId),
+    [within.sessionId],
+  );
+  const above = await start({ boxMemoryMib: 18_000 }, Date.now());
+  assert.equal((await channel().next("TurnOffer")).sessionId, above.sessionId);
+  assert.equal(line.turns.size, 1);
 });

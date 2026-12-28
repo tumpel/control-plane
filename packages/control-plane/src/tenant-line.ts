@@ -114,6 +114,16 @@ export class HostLine {
     await Promise.allSettled(ids.map((id) => this.storing.get(id)));
   }
 
+  async kept(hostId: string, waiting: LineTurn[]): Promise<string[]> {
+    const kept: string[] = [];
+    for (let start = 0; start < waiting.length; start += TURNS_PER_ORDER) {
+      const turnIds = waiting.slice(start, start + TURNS_PER_ORDER).map(({ turnId }) => turnId);
+      const read = await this.order(hostId, { type: "LineRead", turnIds }, Date.now());
+      kept.push(...(read.type === "LineTurns" ? read.waiting.map(({ turnId }) => turnId) : turnIds));
+    }
+    return kept;
+  }
+
   async tellHosts(
     since: number,
     storePrompts: (waiting: Extract<OrderAnswer, { type: "LineTurns" }>["waiting"]) => void,

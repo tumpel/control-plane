@@ -1014,6 +1014,8 @@ const startRow = (
   },
 });
 
+const LINE_ADMISSION = { memoryOversubscriptionPercent: 0 };
+
 const LINED_START = {
   failureReason: "HostUpdating",
   failureDetail: "this session waits in the line of its host, and starts there once the control plane reads that line",
@@ -3194,6 +3196,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       for (const turn of unnamed) this.requeue(turn.turn_id, turn, this.boxUnborn(turn) ? "Stopped" : "Idle");
     }
     await this.dropTurns(tenantId, hostId, dropped, report.now);
+    await this.endLostTurns(tenantId, hostId);
     await this.offerHeld(tenantId, null);
   }
 
@@ -4843,11 +4846,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .from(hostDrains)
       .where(eq(hostDrains.hostId, hostId))
       .get();
-    return (
-      this.work.takesFrom(hostId) &&
-      (this.hostHeadroom(hostId)?.channel_protocol ?? 0) >= LINE_CHANNEL_PROTOCOL &&
-      draining === undefined
-    );
+    return this.work.takesFrom(hostId) && this.speaksLine(hostId) && draining === undefined;
+  }
+
+  private speaksLine(hostId: string): boolean {
+    return (this.hostHeadroom(hostId)?.channel_protocol ?? 0) >= LINE_CHANNEL_PROTOCOL;
+  }
+
+  private async endLostTurns(tenantId: string, hostId: string): Promise<void> {
+    const waiting = this.line.on(hostId);
+    if (waiting.length === 0) return;
+    const kept = this.speaksLine(hostId) ? await this.line.kept(hostId, waiting) : [];
+    const lost = waiting.filter(({ turnId }) => !kept.includes(turnId) && this.line.turn(turnId) !== null);
+    const detail = `host ${await this.hostName(tenantId, hostId)} came back without this turn in its line, so the turn never ran; send it again`;
+    this.endLine(lost, "HostDropped", detail, Date.now());
   }
 
   private allOffline(hosts: readonly { reason: string; host: { hostId: string } }[]): boolean {
@@ -4855,12 +4867,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private pickLine(
-    hosts: FleetHost[],
+    fleet: FleetHost[],
     usages: ReportedHostUsage[],
     image: ImageAvailability,
     box: BoxSize,
     sessionId: string | null = null,
   ): string | null {
+    const hosts = fleet.map((host) => (this.keepsLine(host.hostId) ? { ...host, ...LINE_ADMISSION } : host));
     const lines = hosts.filter(
       (host) =>
         this.keepsLine(host.hostId) &&
@@ -4892,9 +4905,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (first !== undefined) return first.hostId;
     if (this.records.session(sessionId) === null || this.setupBuild(sessionId) !== null) return null;
     if (this.waitingTurns(sessionId).length > 0) return null;
-    if (!isCold(state) && (state !== "Idle" || this.hostPresent(hostId))) return this.keepsLine(hostId) ? hostId : null;
-    if (!isCold(state) && this.unsnapshottedTurns(sessionId).length > 0) return null;
     const usages = this.listHostUsage(tenantId);
+    if (!isCold(state) && (state !== "Idle" || this.hostPresent(hostId))) {
+      const usage = usages.find((each) => each.hostId === hostId);
+      const fits = usage !== undefined && nextBoxSizeOf(session).boxMemoryMib <= usage.memoryBudgetMib;
+      return fits && this.keepsLine(hostId) ? hostId : null;
+    }
+    if (!isCold(state) && this.unsnapshottedTurns(sessionId).length > 0) return null;
     if (!usages.some((usage) => this.keepsLine(usage.hostId))) return null;
     const image = await this.imageAvailability(harness, this.bootEntry(harness).harnessVersion, Date.now());
     if (image.kind === "ReleaseUnreadable") return null;
@@ -5089,7 +5106,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
         this.restartStep(sessionId, now);
       }
       for (const turn of turns.toReversed()) {
-        if (this.records.session(turn.sessionId) === null) this.failLinedStart(turn, reason, detail, now);
+        if (this.records.session(turn.sessionId) !== null) continue;
+        if (this.queuedStartRow("session_id", turn.sessionId)?.lined)
+          this.appendTurnFailed(turn.sessionId, turn.turnId, reason, detail, now, false);
+        else this.failLinedStart(turn, reason, detail, now);
       }
     });
   }
@@ -6690,7 +6710,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private awaitsClaim(turn: TurnRow | null, hostId: string, boxId: string): turn is TurnRow {
     const offered = turn?.state === "Offered" && turn.offer_sent === 1;
-    const goes = turn?.state === "Running" && this.keepsLine(hostId);
+    const goes = turn?.state === "Running" && this.speaksLine(hostId);
     return (offered || goes) && turn.host_id === hostId && turn.box_id === boxId;
   }
 
@@ -7259,7 +7279,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     hostId: string,
     message: TurnFailed,
   ): Promise<HostReply | Unprocessed | null> {
-    if (message.reason === "Cancelled" && this.turnRow(message.turnId) === null) return null;
+    await this.line.stored([message.turnId]);
+    const lined = this.line.turn(message.turnId);
+    if (lined?.hostId === hostId) {
+      this.endLine([lined], message.reason, message.detail, Date.now());
+      return null;
+    }
+    const known = this.turnRow(message.turnId) !== null;
+    if (!known && (message.reason === "Cancelled" || this.queuedOwner(message.turnId) !== null)) return null;
     const offered = this.offeredTurn(hostId, message);
     if (offered.type === "Refused") return offered;
     const { turn, session } = offered;
