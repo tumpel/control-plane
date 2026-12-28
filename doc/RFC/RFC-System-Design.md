@@ -50,7 +50,7 @@ The parts talk through contracts written in TypeSpec. Each part does one thing, 
 - FR-2. A start, a steer or a stop has its answer within three seconds, counted from the person's request. After three seconds the request fails with one message.
 - FR-3. A turn that a host has taken runs once its session is free and the host has room. A restart of the host keeps its line.
 - FR-4. The turns of one session run in the order they came. Prompts that wait for the same session run as one turn.
-- FR-5. The control plane stores what a host sends before it answers "stored". A message that arrives twice gets the same answer and counts once.
+- FR-5. The control plane stores what a host sends before it answers "stored". A message that arrives twice counts once.
 - FR-6. A turn reads Completed once all its transcript lines and the snapshot after it are stored.
 - FR-7. Every listener hears about the end of a turn separately. A listener is a session, a webhook, a device or a judge. A session that set conditions on the turn hears after the judge, as [ADR 012](../adr/012-conditions-judged-after-a-turn.md) describes.
 - FR-8. Scheduled work starts at its time or shortly after. When Tumpel was down at that time, the work starts once afterwards.
@@ -249,7 +249,7 @@ sequenceDiagram
 
 When three seconds pass without an answer, the person reads that the start failed. That turn never runs, because the control plane says no to a turn it doesn't know.
 
-When the host hears nothing after "may it run?", it asks again, ten times at most. Then it also treats its connection as lost, opens a new one and starts again. The turn stays in the line until the host has an answer. The same question gets the same answer, so a turn starts once. When every host is offline, the start fails at once and says so.
+When the host hears nothing after "may it run?", it asks again, ten times at most. Then it also treats its connection as lost, opens a new one and starts again. The turn stays in the line until the host has an answer. A turn starts once, also when the host asks again. When every host is offline, the start fails at once and says so.
 
 ### Steering
 
