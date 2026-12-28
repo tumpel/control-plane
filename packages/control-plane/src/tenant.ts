@@ -909,6 +909,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
   protected override async finish(): Promise<void> {
     const tenantId = this.tenantName();
     await this.tellHosts(Date.now());
+    await this.answerReadies(tenantId);
     await this.advanceDrains(tenantId, Date.now());
     await this.offerDue(tenantId);
     const subscriptionDirty = this.takeSubscriptionAlarmDirty();

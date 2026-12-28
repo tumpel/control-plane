@@ -75,10 +75,11 @@ test("prompts for a busy session wait on its host and run as one", async (t) => 
   assert.equal((await turnOf(two.turnId)).prompt, "two");
   assert.deepEqual(await store("SELECT count(*) AS lined FROM line_turns"), [{ lined: 2 }]);
   assert.deepEqual(await waitingTurns(), [2]);
+  await channel().ready(sessionId, first.boxId);
   await complete(first);
   assert.equal((await turnsOf(sessionId)).length, 3);
 
-  const both = await goTurn(channel(), sessionId, first.boxId);
+  const both = (await channel().next("TurnGo")).offer;
   assert.match(both.prompt, /one[\s\S]*two/);
   assert.equal(both.boxId, first.boxId);
   assert.equal((await turnOf(both.turnId)).state, "Running");
