@@ -9,7 +9,7 @@ import { listenReceiver, type Received } from "./receiver.ts";
 import { enrolTestHost } from "./test-host.ts";
 import { claimTurn, completeTurn, finishTurn, runTurn, storeSnapshot } from "./turns.ts";
 
-const REFUSALS = Number(process.env.TUMPEL_WEBHOOK_REFUSALS ?? 1);
+const REFUSALS = 1;
 
 const run = await startOwnTenantRun(import.meta.filename);
 after(() => run.ledger.clear(run.api));
