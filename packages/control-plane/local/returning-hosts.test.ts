@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { claimTurn, goTurn } from "../../control-plane-test/test/turns.ts";
-import { harness, planFor, supervisorApi } from "./hosted-tenant.ts";
+import { mergeOwnLimits } from "../src/limits.ts";
+import { env, harness, planFor, supervisorApi, turnRequests } from "./hosted-tenant.ts";
 import { failure, openLine, PERSON } from "./open-line.ts";
+
+type Fired = { fired: { kind: string } };
 
 after(() => harness.close());
 
@@ -224,51 +227,59 @@ test("a steer that a host took but never delivered goes out again when the host 
 });
 
 test("a wake that Tumpel sends waits for a host that reconnects, and is refused when the host is offline", async (t) => {
-  const { tenant, call, channel, start, startNow, send, complete, disconnect, reconnect } = await openLine(
-    t,
-    "rewoken",
-  );
-  const pushed = await startNow();
-  await complete(await goTurn(channel(), pushed.sessionId));
-  const scheduled = await startNow();
-  await complete(await goTurn(channel(), scheduled.sessionId));
+  const opened = await openLine(t, "rewoken");
+  const { tenant, call, store, channel, start, startNow, send, complete, disconnect, reconnect } = opened;
+  const { sessionId: pushed } = await startNow();
+  await complete(await goTurn(channel(), pushed));
+  const { sessionId: scheduled } = await startNow();
+  await complete(await goTurn(channel(), scheduled));
+  const { sessionId: limited } = await startNow();
+  const writing = await goTurn(channel(), limited);
+
   const now = Date.now();
   const by = { principalId: "principal", caller: PERSON, now };
-  const wakeOnPush = async (sessionId: string): Promise<void> => {
-    const source = { kind: "GitHub", event: "push", conditions: [] };
-    const triggers = [{ triggerId: `push-${sessionId}`, source, prompt: "pushed" }];
-    await call("setWakeTriggers", { sessionId, wakeName: "push", triggers, ...by });
+  const source = { kind: "GitHub", event: "push", conditions: [] };
+  const push = {
+    deliveryId: "delivery",
+    fired: { kind: "Matched", prompt: "pushed", repository: "https://github.com/a/b" },
   };
-  const push = async (sessionId: string): Promise<string> => {
-    const fired = { kind: "Matched", prompt: "pushed", repository: "https://github.com/a/b" };
-    const input = { triggerId: `push-${sessionId}`, deliveryId: "delivery", fired, now: await tenant().pass(0) };
-    return ((await call("triggerFired", input)) as { fired: { kind: string } }).fired.kind;
-  };
-  await wakeOnPush(pushed.sessionId);
-  const source = { kind: "Schedule", when: { kind: "At", at: new Date(now + 60_000).toISOString() } };
-  const trigger = { name: "later", source, personaId: "persona", sessionId: scheduled.sessionId, prompt: "scheduled" };
-  await call("createTrigger", { trigger, ...by });
+  const first = [{ triggerId: "first", source, prompt: "pushed" }];
+  await call("setWakeTriggers", { sessionId: pushed, wakeName: "push", triggers: first, ...by });
+  const when = { kind: "At", at: new Date(now + 60_000).toISOString() };
+  const later = { name: "later", source: { kind: "Schedule", when }, personaId: "persona", prompt: "scheduled" };
+  await call("createTrigger", { trigger: { ...later, sessionId: scheduled }, ...by });
+  const one = { perMinute: 1, burst: 1 };
+  const limits = { writes: { soft: one, hard: one } };
+  await mergeOwnLimits(env.DB as Parameters<typeof mergeOwnLimits>[0], "rewoken", limits, now);
+  await call("setLimits", { limits, now });
+  const request = await turnRequests("rewoken", limited, now, writing.turnId);
+  assert.equal((await request(`/v1/crews/${limited}`, { method: "DELETE" })).status, 404);
+  assert.equal((await request(`/v1/crews/${limited}`, { method: "DELETE" })).status, 429);
+  await complete(writing);
 
   const received = channel().received();
   await disconnect();
-  assert.equal((await send(pushed.sessionId, "from a person")).kind, "Unplaced");
-  assert.equal(await push(pushed.sessionId), "Sent");
-  await tenant().pass(60_000);
+  assert.equal((await send(pushed, "from a person")).kind, "Unplaced");
+  const { fired: waits } = (await call("triggerFired", { triggerId: "first", ...push, now: Date.now() })) as Fired;
+  assert.equal(waits.kind, "Sent");
+  const due = await tenant().pass(60_000);
   await tenant().ring();
+  const wakes = `SELECT json_extract(details, '$.rateLimitWakes') AS due FROM session_records WHERE session_id = '${limited}'`;
+  assert.deepEqual(await store(wakes), [{ due: "[]" }]);
   const back = await reconnect([], received);
-  const offers = [await back.next("TurnOffer"), await back.next("TurnOffer")];
-  assert.deepEqual(
-    new Map(offers.map(({ sessionId, prompt }) => [sessionId, prompt])),
-    new Map([
-      [pushed.sessionId, "pushed"],
-      [scheduled.sessionId, "scheduled"],
-    ]),
-  );
+  const offers = [await back.next("TurnOffer"), await back.next("TurnOffer"), await back.next("TurnOffer")];
+  const prompts = new Map(offers.map(({ sessionId, prompt }) => [sessionId, prompt]));
+  assert.equal(prompts.get(pushed), "pushed");
+  assert.equal(prompts.get(scheduled), "scheduled");
+  assert.match(prompts.get(limited) ?? "", /hard limit for writes/);
 
-  const busy = await start({}, await tenant().pass(0));
-  await goTurn(back, busy.sessionId);
-  await wakeOnPush(busy.sessionId);
+  const { sessionId: busy } = await start({}, due);
+  await goTurn(back, busy);
+  const second = [{ triggerId: "second", source, prompt: "pushed" }];
+  await call("setWakeTriggers", { sessionId: busy, wakeName: "push", triggers: second, ...by });
   await disconnect();
   await call("hostGone", { hostId: "rewoken", heardAt: new Date().toISOString() });
-  assert.equal(await push(busy.sessionId), "Refused");
+  const offline = await tenant().pass(0);
+  const { fired: refused } = (await call("triggerFired", { triggerId: "second", ...push, now: offline })) as Fired;
+  assert.equal(refused.kind, "Refused");
 });
