@@ -53,7 +53,7 @@ type LocalEnv = {
       release(): Promise<void>;
       reset(release?: string): Promise<void>;
       pass(ms: number): Promise<number>;
-      ring(retryCount?: number): Promise<void>;
+      ring(): Promise<void>;
     };
   };
   WORK: { send(message: WorkMessage): Promise<unknown> };
@@ -75,15 +75,6 @@ type Turn = {
   boxMemory?: { reservedMib: number; usedMib?: number };
 };
 
-export type Address = {
-  origin?: string;
-  headers?: Record<string, string>;
-  line?: HostLine;
-  signed?: boolean;
-  protocolVersion?: number;
-  guestProtocol?: GuestRange;
-};
-
 type Session = { sessionId: string; state: string; boxMemoryMib: number };
 
 export type Created = { kind: string; subscription?: { subscriptionId: string } };
@@ -95,25 +86,6 @@ export const REVOKED_HOSTS = [
   "0e1a7c52-6a53-4c1e-9d0b-3f4f5b1c2d01",
   "0e1a7c52-6a53-4c1e-9d0b-3f4f5b1c2d02",
   "0e1a7c52-6a53-4c1e-9d0b-3f4f5b1c2d03",
-];
-const SIGNED_HOSTS = [
-  "passes",
-  "refuses",
-  "overloads",
-  "overlaps",
-  "withdraws",
-  "stranger",
-  "twice",
-  "mine",
-  "other",
-  "dropped",
-  "waited",
-  "restarted",
-  "switches",
-  "resteered",
-  "snapping",
-  "signs",
-  ...REVOKED_HOSTS,
 ];
 export const RESULT = JSON.stringify({ type: "result", subtype: "success", is_error: false });
 const SECRETS_KEK = randomBytes(32).toString("base64");
@@ -180,7 +152,7 @@ export const harness = createTestHarness({
         ...vapidSecrets,
       },
     },
-    { ...supervisorApiAt(SUPERVISOR_API_HOST), vars: { SIGNED_HOSTS } },
+    supervisorApiAt(SUPERVISOR_API_HOST),
     {
       config: {
         ...work,
@@ -287,17 +259,9 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
   const connect = async (
     hostId: string,
     turnIds: string[],
-    received = 0,
-    { signed = false, ...address }: Address = {},
+    line?: HostLine,
   ): Promise<Channel> => {
-    const channel = (signed ? dialSigned : dial)({
-      origin,
-      hostId,
-      key: keys.privateKey,
-      boxCapacity: QUEUED,
-      received,
-      ...address,
-    });
+    const channel = dialSigned({ origin: supervisorApi, hostId, key: keys.privateKey, boxCapacity: QUEUED, line });
     await channel.welcome;
     await channel.beat({ sessionIds: turnIds, turnIds });
     return channel;

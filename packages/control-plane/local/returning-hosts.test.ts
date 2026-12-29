@@ -43,33 +43,6 @@ test("a waiting turn is stopped while its host is gone, and the host's question 
   assert.equal((await turnOf(turn.turnId)).prompt, "later");
 });
 
-for (const [address, from] of [
-  ["old", {}],
-  ["new", { origin: supervisorApi }],
-] as const) {
-  test(`a host that comes back on version 63 at the ${address} address before it confirmed its answers comes online`, async (t) => {
-    const { channel, startNow, turnOf, disconnect, reconnect } = await openLine(t, `back-${address}`);
-    const { sessionId } = await startNow();
-    const received = channel().received();
-    const unknown = "0190a0a0-0000-7000-8000-000000000003";
-    await Promise.all([
-      channel().ready(sessionId),
-      channel().send({ type: "TurnReady", sessionId: unknown, waiting: [{ turnId: unknown, prompt: "gone" }] }),
-    ]);
-    const { turnId } = (await channel().next("TurnGo")).offer;
-    await disconnect();
-
-    const back = await reconnect([], received, { ...from, protocolVersion: 63 });
-    const withdrawn = [await back.next("TurnWithdrawn"), await back.next("TurnWithdrawn")];
-    assert.deepEqual(
-      withdrawn.map((each) => each.turnId),
-      [turnId, unknown],
-    );
-    await back.beat({ sessionIds: [], turnIds: [] });
-    assert.equal((await turnOf(turnId)).state, "Failed");
-  });
-}
-
 test("a waiting turn that its host lost ends when the host connects, and the others keep their place", async (t) => {
   const { channel, line, startNow, send, turnOf, disconnect, reconnect } = await openLine(t, "lossy");
   const { sessionId } = await startNow();
@@ -85,22 +58,6 @@ test("a waiting turn that its host lost ends when the host connects, and the oth
   assert.equal((await turnOf(kept.turnId)).prompt, "kept");
   await back.send(failure(lost.turnId, "StorageFailed"));
   assert.equal((await turnOf(lost.turnId)).reason, "HostDropped");
-});
-
-test("the waiting turns of a host that comes back below version 64 end at once", async (t) => {
-  const { channel, startNow, send, turnOf, turnsOf, disconnect, reconnect } = await openLine(t, "downgraded");
-  const { sessionId } = await startNow();
-  const received = channel().received();
-  await goTurn(channel(), sessionId);
-  const { turn } = await send(sessionId, "later");
-  const unstarted = await startNow();
-  await disconnect();
-  await reconnect([sessionId], received, { protocolVersion: 63 });
-  assert.equal((await turnOf(turn.turnId)).reason, "HostDropped");
-  assert.deepEqual(
-    (await turnsOf(unstarted.sessionId)).map(({ state, reason }) => [state, reason]),
-    [["Failed", "HostDropped"]],
-  );
 });
 
 test("the events of a subscription whose waiting turn is lost come with its next turn", async (t) => {
@@ -141,40 +98,6 @@ test("an event that a silent host doesn't take waits in the control plane until 
   assert.equal(offer.sessionId, lead.sessionId);
   assert.match(offer.prompt, new RegExp(ran.turnId));
 });
-
-for (const [address, from] of [
-  ["old", {}],
-  ["new", { origin: supervisorApi }],
-] as const) {
-  test(`a session whose waiting turn ended with its host below version 64 takes prompts and events at the ${address} address`, async (t) => {
-    const { tenant, call, channel, startNow, send, complete, turnOf, disconnect, reconnect } = await openLine(
-      t,
-      `below-${address}`,
-    );
-    const lead = await startNow();
-    const leading = await goTurn(channel(), lead.sessionId);
-    const { turn: lost } = await send(lead.sessionId, "lost");
-    const received = channel().received();
-    await disconnect();
-    const back = await reconnect([leading.turnId], received, { ...from, protocolVersion: 63 });
-    assert.equal((await turnOf(lost.turnId)).reason, "HostDropped");
-    assert.equal((await send(lead.sessionId, "again")).kind, "Sent");
-    await complete(leading);
-    const again = await claimTurn(back);
-    assert.match(again.prompt, /again/);
-    await complete(again);
-
-    const { subscription } = await planFor(call, lead.sessionId, { events: ["TurnCompleted"] });
-    assert.ok(subscription);
-    await startNow();
-    const ran = await claimTurn(back);
-    await complete(ran);
-    await tenant().wakeSubscription({ type: "WakeSubscription", subscriptionId: subscription.subscriptionId });
-    const woken = await back.next("TurnOffer");
-    assert.equal(woken.sessionId, lead.sessionId);
-    assert.match(woken.prompt, new RegExp(ran.turnId));
-  });
-}
 
 test("a follow-up that is lost before its session starts still reads failed once the session runs", async (t) => {
   const { channel, line, startNow, send, turnOf, turnsOf, disconnect, reconnect } = await openLine(t, "follow");

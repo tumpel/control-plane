@@ -1,7 +1,7 @@
 import type { TestContext } from "node:test";
 import { type Channel, type HostLine, type HostMessage, newLine } from "../../control-plane-test/test/channel.ts";
 import type { TurnOffer } from "../../control-plane-test/test/turns.ts";
-import { type Address, env, openTenant, RESULT, supervisorApi } from "./hosted-tenant.ts";
+import { env, openTenant, RESULT } from "./hosted-tenant.ts";
 
 export const PERSON = { kind: "Person", principalId: "principal" };
 
@@ -26,7 +26,7 @@ export const failure = (turnId: string, reason: "Cancelled" | "HarnessExited" | 
 export const openLine = async (t: TestContext, id: string, line: HostLine = newLine()) => {
   const opened = await openTenant(id, [id]);
   const { call, connect, start } = opened;
-  let channel = await connect(id, [], 0, { origin: supervisorApi, line });
+  let channel = await connect(id, [], line);
   t.after(() => channel.close());
   const turnOf = async (turnId: string) => ((await call("getTurn", { turnId })) as { turn: Turn }).turn;
   const turnsOf = async (sessionId: string) =>
@@ -61,14 +61,10 @@ export const openLine = async (t: TestContext, id: string, line: HostLine = newL
       },
     disconnect: async (): Promise<void> => {
       channel.close();
-      await env.HOST.getByName(id).untilClosed();
+      await channel.closed;
     },
-    reconnect: async (
-      held: string[] = [],
-      received = channel.received(),
-      address: Address = { origin: supervisorApi },
-    ): Promise<Channel> => {
-      channel = await connect(id, held, received, { ...address, line });
+    reconnect: async (held: string[] = []): Promise<Channel> => {
+      channel = await connect(id, held, line);
       return channel;
     },
   };

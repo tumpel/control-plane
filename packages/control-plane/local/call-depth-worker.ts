@@ -320,11 +320,11 @@ export class Tenant extends LiveTenant {
     return Date.now();
   }
 
-  async ring(retryCount = 0): Promise<void> {
+  async ring(): Promise<void> {
     const alarm = await this.ctx.storage.getAlarm();
     if (alarm === null || alarm > Date.now()) return;
     await this.ctx.storage.deleteAlarm();
-    await this.alarm({ retryCount, isRetry: retryCount > 0, scheduledTime: alarm });
+    await this.alarm();
   }
 
   reset(release = releaseId): never {

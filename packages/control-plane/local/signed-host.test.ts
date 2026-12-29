@@ -367,15 +367,6 @@ test("a snapshot that still waits on the disk of a host that restarts is stored,
   assert.deepEqual(await endedAfter(false), ["Failed", "SnapshotNotStored", "Stopped"]);
 });
 
-test("a host that goes back to its channel and signs again gets each start where it is", async () => {
-  const { dial, connect, startNow } = await openSigned("switches");
-  for (const open of [dial, () => connect("switches", []), dial]) {
-    const host = await open();
-    const { sessionId } = await startNow();
-    assert.equal((await goTurn(host, sessionId)).sessionId, sessionId);
-  }
-});
-
 test("steers that a host misses without its orders socket go out again oldest first, with the same ids, when it opens", async () => {
   const { dial, startNow, call } = await openSigned("resteered");
   const host = await dial();

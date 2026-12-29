@@ -3,12 +3,10 @@ import assert from "node:assert/strict";
 import { createECDH, randomBytes } from "node:crypto";
 import { after, type TestContext, test } from "node:test";
 import { setTimeout as pause } from "node:timers/promises";
-import { CloseCode } from "@tumpel/schemas";
 import type { Channel, HostMessage } from "../../control-plane-test/test/channel.ts";
 import { listenReceiver } from "../../control-plane-test/test/receiver.ts";
 import type { SendPush } from "../src/work.ts";
 import {
-  type Address,
   env,
   harness,
   isDead,
@@ -16,7 +14,6 @@ import {
   planFor,
   QUEUE_TRIES,
   RESULT,
-  supervisorApi,
 } from "./hosted-tenant.ts";
 
 const posts: string[] = [];
@@ -36,8 +33,8 @@ const openListeners = async (t: TestContext, id: string) => {
   const opened = await openTenant(id, [id]);
   const { call, store, runTurn, connect } = opened;
   await store("UPDATE personas SET tumpel_mcp = 1");
-  let channel = await connect(id, [], 0, { origin: supervisorApi });
-  t.after(() => channel.close());
+  const channel = await connect(id, []);
+  t.after(channel.close);
   await runTurn("lead", id, 64);
   await runTurn("crew", id, 64);
   const { subscription } = await planFor(call, "lead", { events: ["TurnCompleted", "TurnFailed"] });
@@ -63,10 +60,7 @@ const openListeners = async (t: TestContext, id: string) => {
     subscriptionId: subscription.subscriptionId,
     webhookEndpointId: endpoint.webhookEndpointId,
     pushSubscriptionId: device.pushSubscriptionId,
-    channel: () => channel,
-    reconnect: async (through: Address): Promise<void> => {
-      channel = await connect(id, ["lead", "crew"], channel.received(), through);
-    },
+    channel,
   };
 };
 
@@ -91,19 +85,16 @@ for (const [state, ended, kinds] of [
   ["Failed", failed, ["CallWebhook", "WakeSubscription"]],
 ] as const) {
   test(`a queue that refuses the work of a ${state} turn gets it when the host sends the end again`, async (t) => {
-    const { tenant, store, channel, reconnect } = await openListeners(t, `refused-${state}`);
-    const refused = channel();
-    const end = await ended(refused);
+    const { tenant, store, channel } = await openListeners(t, `refused-${state}`);
+    const end = await ended(channel);
     await tenant().takeQueued();
     await tenant().failNext("Queue", 2);
-    void refused.send(end);
-    assert.equal((await refused.closed).code, CloseCode.StoreFailed);
+    await assert.rejects(channel.send(end));
     assert.deepEqual(await store("SELECT state FROM turn_records WHERE turn_id = 'crew'"), [{ state }]);
     assert.deepEqual(await tenant().takeQueued(), []);
     await assert.rejects(tenant().reset());
 
-    await reconnect({ origin: supervisorApi });
-    await Promise.all(refused.unacked().map(channel().send));
+    await channel.send(end);
     const queued = await tenant().takeQueued();
     assert.deepEqual([...new Set(queued.map(({ work }) => work.type))].toSorted(), kinds);
     assert.equal(new Set(queued.map(({ workId }) => workId)).size, queued.length);
@@ -179,18 +170,6 @@ test("a person's call is answered while the queue refuses its work, and the next
     (await tenant().takeQueued()).map(({ work }) => work.type),
     ["SendPush"],
   );
-});
-
-test("a host that goes back to the old address puts nothing on the queue any more", async (t) => {
-  const { tenant, store, channel, reconnect } = await openListeners(t, "returned");
-  const doorOf = async () => (await store("SELECT behind_supervisor_api AS door FROM host_reports"))[0];
-  assert.deepEqual(await doorOf(), { door: 1 });
-  channel().close();
-  await reconnect({ headers: { "x-tumpel-door": "SupervisorApi" } });
-  assert.deepEqual(await doorOf(), { door: 0 });
-  await tenant().takeQueued();
-  await channel().send(await completed(channel()));
-  assert.deepEqual(await tenant().takeQueued(), []);
 });
 
 test("a push is a failure after its last try, and a device the push service forgot gets no more", async (t) => {

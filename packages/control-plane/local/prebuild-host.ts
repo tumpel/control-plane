@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url";
 import type { D1Database } from "@cloudflare/workers-types/index.ts";
 import { GuestProtocol, TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
-import { type Channel, dial } from "../../control-plane-test/test/channel.ts";
+import type { Channel, HostLine } from "../../control-plane-test/test/channel.ts";
+import { dialSigned } from "../../control-plane-test/test/signed-host.ts";
 import { claimTurn, completeTurn, storeSnapshot, type TurnOffer } from "../../control-plane-test/test/turns.ts";
 import { linkInstallation, storeApp } from "../src/github-store.ts";
 import { ANTIGRAVITY_VERSION, CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
@@ -70,13 +71,14 @@ export const harness = createTestHarness({
         },
       },
     },
-    supervisorApiAt(),
+    supervisorApiAt("localhost"),
   ],
 });
 
 export const worker = harness.getWorker();
 export const personaIds = { ClaudeCode: "", Antigravity: "" };
-export const origin = (await harness.listen()).url.href;
+const origin = (await harness.listen()).url.href;
+export const supervisorApi = origin.replace(new URL(origin).hostname, "localhost");
 await worker.applyD1Migrations("DB");
 export const env = (await worker.getEnv()) as LocalEnv;
 buckets.resolve({ [env.R2_BUCKET_NAME]: env.STORE });
@@ -91,9 +93,9 @@ export const enrol = async (hostId: string, architecture: "Amd64" | "Arm64"): Pr
   );
 };
 
-export const connect = (hostId: string, received = 0): Channel => {
+export const connect = (hostId: string, line?: HostLine): Channel => {
   const guestProtocol = { guestProtocolOldest: GuestProtocol.Oldest, guestProtocolVersion: GuestProtocol.Version };
-  return dial({ origin, hostId, key: keys.privateKey, guestProtocol, received });
+  return dialSigned({ origin: supervisorApi, hostId, key: keys.privateKey, guestProtocol, line });
 };
 
 export const tenant = () => env.TENANT.getByName("tenant");
@@ -260,7 +262,7 @@ for (const harness of ["ClaudeCode", "Antigravity"] as const) {
   personaIds[harness] = persona.value.personaId;
 }
 
-export const reconnect = async (hostId: string, received = 0): Promise<void> => {
-  host = connect(hostId, received);
+export const reconnect = async (hostId: string, line?: HostLine): Promise<void> => {
+  host = connect(hostId, line);
   await host.welcome;
 };

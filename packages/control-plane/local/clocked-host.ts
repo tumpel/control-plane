@@ -3,7 +3,8 @@ import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { CloseCode } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
-import { type Channel, dial as dialHost, type HostMessage } from "../../control-plane-test/test/channel.ts";
+import type { Channel, HostLine, HostMessage } from "../../control-plane-test/test/channel.ts";
+import { dialSigned } from "../../control-plane-test/test/signed-host.ts";
 import { turnSnapshotIdOf } from "../src/id.ts";
 import { tenantApi } from "../src/tenant-api.ts";
 import { emptySessionDetails, emptyTurnDetails, type SnapshotRequest } from "../src/tenant-records.ts";
@@ -67,7 +68,7 @@ export const harness = createTestHarness({
         SECRETS_KEK,
       },
     },
-    supervisorApiAt(),
+    supervisorApiAt("localhost"),
   ],
 });
 
@@ -75,6 +76,7 @@ export const worker = harness.getWorker();
 const keys = generateKeyPairSync("ed25519");
 const publicKey = Buffer.from(keys.publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
 export const origin = (await harness.listen()).url.href;
+const supervisorApi = origin.replace(new URL(origin).hostname, "localhost");
 await worker.applyD1Migrations("DB");
 export const env = (await worker.getEnv()) as LocalEnv;
 
@@ -219,8 +221,8 @@ export const enrol = async (hostId: string): Promise<void> => {
   );
 };
 
-export const dial = async (hostId: string, received = 0, protocolVersion?: number): Promise<Channel> => {
-  const channel = dialHost({ origin, hostId, key: keys.privateKey, received, protocolVersion });
+export const dial = async (hostId: string, line?: HostLine): Promise<Channel> => {
+  const channel = dialSigned({ origin: supervisorApi, hostId, key: keys.privateKey, line });
   await channel.welcome;
   return channel;
 };

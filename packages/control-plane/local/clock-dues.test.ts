@@ -1,17 +1,14 @@
 import assert from "node:assert/strict";
 import { after, type TestContext, test } from "node:test";
-import { CloseCode } from "@tumpel/schemas";
 import { DAY, MINUTE, openCrew, PERSON } from "./foreman-crew.ts";
-import { type Address, env, harness, openTenant, planFor, supervisorApi, type Told } from "./hosted-tenant.ts";
+import { harness, type Told } from "./hosted-tenant.ts";
 
-const LAST_ALARM_RETRY = 6;
-const MOVED: Address = { origin: supervisorApi };
 const NIGHTLY = { kind: "Cron", expression: "0 3 * * *", timeZone: "UTC" };
 
 after(() => harness.close());
 
-const openClocked = async (t: TestContext, tenantId: string, address = MOVED) => {
-  const crew = await openCrew(t, tenantId, address);
+const openClocked = async (t: TestContext, tenantId: string) => {
+  const crew = await openCrew(t, tenantId);
   const { tenant, call } = crew;
   const told = async () => new Map((await tenant().takeTold()).map((each) => [each.name, each]));
   return {
@@ -34,7 +31,7 @@ const openClocked = async (t: TestContext, tenantId: string, address = MOVED) =>
   };
 };
 
-test("a session behind the supervisor API stops when its time rings, once, and no alarm is set for it", async (t) => {
+test("a session stops when its time rings, once, and no alarm is set for it", async (t) => {
   const { tenant, told, ring, startJob, complete, sessionOf, channel } = await openClocked(t, "steps");
   const job = await startJob({});
   await told();
@@ -54,60 +51,18 @@ test("a session behind the supervisor API stops when its time rings, once, and n
   assert.deepEqual([...(await told()).keys()], []);
 });
 
-test("at the old address the alarm does everything that waits and the clock hears nothing", async (t) => {
-  const { tenant, told, startJob, complete, sessionOf, wakeAt, turnsOf, foreman } = await openClocked(t, "alarmed", {});
-  const job = await startJob({});
-  await complete(job);
-  await wakeAt(foreman, "later");
-  const before = await turnsOf(foreman);
-  assert.notEqual(await tenant().alarmAt(), null);
-  await tenant().pass(MINUTE);
-  await tenant().ring();
-  assert.equal(await turnsOf(foreman), before + 1);
-  await tenant().pass(5 * MINUTE);
-  await tenant().ring();
-  assert.equal((await sessionOf(job.sessionId)).state, "Stopping");
-  assert.deepEqual([...(await told()).keys()], []);
-});
-
 test("a clock that does not answer refuses the message of a host, and hears the time when the host sends it again", async (t) => {
-  const { tenant, told, startJob, complete, channel, reconnect, foreman } = await openClocked(t, "refused");
+  const { tenant, told, startJob, fail } = await openClocked(t, "refused");
   const job = await startJob({});
   await told();
-  const refused = channel();
   await tenant().failNext("Clock");
-  void complete(job);
-  assert.equal((await refused.closed).code, CloseCode.StoreFailed);
-  await reconnect([foreman, job.sessionId], MOVED);
-  await Promise.all(refused.unacked().map(channel().send));
+  await assert.rejects(fail(job));
+  await fail(job);
   assert.ok((await told()).has(`session-step/${job.sessionId}`));
 });
 
-test("a host that moves hands its times to the clock, and one that moves back sets the alarm again", async (t) => {
-  const crew = await openClocked(t, "moved", {});
-  const { tenant, told, reconnect, foreman, subscriptionId, schedule } = crew;
-  const nightly = await schedule("nightly", NIGHTLY);
-  await reconnect([foreman], MOVED);
-  const names = [`session-step/${foreman}`, `subscription/${subscriptionId}`, `trigger/${nightly}`];
-  const handed = await told();
-  for (const name of names) assert.ok(handed.get(name)?.work, name);
-
-  await reconnect([foreman], {});
-  assert.notEqual(await tenant().alarmAt(), null);
-  await told();
-  await schedule("second", NIGHTLY);
-  assert.equal((await told()).size, 0);
-});
-
-test("a host that starts to sign its requests hands its times to the clock", async (t) => {
-  const { told, reconnect, foreman, subscriptionId } = await openClocked(t, "signs", {});
-  await reconnect([foreman], { ...MOVED, signed: true });
-  const handed = await told();
-  for (const name of [`session-step/${foreman}`, `subscription/${subscriptionId}`]) assert.ok(handed.get(name)?.work);
-});
-
-test("a trigger tells the clock each change of its times, and at the old address its ring does nothing", async (t) => {
-  const { tenant, call, told, ring, reconnect, schedule, wakeAt, turnsOf, foreman } = await openClocked(t, "triggers");
+test("a trigger tells the clock each change of its times", async (t) => {
+  const { tenant, call, told, schedule } = await openClocked(t, "triggers");
   await told();
   const nightly = await schedule("nightly", NIGHTLY);
   assert.equal((await told()).get(`trigger/${nightly}`)?.cron, NIGHTLY.expression);
@@ -122,15 +77,6 @@ test("a trigger tells the clock each change of its times, and at the old address
     assert.ok(change, operation);
     assert.equal(change.cron, cron, operation);
   }
-
-  const [once] = (await wakeAt(foreman, "once").then(told)).values();
-  await reconnect([foreman], {});
-  const before = await turnsOf(foreman);
-  await tenant().pass(MINUTE);
-  await ring(once);
-  assert.equal(await turnsOf(foreman), before);
-  await tenant().ring();
-  assert.equal(await turnsOf(foreman), before + 1);
 });
 
 test("the clock hears the stored moment of a cron trigger, also when it has passed", async (t) => {
@@ -162,15 +108,18 @@ test("a cron trigger starts a session when its moment rings, and stays armed", a
   assert.ok((due as { dueAt: string }).dueAt > armed.dueAt);
 });
 
-test("the end of one subscription leaves another that is over too to its own ring", async (t) => {
-  const { tenant, store, told, ring, foreman, subscriptionId, plan } = await openClocked(t, "expiry");
-  const other = await plan(foreman);
-  const end = (await told()).get(`subscription/${subscriptionId}`);
+test("a subscription ends when its time rings, also when its session has not started", async (t) => {
+  const { tenant, store, told, ring, start, foreman, subscriptionId, plan } = await openClocked(t, "expiry");
+  const { sessionId } = await start({}, await tenant().pass(0));
+  const queued = await plan(sessionId);
+  const ends = await told();
   await tenant().pass(DAY);
-  await ring(end);
-  assert.deepEqual(await store("SELECT subscription_id AS id FROM subscription_records WHERE state != 'Ended'"), [
-    { id: other },
-  ]);
+  for (const id of [subscriptionId, queued]) await ring(ends.get(`subscription/${id}`));
+  for (const [table, id] of [
+    ["subscription_records", foreman],
+    ["queued_start_subscriptions", sessionId],
+  ])
+    assert.deepEqual(await store(`SELECT state FROM ${table} WHERE session_id = '${id}'`), [{ state: "Ended" }]);
 });
 
 test("a person's change is answered while the clock is down, and the alarm only tells the clock again", async (t) => {
@@ -181,49 +130,18 @@ test("a person's change is answered while the clock is down, and the alarm only 
   const first = await wakeAt(foreman, "first");
   assert.notEqual(await tenant().alarmAt(), null);
   await tenant().pass(MINUTE);
-  await assert.rejects(tenant().ring());
-  assert.equal(await tenant().alarmAt(), null);
+  await tenant().ring();
+  assert.equal((await told()).size, 0);
 
-  await tenant().failNext("Clock", 2);
-  const second = await wakeAt(foreman, "second");
   await tenant().pass(MINUTE);
   await tenant().ring();
-  const names = [...(await told()).keys()];
-  for (const triggerId of [first, second]) assert.ok(names.includes(`trigger/${triggerId}`));
+  assert.deepEqual([...(await told()).keys()], [`trigger/${first}`]);
   assert.equal(await turnsOf(foreman), 1);
-});
-
-test("the alarm's last try leaves an alarm for a time that comes later and that the clock did not take", async (t) => {
-  const { tenant, store, told, wakeAt, foreman } = await openClocked(t, "last-try");
-  await told();
-  await tenant().failNext("Clock", 2);
-  await wakeAt(foreman, "later");
-  await tenant().pass(MINUTE / 2);
-  await assert.rejects(tenant().ring(LAST_ALARM_RETRY));
-  const [wake] = await store("SELECT due_at AS dueAt FROM wake_schedules");
-  assert.equal(await tenant().alarmAt(), Date.parse((wake as { dueAt: string }).dueAt));
-});
-
-test("a ring for a trigger that was paused at the old address cancels its schedule", async (t) => {
-  const { tenant, call, told, ring, reconnect, schedule, foreman } = await openClocked(t, "paused");
-  const name = `trigger/${await schedule("nightly", NIGHTLY)}`;
-  const nightly = (await told()).get(name);
-  await reconnect([foreman], {});
-  await call("pauseTrigger", { triggerId: name.replace("trigger/", ""), now: await tenant().pass(0) });
-  await reconnect([foreman], MOVED);
-  assert.ok(!(await told()).has(name));
-  await ring(nightly);
-  assert.deepEqual((await told()).get(name), { name });
 });
 
 test("a trigger that finds its host offline goes with a later try, and only the last try refuses it", async (t) => {
   const crew = await openClocked(t, "offline");
-  const { tenant, call, told, ring, reconnect, wakeAt, claimOffer, turnsOf, eventsOf, foreman, channel } = crew;
-  const goOffline = async (): Promise<void> => {
-    channel().close();
-    await env.HOST.getByName("offline").untilClosed();
-    await call("hostGone", { hostId: "offline", heardAt: new Date(await tenant().pass(0)).toISOString() });
-  };
+  const { tenant, told, ring, reconnect, wakeAt, claimOffer, turnsOf, eventsOf, foreman } = crew;
   const wakes = [];
   for (const name of ["later", "never"]) {
     const triggerId = await wakeAt(foreman, name);
@@ -231,26 +149,25 @@ test("a trigger that finds its host offline goes with a later try, and only the 
   }
   const [later, never] = wakes;
   await tenant().pass(MINUTE);
-  await goOffline();
   await assert.rejects(ring(later));
   assert.equal(await turnsOf(foreman), 1);
-  await reconnect([foreman], MOVED);
+  await reconnect([foreman]);
   await ring(later);
   assert.match((await claimOffer()).prompt, /look again/);
-  await goOffline();
+  await tenant().pass(MINUTE);
   await ring(never, true);
   assert.equal((await eventsOf(foreman)).filter((event) => event === "TriggerStartRefused").length, 1);
 });
 
 test("a person's turn that waited for its plan and finds its host silent goes with a later try", async (t) => {
-  const { tenant, told, ring, startJob, fail, claimOffer, turnsOf, line } = await openClocked(t, "resent");
+  const { tenant, told, ring, startJob, fail, claimOffer, turnsOf, channel } = await openClocked(t, "resent");
   const job = await startJob({});
   await fail(job, new Date((await tenant().pass(0)) + MINUTE).toISOString());
   const resend = (await told()).get(`resend/${job.sessionId}`);
   await tenant().pass(2 * MINUTE);
-  line.answers = false;
+  channel().line.answers = false;
   await assert.rejects(ring(resend));
-  line.answers = true;
+  channel().line.answers = true;
   await ring(resend);
   await ring(resend);
   assert.equal((await claimOffer()).prompt, job.prompt);
@@ -266,50 +183,4 @@ test("a snapshot that has to go later waits on the deletion queue, and no alarm 
   assert.ok(delay > 50 && delay <= 60, `the deletion waits ${delay} seconds`);
   assert.deepEqual(others, []);
   assert.equal(await tenant().alarmAt(), null);
-});
-
-test("with a host on each address a restart tells the clock nothing, and a new release tells it everything", async (t) => {
-  const { tenant, call, store, runTurn, connect } = await openTenant("mixed", ["new", "old"]);
-  const channels = {
-    new: await connect("new", [], 0, MOVED),
-    old: await connect("old", []),
-  };
-  for (const [hostId, channel] of Object.entries(channels)) {
-    t.after(() => channel.close());
-    await runTurn(hostId, hostId, 64);
-    const failedAt = new Date(await tenant().pass(0)).toISOString();
-    await channel.send({ type: "TurnFailed", turnId: hostId, reason: "HarnessExited", detail: "ended", failedAt });
-  }
-  const states = () => store("SELECT session_id AS id, state FROM session_records ORDER BY session_id");
-  const idle = [
-    { id: "new", state: "Idle" },
-    { id: "old", state: "Idle" },
-  ];
-  assert.deepEqual(await states(), idle);
-  const { subscription } = await planFor(call, "new", { now: await tenant().pass(0) });
-  assert.ok(subscription);
-  await tenant().takeTold();
-
-  await assert.rejects(tenant().reset());
-  await call("listHostUsage", {});
-  assert.deepEqual(await tenant().takeTold(), []);
-
-  await assert.rejects(tenant().reset("mixed"));
-  await call("listHostUsage", {});
-  const told = await tenant().takeTold();
-  const names = ["session-step/new", `subscription/${subscription.subscriptionId}`];
-  assert.deepEqual(told.map(({ name }) => name).toSorted(), names);
-  const [due] = await store("SELECT details ->> '$.due.dueAt' AS at FROM session_records WHERE session_id = 'old'");
-  assert.equal(await tenant().alarmAt(), (due as { at: number }).at);
-
-  await tenant().pass(6 * MINUTE);
-  await tenant().ring();
-  assert.deepEqual(await states(), [idle[0], { id: "old", state: "Stopping" }]);
-  const step = told.find(({ name }) => name === "session-step/new");
-  assert.ok(step?.work && step.dueAt);
-  await tenant().due(step.work, step.dueAt, false);
-  assert.deepEqual(await states(), [
-    { id: "new", state: "Stopping" },
-    { id: "old", state: "Stopping" },
-  ]);
 });
