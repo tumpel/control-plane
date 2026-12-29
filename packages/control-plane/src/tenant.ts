@@ -3,6 +3,7 @@ import {
   BoxMemoryLimit,
   HostMessageSchema,
   HostReportSchema,
+  MetricBatchSchema,
   type PersonaPatchChangeSchema,
   type RecordSendRefusalResultSchema,
   type RecordStartRefusalResultSchema,
@@ -146,6 +147,7 @@ import {
 import { type Ring, tryAgainLater } from "./tenant-due.ts";
 import { eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { openOrdersOf, serveHost, storeHostMessage } from "./tenant-hosts.ts";
+import type { Question } from "./tenant-line.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import {
   memberRows,
@@ -177,6 +179,7 @@ import type {
   OutsideCall,
   OutsideCallEnd,
   OutsideWork,
+  RecordMetrics,
   TenantHosts,
   TenantWork,
   Verdicts,
@@ -793,7 +796,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     }
   }
 
-  async turnReady(hostId: string, ready: TurnReady): Promise<void> {
+  async turnReady(hostId: string, ready: TurnReady | Question): Promise<void> {
     await this.serveWork("turnReady", async () => {
       await this.turnReadyOn(this.tenantName(), hostId, ready);
       await this.finish();
@@ -851,7 +854,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     });
     const { stored, memory } = splitTurnMemory(report.telemetry);
     if (memory.length > 0) recordTurnMemory(this.tenantDb, hostId, memory);
-    this.ctx.waitUntil(this.telemetry.record(tenantId, hostId, stored));
+    await this.telemetry.keep(this.env.WORK, tenantId, hostId, report.sentAt, stored);
     const { holds, orders } = await this.standingOf(hostId);
     const { memoryOversubscriptionPercent } = await this.hostEntry(tenantId, hostId);
     const openOrders = openOrdersOf([...next, ...orders, ...(await this.openSetupOrders(tenantId, hostId, now))]);
@@ -875,8 +878,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
           throw causeOf(failure);
         },
       );
-      const freed = this.freedReady(hostId);
-      if (freed !== undefined) await this.turnReady(hostId, freed);
+      const question = this.questionsOn(hostId).find(({ sessionId }) => !this.answering.has(sessionId));
+      if (question !== undefined) await this.turnReady(hostId, question);
       return stored;
     });
     if ("unprocessed" in answer) throw new Error(answer.unprocessed);
@@ -913,6 +916,12 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       if (work.type === "CallWebhook") this.webhookCallEnded(this.tenantName(), work, end);
       else this.pushCallEnded(work, end, lastTry);
     });
+  }
+
+  async recordMetrics({ hostId, metrics }: RecordMetrics): Promise<void> {
+    await this.serveWork("recordMetrics", () =>
+      this.telemetry.record(this.tenantName(), hostId, MetricBatchSchema.parse(metrics)),
+    );
   }
 
   judgement({ turnId }: JudgeTurn): Promise<Judgement | NothingToDo> {
@@ -1047,7 +1056,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   private async finish(): Promise<void> {
     const tenantId = this.tenantName();
     await this.tellHosts();
-    await this.answerReadies(tenantId);
+    await this.answerFreed(tenantId);
     await this.advanceDrains(tenantId, Date.now());
     await this.offerDue(tenantId);
     const subscriptionDirty = this.takeSubscriptionAlarmDirty();

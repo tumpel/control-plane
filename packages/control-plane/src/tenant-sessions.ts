@@ -274,7 +274,7 @@ import type { TenantInput, TenantResult, Unprocessed } from "./tenant-api.ts";
 import { ClockNotes } from "./tenant-due.ts";
 import { type NewTenantEvent, storedPayload } from "./tenant-events.ts";
 import { type HostLink, online, requestSignedAt, SignedHost } from "./tenant-hosts.ts";
-import { type Given, HostLine, type LineTurn, PROMPT_ON_HOST } from "./tenant-line.ts";
+import { type Given, HostLine, type LineTurn, PROMPT_ON_HOST, type Question } from "./tenant-line.ts";
 import {
   bootOf,
   emptySessionDetails,
@@ -752,6 +752,7 @@ const ON_HOST = ["Starting", "Running", "Idle", "Stopping", "Suspended"];
 const RECALL_TOKEN_VARIABLE = "CDE_CONNECTOR_RECALL";
 const RECALL_ENDPOINT_VARIABLE = "RECALL_ENDPOINT";
 const IN_FLIGHT = ["Offered", "Running"];
+const BUSY = ["Running", "Stopping"];
 const MIB = 1024 ** 2;
 
 export type TenantHostMessage = Exclude<HostMessage, SupervisorUpdateMessage | TurnReady>;
@@ -1120,9 +1121,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private readonly runningTails = new Map<string, Promise<RunningTail>>();
   private readonly dispatchingOffers = new Map<string, DispatchingOffer>();
   private readonly offeringTurns = new Set<string>();
+  protected readonly answering = new Set<string>();
+  private readonly freed = new Set<string>();
   protected readonly work = new CollectedWork(() => this.ctx.storage);
   protected readonly revoking = new Map<string, Promise<void>>();
-  private readonly unansweredReadies = new Map<string, { hostId: string; ready: TurnReady }>();
   protected readonly line = new HostLine(
     () => this.ctx.storage,
     (hostId) => this.host(hostId),
@@ -1130,7 +1132,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected readonly records = new TenantRecords(
     () => this.ctx.storage,
     (sessionIds) => this.settleRest(sessionIds),
-    (before, session) => this.sessionStored(before, session),
+    (before, session) => {
+      this.noteFreed(before, session);
+      this.sessionStored(before, session);
+    },
   );
   protected readonly clock = new ClockNotes(() => this.ctx.storage);
   protected readonly refusedTurns = new Map<string, Set<string>>();
@@ -5155,9 +5160,28 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Sent", turn: { ...waiting, prompt: send.prompt } };
   }
 
-  protected async turnReadyOn(tenantId: string, hostId: string, ready: TurnReady): Promise<void> {
+  protected async turnReadyOn(tenantId: string, hostId: string, ready: TurnReady | Question): Promise<void> {
     const { sessionId } = ready;
-    this.unansweredReadies.delete(sessionId);
+    this.answering.add(sessionId);
+    try {
+      const asked = "waiting" in ready ? ready : await this.askedAgain(ready);
+      if (asked !== null) await this.answerReady(tenantId, hostId, asked);
+    } finally {
+      this.answering.delete(sessionId);
+    }
+  }
+
+  private async askedAgain({ hostId, sessionId, turnId, boxId }: Question): Promise<TurnReady | null> {
+    const turnIds = this.line.of(sessionId).map((turn) => turn.turnId);
+    const waiting = await this.line.prompts(hostId, turnIds);
+    if (waiting === null || this.line.turn(turnId)?.hostId !== hostId) return null;
+    if (waiting.some((turn) => turn.turnId === turnId)) return { type: "TurnReady", sessionId, boxId, waiting };
+    this.line.ask(turnId, null);
+    return null;
+  }
+
+  private async answerReady(tenantId: string, hostId: string, ready: TurnReady): Promise<void> {
+    const { sessionId, boxId } = ready;
     const { ofOthers } = await this.misaskedTurns(hostId, ready);
     const waiting = ready.waiting.filter(({ turnId }) => !ofOthers.includes(turnId));
     const turnIds = waiting.map(({ turnId }) => turnId);
@@ -5168,28 +5192,34 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (turnId === undefined) throw new Error(`host ${hostId} asked for no turn of session ${sessionId}`);
     const own = { ...ready, waiting };
     if (this.line.turn(turnId)?.hostId === hostId && !(await this.takeFromLine(tenantId, hostId, turnId, own))) {
-      if (this.sessionBusy(sessionId)) this.unansweredReadies.set(sessionId, { hostId, ready });
+      this.line.ask(turnId, this.sessionBusy(sessionId) ? { boxId } : null);
       return;
     }
     const turn = this.turnRow(turnId);
     const goes = turn !== null && this.awaitsClaim(turn, hostId, turn.box_id);
-    if (goes && (await this.goFromLine(tenantId, hostId, turn, ready.boxId))) return;
+    if (goes && (await this.goFromLine(tenantId, hostId, turn, boxId))) return;
     const notWanted = turnIds.filter((each) => this.line.turn(each)?.hostId !== hostId);
     await this.host(hostId).send({ type: "TurnWithdrawn", turnId, notWantedTurnIds: notWanted });
   }
 
   private sessionBusy(sessionId: string): boolean {
-    return ["Running", "Stopping"].includes(this.sessionOrStart(sessionId)?.state ?? "");
+    return BUSY.includes(this.sessionOrStart(sessionId)?.state ?? "");
   }
 
-  protected async answerReadies(tenantId: string): Promise<void> {
-    for (const [sessionId, { hostId, ready }] of this.unansweredReadies)
-      if (!this.signsRequests(hostId) && !this.sessionBusy(sessionId)) await this.turnReadyOn(tenantId, hostId, ready);
+  private noteFreed(before: SessionRecord | null, { sessionId, state }: SessionRecord): void {
+    if (before !== null && BUSY.includes(before.state) && !BUSY.includes(state)) this.freed.add(sessionId);
   }
 
-  protected freedReady(hostId: string): TurnReady | undefined {
-    const waiting = [...this.unansweredReadies.values()].filter((each) => each.hostId === hostId);
-    return waiting.find(({ ready }) => !this.sessionBusy(ready.sessionId))?.ready;
+  protected async answerFreed(tenantId: string): Promise<void> {
+    const freed = [...this.freed];
+    this.freed.clear();
+    for (const question of freed.flatMap((sessionId) => this.line.questionsOf(sessionId)))
+      if (!this.signsRequests(question.hostId) && !this.sessionBusy(question.sessionId))
+        await this.turnReadyOn(tenantId, question.hostId, question);
+  }
+
+  protected questionsOn(hostId: string): Question[] {
+    return this.line.questionsOn(hostId).filter(({ sessionId }) => !this.sessionBusy(sessionId));
   }
 
   private async takeFromLine(

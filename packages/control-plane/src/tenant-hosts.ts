@@ -77,7 +77,6 @@ export const storeHostMessage = async (
 ): Promise<TenantResult<"hostMessage">> => {
   const tenant = tenantApi(tenants, tenantId);
   if (isSupervisorUpdate(message)) {
-    if (message.type === "SupervisorUpdateStep" && message.phase === "WaitingForIdle") return { reply: null };
     await tenant.call("supervisorUpdate", { hostId, message });
     return { reply: null };
   }

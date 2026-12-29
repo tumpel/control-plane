@@ -50,6 +50,7 @@ type LocalEnv = {
         takeQueued(): Promise<WorkMessage[]>;
         takeListed(): Promise<string[]>;
         takeHeard(): Promise<string[]>;
+        takeDeliveries(count: number): Promise<{ metrics: unknown; stored: boolean }[]>;
         takeTold(): Promise<Told[]>;
         ringForReal(): Promise<void>;
         takeDeletionDelays(): Promise<(number | undefined)[]>;
@@ -121,6 +122,10 @@ const SIGNED_HOSTS = [
   "overtaken",
   "snapping",
   "signs",
+  "stored-points",
+  "stored-pair",
+  "stored-step",
+  "stored-question",
   "unstored",
   ...REVOKED_HOSTS,
 ];

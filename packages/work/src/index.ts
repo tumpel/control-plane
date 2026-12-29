@@ -50,6 +50,7 @@ const perform = async (env: Env, tenantId: string, workId: string, work: Work, l
   if (work.type === "JudgeTurn") return judgeTurn(env, tenantId, work, lastTry);
   const tenant = env.TENANT.getByName(tenantId);
   if (work.type === "WakeSubscription") return within(TENANT_TIMEOUT_MS, "the tenant", tenant.wakeSubscription(work));
+  if (work.type === "RecordMetrics") return within(TENANT_TIMEOUT_MS, "the tenant", tenant.recordMetrics(work));
   if (work.type !== "CallWebhook" && work.type !== "SendPush")
     return within(
       TENANT_TIMEOUT_MS,

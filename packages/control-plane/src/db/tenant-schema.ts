@@ -331,6 +331,7 @@ export const lineTurns = sqliteTable(
     sender: text("sender").notNull(),
     model: text("model").notNull(),
     createdAt: integer("created_at").notNull(),
+    asked: text("asked").notNull().default(sql`'{}'`),
   },
   (table) => [
     index("line_turns_host").on(table.hostId),

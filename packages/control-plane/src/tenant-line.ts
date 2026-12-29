@@ -1,6 +1,6 @@
-import { type and, asc, count, eq } from "drizzle-orm";
+import { and, asc, count, eq, ne } from "drizzle-orm";
 import { errorOf } from "./backoff.ts";
-import type { HostOrder, OrderAnswer } from "./channel/protocol.ts";
+import type { HostOrder, OrderAnswer, TurnReady } from "./channel/protocol.ts";
 import { type DurableStorage, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { inJsonList, rowId } from "./db/values.ts";
@@ -14,13 +14,20 @@ const { lineTurns } = tenantSchema;
 
 export const PROMPT_ON_HOST = "The host of this turn holds its prompt and has not sent it yet";
 
-export type LineTurn = Omit<typeof lineTurns.$inferSelect, "sender"> & { sender: SentBy };
+export type LineTurn = Omit<typeof lineTurns.$inferSelect, "sender" | "asked"> & { sender: SentBy };
+
+export type Question = { hostId: string; sessionId: string; turnId: string; boxId: string | undefined };
 
 export type Given<Stored> =
   | { kind: "Taken"; stored: Stored }
   | { kind: "Unanswered"; answer: Exclude<OrderAnswer, { type: "OrderTaken" }> | OrderUnanswered };
 
-const toLineTurn = (row: typeof lineTurns.$inferSelect): LineTurn => ({ ...row, sender: JSON.parse(row.sender) });
+const NOT_ASKED = "{}";
+
+const toLineTurn = ({ asked: _, ...row }: typeof lineTurns.$inferSelect): LineTurn => ({
+  ...row,
+  sender: JSON.parse(row.sender),
+});
 
 export class HostLine {
   private readonly storage: () => DurableStorage;
@@ -75,6 +82,38 @@ export class HostLine {
       .insert(lineTurns)
       .values({ ...turn, sender: JSON.stringify(sender) })
       .run();
+  }
+
+  ask(turnId: string, asked: { boxId: string | undefined } | null): void {
+    this.db()
+      .update(lineTurns)
+      .set({ asked: asked === null ? NOT_ASKED : JSON.stringify({ boxId: asked.boxId ?? null }) })
+      .where(eq(lineTurns.turnId, turnId))
+      .run();
+  }
+
+  questionsOn(hostId: string): Question[] {
+    return this.questions(eq(lineTurns.hostId, hostId));
+  }
+
+  questionsOf(sessionId: string): Question[] {
+    return this.questions(eq(lineTurns.sessionId, sessionId));
+  }
+
+  private questions(where: ReturnType<typeof eq>): Question[] {
+    const { hostId, sessionId, turnId, asked } = lineTurns;
+    return this.db()
+      .select({ hostId, sessionId, turnId, asked })
+      .from(lineTurns)
+      .where(and(where, ne(asked, NOT_ASKED)))
+      .all()
+      .map(({ asked, ...question }) => ({ ...question, boxId: JSON.parse(asked).boxId ?? undefined }));
+  }
+
+  async prompts(hostId: string, turnIds: string[]): Promise<TurnReady["waiting"] | null> {
+    const read = { type: "LineRead" as const, turnIds: turnIds.slice(0, TURNS_PER_ORDER) };
+    const answer = await this.order(hostId, read, Date.now());
+    return answer.type === "LineTurns" ? answer.waiting : null;
   }
 
   take(turnIds: string[]): void {

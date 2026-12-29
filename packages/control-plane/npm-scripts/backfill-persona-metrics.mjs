@@ -117,7 +117,10 @@ const main = async () => {
       return answer.value;
     };
     const record = async (batch) => {
-      for (const part of metricBatches(batch, METRICS_LIMITS)) await metrics.record(part);
+      for (const part of metricBatches(batch, METRICS_LIMITS)) {
+        const { refusal } = await metrics.record(part);
+        if (refusal !== undefined) throw new Error(refusal);
+      }
     };
     const pageEvents = async (events, after) =>
       (await call("listEvents", { tenantId, afterEventId: after, events, sessionId: null, triggerId: null })).listed;

@@ -1,9 +1,9 @@
-import { z } from "zod";
 import type { MetricBatch } from "./channel/protocol.ts";
 import type { Env } from "./index";
 import { metricSink } from "./metrics-sink.ts";
 import {
   builtInRefusal,
+  fitsRecord,
   kindRefusal,
   METRICS_LIMITS,
   metricBatches,
@@ -12,14 +12,13 @@ import {
   pointCount,
 } from "./metrics-store.ts";
 import { type TenantNamespace, tenantApi } from "./tenant-api.ts";
+import { SEND_TIMEOUT_MS } from "./tenant-work.ts";
 import { costTurnIds, stampTurnPoints } from "./turn-metrics.ts";
+import { within } from "./within.ts";
+import type { WorkMessage } from "./work.ts";
 
 const METRIC_KIND_PREFIX = "metricKind:";
 const STORAGE_KEYS_PER_CALL = 128;
-
-const STORE_ON_PREVIOUS_CODE = undefined;
-
-const RecordedKindsSchema = z.array(z.object({ metric: z.string(), kind: z.string() }));
 
 const chunksOf = <T>(items: T[]): T[][] =>
   Array.from({ length: Math.ceil(items.length / STORAGE_KEYS_PER_CALL) }, (_, index) =>
@@ -36,6 +35,22 @@ export class HostTelemetry {
     this.env = env;
     this.storage = storage;
     this.tenants = tenants;
+  }
+
+  async keep(
+    queue: Queue<WorkMessage>,
+    tenantId: string,
+    hostId: string,
+    sentAt: string,
+    batch: MetricBatch,
+  ): Promise<void> {
+    if (metricsOf(batch).length === 0) return;
+    const kept = metricBatches(batch, METRICS_LIMITS).map((metrics, part) => {
+      if (!fitsRecord(metrics, METRICS_LIMITS)) return this.record(tenantId, hostId, metrics);
+      const work = { type: "RecordMetrics" as const, hostId, metrics };
+      return queue.sendBatch([{ body: { workId: `metrics/${hostId}/${sentAt}/${part}`, tenantId, work } }]);
+    });
+    await within(SEND_TIMEOUT_MS, "the work queue", Promise.all<unknown>(kept));
   }
 
   record(tenantId: string, hostId: string, batch: MetricBatch): Promise<void> {
@@ -73,14 +88,14 @@ export class HostTelemetry {
     }
     const metrics = this.env.TENANT_METRICS.getByName(tenantId);
     for (const part of metricBatches(batch, METRICS_LIMITS)) {
-      const recorded: unknown = await metrics.record(part).catch((error: unknown) => {
+      const recorded = await metrics.record(part);
+      if ("refusal" in recorded) {
         console.error(
-          `TelemetryRejected: host ${hostId} sent a telemetry batch the metrics store refused: ${error instanceof Error ? error.message : String(error)}`,
+          `TelemetryRejected: host ${hostId} sent a telemetry batch the metrics store refused: ${recorded.refusal}`,
         );
-        return [];
-      });
-      const kinds = recorded === STORE_ON_PREVIOUS_CODE ? [] : RecordedKindsSchema.parse(recorded);
-      for (const fresh of chunksOf(kinds.filter(({ metric }) => !known.has(metric)))) {
+        continue;
+      }
+      for (const fresh of chunksOf(recorded.kinds.filter(({ metric }) => !known.has(metric)))) {
         await this.storage.put(
           Object.fromEntries(fresh.map(({ metric, kind }) => [METRIC_KIND_PREFIX + metric, kind])),
         );
