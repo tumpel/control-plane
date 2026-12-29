@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { claimTurn, goTurn } from "../../control-plane-test/test/turns.ts";
 import { harness, planFor, supervisorApi } from "./hosted-tenant.ts";
-import { failure, openLine } from "./open-line.ts";
+import { failure, openLine, PERSON } from "./open-line.ts";
 
 after(() => harness.close());
 
@@ -221,4 +221,54 @@ test("a steer that a host took but never delivered goes out again when the host 
   const back = await reconnect([turnId]);
   const again = await back.next("TurnSteer");
   assert.deepEqual([again.turnId, again.steerId, again.prompt], [turnId, steerId, "left"]);
+});
+
+test("a wake that Tumpel sends waits for a host that reconnects, and is refused when the host is offline", async (t) => {
+  const { tenant, call, channel, start, startNow, send, complete, disconnect, reconnect } = await openLine(
+    t,
+    "rewoken",
+  );
+  const pushed = await startNow();
+  await complete(await goTurn(channel(), pushed.sessionId));
+  const scheduled = await startNow();
+  await complete(await goTurn(channel(), scheduled.sessionId));
+  const now = Date.now();
+  const by = { principalId: "principal", caller: PERSON, now };
+  const wakeOnPush = async (sessionId: string): Promise<void> => {
+    const source = { kind: "GitHub", event: "push", conditions: [] };
+    const triggers = [{ triggerId: `push-${sessionId}`, source, prompt: "pushed" }];
+    await call("setWakeTriggers", { sessionId, wakeName: "push", triggers, ...by });
+  };
+  const push = async (sessionId: string): Promise<string> => {
+    const fired = { kind: "Matched", prompt: "pushed", repository: "https://github.com/a/b" };
+    const input = { triggerId: `push-${sessionId}`, deliveryId: "delivery", fired, now: await tenant().pass(0) };
+    return ((await call("triggerFired", input)) as { fired: { kind: string } }).fired.kind;
+  };
+  await wakeOnPush(pushed.sessionId);
+  const source = { kind: "Schedule", when: { kind: "At", at: new Date(now + 60_000).toISOString() } };
+  const trigger = { name: "later", source, personaId: "persona", sessionId: scheduled.sessionId, prompt: "scheduled" };
+  await call("createTrigger", { trigger, ...by });
+
+  const received = channel().received();
+  await disconnect();
+  assert.equal((await send(pushed.sessionId, "from a person")).kind, "Unplaced");
+  assert.equal(await push(pushed.sessionId), "Sent");
+  await tenant().pass(60_000);
+  await tenant().ring();
+  const back = await reconnect([], received);
+  const offers = [await back.next("TurnOffer"), await back.next("TurnOffer")];
+  assert.deepEqual(
+    new Map(offers.map(({ sessionId, prompt }) => [sessionId, prompt])),
+    new Map([
+      [pushed.sessionId, "pushed"],
+      [scheduled.sessionId, "scheduled"],
+    ]),
+  );
+
+  const busy = await start({}, await tenant().pass(0));
+  await goTurn(back, busy.sessionId);
+  await wakeOnPush(busy.sessionId);
+  await disconnect();
+  await call("hostGone", { hostId: "rewoken", heardAt: new Date().toISOString() });
+  assert.equal(await push(busy.sessionId), "Refused");
 });
