@@ -10,6 +10,7 @@ import {
   openTenant,
   personRequests,
   personToken,
+  planFor,
   RESULT,
   REVOKED_HOSTS,
   requestsWith,
@@ -411,4 +412,33 @@ test("a steer that its host answers while the snapshot is outstanding stays and 
   assert.partialDeepStrictEqual(await call("listEvents", ends), {
     listed: { page: { events: [{ missedSteers: 1 }] } },
   });
+});
+
+test("a wake that its host took too late runs in the warm box, though an older turn is first in line", async () => {
+  const { tenant, connect, startNow, send, call } = await openSigned("overtaken");
+  const line = newLine();
+  const host = await connect("overtaken", [], 0, { ...SIGNED, line });
+  const { sessionId } = await startNow();
+  const first = await goTurn(host, sessionId);
+  const { subscription } = await planFor(call, sessionId, { events: ["TurnCompleted"] });
+  assert.ok(subscription);
+  const crew = await goTurn(host, (await startNow()).sessionId);
+  await send(sessionId, "lined");
+
+  line.answers = false;
+  await completeTurn(crew, host);
+  await storeSnapshot(host);
+  await tenant().wakeSubscription({ type: "WakeSubscription", subscriptionId: subscription.subscriptionId });
+  line.answers = true;
+
+  await completeTurn(first, host);
+  await storeSnapshot(host);
+
+  const woken = await goTurn(host, sessionId, first.boxId);
+  assert.match(woken.prompt, new RegExp(crew.turnId));
+  assert.equal(woken.boxId, first.boxId);
+  assert.equal(woken.snapshots.length, 1);
+  await completeTurn(woken, host);
+  await storeSnapshot(host);
+  assert.equal((await goTurn(host, sessionId, first.boxId)).prompt, "lined");
 });

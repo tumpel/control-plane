@@ -254,12 +254,12 @@ const offerTurn = async (id: string): Promise<Channel> => {
   return dial(id);
 };
 
-const steer = (turnId: string, prompt: string, now = Date.now()) =>
+const steer = async (turnId: string, prompt: string) =>
   tenantApi(env.TENANT, "tenant").call("steerTurn", {
     tenantId: "tenant",
     turnId,
     steer: { prompt },
-    now,
+    now: await pass(0),
   });
 
 const steerIdOf = async (turnId: string, prompt: string): Promise<string> => {

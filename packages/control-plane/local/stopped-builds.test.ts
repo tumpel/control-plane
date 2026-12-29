@@ -101,7 +101,7 @@ const confirmTeardown = async (id: string, channel: Channel): Promise<void> => {
 };
 
 const stopHarness = async (id: string, channel: Channel): Promise<void> => {
-  assert.equal((await channel.next("TurnCancel")).turnId, id);
+  assert.deepEqual((await channel.next("TurnStop")).turnIds, [id]);
   await channel.send({ type: "TurnFailed", turnId: id, reason: "Cancelled", detail: "cancelled", failedAt });
   const request = await channel.next("SnapshotRequest");
   assert.equal(request.capture, "Work");
