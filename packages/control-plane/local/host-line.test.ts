@@ -3,13 +3,25 @@ import { after, type TestContext, test } from "node:test";
 import { type Channel, type HostLine, type HostMessage, newLine } from "../../control-plane-test/test/channel.ts";
 import { claimTurn, goTurn, type TurnOffer } from "../../control-plane-test/test/turns.ts";
 import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
-import { type Address, env, harness, openTenant, planFor, RESULT, supervisorApi } from "./hosted-tenant.ts";
+import { mergeOwnLimits } from "../src/limits.ts";
+import {
+  type Address,
+  env,
+  harness,
+  openTenant,
+  planFor,
+  RESULT,
+  supervisorApi,
+  turnRequests,
+} from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
 const PERSON = { kind: "Person", principalId: "principal" };
 const ANSWER_MS = 3_000;
 const LATE_MS = 1_500;
+const MINUTE = 60_000;
+const ONE = { perMinute: 1, burst: 1 };
 
 type Turn = { turnId: string; sessionId: string; state: string; reason?: string; prompt: string; detail?: string };
 
@@ -528,4 +540,69 @@ test("a steer that a host took but never delivered goes out again when the host 
   const back = await reconnect([turnId]);
   const again = await back.next("TurnSteer");
   assert.deepEqual([again.turnId, again.steerId, again.prompt], [turnId, steerId, "left"]);
+});
+
+const openRunning = async (t: TestContext, id: string) => {
+  const opened = await openLine(t, id);
+  const { tenant, channel, start, turnsOf, sessionOf } = opened;
+  const now = await tenant().pass(0);
+  const { sessionId } = await start({}, now);
+  const first = await goTurn(channel(), sessionId);
+  await channel().next("TurnStart");
+  const sentAfterMinute = async (ended: string[][]): Promise<string> => {
+    await tenant().pass(MINUTE);
+    await channel().beat({ sessionIds: [sessionId], turnIds: [] });
+    const told = (await tenant().takeTold()).find(({ work }) =>
+      ["LimitWakeDue", "ResendDue"].includes(work?.type ?? ""),
+    );
+    assert.ok(told?.work);
+    await tenant().due(told.work, false);
+    const { turnId, prompt } = await channel().next("TurnStart");
+    const turns = (await turnsOf(sessionId)).map((turn) => [turn.turnId, turn.state]);
+    assert.deepEqual(turns, [[turnId, "Offered"], ...ended]);
+    assert.equal((await sessionOf(sessionId)).state, "Idle");
+    assert.equal((await goTurn(channel(), sessionId, first.boxId)).prompt, prompt);
+    return prompt;
+  };
+  return { ...opened, now, sessionId, first, sentAfterMinute };
+};
+
+test("a turn that Tumpel sends after a refused write can be read while it waits in the line", async (t) => {
+  const { call, now, sessionId, first, complete, sentAfterMinute } = await openRunning(t, "own-write");
+  const limits = { writes: { soft: ONE, hard: ONE } };
+  await mergeOwnLimits(env.DB as Parameters<typeof mergeOwnLimits>[0], "own-write", limits, now);
+  await call("setLimits", { limits, now });
+  const request = await turnRequests("own-write", sessionId, now, first.turnId);
+  const write = async () => (await request(`/v1/crews/${sessionId}`, { method: "DELETE" })).status;
+  assert.deepEqual([await write(), await write()], [404, 429]);
+  await complete(first);
+  assert.match(await sentAfterMinute([[first.turnId, "Completed"]]), /hard limit for writes/);
+});
+
+test("a turn that tells of refused wake-up triggers can be read while it waits in the line to go again", async (t) => {
+  const { call, channel, now, sessionId, first, sentAfterMinute } = await openRunning(t, "own-notice");
+  const caller = { kind: "Turn", principalId: "principal", sessionId, turnId: first.turnId };
+  const set = async (wakeName: string): Promise<string> => {
+    const triggers = Array.from({ length: 10 }, (_, at) => ({
+      source: { kind: "GitHub", event: "status", conditions: [] },
+      prompt: "look",
+      triggerId: `${wakeName}-${at}`,
+    }));
+    const input = { sessionId, wakeName, triggers, principalId: "principal", caller, now };
+    return ((await call("setWakeTriggers", input)) as { set: { kind: string } }).set.kind;
+  };
+  for (const wakeName of ["one", "two", "three"]) assert.equal(await set(wakeName), "Set");
+  assert.equal(await set("four"), "LimitReached");
+  await channel().send(failure(first.turnId, "HarnessExited"));
+  const notice = await claimTurn(channel());
+  await channel().send({
+    type: "TurnFailed",
+    turnId: notice.turnId,
+    reason: "PlanLimitReached",
+    detail: "ended",
+    failedAt: new Date(now).toISOString(),
+    resetsAt: new Date(now + MINUTE).toISOString(),
+  });
+  const ended = [notice, first].map(({ turnId }) => [turnId, "Failed"]);
+  assert.equal(await sentAfterMinute(ended), notice.prompt);
 });
