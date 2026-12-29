@@ -314,7 +314,7 @@ import { ListSecretSetsInput } from "./secret-set-list.ts";
 const UnprocessedSchema = z.object({ unprocessed: z.string() });
 export type Unprocessed = z.infer<typeof UnprocessedSchema>;
 const PrepareOfferInputSchema = PrepareTurnOfferInputSchema.extend({ boxId: StoredTurnOfferSchema.shape.boxId });
-const HostSilentSchema = z.object({ kind: z.literal("HostSilent"), host: z.string() });
+const HostSilentSchema = z.object({ kind: z.literal("HostSilent"), host: z.string(), steerId: z.string() });
 const SteerSentSchema = z.object({ sent: z.union([SteerTurnResultSchema.shape.sent, HostSilentSchema]) });
 export const PrepareOfferResultSchema = z.object({
   prepared: z.union([

@@ -56,6 +56,12 @@ test("the prompts for a busy session wait on its host, survive its restart, and 
   await channel.welcome;
   const both = await goTurn(channel, sessionId, first.boxId);
   assert.equal(both.turnId, one);
+  host.line.answers = false;
+  const unanswered = await run.api.POST("/v1/turns/{turnId}/steers", { ...turnPath(one), body: { prompt: "right" } });
+  host.line.answers = true;
+  const { items } = must(await run.api.GET("/v1/turns/{turnId}/steers", turnPath(one)), "GET steers");
+  assert.deepEqual([unanswered.response.status, items[0]?.state], [409, "Pending"]);
+  assert.match(unanswered.error?.detail ?? "", new RegExp(`steer ${items[0]?.steerId} may still reach turn ${one}`));
   assert.match(both.prompt, /one[\s\S]*two/);
   assert.equal((await read(two)).state, "Failed");
   await finishTurn(both, channel);
