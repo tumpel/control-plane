@@ -29,14 +29,12 @@ import {
   DevicePageSchema,
   DeviceTokenRequestSchema,
   DeviceTokenSchema,
-  EnrolledHostSchema,
   EnrolmentTokenListQuerySchema,
   EnrolmentTokenMintSchema,
   EnrolmentTokenPageSchema,
   HarnessCatalogPageSchema,
   HarnessListQuerySchema,
   HealthSchema,
-  HostEnrolSchema,
   HostLabelsPatchSchema,
   HostLabelsSchema,
   HostListQuerySchema,
@@ -115,6 +113,7 @@ import {
   revokeDevice,
   startDeviceCode,
 } from "./device";
+import { enrolHost } from "./enrol-host.ts";
 import type { EventChannel } from "./event-channel.ts";
 import { handleEvents } from "./events.ts";
 import { REPOSITORY_TOKEN } from "./github.ts";
@@ -123,7 +122,6 @@ import { handleGitHubTokens } from "./github-tokens.ts";
 import { HARNESS_CATALOG } from "./harness-catalog";
 import type { HostChannel } from "./host-channel";
 import {
-  enrolHost,
   HOST_DRAIN_MS,
   type Host,
   hostNotFound,
@@ -154,7 +152,6 @@ import {
   readParams,
   seeOther,
   signedOut,
-  storedJson,
   withinBodyBound,
 } from "./http";
 import {
@@ -280,7 +277,7 @@ import {
 import { handleRecallWebhook } from "./recall-webhooks.ts";
 import { RecoveryRequestSchema } from "./recovery.ts";
 import { noticeRelease } from "./release-notices.ts";
-import { readPublishedRelease } from "./releases";
+import { currentRelease, noRelease, readPublishedRelease, unreadableRelease } from "./releases";
 import { handleRulings } from "./rulings.ts";
 import {
   keyPrefixMismatch,
@@ -304,7 +301,7 @@ import { TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
 import type { WebhookSender } from "./webhook-sender.ts";
 import { handleWebhooks } from "./webhooks.ts";
 import type { Clock, WorkMessage } from "./work.ts";
-import { noRelease, personaFiles, repositoryTokenUser } from "./write-checks.ts";
+import { personaFiles, repositoryTokenUser } from "./write-checks.ts";
 
 export { EventChannel } from "./event-channel.ts";
 export { HostChannel } from "./host-channel";
@@ -1586,13 +1583,6 @@ const handleRevokeEnrolmentToken = async (request: Request, url: URL, env: Env):
   return revoked.ok ? noContent() : refusal(revoked);
 };
 
-const handleEnrol = async (request: Request, _url: URL, env: Env): Promise<Response> => {
-  const body = await parseBody(request, HostEnrolSchema, "enrol");
-  if (!body.ok) return body.response;
-  const enrolled = await enrolHost(env, body.value, Date.now());
-  return enrolled.ok ? json(EnrolledHostSchema.parse(enrolled.value)) : refusal(enrolled);
-};
-
 const REPORTING_NOW = Number.MAX_SAFE_INTEGER - 1;
 
 const lastReport = (host: Host): number | undefined => {
@@ -1667,21 +1657,6 @@ const RELEASE_BINARIES = {
     fix: "Run the CLI on one of those architectures, or publish a release that carries the CLI for it",
   },
 } as const;
-
-const unreadableRelease = (detail: string): Response =>
-  problem(503, {
-    code: "ReleaseUnreadable",
-    title: "The published release is unreadable",
-    detail: `the published release is unreadable: ${detail}`,
-    fix: "Publish a release with the release workflow, then try again",
-  });
-
-const handleCurrentRelease = async (_request: Request, _url: URL, env: Env): Promise<Response> => {
-  const release = await readPublishedRelease(env.RELEASES);
-  if (release.kind === "Unpublished") return noRelease();
-  if (release.kind === "Unreadable") return unreadableRelease(release.detail);
-  return storedJson(release.stored);
-};
 
 const handleInstallScript = async (_request: Request, url: URL, env: Env): Promise<Response> => {
   const release = await readPublishedRelease(env.RELEASES);
@@ -2393,10 +2368,10 @@ const ROUTES: Record<string, Route> = {
   "POST /v1/device/token": open((request, _url, env) => handleDeviceToken(request, env)),
   "POST /v1/enrolment-tokens": handleMint,
   "GET /v1/enrolment-tokens": handleListEnrolmentTokens,
-  "POST /v1/hosts/enrol": open(handleEnrol),
+  "POST /v1/hosts/enrol": open((request, _url, env) => enrolHost(request, env)),
   "GET /v1/hosts": handleListHosts,
   "GET /v1/hosts/usage": handleListHostUsage,
-  "GET /v1/releases/current": open(handleCurrentRelease),
+  "GET /v1/releases/current": open((_request, _url, env) => currentRelease(env.RELEASES)),
   "GET /v1/releases/rollout": open(handleReleaseRollout),
   "GET /v1/releases/install.sh": open(handleInstallScript),
   [`GET ${DEVICE_PAGE}`]: open(handleDevicePage),
