@@ -126,6 +126,12 @@ export const followTranscripts = (socket: WebSocket, message: string | ArrayBuff
   sendEvent(socket, JSON.stringify(TranscriptFollowingSchema.parse({ event: "TranscriptFollowing", sessions })));
 };
 
+export const reconnectFollowers = (sockets: readonly WebSocket[]): void => {
+  for (const socket of sockets)
+    if (EventAttachmentSchema.parse(socket.deserializeAttachment()).transcripts)
+      socket.close(1012, "connect again to follow transcripts");
+};
+
 export const sendLines = (
   sockets: readonly WebSocket[],
   { sessionId, turnId, harness, firstLineSeq, lines, storedAt }: LineBatch,

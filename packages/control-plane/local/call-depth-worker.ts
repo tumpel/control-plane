@@ -9,6 +9,7 @@ const HOST_LOOKUP = '"hosts"."host_id" = ?';
 const FLEET_LOOKUP = 'where "hosts"."tenant_id" = ?';
 const HOST_UPDATE = 'update "hosts" set';
 const TRANSCRIPTS = "turn_transcripts";
+const ROW_INSERT = 'insert into "turn_transcripts"';
 const OVERLOADED = "D1_ERROR: D1 DB is overloaded. Requests queued for too long.";
 const DEPTH_REACHED = "Subrequest depth limit exceeded.";
 const READ_DEPTH_REACHED = "get: The request exceeded the maximum Workers subrequest depth. (10034)";
@@ -37,7 +38,7 @@ export default {
 
 type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Clock" | "Table" | "Judge";
 type Told = { name: string; dueAt?: string; cron?: string; work?: WorkMessage["work"] };
-type Step = "Lookup" | "Fleet" | "Wake" | "Revoked";
+type Step = "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row";
 type Reset = { messageType: string; when: "Before" | "After" };
 
 type Request = { callDepth: number };
@@ -194,7 +195,8 @@ export class Tenant extends LiveTenant {
   }
 
   private slowed(query: string, statement: D1PreparedStatement): D1PreparedStatement {
-    if (query.startsWith(HOST_UPDATE)) return this.heldAfter(statement);
+    if (query.startsWith(HOST_UPDATE)) return this.heldAfter("Revoked", statement);
+    if (query.startsWith(ROW_INSERT)) return this.heldAfter("Row", statement);
     const step = query.includes(HOST_LOOKUP) ? "Lookup" : query.includes(FLEET_LOOKUP) ? "Fleet" : null;
     if (step === null) return statement;
     return new Proxy(statement, {
@@ -211,14 +213,14 @@ export class Tenant extends LiveTenant {
     });
   }
 
-  private heldAfter(statement: D1PreparedStatement): D1PreparedStatement {
+  private heldAfter(step: Step, statement: D1PreparedStatement): D1PreparedStatement {
     return new Proxy(statement, {
       get: (target, name) => {
-        if (name === "bind") return (...values: unknown[]) => this.heldAfter(target.bind(...values));
+        if (name === "bind") return (...values: unknown[]) => this.heldAfter(step, target.bind(...values));
         if (name !== "run") return Reflect.get(target, name);
         return async () => {
           const updated = await target.run();
-          await this.reach("Revoked");
+          await this.reach(step);
           return updated;
         };
       },

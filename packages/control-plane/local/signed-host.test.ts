@@ -152,13 +152,56 @@ test("lines that the table of transcripts does not take come back as a 500, and 
   await env.DB.prepare(
     `CREATE TRIGGER refuses_lines BEFORE UPDATE ON turn_transcripts WHEN OLD.turn_id = '${turnId}' BEGIN SELECT RAISE(ABORT, 'not now'); END`,
   ).run();
-  await assert.rejects(host.send({ type: "TurnLines", turnId, firstLineSeq: 1, lines: ["{}"] }), /messages got 500/);
+  const batch = { type: "TurnLines" as const, turnId, firstLineSeq: 1, lines: ["{}", RESULT] };
+  await assert.rejects(host.send(batch), /messages got 500/);
   await env.DB.prepare("DROP TRIGGER refuses_lines").run();
-  await host.send({ type: "TurnLines", turnId, firstLineSeq: 1, lines: ["{}", RESULT] });
+  await host.send(batch);
   await host.send({ type: "TurnComplete", turnId, lastLineSeq: 2, completedAt: new Date().toISOString() });
   await storeSnapshot(host);
   const { state, lineCount } = await turnOf(turnId);
   assert.deepEqual([state, lineCount], ["Completed", 2]);
+});
+
+test("batches of different sizes that arrive at once leave every line in its place", async () => {
+  const { dial, startNow, turnOf } = await openSigned("overlaps");
+  const host = await dial();
+  const { sessionId } = await startNow();
+  const { turnId } = await goTurn(host, sessionId);
+  const printed = [...Array.from({ length: 9 }, (_, at) => JSON.stringify({ line: at + 1 })), RESULT];
+  const sendFirst = (count: number) =>
+    host.send({ type: "TurnLines", turnId, firstLineSeq: 1, lines: printed.slice(0, count) });
+  await Promise.allSettled([3, 9, 5, 7, 1, 8].map(sendFirst));
+  while (true) {
+    const sent = await sendFirst(10).then(
+      () => true,
+      () => false,
+    );
+    if (sent) break;
+  }
+  await host.send({ type: "TurnComplete", turnId, lastLineSeq: 10, completedAt: new Date().toISOString() });
+  await storeSnapshot(host);
+  assert.equal((await turnOf(turnId)).state, "Completed");
+  const request = requestsWith(await personToken("overlaps"));
+  const read = await request(`/v1/sessions/${sessionId}/transcript?after=0&limit=1000&maxBytes=1048576`, {});
+  const { lines } = (await read.json()) as Appended["page"];
+  assert.deepEqual(
+    lines.map(({ text }) => text),
+    printed,
+  );
+});
+
+test("a turn that is stopped while its row is made goes to no host", async () => {
+  const { tenant, dial, startNow, call, turnOf } = await openSigned("withdraws");
+  const host = await dial();
+  const { sessionId } = await startNow();
+  await tenant().hold("Row");
+  const ready = host.ready(sessionId);
+  await tenant().reached();
+  await call("stopSession", { sessionId, cancelledBy: "a person", now: Date.now() });
+  await tenant().release();
+  await ready;
+  const { turnIds } = await host.next("TurnNotWanted");
+  assert.deepEqual(await Promise.all(turnIds.map(async (turnId) => (await turnOf(turnId)).state)), ["Failed"]);
 });
 
 test("lines of a turn that is not the host's, that has ended or that miss a batch are refused and stored nowhere", async (t) => {

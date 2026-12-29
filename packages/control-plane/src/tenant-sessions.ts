@@ -5235,8 +5235,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const prepared = await this.prepareOffer(tenantId, turnId, hostId, boxId, Date.now());
     if (prepared.kind === "Withdrawn") return false;
     const offered = this.presentTurnRow(turnId);
-    if (offered.state === "Offered" && (await this.opensTranscript(tenantId, offered)))
+    if (offered.state === "Offered") {
+      if (!(await this.opensTranscript(tenantId, offered))) {
+        const now = this.turnRow(turnId);
+        return this.awaitsClaim(now, hostId, boxId) && this.goFromLine(tenantId, hostId, now, keptBoxId);
+      }
       this.startsRunning(offered, false, keptBoxId !== undefined && this.keptDisk(sessionId)?.boxId === keptBoxId);
+    }
     const go = { ...offer, joinedTurnIds: [turnId, ...offered.details.foldedTurnIds] };
     await this.host(hostId).send(go, preparedOffer(go, prepared));
     return true;

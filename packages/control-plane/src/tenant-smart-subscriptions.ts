@@ -1,6 +1,7 @@
 import { HarnessSchema, SmartConditionSchema, type SmartSubscriptionSchema } from "@tumpel/schemas";
-import { and, eq, exists, inArray, isNull, lte, or, type SQL, sql } from "drizzle-orm";
+import { and, eq, exists, inArray, isNull, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
+import { judgedRulingsPrefix } from "./ask-arbiter.ts";
 import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { JUDGED_QUESTION, unjudged } from "./judges.ts";
@@ -14,7 +15,6 @@ import { type Judgement, type JudgingFailed, NOTHING_TO_DO, type NothingToDo, ty
 type SmartSubscription = z.infer<typeof SmartSubscriptionSchema>;
 
 const { judgementsDue, rulings, rulingTurnCallers, smartSubscriptions, turnRecords } = tenantSchema;
-const JUDGING_MS = 600_000;
 const ConditionsSchema = z.array(SmartConditionSchema);
 
 export abstract class TenantSmartSubscriptions extends TenantArbiters {
@@ -140,10 +140,7 @@ export abstract class TenantSmartSubscriptions extends TenantArbiters {
     if (smart === undefined) return;
     const tags = this.eventTags(sessionId);
     if (!this.records.openSubscriptions(smart.foremanSessionId).some((open) => carriesTags(open, tags))) return;
-    this.smartDb()
-      .insert(judgementsDue)
-      .values({ turnId, dueAt: now + JUDGING_MS })
-      .run();
+    this.smartDb().insert(judgementsDue).values({ turnId, dueAt: now }).run();
     this.judgeSoon(turnId);
   }
 
@@ -151,14 +148,8 @@ export abstract class TenantSmartSubscriptions extends TenantArbiters {
     this.work.add(`judge/${turnId}`, { type: "JudgeTurn", turnId });
   }
 
-  protected judgeAgain(now: number): void {
-    const lost = this.smartDb()
-      .update(judgementsDue)
-      .set({ dueAt: now + JUDGING_MS })
-      .where(lte(judgementsDue.dueAt, now))
-      .returning()
-      .all();
-    for (const { turnId } of lost) this.judgeSoon(turnId);
+  protected judgeAllDue(): void {
+    for (const { turnId } of this.smartDb().select().from(judgementsDue).all()) this.judgeSoon(turnId);
   }
 
   protected judgementOf(turnId: string): Judgement | NothingToDo {
@@ -191,8 +182,11 @@ export abstract class TenantSmartSubscriptions extends TenantArbiters {
   }
 
   protected override recordRuling(tenantId: string, ruling: TenantInput<"recordRuling">["ruling"]): boolean {
-    const { caller, question } = ruling;
-    const isLate = question.startsWith(JUDGED_QUESTION) && caller.kind === "Turn" && !this.isDue(caller.turnId);
+    const { caller, document } = ruling;
+    const isLate =
+      caller.kind === "Turn" &&
+      document.key.startsWith(judgedRulingsPrefix(tenantId, caller.sessionId)) &&
+      !this.isDue(caller.turnId);
     return !isLate && super.recordRuling(tenantId, ruling);
   }
 

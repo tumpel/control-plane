@@ -56,6 +56,7 @@ import {
   eventCursorExpired,
   readEventPages,
   readEventSubscription,
+  reconnectFollowers,
   sendReady,
 } from "./event-sockets.ts";
 import { type GitHubUser, REPOSITORY_TOKEN } from "./github.ts";
@@ -322,6 +323,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       await migrateDurableObject(this.ctx.storage, TENANT_MIGRATIONS);
       await this.holdDataKey();
       await this.sealPlaintext();
+      reconnectFollowers(this.ctx.getWebSockets());
       this.savedUsage = (await this.ctx.storage.get<SavedCounter[]>(USAGE_KEY)) ?? [];
       if (boot.kind === "Finished" || !this.clock.handedOverBy(this.env.CF_VERSION_METADATA.id)) this.handOverAll();
       await this.armAlarm();
@@ -352,7 +354,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
       await this.takeDueKeyReads(tenantId, now);
     }
-    this.judgeAgain(now);
     this.takeLifecycleAlarmDirty();
     this.takePushDirty();
     this.ctx.waitUntil(this.deliverPushes(tenantId));
@@ -897,6 +898,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   private handOverAll(): void {
     for (const hostId of this.work.movedHosts()) this.handOverHost(hostId);
     if (this.clock.keepsHostless()) this.handOverHostless(this.tenantName());
+    this.judgeAllDue();
     this.clock.handOverBy(this.env.CF_VERSION_METADATA.id);
   }
 

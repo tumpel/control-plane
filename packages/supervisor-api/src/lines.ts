@@ -1,4 +1,5 @@
 import { LineBatchSchema } from "@tumpel/internal";
+import type { components } from "@tumpel/supervisor-api/paths";
 import { z } from "zod";
 import { type EventLines, storeLines, tellFollowers, transcriptOf } from "../../control-plane/src/turn-transcripts.ts";
 import type { SignedHost } from "./sign-in.ts";
@@ -9,7 +10,11 @@ export interface LinesEnv {
   EVENTS: { getByName(tenantId: string): EventLines };
 }
 
-const TurnLinesSchema = LineBatchSchema.pick({ turnId: true, firstLineSeq: true, lines: true }).extend({
+const TurnLinesSchema: z.ZodType<components["schemas"]["Tumpel.Channel.TurnLines"]> = LineBatchSchema.pick({
+  turnId: true,
+  firstLineSeq: true,
+  lines: true,
+}).extend({
   type: z.literal("TurnLines"),
 });
 

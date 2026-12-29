@@ -20,7 +20,6 @@ interface Env extends JudgeEnv {
 const FIRST_RETRY_SECONDS = 5;
 const CALL_TIMEOUT_MS = 10_000;
 const TENANT_TIMEOUT_MS = 30_000;
-const JUDGE_TIMEOUT_MS = 120_000;
 
 const post = async ({ url, headers, body }: OutsideCall): Promise<CallEnd> => {
   const signal = AbortSignal.timeout(CALL_TIMEOUT_MS);
@@ -38,7 +37,7 @@ const judgeTurn = async (env: Env, tenantId: string, work: JudgeTurn, lastTry: b
   try {
     const judgement = await within(TENANT_TIMEOUT_MS, "the tenant", tenant.judgement(work));
     if (judgement.kind === "NothingToDo") return;
-    const verdicts = await within(JUDGE_TIMEOUT_MS, "the judge", verdictsOf(env, tenantId, turnId, judgement));
+    const verdicts = await verdictsOf(env, tenantId, turnId, judgement);
     await within(TENANT_TIMEOUT_MS, "the tenant", tenant.judged({ turnId, verdicts }));
   } catch (error: unknown) {
     if (!lastTry) throw error;

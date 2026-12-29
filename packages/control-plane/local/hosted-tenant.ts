@@ -48,7 +48,7 @@ type LocalEnv = {
       takeDeletionDelays(): Promise<(number | undefined)[]>;
       alarmAt(): Promise<number | null>;
       resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
-      hold(step: "Lookup" | "Fleet" | "Wake" | "Revoked"): Promise<void>;
+      hold(step: "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row"): Promise<void>;
       reached(): Promise<void>;
       release(): Promise<void>;
       reset(release?: string): Promise<void>;
@@ -100,6 +100,8 @@ const SIGNED_HOSTS = [
   "passes",
   "refuses",
   "overloads",
+  "overlaps",
+  "withdraws",
   "stranger",
   "twice",
   "mine",

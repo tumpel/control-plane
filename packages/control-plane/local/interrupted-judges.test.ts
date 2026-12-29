@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
-import { eventsIn, holdArbiter, MINUTE, namesIn, openJudged, PERSON } from "./foreman-crew.ts";
+import { eventsIn, holdArbiter, namesIn, openJudged, PERSON } from "./foreman-crew.ts";
 import { arbiter, env, harness, isDead, QUEUE_TRIES, turnRequests } from "./hosted-tenant.ts";
 
 after(() => harness.close());
@@ -47,16 +47,17 @@ test("a turn is judged once: asking again gives the same judgement, and only the
   assert.equal(await judgement(), '{"kind":"NothingToDo"}');
 });
 
-test("a judgement that the queue gave up on is asked again when the tenant's alarm rings later", async (t) => {
+test("a judgement that is still due when a release goes live is asked again", async (t) => {
   const crew = await openJudged(t, "judged-lost");
-  const { tenant, foreman, goalMet, startOwn, complete, passMinute, judgedOf } = crew;
+  const { tenant, goalMet, startOwn, complete, judgedOf } = crew;
   arbiter.rule = () => ({ choice: "Yes", probability: 1 });
   await tenant().failNext("Judge", QUEUE_TRIES + 1);
   const job = await startOwn([goalMet]);
   await complete(job, "done");
   while (!(await isDead(`judge/${job.turnId}`))) await setTimeout(100);
-  await tenant().pass(10 * MINUTE);
-  await passMinute([foreman, job.sessionId]);
+  await tenant()
+    .reset("next")
+    .catch(() => undefined);
   while ((await judgedOf(job)).length === 0) await setTimeout(100);
   assert.equal((await judgedOf(job))[0]?.verdicts[0]?.verdict, "Yes");
 });
@@ -146,7 +147,11 @@ test("a ruling that arrives after its job is deleted leaves nothing behind", asy
   const choices = ["Yes", "No"].map((key) => ({ key, description: key }));
   const asked = await request(`/v1/arbiters/${arbiterId}/rulings`, {
     method: "POST",
-    body: JSON.stringify({ question: "Next?", state: "s", choices }),
+    body: JSON.stringify({
+      question: "Does this condition hold at the end of the transcript? Next?",
+      state: "s",
+      choices,
+    }),
   });
   const { rulingId } = (await asked.json()) as { rulingId: string };
   assert.deepEqual(await rulingDocuments("judged-late"), [`judged-late/rulings/${rulingId}.json`]);

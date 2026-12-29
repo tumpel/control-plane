@@ -6,6 +6,10 @@ import { sha256Hex } from "./crypto.ts";
 import { newId } from "./id.ts";
 import { askSystemOne, systemOneBaseOf } from "./system-one.ts";
 import { type TenantInput, type TenantNamespace, tenantApi } from "./tenant-api.ts";
+import { fromStore } from "./turn-transcripts.ts";
+import { within } from "./within.ts";
+
+export const TENANT_MS = 30_000;
 
 type Ruling = z.infer<typeof RulingSchema>;
 type MetricBatch = z.infer<typeof MetricBatchSchema>;
@@ -42,13 +46,13 @@ const RULING_INSTRUMENTS: MetricBatch["instruments"] = [
 ];
 
 export const recordPoints = async (env: MetricsEnv, tenantId: string, samples: SamplePoint[]): Promise<void> => {
-  await env.TENANT_METRICS.getByName(tenantId)
-    .recordBuiltIn({ instruments: RULING_INSTRUMENTS, samples, turns: [] })
-    .catch((error: unknown) => {
-      console.error(
-        `RulingMetricsFailed: the metrics store refused ${samples.map(({ metric }) => metric).join(", ")} for tenant ${tenantId}, and the ruling's answer stands: ${errorOf(error).message}`,
-      );
-    });
+  const batch = { instruments: RULING_INSTRUMENTS, samples, turns: [] };
+  const sent = env.TENANT_METRICS.getByName(tenantId).recordBuiltIn(batch);
+  await within(TENANT_MS, "the metrics store", sent).catch((error: unknown) => {
+    console.error(
+      `RulingMetricsFailed: the metrics store refused ${samples.map(({ metric }) => metric).join(", ")} for tenant ${tenantId}, and the ruling's answer stands: ${errorOf(error).message}`,
+    );
+  });
 };
 
 type RulingFailure = { detail: string; fix: string };
@@ -76,7 +80,7 @@ export const askArbiter = async (
   { tenantId, principalId, origin, arbiterId, question, state, choices, documentPrefix }: ArbiterQuestion,
 ): Promise<AskedArbiter> => {
   const tenant = tenantApi(env.TENANT, tenantId);
-  const { found } = await tenant.call("arbiterKey", { tenantId, arbiterId });
+  const { found } = await within(TENANT_MS, "the tenant", tenant.call("arbiterKey", { tenantId, arbiterId }));
   if (found.kind === "NotFound") return found;
   const { arbiter } = found;
   const dimensions = { arbiterId, provider: arbiter.provider, model: arbiter.model, callerKind: origin.kind };
@@ -116,7 +120,7 @@ export const askArbiter = async (
   const rulingId = newId();
   const document = JSON.stringify({ state, choices, probabilities: answer.probabilities, answer: answer.answer });
   const documentKey = `${documentPrefix}${rulingId}.json`;
-  await env.STORE.put(documentKey, document);
+  await fromStore(env.STORE.put(documentKey, document));
   const metadata = {
     rulingId,
     arbiterId,
@@ -132,7 +136,7 @@ export const askArbiter = async (
     latencyMilliseconds: now - started,
     createdAt: now,
   };
-  const { recorded } = await tenant.call("recordRuling", {
+  const recording = tenant.call("recordRuling", {
     tenantId,
     ruling: {
       ...metadata,
@@ -145,6 +149,7 @@ export const askArbiter = async (
       },
     },
   });
+  const { recorded } = await within(TENANT_MS, "the tenant", recording);
   const ruling: Ruling = {
     ...metadata,
     tenantId,
@@ -175,7 +180,7 @@ export const askArbiter = async (
     },
   ]);
   if (!recorded) {
-    await env.STORE.delete(documentKey);
+    await fromStore(env.STORE.delete(documentKey));
     return { kind: "NotFound" };
   }
   return { kind: "Ruled", ruling };

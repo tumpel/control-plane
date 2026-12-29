@@ -250,16 +250,21 @@ export const storeLines = async (
   const fits = fitted(row, sent);
   if (fits.kind !== "Fits") return fits;
   const { turnId, hostId, fileCount } = row;
+  const storageKey = linesKey(row, fileCount + 1);
   const firstLineSeq = row.lastLineSeq + 1;
-  const lastLineSeq = row.lastLineSeq + fits.lines.length;
-  const customMetadata = { firstLineSeq: String(firstLineSeq), lastLineSeq: String(lastLineSeq) };
-  await fromStore(STORE.put(linesKey(row, fileCount + 1), encodeLines(fits.lines), { customMetadata }));
-  const { read, outcome } = readLines(row.harness, fits.lines);
+  const customMetadata = {
+    firstLineSeq: String(firstLineSeq),
+    lastLineSeq: String(row.lastLineSeq + fits.lines.length),
+  };
+  const onlyIf = { etagDoesNotMatch: "*" };
+  const put = await fromStore(STORE.put(storageKey, encodeLines(fits.lines), { customMetadata, onlyIf }));
+  const lines = put === null ? (await readFile(STORE, storageKey)).lines : fits.lines;
+  const { read, outcome } = readLines(row.harness, lines);
   const counted = await rowsOf(
     centralDb(DB)
       .update(turnTranscripts)
       .set({
-        lastLineSeq,
+        lastLineSeq: row.lastLineSeq + lines.length,
         fileCount: fileCount + 1,
         outcome: JSON.stringify(addOutcome(row.outcome, outcome)),
         updatedAt: sent.now,
@@ -275,7 +280,7 @@ export const storeLines = async (
       .returning({ turnId: turnTranscripts.turnId })
       .get(),
   );
-  if (counted === undefined)
+  if (counted === undefined || lines.length < fits.lines.length)
     throw new Error(`the transcript of turn ${turnId} changed while its lines from ${firstLineSeq} were stored`);
   return { kind: "Stored", read };
 };
