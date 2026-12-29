@@ -145,6 +145,7 @@ type ArbiterQuestion = Pick<Caller, "tenantId" | "principalId" | "origin"> & {
 export type RulingRecords = {
   arbiterKey: () => Promise<ArbiterKey>;
   recordRuling: (ruling: TenantInput<"recordRuling">["ruling"]) => Promise<boolean> | boolean;
+  publishRuling: (rulingId: string) => Promise<boolean> | boolean;
   recordPoints: (samples: SamplePoint[]) => Promise<void> | void;
 };
 
@@ -220,8 +221,11 @@ export const askArbiter = async (
       digest: await sha256Hex(document),
       size: new TextEncoder().encode(document).byteLength,
     },
+    isReady: false,
   });
   if (recorded) await env.STORE.put(documentKey, document);
+  const published = recorded && (await records.publishRuling(rulingId));
+  if (recorded && !published) await env.STORE.delete(documentKey);
   const ruling: Ruling = {
     ...metadata,
     tenantId,
@@ -251,7 +255,7 @@ export const askArbiter = async (
       dimensions: { ...dimensions, tokenKind: "Output" },
     },
   ]);
-  return recorded ? { kind: "Ruled", ruling } : { kind: "NotFound" };
+  return published ? { kind: "Ruled", ruling } : { kind: "NotFound" };
 };
 
 const rule = async (request: Request, env: Env, caller: Caller, arbiterId: string): Promise<Response> => {
@@ -275,6 +279,7 @@ const rule = async (request: Request, env: Env, caller: Caller, arbiterId: strin
     {
       arbiterKey: async () => (await tenant.call("arbiterKey", { tenantId, arbiterId })).found,
       recordRuling: async (ruling) => (await tenant.call("recordRuling", { tenantId, ruling })).recorded,
+      publishRuling: async (rulingId) => (await tenant.call("publishRuling", { tenantId, rulingId })).published,
       recordPoints: (samples) => recordPoints(env, tenantId, samples),
     },
     { tenantId, principalId, origin, arbiterId, question, state, choices, documentPrefix: `${tenantId}/rulings/` },

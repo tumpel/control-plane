@@ -101,15 +101,14 @@ test("a repeated TurnComplete changes nothing about the snapshot order that is o
   assert.deepEqual(await ended("repeated"), { state: "Completed", reason: undefined, stored: 1, failed: 0 });
 });
 
-test("a snapshot order that the host object refused stays on the turn, and goes out when the host connects again", async (t) => {
+test("a snapshot order that the host object refused stays on the turn, and the next Hello sends it", async (t) => {
   const first = await runFinished("unsent");
   await env.HOST.getByName("unsent").refuseAsk();
-  void first.send(complete("unsent"));
-  await first.closed;
+  await assert.rejects(first.send(complete("unsent")));
   const [held] = JSON.parse(String((await turnRow("unsent")).details)).snapshotRequests;
   assert.equal(held.snapshotId, turnSnapshotIdOf("unsent"));
 
-  const second = await resent("unsent", first);
+  const second = await dial("unsent", first.received());
   t.after(second.close);
   const order = await second.next("SnapshotRequest");
   assert.equal(order.snapshotId, held.snapshotId);

@@ -8,6 +8,7 @@ const HOST_LOOKUP_MS = 20;
 const HOST_LOOKUP = '"hosts"."host_id" = ?';
 const FLEET_LOOKUP = 'where "hosts"."tenant_id" = ?';
 const HOST_UPDATE = 'update "hosts" set';
+const TRANSCRIPTS = "turn_transcripts";
 const DEPTH_REACHED = "Subrequest depth limit exceeded.";
 const READ_DEPTH_REACHED = "get: The request exceeded the maximum Workers subrequest depth. (10034)";
 
@@ -32,8 +33,11 @@ export default {
   fetch: (request, env) => live.fetch(request, { ...env, STORE: listing(env.STORE) }),
 } satisfies ExportedHandler<Env>;
 
-type Failure = "Depth" | "Read" | "Write" | "Lookup" | "Queue";
-type Step = "Lookup" | "Fleet" | "Wake" | "Revoked";
+const lost = () => Promise.reject(new Error("D1_ERROR: Network connection lost."));
+const lostStatement: object = { bind: () => lostStatement, run: lost, all: lost, raw: lost, first: lost };
+
+type Failure = "Depth" | "Read" | "Write" | "Lookup" | "Queue" | "Table" | "Next";
+type Step = "Lookup" | "Fleet" | "Wake" | "Revoked" | "Write";
 type Reset = { messageType: string; when: "Before" | "After" };
 
 type Request = { callDepth: number };
@@ -134,13 +138,22 @@ export class Tenant extends LiveTenant {
     const DB = new Proxy(env.DB, {
       get: (db, name) => {
         if (name !== "prepare") return Reflect.get(db, name).bind(db);
-        return (query: string) => this.slowed(query, db.prepare(query));
+        return (query: string) => {
+          if (query.includes(TRANSCRIPTS) && this.fails("Table")) return lostStatement;
+          return this.slowed(query, db.prepare(query));
+        };
       },
     });
     const STORE = new Proxy(listing(env.STORE), {
       get: (store, name) => {
         if (name === "get" && this.fails("Read")) return () => Promise.reject(new Error(READ_DEPTH_REACHED));
-        if (name === "put" && this.fails("Write")) return () => Promise.reject(new Error("the store is away"));
+        if (name === "put") {
+          if (this.fails("Write")) return () => Promise.reject(new Error("the store is away"));
+          return async (...input: Parameters<R2Bucket["put"]>) => {
+            await this.reach("Write");
+            return store.put(...input);
+          };
+        }
         return Reflect.get(store, name).bind(store);
       },
     });
@@ -254,6 +267,11 @@ export class Tenant extends LiveTenant {
   reset(): never {
     this.ctx.abort("Tenant API reset onto the deployed code");
     throw new Error("the tenant was reset");
+  }
+
+  protected override async startWaiting(...input: Parameters<LiveTenant["startWaiting"]>): Promise<void> {
+    if (this.fails("Next")) throw new Error(DEPTH_REACHED);
+    return super.startWaiting(...input);
   }
 
   override handle(...input: Parameters<LiveTenant["handle"]>): ReturnType<LiveTenant["handle"]> {

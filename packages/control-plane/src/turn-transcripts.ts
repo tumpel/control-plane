@@ -1,5 +1,5 @@
 import type { D1Database, R2Bucket } from "@cloudflare/workers-types/index.ts";
-import { and, asc, desc, eq, gt, lte } from "drizzle-orm";
+import { and, asc, DrizzleQueryError, desc, eq, gt, lte } from "drizzle-orm";
 import { z } from "zod";
 import {
   addCost,
@@ -35,8 +35,15 @@ export type ReadLine = { line: TranscriptLine; parts: CompactPart[] };
 const CALL_MS = 10_000;
 const ROWS = 100;
 
+const PASSING_FAULT =
+  /Network connection lost|caused object to be reset|its code was updated|transient issue on remote node|Replica disconnected/;
+
 const rowsOf = <Answer>(query: PromiseLike<Answer>): Promise<Answer> =>
-  within(CALL_MS, "the table of transcripts", Promise.resolve(query));
+  within(CALL_MS, "the table of transcripts", Promise.resolve(query)).catch((failure: unknown) => {
+    const error = failure instanceof DrizzleQueryError ? failure.cause : failure;
+    if (error instanceof Error && PASSING_FAULT.test(error.message)) throw Object.assign(error, { retryable: true });
+    throw failure;
+  });
 
 export const fromStore = <Answer>(answer: Promise<Answer>): Promise<Answer> =>
   within(CALL_MS, "the transcript store", answer);
@@ -143,10 +150,28 @@ export const forgetTranscripts = async (db: D1Database, owner: TranscriptOwner):
 export const encodeLines = (lines: readonly TranscriptLine[]): Uint8Array =>
   new TextEncoder().encode(lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
 
-export const textIn = async (store: R2Bucket, storageKey: string): Promise<{ text: string; size: number }> => {
+const StoredLineSchema: z.ZodType<TranscriptLine> = z.object({
+  tenantId: z.string(),
+  sessionId: z.string(),
+  turnId: z.string(),
+  lineSeq: z.int(),
+  text: z.string(),
+  createdAt: z.int(),
+});
+
+const decodeLines = (text: string): TranscriptLine[] =>
+  text
+    .split("\n")
+    .filter((line) => line !== "")
+    .map((line) => StoredLineSchema.parse(JSON.parse(line)));
+
+export const readFile = async (
+  store: R2Bucket,
+  storageKey: string,
+): Promise<{ lines: TranscriptLine[]; size: number }> => {
   const object = await fromStore(store.get(storageKey));
   if (object === null) throw new Error(`transcript file ${storageKey} is missing from the store`);
-  return { text: await fromStore(object.text()), size: object.size };
+  return { lines: decodeLines(await fromStore(object.text())), size: object.size };
 };
 
 const printedIn = (lines: readonly TranscriptLine[]): string =>
@@ -161,11 +186,7 @@ const putOnce = async (
   const onlyIf = { etagDoesNotMatch: "*" };
   const put = await fromStore(store.put(storageKey, encodeLines(lines), { customMetadata, onlyIf }));
   if (put !== null) return lines;
-  const { text } = await textIn(store, storageKey);
-  const kept: TranscriptLine[] = text
-    .trimEnd()
-    .split("\n")
-    .map((line) => JSON.parse(line));
+  const { lines: kept } = await readFile(store, storageKey);
   return printedIn(kept) === printedIn(lines) ? kept : null;
 };
 

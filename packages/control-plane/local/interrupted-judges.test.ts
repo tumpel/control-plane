@@ -115,9 +115,9 @@ test("a ruling that arrives after its job is deleted leaves nothing behind", asy
   assert.deepEqual(await store("SELECT ruling_id AS rulingId FROM rulings"), [{ rulingId }]);
 });
 
-test("a ruling whose document could not be written is on record, so deleting its job still finds the key", async (t) => {
+test("a ruling whose document could not be written shows nowhere, and deleting its job deletes it", async (t) => {
   const crew = await openJudged(t, "judged-unwritten");
-  const { tenant, store, goalMet, startOwn, complete, claimOffer } = crew;
+  const { tenant, call, store, goalMet, startOwn, complete, claimOffer } = crew;
   const held = holdArbiter();
   const job = await startOwn([goalMet]);
   await complete(job, "done");
@@ -125,9 +125,24 @@ test("a ruling whose document could not be written is on record, so deleting its
   await tenant().failNext("Write");
   held.answer({ choice: "Yes", probability: 1 });
   assert.match(eventsIn(await claimOffer())[0]?.verdicts[0]?.detail ?? "", /the store is away/);
-  const [{ documentKey }] = (await store("SELECT document_key AS documentKey FROM rulings")) as [
-    { documentKey: string },
-  ];
-  assert.match(documentKey, /^judged-unwritten\/judged-rulings\//);
-  assert.deepEqual(await rulingDocuments("judged-unwritten"), []);
+  assert.equal((await store("SELECT ruling_id FROM rulings")).length, 1);
+  assert.deepEqual(((await call("listRulings", { filter: {} })) as { rulings: object[] }).rulings, []);
+  await call("deleteSession", { sessionId: job.sessionId });
+  assert.deepEqual(await store("SELECT ruling_id FROM rulings"), []);
+});
+
+test("deleting a job while its ruling is written leaves no document behind", async (t) => {
+  const crew = await openJudged(t, "judged-writing");
+  const { tenant, call, store, goalMet, startOwn, complete } = crew;
+  const held = holdArbiter();
+  const job = await startOwn([goalMet]);
+  await complete(job, "done");
+  await held.asked;
+  await tenant().hold("Write");
+  held.answer({ choice: "Yes", probability: 1 });
+  await tenant().reached();
+  await call("deleteSession", { sessionId: job.sessionId });
+  await tenant().release();
+  assert.deepEqual(await rulingDocuments("judged-writing"), []);
+  assert.deepEqual(await store("SELECT ruling_id FROM rulings"), []);
 });

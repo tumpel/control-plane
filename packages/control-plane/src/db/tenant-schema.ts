@@ -885,6 +885,7 @@ export const rulings = sqliteTable(
     documentDigest: text("document_digest").notNull(),
     documentSize: integer("document_size").notNull(),
     createdAt: integer("created_at").notNull(),
+    isReady: integer("is_ready").notNull().default(sql`1`),
   },
   (table) => [index("rulings_by_arbiter").on(table.arbiterId, table.createdAt)],
 );

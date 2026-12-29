@@ -1,9 +1,9 @@
 import type { R2Bucket, R2Object } from "@cloudflare/workers-types/index.ts";
-import {
-  type TranscriptAppendedSchema,
-  type TranscriptCursorResultSchema,
+import type {
+  TranscriptAppendedSchema,
+  TranscriptCursorResultSchema,
   TranscriptLineSchema,
-  type TranscriptPageSchema,
+  TranscriptPageSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import {
@@ -23,11 +23,11 @@ import {
   linesKey,
   newestTranscripts,
   type ReadLine,
+  readFile,
   type TranscriptOwner,
   type TranscriptStores,
   type TurnOutcome,
   type TurnTranscript,
-  textIn,
   transcriptsBetween,
 } from "./turn-transcripts.ts";
 
@@ -116,12 +116,6 @@ export const deletePrefix = async (store: R2Bucket, prefix: string): Promise<voi
   }
 };
 
-const decodeLines = (text: string): TranscriptLine[] =>
-  text
-    .split("\n")
-    .filter((line) => line !== "")
-    .map((line) => TranscriptLineSchema.parse(JSON.parse(line)));
-
 export const DEFAULT_PAGE_BYTES = 32768;
 
 type PageLine = TranscriptLine & { parts?: CompactPart[] };
@@ -136,11 +130,6 @@ export interface Page {
 export const emptyPage = (after: number): Page => ({ lines: [], cursor: after, bytes: 0, full: false });
 
 type StoredFile = { lines: TranscriptLine[]; size: number };
-
-const readFile = async (store: R2Bucket, storageKey: string): Promise<StoredFile> => {
-  const { text, size } = await textIn(store, storageKey);
-  return { lines: decodeLines(text), size };
-};
 
 type FileHead = { storageKey: string; firstLineSeq: number; size: number };
 
@@ -264,7 +253,12 @@ export const readEnd = async (
     newestFirst.push(storageKey);
     if (firstLineSeq <= oldest + 1) break;
   }
-  const files = await Promise.all(newestFirst.toReversed().map((storageKey) => readFile(stores.STORE, storageKey)));
+  const oldestFirst = newestFirst.toReversed();
+  const files: StoredFile[] = [];
+  for (let at = 0; at < oldestFirst.length; at += FILES_AT_ONCE) {
+    const batch = oldestFirst.slice(at, at + FILES_AT_ONCE);
+    files.push(...(await Promise.all(batch.map((storageKey) => readFile(stores.STORE, storageKey)))));
+  }
   return endOf(
     files.flatMap(({ lines }) => lines),
     compact,

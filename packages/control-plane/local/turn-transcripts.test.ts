@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { CloseCode } from "@tumpel/schemas";
+import { claimTurn } from "../../control-plane-test/test/turns.ts";
 import { chunkKey, filesAfter, readEnd } from "../src/transcript.ts";
 import {
   encodeLines,
@@ -46,12 +47,6 @@ const openTranscript = async (id: string) => {
   const opened = await openTenant(id, [id]);
   const request = await personRequests(id);
   const channel = await opened.connect(id, []);
-  const claim = async (): Promise<Turn> => {
-    const { sessionId, turnId, boxId } = await channel.next("TurnOffer");
-    await channel.send({ type: "TurnClaim", turnId, boxId });
-    await channel.next("TurnClaimed");
-    return { sessionId, turnId };
-  };
   const sendLines = ({ turnId }: Turn, firstLineSeq: number, lines: string[]): Promise<void> =>
     channel.send({ type: "TurnLines", turnId, firstLineSeq, lines });
   const complete = ({ turnId }: Turn, lastLineSeq: number): Promise<void> =>
@@ -61,24 +56,20 @@ const openTranscript = async (id: string) => {
     await env.STORE.put(storageKey, "snapshot");
     await channel.send({ type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
   };
-  const goOn = async ({ sessionId }: Turn): Promise<Turn> => {
-    const init = { method: "POST", body: JSON.stringify({ prompt: "go on" }) };
-    assert.equal((await request(`/v1/sessions/${sessionId}/turns`, init)).status, 200);
-    return claim();
-  };
-  const read = async (path: string): Promise<Page> => (await request(path, {})).json() as Promise<Page>;
-  return { ...opened, channel, claim, sendLines, complete, snapshot, goOn, read };
+  return { ...opened, request, channel, sendLines, complete, snapshot };
 };
 
+const GO_ON = { method: "POST", body: JSON.stringify({ prompt: "go on" }) };
+const pageOf = async (answer: Response): Promise<Page> => (await answer.json()) as Page;
 const texts = (lines: Page["lines"]): string[] => lines.map(({ text }) => text);
 const seqs = (lines: Page["lines"]): number[] => lines.map(({ lineSeq }) => lineSeq);
 
 test("a turn with a row keeps its lines in numbered files, reads back from any line, and is deleted, all without a listing", async (t) => {
   const id = "numbered";
-  const { tenant, channel, call, start, claim, sendLines, complete, snapshot, read, turnOf } = await openTranscript(id);
+  const { tenant, channel, call, start, sendLines, complete, snapshot, request, turnOf } = await openTranscript(id);
   t.after(channel.close);
   await start({}, Date.now());
-  const turn = await claim();
+  const turn = await claimTurn(channel);
   await giveRow(id, turn, 1);
   await tenant().takeListed();
   const printed = [...said(1, 699), RESULT];
@@ -88,16 +79,20 @@ test("a turn with a row keeps its lines in numbered files, reads back from any l
   }
   assert.deepEqual(await rowOf(turn.turnId), { is_open: 1, first_line_seq: 1, last_line_seq: 700, file_count: 4 });
   const path = `/v1/sessions/${turn.sessionId}/transcript?limit=1000&maxBytes=1048576`;
-  assert.equal((await read(`${path}&after=690`)).finished, false);
+  assert.equal((await pageOf(await request(`${path}&after=690`, {}))).finished, false);
 
   await complete(turn, 700);
   await snapshot();
   const { state, lineCount } = await turnOf(turn.turnId);
   assert.deepEqual([state, lineCount], ["Completed", 700]);
   for (const after of [0, 1, 199, 200, 201, 577, 599, 600, 699, 700])
-    assert.deepEqual(texts((await read(`${path}&after=${after}`)).lines), printed.slice(after), `after line ${after}`);
-  const compact = (await read(
-    `/v1/sessions/${turn.sessionId}/transcript?after=577&limit=2&compact=true`,
+    assert.deepEqual(
+      texts((await pageOf(await request(`${path}&after=${after}`, {}))).lines),
+      printed.slice(after),
+      `after line ${after}`,
+    );
+  const compact = (await pageOf(
+    await request(`/v1/sessions/${turn.sessionId}/transcript?after=577&limit=2&compact=true`, {}),
   )) as unknown as { turns: { lines: { lineSeq: number; text: string }[] }[] };
   assert.deepEqual(
     compact.turns[0]?.lines.map(({ lineSeq, text }) => [lineSeq, text]),
@@ -116,33 +111,35 @@ test("a turn with a row keeps its lines in numbered files, reads back from any l
 
 test("a session reads and goes in one piece when only some of its turns have a row", async (t) => {
   const id = "mixed";
-  const { channel, call, start, claim, sendLines, complete, snapshot, goOn, read } = await openTranscript(id);
+  const { channel, call, start, sendLines, complete, snapshot, request } = await openTranscript(id);
   t.after(channel.close);
   await start({}, Date.now());
-  const first = await claim();
+  const first = await claimTurn(channel);
   await sendLines(first, 1, said(1, 3));
   await sendLines(first, 4, [RESULT]);
   await complete(first, 4);
   await snapshot();
-  const second = await goOn(first);
+  await request(`/v1/sessions/${first.sessionId}/turns`, GO_ON);
+  const second = await claimTurn(channel);
   await giveRow(id, second, 5);
   await sendLines(second, 5, said(5, 2));
   await sendLines(second, 7, [RESULT]);
   await complete(second, 7);
   await snapshot();
-  const third = await goOn(first);
+  await request(`/v1/sessions/${first.sessionId}/turns`, GO_ON);
+  const third = await claimTurn(channel);
   await sendLines(third, 8, [...said(8, 2), RESULT]);
   await complete(third, 10);
   await snapshot();
 
   const path = `/v1/sessions/${first.sessionId}/transcript`;
   const all = [...said(1, 3), RESULT, ...said(5, 2), RESULT, ...said(8, 2), RESULT];
-  assert.deepEqual(texts((await read(path)).lines), all);
-  assert.deepEqual(seqs((await read(`${path}?after=2`)).lines), [3, 4, 5, 6, 7, 8, 9, 10]);
-  assert.deepEqual(seqs((await read(`${path}?after=5`)).lines), [6, 7, 8, 9, 10]);
-  assert.deepEqual(seqs((await read(`${path}?turnId=${first.turnId}`)).lines), [1, 2, 3, 4]);
-  assert.deepEqual(seqs((await read(`${path}?turnId=${second.turnId}`)).lines), [5, 6, 7]);
-  assert.deepEqual(seqs((await read(`${path}?turnId=${third.turnId}`)).lines), [8, 9, 10]);
+  assert.deepEqual(texts((await pageOf(await request(path, {}))).lines), all);
+  assert.deepEqual(seqs((await pageOf(await request(`${path}?after=2`, {}))).lines), [3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.deepEqual(seqs((await pageOf(await request(`${path}?after=5`, {}))).lines), [6, 7, 8, 9, 10]);
+  assert.deepEqual(seqs((await pageOf(await request(`${path}?turnId=${first.turnId}`, {}))).lines), [1, 2, 3, 4]);
+  assert.deepEqual(seqs((await pageOf(await request(`${path}?turnId=${second.turnId}`, {}))).lines), [5, 6, 7]);
+  assert.deepEqual(seqs((await pageOf(await request(`${path}?turnId=${third.turnId}`, {}))).lines), [8, 9, 10]);
 
   await call("deleteSession", { sessionId: first.sessionId });
   assert.deepEqual([await filesOf(`${id}/lines/`), await filesOf(`${id}/transcripts/`)], [[], []]);
@@ -150,10 +147,10 @@ test("a session reads and goes in one piece when only some of its turns have a r
 
 test("a turn with a row fails on lines that are left out, and what comes after its end is stored nowhere", async (t) => {
   const id = "left-out";
-  const { channel, start, claim, sendLines, complete, snapshot, goOn, read, turnOf } = await openTranscript(id);
+  const { channel, start, sendLines, complete, snapshot, request, turnOf } = await openTranscript(id);
   t.after(channel.close);
   await start({}, Date.now());
-  const gap = await claim();
+  const gap = await claimTurn(channel);
   await giveRow(id, gap, 1);
   await sendLines(gap, 1, said(1, 2));
   await sendLines(gap, 4, said(4, 1));
@@ -161,34 +158,62 @@ test("a turn with a row fails on lines that are left out, and what comes after i
   assert.deepEqual([failed.state, failed.reason, failed.lineCount], ["Failed", "TranscriptGap", 2]);
   await snapshot();
 
-  const short = await goOn(gap);
+  await request(`/v1/sessions/${gap.sessionId}/turns`, GO_ON);
+  const short = await claimTurn(channel);
   await giveRow(id, short, 3);
   await sendLines(short, 3, [RESULT]);
   await complete(short, 5);
   assert.equal((await turnOf(short.turnId)).reason, "TranscriptGap");
   await sendLines(short, 4, said(4, 1));
   assert.deepEqual(await rowOf(short.turnId), { is_open: 0, first_line_seq: 3, last_line_seq: 3, file_count: 1 });
-  assert.deepEqual(seqs((await read(`/v1/sessions/${gap.sessionId}/transcript`)).lines), [1, 2, 3]);
+  assert.deepEqual(
+    seqs((await pageOf(await request(`/v1/sessions/${gap.sessionId}/transcript`, {}))).lines),
+    [1, 2, 3],
+  );
 });
 
 test("a host sends the end of a turn again when the table of transcripts gave no answer", async (t) => {
   const id = "unanswered";
-  const { start, claim, sendLines, connect, channel, turnOf } = await openTranscript(id);
+  const { tenant, start, sendLines, connect, channel, turnOf } = await openTranscript(id);
   await start({}, Date.now());
-  const turn = await claim();
+  const turn = await claimTurn(channel);
   await giveRow(id, turn, 1);
   await sendLines(turn, 1, [RESULT]);
-  const completedAt = new Date().toISOString();
-  await env.DB.prepare("ALTER TABLE turn_transcripts RENAME TO away").run();
-  void channel.send({ type: "TurnComplete", turnId: turn.turnId, lastLineSeq: 1, completedAt });
+  await tenant().failNext("Table");
+  void channel.send({
+    type: "TurnComplete",
+    turnId: turn.turnId,
+    lastLineSeq: 1,
+    completedAt: new Date().toISOString(),
+  });
   assert.equal((await channel.closed).code, CloseCode.StoreFailed);
-  await env.DB.prepare("ALTER TABLE away RENAME TO turn_transcripts").run();
 
   const again = await connect(id, [turn.turnId], channel.received());
   t.after(again.close);
   await Promise.all(channel.unacked().map(again.send));
   await again.next("SnapshotRequest");
   assert.equal((await turnOf(turn.turnId)).state, "Running");
+});
+
+test("the end of a turn that comes twice starts the next turn when the first one stopped before that", async (t) => {
+  const { tenant, start, request, channel, turnOf } = await openTranscript("unfinished");
+  t.after(channel.close);
+  await start({}, Date.now());
+  const { turnId, sessionId } = await claimTurn(channel);
+  await request(`/v1/sessions/${sessionId}/turns`, GO_ON);
+  const end = () =>
+    channel.send({
+      type: "TurnFailed",
+      turnId,
+      reason: "HarnessExited",
+      detail: "ended",
+      failedAt: new Date().toISOString(),
+    });
+  await tenant().failNext("Next");
+  await assert.rejects(end());
+  assert.equal((await turnOf(turnId)).state, "Failed");
+  await end();
+  assert.match((await channel.next("TurnOffer")).prompt, /go on/);
 });
 
 const stores = env as unknown as TranscriptStores;

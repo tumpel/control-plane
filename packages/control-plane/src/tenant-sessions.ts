@@ -7420,6 +7420,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const { turn, session } = offered;
 
     await this.cancelConfirmed(tenantId, turn);
+    if (!IN_FLIGHT.includes(turn.state)) {
+      await this.finishEnd(tenantId, session.session_id);
+      return null;
+    }
     const now = Date.now();
     if (message.reason === "HostUpdating" && turn.state === "Offered") {
       await this.offerElsewhere(tenantId, session, turn);
@@ -7440,7 +7444,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const handedOver =
       message.reason === "HostUpdating" && turn.state === "Running" && (await this.lineCount(tenantId, turn)) === 0;
-    if (handedOver || (message.reason === "NotClaimed" && IN_FLIGHT.includes(turn.state))) {
+    if (handedOver || message.reason === "NotClaimed") {
       this.records.updateTurn(turn.turn_id, {
         state: "Offered",
         phase: "Offered",
@@ -7520,6 +7524,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const now = Date.now();
     if (message.type === "TurnRepositoryReady") return this.recordCheckout(turn, session, message);
     if (message.type === "TurnImageFetching") return;
+    if (message.type === "TurnComplete" && !IN_FLIGHT.includes(turn.state))
+      return this.finishEnd(tenantId, session.session_id);
     if (turn.state !== "Running") return;
     if (message.type === "TurnSteerDelivered") return this.steerDelivered(turn.turn_id, message.steerId);
     if (message.type === "TurnLines")
@@ -7654,6 +7660,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     this.runningTails.delete(turn.turn_id);
     if (request !== null) return this.sendSnapshotRequest(turn.host_id, request);
     if (next !== null) await this.startWaiting(tenantId, turn.session_id, next);
+  }
+
+  private async finishEnd(tenantId: string, sessionId: string): Promise<void> {
+    await this.armAlarm();
+    const next = this.nextQueued(sessionId);
+    if (next !== null) await this.startWaiting(tenantId, sessionId, next);
   }
 
   private async appendLines(
