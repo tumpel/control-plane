@@ -5121,6 +5121,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }),
     );
     if (given.kind === "Unanswered") {
+      const isWake = sender.kind === "Trigger" || sender.kind === "ControlPlane";
+      if (isWake && given.answer.type === "OrderUnanswered" && this.hostPresent(hostId))
+        return this.sendWaiting(tenantId, session, send, sender, now, claim);
       const refused = await this.unanswered(tenantId, hostId, given.answer);
       if (this.records.session(sessionId) !== null) onRefused({ hostId }, session, refused);
       return refused;
