@@ -3,21 +3,10 @@ import assert from "node:assert/strict";
 import { createECDH, randomBytes } from "node:crypto";
 import { after, type TestContext, test } from "node:test";
 import { setTimeout as pause } from "node:timers/promises";
-import { CloseCode } from "@tumpel/schemas";
 import type { Channel, HostMessage } from "../../control-plane-test/test/channel.ts";
 import { listenReceiver } from "../../control-plane-test/test/receiver.ts";
 import type { SendPush } from "../src/work.ts";
-import {
-  type Address,
-  env,
-  harness,
-  isDead,
-  openTenant,
-  planFor,
-  QUEUE_TRIES,
-  RESULT,
-  supervisorApi,
-} from "./hosted-tenant.ts";
+import { env, harness, isDead, openTenant, planFor, QUEUE_TRIES, RESULT } from "./hosted-tenant.ts";
 
 const posts: string[] = [];
 const refusing = new Set<string>();
@@ -36,8 +25,8 @@ const openListeners = async (t: TestContext, id: string) => {
   const opened = await openTenant(id, [id]);
   const { call, store, runTurn, connect } = opened;
   await store("UPDATE personas SET tumpel_mcp = 1");
-  let channel = await connect(id, [], 0, { origin: supervisorApi });
-  t.after(() => channel.close());
+  const channel = await connect(id, []);
+  t.after(channel.close);
   await runTurn("lead", id, 64);
   await runTurn("crew", id, 64);
   const { subscription } = await planFor(call, "lead", { events: ["TurnCompleted", "TurnFailed"] });
@@ -63,10 +52,7 @@ const openListeners = async (t: TestContext, id: string) => {
     subscriptionId: subscription.subscriptionId,
     webhookEndpointId: endpoint.webhookEndpointId,
     pushSubscriptionId: device.pushSubscriptionId,
-    channel: () => channel,
-    reconnect: async (through: Address): Promise<void> => {
-      channel = await connect(id, ["lead", "crew"], channel.received(), through);
-    },
+    channel,
   };
 };
 
@@ -91,19 +77,16 @@ for (const [state, ended, kinds] of [
   ["Failed", failed, ["CallWebhook", "WakeSubscription"]],
 ] as const) {
   test(`a queue that refuses the work of a ${state} turn gets it when the host sends the end again`, async (t) => {
-    const { tenant, store, channel, reconnect } = await openListeners(t, `refused-${state}`);
-    const refused = channel();
-    const end = await ended(refused);
+    const { tenant, store, channel } = await openListeners(t, `refused-${state}`);
+    const end = await ended(channel);
     await tenant().takeQueued();
     await tenant().failNext("Queue", 2);
-    void refused.send(end);
-    assert.equal((await refused.closed).code, CloseCode.StoreFailed);
+    await assert.rejects(channel.send(end));
     assert.deepEqual(await store("SELECT state FROM turn_records WHERE turn_id = 'crew'"), [{ state }]);
     assert.deepEqual(await tenant().takeQueued(), []);
     await assert.rejects(tenant().reset());
 
-    await reconnect({ origin: supervisorApi });
-    await Promise.all(refused.unacked().map(channel().send));
+    await channel.send(end);
     const queued = await tenant().takeQueued();
     assert.deepEqual([...new Set(queued.map(({ work }) => work.type))].toSorted(), kinds);
     assert.equal(new Set(queued.map(({ workId }) => workId)).size, queued.length);
@@ -111,17 +94,14 @@ for (const [state, ended, kinds] of [
 }
 
 test("a queue that took its work does not get it again when the other queue refused", async (t) => {
-  const { tenant, channel, reconnect } = await openListeners(t, "half");
-  const refused = channel();
-  const end = await completed(refused);
+  const { tenant, channel } = await openListeners(t, "half");
+  const end = await completed(channel);
   const kindsTaken = async () => new Set((await tenant().takeQueued()).map(({ work }) => work.type));
   await tenant().takeQueued();
   await tenant().failNext("Queue");
-  void refused.send(end);
-  await refused.closed;
+  await assert.rejects(channel.send(end));
   assert.deepEqual(await kindsTaken(), new Set(["CallWebhook", "SendPush"]));
-  await reconnect({ origin: supervisorApi });
-  await Promise.all(refused.unacked().map(channel().send));
+  await channel.send(end);
   assert.deepEqual(await kindsTaken(), new Set(["WakeSubscription"]));
 });
 
@@ -129,7 +109,7 @@ test("the Worker wakes the session, and gives up a call that keeps failing after
   const { tenant, call, channel, webhookEndpointId, pushSubscriptionId } = await openListeners(t, "worker");
   const [webhook, push] = ["/webhook/worker", "/push/worker"];
   for (const path of [webhook, push]) refusing.add(path);
-  await channel().send(await completed(channel()));
+  await channel.send(await completed(channel));
   const queued = await tenant().takeQueued();
   const sent = (type: string) => {
     const message = queued.find(({ work }) => work.type === type);
@@ -181,21 +161,9 @@ test("a person's call is answered while the queue refuses its work, and the next
   );
 });
 
-test("a host that goes back to the old address puts only the wake of a plan in a file on the queue", async (t) => {
-  const { tenant, store, channel, reconnect } = await openListeners(t, "returned");
-  const doorOf = async () => (await store("SELECT behind_supervisor_api AS door FROM host_reports"))[0];
-  assert.deepEqual(await doorOf(), { door: 1 });
-  channel().close();
-  await reconnect({ headers: { "x-tumpel-door": "SupervisorApi" } });
-  assert.deepEqual(await doorOf(), { door: 0 });
-  await tenant().takeQueued();
-  await channel().send(await completed(channel()));
-  assert.deepEqual([...new Set((await tenant().takeQueued()).map(({ work }) => work.type))], ["WakeSubscription"]);
-});
-
 test("a push is a failure after its last try, and a device the push service forgot gets no more", async (t) => {
   const { tenant, call, channel, pushSubscriptionId } = await openListeners(t, "pushes");
-  await channel().send(await completed(channel()));
+  await channel.send(await completed(channel));
   const sent = (await tenant().takeQueued()).find(({ work }) => work.type === "SendPush");
   assert.ok(sent);
   const work = sent.work as SendPush;
@@ -215,7 +183,7 @@ test("a push is a failure after its last try, and a device the push service forg
 
 test("waking a session whose events are all read gives it no second turn", async (t) => {
   const { tenant, call, channel, subscriptionId } = await openListeners(t, "twice");
-  await channel().send(await completed(channel()));
+  await channel.send(await completed(channel));
   const turns = async () => ((await call("listTurns", { sessionId: "lead", limit: 50 })) as { turns: [] }).turns.length;
   assert.equal(await turns(), 1);
   for (const _ of [1, 2]) await tenant().wakeSubscription({ type: "WakeSubscription", subscriptionId });

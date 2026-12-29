@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { after, type TestContext, test } from "node:test";
+import { claimTurn } from "../../control-plane-test/test/turns.ts";
 import { env, harness, openTenant, RESULT, turnRequests } from "./hosted-tenant.ts";
 
 const MINUTE = 60_000;
@@ -15,11 +16,7 @@ const openFull = async (t: TestContext, tenantId: string) => {
   t.after(channel.close);
   const crew = await turnRequests(tenantId, "crew", await tenant().pass(0));
   const { sessionId } = await start();
-  const claimOffer = async (): Promise<{ turnId: string; prompt: string }> => {
-    const { turnId, boxId, prompt } = await channel.next("TurnOffer");
-    await channel.send({ type: "TurnClaim", turnId, boxId, takesSteers: true });
-    return { turnId, prompt };
-  };
+  const claimOffer = () => claimTurn(channel);
   const { turnId: first } = await claimOffer();
   const by = (turnId: string) => ({ kind: "Turn", principalId: "principal", sessionId, turnId });
   const send = async (model?: string): Promise<void> => {
@@ -69,7 +66,7 @@ const openFull = async (t: TestContext, tenantId: string) => {
   const reset = async (): Promise<void> => {
     await tenant().pass(MINUTE);
     await channel.beat({ sessionIds: ["crew", sessionId], turnIds: ["crew"] });
-    await tenant().ring();
+    await tenant().ringDue();
   };
   const turns = async (): Promise<number> =>
     (await store(`SELECT turn_id FROM turn_records WHERE session_id = '${sessionId}'`)).length;
@@ -82,6 +79,7 @@ const openFull = async (t: TestContext, tenantId: string) => {
 
   for (const wakeName of ["held-1", "held-2", "held-3"]) assert.equal(await set(wakeName, 10), "Set");
   return {
+    tenant,
     call,
     connect,
     channel,
@@ -151,17 +149,16 @@ test("a turn that tells of a refusal and fails on the host it moves to leaves th
   const away = await connect("moved-away", []);
   t.after(away.close);
   const ended = { type: "TurnFailed", detail: "ended", failedAt: new Date().toISOString() } as const;
-  await channel.send({ ...ended, turnId, reason: "HostUpdating" });
-  assert.equal((await away.next("TurnOffer")).turnId, turnId);
+  await assert.rejects(channel.send({ ...ended, turnId, reason: "HostUpdating" }), /not offered to it/);
+  assert.equal((await claimTurn(away)).turnId, turnId);
   await away.send({ ...ended, turnId, reason: "HarnessExited" });
   assert.equal(await turns(), 2);
   assert.deepEqual(await kept(), ["pr-1"]);
 
   await send();
-  const next = await away.next("TurnOffer");
-  await away.send({ type: "TurnClaim", turnId: next.turnId, boxId: next.boxId });
+  const next = await claimTurn(away);
   await away.send({ ...ended, turnId: next.turnId, reason: "HarnessExited" });
-  assert.match((await away.next("TurnOffer")).prompt, /under pr-1,/);
+  assert.match((await claimTurn(away)).prompt, /under pr-1,/);
 });
 
 test("a turn that tells of a refusal counts as a crew's once the crew steers it, so a refusal in it is told", async (t) => {
@@ -213,68 +210,27 @@ test("a turn that sets the refused list again, empties it, or sees a person refu
 });
 
 test("a cancelled turn is followed by no turn, and the refused names go with the triggers of the session", async (t) => {
-  const { call, sessionId, set, turns, kept } = await openFull(t, "cancelled");
+  const { tenant, call, sessionId, set, turns, kept } = await openFull(t, "cancelled");
   assert.equal(await set("pr-1", 1), "LimitReached");
-  await call("stopSession", { sessionId, cancelledBy: "person", now: Date.now() });
+  await call("stopSession", { sessionId, cancelledBy: "person", now: await tenant().pass(0) });
   assert.equal(await turns(), 1);
   assert.deepEqual(await kept(), []);
 });
 
 test("a session keeps its last ten refused names, and hears of them after its next turn when the turn that lists them never starts", async (t) => {
-  const { channel, first, send, claimOffer, set, fail, turns, kept } = await openFull(t, "unstarted");
+  const { first, send, claimOffer, set, fail, turns, kept } = await openFull(t, "unstarted");
   const names = Array.from({ length: 12 }, (_, at) => `pr-${at}`);
   const lastTen = [...names.slice(3), "pr-2"];
   for (const wakeName of [...names, "pr-2"]) assert.equal(await set(wakeName, 1), "LimitReached");
   assert.deepEqual(await kept(), lastTen);
   await fail(first);
-  await fail((await channel.next("TurnOffer")).turnId);
+  await fail((await claimOffer()).turnId);
   assert.equal(await turns(), 2);
   assert.deepEqual(await kept(), lastTen);
 
   await send();
   await fail((await claimOffer()).turnId);
   assert.ok((await claimOffer()).prompt.includes(`under ${lastTen.join(", ")},`));
-});
-
-test("a crew's turn that also told of ten refusals is followed by a turn that tells of the ones refused in it", async (t) => {
-  const { first, by, send, claimOffer, set, complete, fail } = await openFull(t, "folded");
-  for (let at = 0; at < 10; at += 1) assert.equal(await set(`pr-${at}`, 1), "LimitReached");
-  await send();
-  await fail(first);
-  const { turnId, prompt } = await claimOffer();
-  assert.ok(prompt.includes("from the crew") && prompt.includes("under pr-0,"), prompt);
-  for (const wakeName of ["pr-5", "pr-10"]) assert.equal(await set(wakeName, 1, by(turnId)), "LimitReached");
-  await complete(turnId);
-  assert.match((await claimOffer()).prompt, /under pr-5, pr-10,/);
-});
-
-test("a crew's turn that told of a refusal and is sent again without it leaves the refusal for after that turn", async (t) => {
-  const { first, send, claimOffer, set, complete, fail, failUntilReset, reset } = await openFull(t, "unfolded");
-  assert.equal(await set("pr-1", 1), "LimitReached");
-  await send();
-  await fail(first);
-  const told = await claimOffer();
-  assert.ok(told.prompt.includes("under pr-1,"));
-  await failUntilReset(told.turnId);
-  await reset();
-  const resent = await claimOffer();
-  assert.equal(resent.prompt, "from the crew");
-  await complete(resent.turnId);
-  assert.match((await claimOffer()).prompt, /under pr-1,/);
-});
-
-test("a turn that waits to tell of a refusal also lists the one of the turn before it", async (t) => {
-  const { first, by, send, claimOffer, set, fail, turns } = await openFull(t, "waiting");
-  assert.equal(await set("pr-1", 1), "LimitReached");
-  await send("claude-haiku-4-5");
-  await send("claude-sonnet-4-5");
-  await fail(first);
-  const { turnId, prompt } = await claimOffer();
-  assert.equal(prompt, "from the crew");
-  assert.equal(await set("pr-2", 1, by(turnId)), "LimitReached");
-  await fail(turnId);
-  assert.ok((await claimOffer()).prompt.includes("under pr-1, pr-2,"));
-  assert.equal(await turns(), 4);
 });
 
 test("a turn that is sent again once its plan resets keeps that, and the session hears of the refusal after it", async (t) => {

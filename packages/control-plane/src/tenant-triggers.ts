@@ -401,7 +401,6 @@ export abstract class TenantTriggers extends TenantWebhooks {
   }
 
   private noteSchedule(triggerId: string, next: { when: ScheduleWhen; dueAt: string } | null): void {
-    if (!this.clock.keepsHostless()) return;
     const work = { type: "TriggerDue" as const, triggerId };
     if (next === null) this.clock.cancel(work);
     else this.clock.schedule(work, next.when, next.dueAt);
@@ -1168,7 +1167,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
         refusal,
       } satisfies NewTenantEvent;
       const eventId = this.appendEvent(event, now);
-      if (armer !== undefined && this.records.session(armer) !== null) this.deliverTriggerRefusal(armer, eventId, now);
+      if (armer !== undefined && this.records.session(armer) !== null) this.deliverTriggerRefusal(armer, eventId);
       return true;
     });
     if (!recorded) return { kind: "NotFound" };

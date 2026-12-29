@@ -8,10 +8,12 @@ import { sha256Hex } from "../src/crypto.ts";
 import { convertManifest } from "../src/github.ts";
 import { storeApp } from "../src/github-store.ts";
 import { keyStoreOf } from "../src/key-store.ts";
+import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import type { TenantRequest, TenantResponse } from "../src/tenant-api.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { mintTurnToken, TURN_TOKEN_SIGNING_PURPOSE } from "../src/turn-token.ts";
 import { listenGitHubStub } from "./github-stub.ts";
+import { localRelease } from "./release.ts";
 import { supervisorApiAt } from "./supervisor-api.ts";
 
 type LocalTenant = {
@@ -24,8 +26,9 @@ type LocalTenant = {
 };
 type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown>; first(): Promise<Record<string, unknown> | null> } };
-  HOST: { getByName(name: string): { pass(ms: number, hostId: string): Promise<number> } };
+  HOST: { getByName(name: string): { pass(ms: number): Promise<number> } };
   TENANT: { getByName(name: string): LocalTenant };
+  RELEASES: { put(key: string, value: string): Promise<unknown> };
 };
 export type SignedIn = { device: string; session: string; access: string };
 export type Point = { metric: string; dimensions: Record<string, string>; index: string };
@@ -102,13 +105,15 @@ export const openWorker = async (budget: number, vars: Record<string, unknown> =
           vars: { RECORDER_ORIGIN: await listenRecorder(points) },
         },
       },
-      { config: withBudgets(supervisorApiAt().config, budget, others) },
+      { config: withBudgets(supervisorApiAt("localhost").config, budget, others) },
+      { configPath: "../work/wrangler.jsonc" },
     ],
   });
   const worker = harness.getWorker();
   const origin = (await harness.listen()).url.href;
   await worker.applyD1Migrations("DB");
   const env = (await worker.getEnv()) as LocalEnv;
+  await env.RELEASES.put(CURRENT_RELEASE_KEY, JSON.stringify(localRelease()));
 
   const inTenant = async (tenantId: string, statement: string): Promise<Record<string, unknown>[]> =>
     (await (await worker.getDurableObjectStorage("TENANT", { name: tenantId })).exec(statement)) as Record<
@@ -183,9 +188,11 @@ export const openWorker = async (budget: number, vars: Record<string, unknown> =
     worker,
     db: env.DB,
     origin,
+    supervisorApi: origin.replace(new URL(origin).hostname, "localhost"),
     points,
     webhookSecret: gitHub.webhookSecret,
-    pass: (ms: number): Promise<number> => env.HOST.getByName("clock").pass(ms, "clock"),
+    pass: (ms: number): Promise<number> => env.HOST.getByName("clock").pass(ms),
+    ring: (tenantId: string): Promise<void> => env.TENANT.getByName(tenantId).ring(),
     tenant: (tenantId: string): LocalTenant => env.TENANT.getByName(tenantId),
     inTenant,
     runTurn,

@@ -7,13 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { D1Database } from "@cloudflare/workers-types/index.ts";
 import { TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
-import {
-  type Channel,
-  dial,
-  type GuestRange,
-  type HostLine,
-  type HostMessage,
-} from "../../control-plane-test/test/channel.ts";
+import type { Channel, HostLine, HostMessage } from "../../control-plane-test/test/channel.ts";
 import { dialSigned } from "../../control-plane-test/test/signed-host.ts";
 import { sha256Hex } from "../src/crypto.ts";
 import { linkInstallation, storeApp } from "../src/github-store.ts";
@@ -24,7 +18,7 @@ import { personaFileKey } from "../src/persona-files.ts";
 import { baseManifestKey, CURRENT_RELEASE_KEY, kernelKey, rootfsKey } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { mintTurnToken, TURN_TOKEN_SIGNING_PURPOSE } from "../src/turn-token.ts";
-import type { DueWork, TenantWork, WorkMessage } from "../src/work.ts";
+import type { DueWork, TenantHosts, TenantWork, WorkMessage } from "../src/work.ts";
 import { listenGitHubStub } from "./github-stub.ts";
 import { localBaseManifest, localRelease } from "./release.ts";
 import { supervisorApiAt } from "./supervisor-api.ts";
@@ -36,6 +30,7 @@ type LocalEnv = {
   DB: D1Database;
   TENANT: {
     getByName(name: string): TenantWork &
+      Pick<TenantHosts, "hostListens"> &
       OldTurns & {
         handle(request: object): Promise<object>;
         failNext(
@@ -55,6 +50,8 @@ type LocalEnv = {
         takeDeliveries(count: number): Promise<{ metrics: unknown; stored: boolean }[]>;
         takeTold(): Promise<Told[]>;
         ringForReal(): Promise<void>;
+        wakeForReal(): Promise<void>;
+        ringDue(): Promise<void>;
         takeDeletionDelays(): Promise<(number | undefined)[]>;
         alarmAt(): Promise<number | null>;
         resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
@@ -63,12 +60,11 @@ type LocalEnv = {
         release(): Promise<void>;
         reset(release?: string): Promise<void>;
         pass(ms: number): Promise<number>;
-        ring(retryCount?: number): Promise<void>;
+        ring(): Promise<void>;
       };
   };
   WORK: { send(message: WorkMessage): Promise<unknown> };
   CALLS: { send(message: WorkMessage): Promise<unknown> };
-  HOST: { getByName(name: string): { untilClosed(): Promise<void> } };
   RELEASES: { put(key: string, value: Uint8Array): Promise<unknown>; delete(key: string): Promise<unknown> };
   STORE: {
     put(key: string, value: string): Promise<unknown>;
@@ -85,15 +81,6 @@ type Turn = {
   boxMemory?: { reservedMib: number; usedMib?: number };
 };
 
-export type Address = {
-  origin?: string;
-  headers?: Record<string, string>;
-  line?: HostLine;
-  signed?: boolean;
-  protocolVersion?: number;
-  guestProtocol?: GuestRange;
-};
-
 type Session = { sessionId: string; state: string; boxMemoryMib: number };
 
 export type Created = { kind: string; subscription?: { subscriptionId: string } };
@@ -105,36 +92,6 @@ export const REVOKED_HOSTS = [
   "0e1a7c52-6a53-4c1e-9d0b-3f4f5b1c2d01",
   "0e1a7c52-6a53-4c1e-9d0b-3f4f5b1c2d02",
   "0e1a7c52-6a53-4c1e-9d0b-3f4f5b1c2d03",
-];
-const SIGNED_HOSTS = [
-  "again",
-  "taken",
-  "half-set",
-  "warned",
-  "passes",
-  "refuses",
-  "overloads",
-  "overlaps",
-  "withdraws",
-  "stranger",
-  "twice",
-  "mine",
-  "other",
-  "dropped",
-  "waited",
-  "restarted",
-  "switches",
-  "resteered",
-  "overtaken",
-  "snapping",
-  "signs",
-  "writes",
-  "stored-points",
-  "stored-pair",
-  "stored-step",
-  "stored-question",
-  "unstored",
-  ...REVOKED_HOSTS,
 ];
 export const RESULT = JSON.stringify({ type: "result", subtype: "success", is_error: false });
 const SECRETS_KEK = randomBytes(32).toString("base64");
@@ -201,7 +158,7 @@ export const harness = createTestHarness({
         ...vapidSecrets,
       },
     },
-    { ...supervisorApiAt(SUPERVISOR_API_HOST), vars: { SIGNED_HOSTS } },
+    supervisorApiAt(SUPERVISOR_API_HOST),
     {
       config: {
         ...work,
@@ -282,7 +239,7 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
 
   const start = async (
     own: { boxMemoryMib?: number; tags?: string[]; prompt?: string } = {},
-    now = 10,
+    now?: number,
     startedBy: object = { kind: "Person", principalId: "principal" },
   ): Promise<Session> => {
     const { started } = (await call("startSession", {
@@ -295,32 +252,28 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
         endpoint: "http://api.localhost",
         start: { personaId: "persona", repository: "https://github.com/a/b", prompt: "prompt", ...own },
       },
-      now,
+      now: now ?? (await tenant().pass(0)),
     })) as { started: { started: { session: Session } } };
+    assert.ok(started.started, JSON.stringify(started));
     return started.started.session;
   };
 
   const queueSessions = async (count: number): Promise<void> => {
-    for (let at = 0; at < count; at += 1) await start({}, 10 + at);
+    for (let at = 0; at < count; at += 1) await start();
     assert.deepEqual(await store("SELECT count(*) AS queued FROM queued_starts"), [{ queued: count }]);
   };
 
-  const connect = async (
-    hostId: string,
-    turnIds: string[],
-    received = 0,
-    { signed = false, ...address }: Address = {},
-  ): Promise<Channel> => {
-    const channel = (signed ? dialSigned : dial)({
-      origin,
+  const connect = async (hostId: string, turnIds: string[], line?: HostLine): Promise<Channel> => {
+    const held = { sessionIds: turnIds, turnIds };
+    const channel = dialSigned({
+      origin: supervisorApi,
       hostId,
       key: keys.privateKey,
       boxCapacity: QUEUED,
-      received,
-      ...address,
+      line,
+      held,
     });
     await channel.welcome;
-    await channel.beat({ sessionIds: turnIds, turnIds });
     return channel;
   };
 
@@ -448,12 +401,6 @@ export const turnRequests = async (tenantId: string, id: string, now: number, tu
 };
 
 export const boxGone = (id: string): HostMessage => ({ type: "BoxGone", sessionId: id, boxId: id });
-
-export const claimOffer = async (channel: Channel): Promise<void> => {
-  const { turnId, boxId } = await channel.next("TurnOffer");
-  await channel.send({ type: "TurnClaim", turnId, boxId });
-  await channel.next("TurnClaimed");
-};
 
 export const line = (turnId: string, firstLineSeq: number): HostMessage => ({
   type: "TurnLines",

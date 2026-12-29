@@ -77,6 +77,10 @@ const value = (name) =>
 const hostname = value("hostname");
 if (!hostname.startsWith("api.")) die(`tofu output hostname ${hostname} does not start with api.`);
 const endpoint = `https://${hostname}`;
+const config = JSON.parse(readFileSync(join(ROOT, "packages", "control-plane", "wrangler.jsonc"), "utf8"));
+const vars = STAGE === "prod" ? config.vars : config.env[STAGE]?.vars;
+if (!vars) die(`No Worker settings for stage ${STAGE}. Set TUMPEL_STAGE to a configured stage.`);
+const { SUPERVISOR_API_ORIGIN: supervisorApi } = vars;
 
 const download = (release, kind, entries, architecture) =>
   downloadRelease({ endpoint, stage: STAGE, release, kind, entries, architecture, dir: RELEASE_DIR });
@@ -84,7 +88,7 @@ const download = (release, kind, entries, architecture) =>
 const release =
   process.env.TUMPEL_PROOF_CLI && process.env.TUMPEL_PROOF_SUPERVISOR
     ? undefined
-    : await currentRelease(endpoint, STAGE);
+    : await currentRelease(supervisorApi, STAGE);
 const cli =
   process.env.TUMPEL_PROOF_CLI ||
   (await download(
@@ -107,6 +111,7 @@ const child = spawnSync(command === "tumpel" ? cli : command, args, {
     TUMPEL_PROOF_CLIENT_ID: value("proof_client_id"),
     TUMPEL_PROOF_CLIENT_SECRET: value("proof_client_secret"),
     TUMPEL_PROOF_ENDPOINT: endpoint,
+    TUMPEL_SUPERVISOR_API_URL: supervisorApi,
     TUMPEL_PROOF_ISSUER: `https://${value("issuer_hostname")}`,
     TUMPEL_PROOF_MODEL_HOST: hostname.replace(/^api\./, "proof-model."),
   },

@@ -1,7 +1,6 @@
 import type { Channel } from "../../control-plane-test/test/channel.ts";
-import { env, openTenant, supervisorApi } from "./hosted-tenant.ts";
+import { env, openTenant } from "./hosted-tenant.ts";
 
-export const SIGNED = { origin: supervisorApi, signed: true };
 const PERSON = { kind: "Person", principalId: "principal" };
 
 export const openSigned = async (id: string, hostIds = [id]) => {
@@ -9,7 +8,7 @@ export const openSigned = async (id: string, hostIds = [id]) => {
   const { call, connect, sessionOf } = opened;
   return {
     ...opened,
-    dial: (hostId = id) => connect(hostId, [], 0, SIGNED),
+    dial: (hostId = id) => connect(hostId, []),
     startNow: () => opened.start({}, Date.now()),
     send: (sessionId: string, prompt: string) =>
       call("sendTurn", { sessionId, send: { prompt }, caller: PERSON, hosts: [], now: Date.now() }),

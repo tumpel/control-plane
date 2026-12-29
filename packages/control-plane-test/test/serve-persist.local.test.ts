@@ -31,7 +31,6 @@ test("localhost Tumpel keeps a session, its transcript and a saved secret across
   const first = await startLocalServer(["--data-dir", dataDir]);
   activeServer = first;
   const firstApiUrl = first.vars.TUMPEL_API_URL ?? "";
-  const firstSupervisorUrl = first.vars.TUMPEL_SUPERVISOR_API_URL ?? "";
 
   const run = await startOwnTenantRun(import.meta.filename, firstApiUrl);
   const tag = run.prefix.slice(0, -1);
@@ -56,7 +55,7 @@ test("localhost Tumpel keeps a session, its transcript and a saved secret across
     "POST /v1/personas",
   );
 
-  const host = await enrolTestHost(run, "Open", "host", firstSupervisorUrl);
+  const host = await enrolTestHost(run, "Open");
   const firstChannel = host.dial();
   activeChannel = firstChannel;
   await firstChannel.welcome;
@@ -89,7 +88,6 @@ test("localhost Tumpel keeps a session, its transcript and a saved secret across
   const second = await startLocalServer(["--data-dir", dataDir]);
   activeServer = second;
   const baseUrl = second.vars.TUMPEL_API_URL ?? "";
-  const secondSupervisorUrl = second.vars.TUMPEL_SUPERVISOR_API_URL ?? "";
 
   const keptSession = must(
     await run.api.GET("/v1/sessions/{sessionId}", { baseUrl, params: { path: { sessionId } } }),
@@ -107,7 +105,7 @@ test("localhost Tumpel keeps a session, its transcript and a saved secret across
     transcriptLines,
   );
 
-  const secondChannel = host.dial(undefined, undefined, firstChannel.received(), secondSupervisorUrl);
+  const secondChannel = host.dial({ origin: second.vars.TUMPEL_SUPERVISOR_API_URL ?? "" });
   activeChannel = secondChannel;
   await secondChannel.welcome;
 

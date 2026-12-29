@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { dial } from "../../control-plane-test/test/channel.ts";
+import { dialSigned } from "../../control-plane-test/test/signed-host.ts";
 import { claimTurn, finishTurn, type TurnOffer } from "../../control-plane-test/test/turns.ts";
 import { baseHoldKey } from "../src/release-prune.ts";
 import {
@@ -20,12 +20,13 @@ import {
   keys,
   merge,
   NOW,
-  origin,
+  pass,
   publish,
   push,
   SANDBOX,
   start,
   store,
+  supervisorApi,
   tenant,
   unfinished,
 } from "./prebuild-host.ts";
@@ -70,32 +71,24 @@ test("a build waits its turn for a host that builds prebuilds, and a newer merge
   const [first, second] = await fillHost();
   await assertWaits(await merge("one"));
 
-  const later = (await env.HOST.getByName("host").pass(1000, "host")) + 1;
-  const elsewhere = await start(true, "ClaudeCode", later);
   await enrol("plain-host", "Amd64");
-  const plain = dial({ origin, hostId: "plain-host", key: keys.privateKey, boxCapacity: 1 });
-  const taken = await claimTurn(plain);
-  assert.equal(taken.sessionId, elsewhere);
-
-  const behind = await start(true, "ClaudeCode", later + 1);
+  const guestProtocol = { guestProtocolOldest: 1, guestProtocolVersion: 1 };
+  const plain = dialSigned({ origin: supervisorApi, hostId: "plain-host", key: keys.privateKey, guestProtocol });
+  await plain.welcome;
   const newest = await merge("two");
   await assertWaits(newest);
+  plain.close();
+  await env.DB.prepare("UPDATE hosts SET placement = 'Paused' WHERE host_id = 'plain-host'").run();
 
   await giveUpBox(first, second);
   const build = await claimTurn(host);
   assert.equal(build.prebuildCommitSha, newest);
   await finishBuild(build);
-  const last = await claimTurn(host);
-  assert.equal(last.sessionId, behind);
   assert.deepEqual([await unfinished(), await prebuildEvents()], [[], []]);
 
-  for (const offer of [second, last]) {
-    await finishTurn(offer, host);
-    await archive(offer);
-  }
+  await finishTurn(second, host);
+  await archive(second);
   await archive(first);
-  plain.close();
-  await env.DB.prepare("UPDATE hosts SET placement = 'Paused' WHERE host_id = 'plain-host'").run();
 });
 
 test("a waiting build goes when its branch returns to the built key, and on a pause and a delete", async () => {
@@ -169,7 +162,7 @@ test("a merge that is being read outlives a restart, and the waiting build start
   const older = holdNextCommit();
   const returned = merge("three");
   await older.asked;
-  await call("prebuildPushed", { ...SANDBOX, deliveryId: "newer", now: NOW + 1 });
+  await call("prebuildPushed", { ...SANDBOX, deliveryId: "newer", now: await pass(1) });
   older.answer();
   await returned;
   await assertWaits(fifth);
@@ -191,7 +184,7 @@ test("a merge that is being read outlives a restart, and the waiting build start
   const sandbox = await configurationOf(SANDBOX.repository);
   await call("updatePrebuildConfiguration", { ...sandbox, patch: { automaticBuilds: false } });
   await publish("0.0.52", newerBase.imageDigest);
-  await call("baseImageReleased", { releaseVersion: "0.0.52", baseImage: newerBase, now: NOW + 1 });
+  await call("baseImageReleased", { releaseVersion: "0.0.52", baseImage: newerBase, now: await pass(1) });
   answer();
   const newest = await merged;
   await tenant().ring();
@@ -205,25 +198,22 @@ test("a merge that is being read outlives a restart, and the waiting build start
   await call("updatePrebuildConfiguration", { ...sandbox, patch: { automaticBuilds: true } });
 });
 
-test("a merge that lands while a host refuses the build moves it to the newest commit", async () => {
-  const refuse = async (reason: "HostUpdating" | "PoolExhausted", lockfile: string): Promise<[TurnOffer, string]> => {
-    const offer = await host.next("TurnOffer");
-    const newest = await merge(lockfile);
-    const failedAt = new Date(NOW).toISOString();
-    await host.send({ type: "TurnFailed", turnId: offer.turnId, reason, detail: reason, failedAt });
-    assert.equal(await tenant().armedAt(), NOW);
-    await tenant().ring();
-    return [offer, newest];
-  };
+test("a merge that lands while a host refuses the build is built next", async () => {
   await merge("seven");
-  const [offered, eighth] = await refuse("HostUpdating", "eight");
-  const [offeredAgain, ninth] = await refuse("PoolExhausted", "nine");
-  assert.deepEqual([offeredAgain.turnId, offeredAgain.prebuildCommitSha], [offered.turnId, eighth]);
-  await assertWaits(ninth);
+  const { turnId } = await claimTurn(host);
+  const newest = await merge("eight");
+  const failedAt = new Date(NOW).toISOString();
+  await host.send({ type: "TurnFailed", turnId, reason: "HostUpdating", detail: "updating", failedAt });
+  await tenant().ring();
+  const build = await claimTurn(host);
+  assert.equal(build.prebuildCommitSha, newest);
+  await finishBuild(build);
 
-  const sandbox = await configurationOf(SANDBOX.repository);
-  for (const status of ["Inactive", "Active"])
-    await call("setPrebuildConfigurationStatus", { ...sandbox, status, principalId: "principal" });
+  await call("setPrebuildConfigurationStatus", {
+    ...(await configurationOf(SANDBOX.repository)),
+    status: "Active",
+    principalId: "principal",
+  });
   await tenant().ring();
 });
 
@@ -238,26 +228,6 @@ test("a later turn that is cancelled while the build runs leaves the build to fi
   assert.deepEqual(await store(`SELECT state FROM prebuild_records WHERE session_id = '${sessionId}'`), [
     { state: "Done" },
   ]);
-});
-
-test("a waiting build starts before a session that queued earlier", async () => {
-  const [first, second] = await fillHost();
-  const earlier = await start(true, "ClaudeCode", NOW - 1);
-  const headSha = await merge("ten");
-  await assertWaits(headSha);
-
-  await giveUpBox(first, second);
-  const build = await claimTurn(host);
-  assert.equal(build.prebuildCommitSha, headSha);
-  await finishBuild(build);
-  const next = await claimTurn(host);
-  assert.equal(next.sessionId, earlier);
-
-  for (const offer of [second, next]) {
-    await finishTurn(offer, host);
-    await archive(offer);
-  }
-  await archive(first);
 });
 
 test("no base image stays held when the last configuration goes while its branch is read, or while a release lands during its delete", async () => {

@@ -1,5 +1,4 @@
 import { DurableObject } from "cloudflare:workers";
-import { HostDoorSchema } from "@tumpel/internal";
 import { ChannelProtocol, CloseCode } from "@tumpel/schemas";
 import { eq } from "drizzle-orm";
 import { errorOf } from "./backoff.ts";
@@ -46,7 +45,7 @@ import type { SnapshotRequest } from "./tenant-records.ts";
 import type { HostReply } from "./tenant-sessions";
 import { splitTurnMemory } from "./turn-memory-metrics.ts";
 import { within } from "./within.ts";
-import type { HostDoor, HostOrders, OrderUnanswered } from "./work.ts";
+import type { HostOrders, OrderUnanswered } from "./work.ts";
 
 const CLOSE_REASON_LIMIT = 120;
 
@@ -66,7 +65,6 @@ interface Attachment {
   heardAt: number | null;
   wakeDiskAvailableMib?: number;
   tenantId?: string;
-  door?: HostDoor;
 }
 
 type AttachmentBeforePresence = Omit<Attachment, "forwarded" | "wakes" | "heardAt">;
@@ -88,7 +86,6 @@ const isAttachment = (value: unknown): value is AttachmentBeforePresence & Parti
   typeof value === "object" && value !== null && "connection" in value && "boxCapacity" in value;
 
 const HEARD_AT_KEY = "heardAt";
-const DOOR_KEY = "behindSupervisorApi";
 const tenantRelevant = (
   beat: Heartbeat,
   heldTurnIds: string[],
@@ -183,16 +180,6 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
     }
     await this.ctx.storage.deleteAlarm();
     await this.inbound;
-  }
-
-  releasePublished(releaseVersion: string): void {
-    for (const socket of this.ctx.getWebSockets()) {
-      if (socket.readyState !== WebSocket.READY_STATE_OPEN) continue;
-      const attachment = this.attachment(socket);
-      if (attachment.connection.phase !== "Open") continue;
-      this.port(socket).send({ type: "ReleasePublished", releaseVersion });
-      socket.serializeAttachment(attachment);
-    }
   }
 
   steer(steers: TurnSteer[]): void {
@@ -342,7 +329,6 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
     if (this.revokedMark()) return this.refuseUpgrade();
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
     this.ctx.acceptWebSocket(server);
-    const door = HostDoorSchema.safeParse(request.headers.get("x-tumpel-door")).data;
     const attachment: Attachment = {
       connection: { phase: "Closed" },
       boxCapacity: null,
@@ -350,7 +336,6 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
       wakes: 0,
       heardAt: null,
       tenantId,
-      ...(door !== undefined && { door }),
     };
     attachment.connection = control.challenge(this.port(server));
     server.serializeAttachment(attachment);
@@ -614,7 +599,6 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
     await this.heard(socket, now);
     await storeHostVersions(this.env.DB, hostId, welcomed, now);
     const tenantId = await this.tenantOf(hostId);
-    await this.tellDoor(tenantId, hostId, this.attachment(socket).door);
     const going = goingOffers(control.unackedLedger(this.attachment(socket).connection, context));
     const { wakeDiskAvailableMib } = await tenantApi(this.env.TENANT, tenantId).call("hostHello", {
       tenantId,
@@ -627,13 +611,6 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
       heldTurnIds: [...welcomed.heldTurnIds, ...going.map(({ turnId }) => turnId)],
     });
     return wakeDiskAvailableMib;
-  }
-
-  private async tellDoor(tenantId: string, hostId: string, door: HostDoor | undefined): Promise<void> {
-    if (door === undefined && (await this.ctx.storage.get<boolean>(DOOR_KEY)) === undefined) return;
-    if (door !== undefined) await this.ctx.storage.put(DOOR_KEY, true);
-    await this.env.TENANT.getByName(tenantId).hostDoor(hostId, door);
-    if (door === undefined) await this.ctx.storage.delete(DOOR_KEY);
   }
 
   private async tenantOf(hostId: string): Promise<string> {

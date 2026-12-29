@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import { after, test } from "node:test";
-import { fromEnv, must } from "@tumpel/control-plane-seed/client";
+import { must } from "@tumpel/control-plane-seed/client";
 import { profile, seed } from "@tumpel/control-plane-seed/seed";
 import { startOwnTenantRun } from "./own-tenant.ts";
 import { listenReceiver } from "./receiver.ts";
@@ -16,12 +16,12 @@ const run = await startOwnTenantRun(import.meta.filename);
 after(() => run.ledger.clear(run.api));
 
 const { secretSets } = await seed(run, profile("session"));
-const { dial } = await enrolTestHost(run, "Open", "host", fromEnv("TUMPEL_SUPERVISOR_API_URL"));
+const { dial } = await enrolTestHost(run, "Open");
 const channel = dial();
 after(() => channel.close());
 await channel.welcome;
 
-test("behind the supervisor API the clock starts a trigger's session, ends a subscription and lets a session go step by step", async () => {
+test("the clock starts a trigger's session, ends a subscription and lets a session go step by step", async () => {
   const events = new EventEmitter();
   const origin = await listenReceiver(({ body }) => {
     const { event, sessionId } = JSON.parse(body.toString());

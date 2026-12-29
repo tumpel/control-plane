@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { boxGone, type Created, claimOffer, HOUR, harness, openTenant, planFor } from "./hosted-tenant.ts";
+import { claimTurn } from "../../control-plane-test/test/turns.ts";
+import { boxGone, type Created, HOUR, harness, openTenant, planFor } from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
 test("a queued session takes a subscription, and its first delivery holds the crew event that came before it ran", async (t) => {
-  const { call, store, runTurn, stopSession, queueSessions, connect } = await openTenant("planned", ["planned"]);
+  const opened = await openTenant("planned", ["planned"]);
+  const { tenant, call, store, runTurn, stopSession, queueSessions, connect } = opened;
+  await tenant().wakeForReal();
   await runTurn("full", "planned", 16_000);
   await runTurn("crew", "planned", 64);
   const channel = await connect("planned", ["full", "crew"]);
@@ -35,17 +38,17 @@ test("a queued session takes a subscription, and its first delivery holds the cr
   );
 
   await stopSession("full");
-  void channel.send(boxGone("full"));
-  const { turnId, boxId } = await channel.next("TurnOffer");
-  await channel.send({ type: "TurnClaim", turnId, boxId });
+  await channel.send(boxGone("full"));
+  const { turnId } = await claimTurn(channel);
   await channel.send({ type: "TurnFailed", turnId, reason: "HarnessExited", detail: "first turn ended", failedAt });
-  const delivery = await channel.next("TurnOffer");
+  const delivery = await claimTurn(channel);
   assert.equal(delivery.sessionId, queued.sessionId);
   assert.match(delivery.prompt, /The plan[\s\S]*crew broke/);
 });
 
 test("a crew session that passes the soft limit on wake-up triggers shows in its foreman's next turn, with who holds most", async (t) => {
-  const { call, store, runTurn, stopSession, queueSessions, connect } = await openTenant("waits", ["waits"]);
+  const { tenant, call, store, runTurn, stopSession, queueSessions, connect } = await openTenant("waits", ["waits"]);
+  await tenant().wakeForReal();
   await runTurn("full", "waits", 16_000);
   await runTurn("crew", "waits", 64);
   await store(
@@ -83,12 +86,11 @@ test("a crew session that passes the soft limit on wake-up triggers shows in its
   });
 
   await stopSession("full");
-  void channel.send(boxGone("full"));
-  const { turnId, boxId } = await channel.next("TurnOffer");
-  await channel.send({ type: "TurnClaim", turnId, boxId });
+  await channel.send(boxGone("full"));
+  const { turnId } = await claimTurn(channel);
   const failedAt = new Date().toISOString();
   await channel.send({ type: "TurnFailed", turnId, reason: "HarnessExited", detail: "first turn ended", failedAt });
-  const delivery = await channel.next("TurnOffer");
+  const delivery = await claimTurn(channel);
   assert.equal(delivery.sessionId, queued.sessionId);
   assert.ok(delivery.prompt.includes(JSON.stringify(signal)), delivery.prompt);
 });
@@ -155,7 +157,8 @@ const waitingWithPlan = async (tenantId: string, lifetimeMs: number) => {
     place: async () => {
       await channel.beat({ sessionIds: ["full"], turnIds: ["full"] });
       await stopSession("full");
-      await Promise.all([claimOffer(channel), channel.send(boxGone("full"))]);
+      await channel.send(boxGone("full"));
+      await claimTurn(channel);
     },
     read: async () =>
       ((await call("getSubscription", { subscriptionId })) as { subscription: Record<string, unknown> }).subscription,
@@ -182,7 +185,7 @@ test("the alarm ends the subscription of a session that is still queued when it 
   const { tenant, channel, read } = await waitingWithPlan("expires", HOUR);
   t.after(channel.close);
   await tenant().pass(HOUR);
-  await tenant().ring();
+  await tenant().ringDue();
   const { state, reason } = await read();
   assert.deepEqual({ state, reason }, { state: "Ended", reason: "Expired" });
 });

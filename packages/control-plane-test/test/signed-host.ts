@@ -13,16 +13,14 @@ import {
   type Order,
   type Pushed,
   readyFrom,
+  type Standing,
   USAGE,
   whenRead,
 } from "./channel.ts";
 
-type Standing = components["schemas"]["Tumpel.Channel.HostStanding"];
 type Stored =
   | components["schemas"]["Tumpel.Channel.MessageStored"]
   | components["schemas"]["Tumpel.Channel.MessageStoredWithReply"];
-
-export type SignedChannel = Channel & { standing(): Standing };
 
 const REQUEST_CONTEXT = "tumpel-host-request-v1";
 const GUEST = { guestProtocolOldest: 1, guestProtocolVersion: GuestProtocol.Version };
@@ -39,10 +37,18 @@ const orderKey = (order: object): string => {
   return `${type} ${snapshotId ?? claudeSetupId ?? boxId}`;
 };
 
-export const dialSigned = ({ origin, hostId, key, boxCapacity = 2, line = newLine() }: Dialled): SignedChannel => {
+export const dialSigned = ({
+  origin,
+  hostId,
+  key,
+  guestProtocol = GUEST,
+  boxCapacity = 2,
+  line = newLine(),
+  held = { sessionIds: [], turnIds: [] },
+}: Dialled): Channel => {
   const { arrive, next } = newInbox(line);
   const carried = new Set<string>();
-  const opened = Promise.withResolvers<{ type: "Welcome"; hostId: string; protocolVersion: number }>();
+  const opened = Promise.withResolvers<void>();
   const closed = Promise.withResolvers<{ code: number; reason: string }>();
   let standing: Standing;
   let socket: WebSocket | undefined;
@@ -77,7 +83,7 @@ export const dialSigned = ({ origin, hostId, key, boxCapacity = 2, line = newLin
       supervisorVersion: "ct-test-host",
       protocolVersion: ChannelProtocol.Version,
       channelProtocolOldest: ChannelProtocol.Oldest,
-      guestProtocol: GUEST,
+      guestProtocol,
       boxCapacity,
       ...health,
       ...DISK,
@@ -85,17 +91,16 @@ export const dialSigned = ({ origin, hostId, key, boxCapacity = 2, line = newLin
     for (const order of standing.openOrders) carry(order as Pushed);
   };
   const send = async (message: HostMessage): Promise<void> => {
+    if (message.type === "BoxTeardownFailed") carried.delete(`BoxTeardown ${message.boxId}`);
     const stored = await post<Stored>("messages", message);
+    if (stored.type === "MessageStoredWithReply") carry(stored.reply);
     const again = await post<Stored>("messages", message);
-    if (stored.type === "MessageStoredWithReply") arrive(stored.reply);
-    else if (again.type === "MessageStoredWithReply") carry(again.reply);
+    if (stored.type === "MessageStored" && again.type === "MessageStoredWithReply") carry(again.reply);
   };
   const open = (): void => {
     const url = new URL(`/v1/hosts/${hostId}/orders`, origin.replace(/^http/, "ws"));
     const orders = new DialSocket(url, { headers: signedHeaders(key, "GET", url.pathname) });
-    orders.addEventListener("open", () =>
-      opened.resolve({ type: "Welcome", hostId, protocolVersion: ChannelProtocol.Version }),
-    );
+    orders.addEventListener("open", () => opened.resolve());
     orders.addEventListener("error", () => opened.reject(new Error("the connection for orders did not open")));
     orders.addEventListener("close", ({ code, reason }) => closed.resolve({ code, reason }));
     orders.addEventListener("message", (event) => {
@@ -107,17 +112,16 @@ export const dialSigned = ({ origin, hostId, key, boxCapacity = 2, line = newLin
     });
     socket = orders;
   };
-  beat({ sessionIds: [], turnIds: [] }).then(open, opened.reject);
+  beat(held).then(open, opened.reject);
 
   return {
+    line,
     welcome: opened.promise,
     closed: closed.promise,
     next,
     send,
     ready: (sessionId, boxId) => send(readyFrom(line, sessionId, boxId)),
     beat,
-    received: () => 0,
-    unacked: () => [],
     close: () => socket?.close(),
     standing: () => standing,
     reopen: open,

@@ -23,10 +23,8 @@ export const goTurn = async (on: Channel, sessionId: string, boxId?: string): Pr
 };
 
 export const claimTurn = async (on: Channel): Promise<TurnOffer> => {
-  const offer = await on.next("TurnOffer");
-  await on.send({ type: "TurnClaim", turnId: offer.turnId, boxId: offer.boxId });
-  await on.next("TurnClaimed");
-  return offer;
+  const { sessionId, turnId } = await on.next("TurnStart");
+  return on.line.turns.has(turnId) ? goTurn(on, sessionId, on.line.boxes.get(sessionId)) : claimTurn(on);
 };
 
 export const completeTurn = async (offer: TurnOffer, on: Channel): Promise<void> => {

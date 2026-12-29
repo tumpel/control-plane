@@ -14,6 +14,7 @@ import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
 import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { dropRoutes } from "../src/trigger-routes.ts";
+import type { DueWork } from "../src/work.ts";
 import { localRelease } from "./release.ts";
 import { supervisorApiAt } from "./supervisor-api.ts";
 
@@ -22,6 +23,7 @@ type TenantStub = {
   handle(request: object): Promise<TenantAnswer>;
   refuseNextDelete(): Promise<void>;
   refuseNextQueued(): Promise<void>;
+  due(work: DueWork, dueAt: string, lastTry: boolean): Promise<void>;
   nextDeletion(storageKey: string): Promise<void>;
   deleteTriggerInNextStart(triggerId: string): Promise<void>;
 };
@@ -36,6 +38,7 @@ type LocalEnv = {
 };
 type Point = { blobs: [metric: string, dimensions: string]; doubles: [value: number] };
 
+const DUE = new Date(1).toISOString();
 const ARCHIVED = 5000;
 const HELD = 14;
 const ELSEWHERE = 26;
@@ -76,7 +79,7 @@ const harness = createTestHarness({
         main: "local/refusing-store-worker.ts",
         triggers: { crons: [] },
         analytics_engine_datasets: [],
-        services: [{ binding: "METRICS", service: "metrics-recorder" }],
+        services: [...config.services, { binding: "METRICS", service: "metrics-recorder" }],
         vars: {
           ...config.vars,
           API_ORIGIN: "http://api.localhost",
@@ -101,6 +104,8 @@ const harness = createTestHarness({
       },
     },
     supervisorApiAt(),
+    { configPath: "../clock/wrangler.jsonc" },
+    { configPath: "../work/wrangler.jsonc", vars: { TRIES: 1 } },
   ],
 });
 const worker = harness.getWorker();
@@ -226,7 +231,7 @@ after(async () => {
   server.close();
 });
 
-test("a suspend writes its session twice and one event, and an archive writes its session, its place in the three indexes of closed sessions, one event, the box to discard and the snapshots to delete", async () => {
+test("a suspend writes its session twice and one event, and an archive writes its session, its place in the three indexes of closed sessions, one event, the box to discard, the snapshots to delete and the time it takes back from the clock", async () => {
   await storeSessions("suspending", 1, "Idle", "Completed");
   const snapshot = {
     snapshotId: "kept",
@@ -243,7 +248,8 @@ test("a suspend writes its session twice and one event, and an archive writes it
       '$.due', json_object('step', 'Suspend', 'dueAt', 1))
     WHERE session_id = 'suspending-1'`);
   await subscribe("elsewhere-1", "TurnCompleted", []);
-  const due = await rowsOf("alarm");
+  await env.TENANT.getByName("tenant").due({ type: "SessionStepDue", sessionId: "suspending-1" }, DUE, false);
+  const due = await rowsOf("due");
   await call("hostMessage", {
     hostId: "host",
     message: { type: "BoxSuspended", sessionId: "suspending-1", boxId: "box-suspending-1", diskBytes: 4096 },
@@ -257,9 +263,9 @@ test("a suspend writes its session twice and one event, and an archive writes it
   const closedIndexes = 3;
   const discard = 1;
   const queuedDeletion = 2;
+  const clock = 1;
   assert.equal(due.written + suspended.written, suspend);
-  assert.equal(archived.written, session + closedIndexes + event + discard + queuedDeletion);
-  await rowsOf("alarm");
+  assert.equal(archived.written, session + closedIndexes + event + discard + queuedDeletion + clock);
   points.length = 0;
 });
 
@@ -346,7 +352,7 @@ test("a read of one session and a list read the running turn of each once", asyn
   const { read: one } = await rowsOf("getSession");
   await call("listSessions", { filter: { tags: ["running-crew-0"], limit: 20, withTotal: false } });
   const { read: listed } = await rowsOf("listSessions");
-  assert.ok(one <= 6 && listed <= 129, `one session read ${one} rows, a list of 7 running ones ${listed}`);
+  assert.ok(one <= 9 && listed <= 134, `one session read ${one} rows, a list of 7 running ones ${listed}`);
 });
 
 test("a list by name pages through named and archived sessions in both directions and repeats none", async () => {
@@ -517,7 +523,7 @@ test("a push that fails is not sent again, and reports its rows once it has stor
     caller: { kind: "Person", principalId: "principal" },
   });
 
-  const delivery = await rowsOf("deliverPushes");
+  const delivery = await rowsOf("outsideCallEnded");
   assert.deepEqual(await store("SELECT event_id FROM push_event_deliveries"), []);
   assert.ok(delivery.written >= 2, `the delivery stored its failure and reported ${delivery.written} rows`);
 });
@@ -548,7 +554,7 @@ test("a session that fails is pushed to the person who started it", async () => 
     now,
   });
 
-  await rowsOf("deliverPushes");
+  await rowsOf("outsideCallEnded");
   const [failed] = await store(`
     SELECT count(*) AS pushes FROM push_delivery_failures
     JOIN push_subscriptions USING (push_subscription_id) WHERE endpoint = '${endpoint}'`);
@@ -693,8 +699,8 @@ test("a stopped session is archived at the due time it holds, however long ago i
       UPDATE session_records SET details = json_set(details, '$.due', json_object('step', 'Archive', 'dueAt', ${dueAt}))
       WHERE session_id = '${sessionId}'`);
   points.length = 0;
-  await subscribe("elsewhere-2", "TurnCompleted", ["elsewhere"]);
-  await rowsOf("alarm");
+  for (const sessionId of ["resting-1", "resting-2"])
+    await env.TENANT.getByName("tenant").due({ type: "SessionStepDue", sessionId }, DUE, false);
   assert.deepEqual(await store("SELECT session_id, state FROM session_records WHERE session_id LIKE 'resting-%'"), [
     { session_id: "resting-1", state: "Archived" },
     { session_id: "resting-2", state: "Stopped" },
@@ -710,7 +716,7 @@ const failTurn = async (sessionId: string): Promise<number> => {
   return (await rowsOf("hostMessage")).written;
 };
 
-test("a crew event that queues a delivery adds a row for the subscription, one for its session and one for the turn", async () => {
+test("a crew event writes one row for the wake it hands to the queue, and the wake two for its delivery", async () => {
   await storeSessions("foreman", 1, "Running", "Running");
   await storeSessions("alone", 1, "Running", "Running");
   await storeSessions("crew", 1, "Running", "Running");
@@ -718,7 +724,8 @@ test("a crew event that queues a delivery adds a row for the subscription, one f
 
   const alone = await failTurn("alone-1");
   const delivering = await failTurn("crew-1");
-  assert.equal(delivering - alone, 3);
+  const woken = await rowsOf("wakeSubscription");
+  assert.deepEqual([delivering - alone, woken.written], [1, 2]);
   const { turns } = await call("listTurns", { sessionId: "foreman-1", limit: 1 });
   assert.deepEqual((turns as { sender: unknown }[])[0]?.sender, { kind: "Subscription", subscriptionId });
   points.length = 0;
@@ -732,7 +739,7 @@ const wakeOf = (name: string) => ({
   prompt: "prompt",
 });
 
-test("a wake trigger writes two rows when it is created and three more than a send when it fires", async () => {
+test("a wake trigger writes two rows when it is created and four more than a send when it fires", async () => {
   const created: number[] = [];
   let triggerId = "";
   for (const name of ["status", "checks", "review"]) {
@@ -757,7 +764,7 @@ test("a wake trigger writes two rows when it is created and three more than a se
     return { kind: (fired as { kind: string }).kind, written: (await rowsOf("triggerFired")).written };
   };
   const send = 2;
-  assert.deepEqual(await fire("first"), { kind: "Sent", written: 3 + send });
+  assert.deepEqual(await fire("first"), { kind: "Sent", written: 4 + send });
   assert.deepEqual(await fire("second"), { kind: "NotFound", written: 0 });
 });
 
@@ -846,7 +853,7 @@ test("a subscription of a queued session writes its row and an index entry, and 
   await call("archiveSession", { sessionId: session.sessionId, now: Date.now() });
 });
 
-test("a set of wake triggers writes two rows per new one, two for the signal past the soft limit and three per dropped one, a repeat writes none and a refused one writes its wake name once", async () => {
+test("a set of wake triggers writes two rows per new one, two for the signal past the soft limit and four per dropped one, a repeat writes none and a refused one writes its wake name once", async () => {
   const sessionId = "running-4";
   const wake = (field: string) => ({
     source: {
@@ -897,7 +904,7 @@ test("a set of wake triggers writes two rows per new one, two for the signal pas
 
   const replaced = await set("pr-1", ["sha", "label", "author"].map(wake));
   assert.deepEqual(replaced.set.triggers[0], first.set.triggers[0]);
-  assert.equal(replaced.written, 10);
+  assert.equal(replaced.written, 12);
   assert.deepEqual((await call("listTriggers", { sessionId, order: "NameAscending" })).triggers, replaced.set.triggers);
   await rowsOf("listTriggers");
 
@@ -916,7 +923,7 @@ test("a set of wake triggers writes two rows per new one, two for the signal pas
   assert.deepEqual([taken.set, taken.written], [{ kind: "NameTaken", place: 2 }, 0]);
 
   const emptied = await set("pr-1", []);
-  assert.deepEqual([emptied.set.triggers, emptied.written], [[], 9]);
+  assert.deepEqual([emptied.set.triggers, emptied.written], [[], 12]);
 });
 
 test("a turn stored without a sender names who started the session only when it is the first", async () => {
@@ -1116,10 +1123,8 @@ test("a crew and a work item add no row to a subscription, and the crew's list h
   );
 });
 
-test("a refused delete of a replaced snapshot still ends the turn, and leaves the key queued with the retries it had", async () => {
+test("a refused delete of a replaced snapshot still ends the turn, and gives the key to the queue", async () => {
   await storeSessions("refused", 3, "Running", "Running");
-  const nextYear = Date.now() + 365 * 24 * 60 * 60 * 1000;
-  await store(`INSERT INTO snapshot_deletions VALUES ('tenant/refused-3/work/1', 3, ${nextYear})`);
   await store("CREATE TABLE queued_deletions (storage_key TEXT NOT NULL)");
   await store(`
     CREATE TRIGGER queued_deletion AFTER INSERT ON snapshot_deletions
@@ -1160,13 +1165,12 @@ test("a refused delete of a replaced snapshot still ends the turn, and leaves th
   assert.deepEqual(await store("SELECT storage_key FROM queued_deletions"), [
     { storage_key: "tenant/refused-1/work/1" },
     { storage_key: "tenant/refused-2/work/1" },
+    { storage_key: "tenant/refused-3/work/1" },
   ]);
-  assert.deepEqual(await store("SELECT * FROM snapshot_deletions WHERE storage_key LIKE 'tenant/refused-%'"), [
-    { storage_key: "tenant/refused-3/work/1", attempts: 3, retry_at: nextYear },
-  ]);
+  assert.deepEqual(await store("SELECT * FROM snapshot_deletions WHERE storage_key LIKE 'tenant/refused-%'"), []);
 });
 
-test("a deletion the queue refuses stays as it was, and the alarm runs again by itself and sends it", async () => {
+test("a deletion the queue refuses is sent again without another call of a person", async () => {
   await storeSessions("unsent", 1, "Idle", "Completed");
   const storageKey = "tenant/unsent-1/work/1";
   const snapshot = { snapshotId: "unsent", boxId: "box-unsent-1", turnId: "turn-unsent-1", snapshotSeq: 1, storageKey };
@@ -1180,11 +1184,9 @@ test("a deletion the queue refuses stays as it was, and the alarm runs again by 
 
   const refused = tenant.refuseNextQueued();
   const deleted = tenant.nextDeletion(storageKey);
-  const now = Date.now();
-  const { archived } = await call("archiveSession", { sessionId: "unsent-1", now });
+  const { archived } = await call("archiveSession", { sessionId: "unsent-1", now: Date.now() });
   assert.equal((archived as { kind: string }).kind, "Archived");
   await refused;
-  assert.deepEqual(await queued(), [{ storage_key: storageKey, attempts: 0, retry_at: now }]);
   await deleted;
   assert.deepEqual(await queued(), []);
 });

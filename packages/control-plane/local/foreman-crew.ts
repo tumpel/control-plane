@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import type { TestContext } from "node:test";
-import { newLine } from "../../control-plane-test/test/channel.ts";
-import { claimTurn, goTurn } from "../../control-plane-test/test/turns.ts";
+import { claimTurn } from "../../control-plane-test/test/turns.ts";
 import type { TurnFailureReason } from "../src/turn-failures.ts";
-import { type Address, arbiter, env, openTenant, planFor, RESULT, type Ruling } from "./hosted-tenant.ts";
+import { arbiter, env, openTenant, planFor, RESULT, type Ruling } from "./hosted-tenant.ts";
 
 export const MINUTE = 60_000;
 export const DAY = 24 * 60 * MINUTE;
@@ -11,23 +10,16 @@ export const PERSON = { kind: "Person", principalId: "principal" };
 
 type Turn = { sessionId: string; turnId: string; prompt: string };
 
-export const openCrew = async (t: TestContext, tenantId: string, address: Address = {}) => {
+export const openCrew = async (t: TestContext, tenantId: string) => {
   const { tenant, call, store, start, connect, sessionOf } = await openTenant(tenantId, [tenantId]);
   await store("UPDATE personas SET tumpel_mcp = 1");
-  const line = newLine();
-  let channel = await connect(tenantId, [], 0, { line, ...address });
+  await tenant().wakeForReal();
+  let channel = await connect(tenantId, []);
   t.after(() => channel.close());
-  let keepsLine = address.origin !== undefined;
-  const boxes = new Map<string, string>();
   const lines = new Map<string, number>();
 
-  const goFromLine = async () => {
-    const { sessionId } = await channel.next("TurnStart");
-    return goTurn(channel, sessionId, boxes.get(sessionId));
-  };
   const claimOffer = async (): Promise<Turn> => {
-    const { sessionId, turnId, boxId, prompt } = await (keepsLine ? goFromLine() : claimTurn(channel));
-    boxes.set(sessionId, boxId);
+    const { sessionId, turnId, prompt } = await claimTurn(channel);
     return { sessionId, turnId, prompt };
   };
   const snapshot = async ({ turnId }: Turn): Promise<void> => {
@@ -91,15 +83,14 @@ export const openCrew = async (t: TestContext, tenantId: string, address: Addres
     };
     return created.trigger.triggerId;
   };
-  const reconnect = async (sessionIds: string[], through: Address): Promise<void> => {
+  const reconnect = async (sessionIds: string[]): Promise<void> => {
     channel.close();
-    channel = await connect(tenantId, sessionIds, channel.received(), { line, ...through });
-    keepsLine = through.origin !== undefined;
+    channel = await connect(tenantId, sessionIds, channel.line);
   };
   const passMinute = async (sessionIds: string[]): Promise<void> => {
     await tenant().pass(MINUTE);
     await channel.beat({ sessionIds, turnIds: [] });
-    await tenant().ring();
+    await tenant().ringDue();
   };
 
   const first = await startJob({});
@@ -113,7 +104,6 @@ export const openCrew = async (t: TestContext, tenantId: string, address: Addres
     start,
     sessionOf,
     channel: () => channel,
-    line,
     reconnect,
     foreman,
     subscriptionId,
@@ -154,7 +144,7 @@ export const openJudged = async (t: TestContext, tenantId: string) => {
   const goalMet = { judge: "Arbiter" as const, arbiterId, condition: "the goal is met" };
 
   const startOwn = async (conditions: object[]): Promise<Turn> => {
-    await start({ tags: ["crew:x"] }, 10, {
+    await start({ tags: ["crew:x"] }, undefined, {
       kind: "Turn",
       principalId: "principal",
       sessionId: foreman,

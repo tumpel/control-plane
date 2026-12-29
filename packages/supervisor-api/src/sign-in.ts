@@ -18,7 +18,6 @@ export interface SignedHost {
 export interface SignInEnv extends BudgetEnv {
   DB: D1Database;
   TENANT: { getByName(tenantId: string): TenantHosts };
-  SIGNED_HOSTS: string[];
 }
 
 type SignedIn = { ok: true; host: SignedHost; isRevoked: boolean } | { ok: false; refusal: Response };
@@ -44,7 +43,6 @@ const signerOf = async (env: SignInEnv, request: Request, hostId: string, body: 
       "the hosts table",
       centralDb(env.DB)
         .select({
-          name: hosts.name,
           tenantId: hosts.tenantId,
           publicKey: hosts.publicKey,
           state: hosts.state,
@@ -55,12 +53,12 @@ const signerOf = async (env: SignInEnv, request: Request, hostId: string, body: 
     ),
     sha256Hex(body),
   ]);
-  if (host === undefined || !env.SIGNED_HOSTS.includes(host.name)) {
+  if (host === undefined) {
     return refuse(404, {
       code: "NotFound",
-      title: "Host not let in",
-      detail: `No host that signs its requests is let in under ${pathname}`,
-      fix: "Use the channel of the host, or enrol it with tumpel-supervisor enrol",
+      title: "Unknown host",
+      detail: `No host is enrolled under ${pathname}`,
+      fix: "Enrol the host with tumpel-supervisor enrol",
     });
   }
   const signedAt = request.headers.get("tumpel-signed-at") ?? "";

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
 import { createECDH, createPublicKey, randomBytes, verify } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createSecureServer } from "node:https";
 import { homedir } from "node:os";
@@ -36,19 +36,6 @@ const PUSH_PATH = "/echo-proof-push";
 const CREW_TAG = "echo-proof-crew";
 const WEBHOOK_REFUSALS = 3;
 
-const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
-const ISO_TIME = /\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|[+-]\d{2}:\d{2})/g;
-const TIME_FIELD = /"(\w*(?:duration|timestamp|_ms|_at))":\s*(?:"[^"]*"|[\d.]+)/g;
-const VERSION = /\bv?\d+\.\d+\.\d+(?:-rc\.\d+)?\b/g;
-
-const scrub = (text, addresses) =>
-  addresses
-    .reduce((left, address) => left.replaceAll(address, "<address>"), text)
-    .replace(UUID, "<id>")
-    .replace(ISO_TIME, "<time>")
-    .replace(TIME_FIELD, '"$1":"<time>"')
-    .replace(VERSION, "<version>");
-
 class Failed extends Error {}
 const fail = (message) => {
   throw new Failed(message);
@@ -68,22 +55,21 @@ const tail = (path) => logged(path).trimEnd().split("\n").slice(-15).join("\n");
 
 const settings = () => {
   const { values } = parseArgs({
-    options: { new: { type: "string" }, deploy: { type: "string" }, receiver: { type: "string" } },
+    options: { deploy: { type: "string" }, receiver: { type: "string" } },
   });
   const { TUMPEL_PROOF_CLIENT_ID, TUMPEL_PROOF_CLIENT_SECRET, ...callerEnv } = process.env;
-  const old = process.env.TUMPEL_API_URL || process.env.TUMPEL_PROOF_ENDPOINT;
-  const next = values.new || process.env.TUMPEL_SUPERVISOR_API_URL;
+  const { TUMPEL_SUPERVISOR_API_URL: endpoint } = process.env;
+  const controlPlane = process.env.TUMPEL_API_URL || process.env.TUMPEL_PROOF_ENDPOINT;
   const supervisor = process.env.TUMPEL_PROOF_SUPERVISOR;
-  if (!old) die("TUMPEL_API_URL is unset; set it to the address of the control plane");
-  if (!next) die("pass --new, or set TUMPEL_SUPERVISOR_API_URL, with the address of the supervisor API");
-  if (new URL(old).origin === new URL(next).origin) die(`the new address ${next} is the old address`);
+  if (!controlPlane) die("TUMPEL_API_URL is unset; set it to the address of the control plane");
+  if (!endpoint) die("TUMPEL_SUPERVISOR_API_URL is unset; set it to the address of the supervisor API");
   if (!TUMPEL_PROOF_CLIENT_ID || !TUMPEL_PROOF_CLIENT_SECRET)
     die("set TUMPEL_PROOF_CLIENT_ID and TUMPEL_PROOF_CLIENT_SECRET, or run this through npm run proof");
   if (!supervisor || !existsSync(supervisor))
     die("TUMPEL_PROOF_SUPERVISOR is not a file; set it to a tumpel-supervisor binary that knows run --echo");
   return {
-    old: new URL(old).origin,
-    next: new URL(next).origin,
+    controlPlane: new URL(controlPlane).origin,
+    endpoint: new URL(endpoint).origin,
     deploy: values.deploy,
     receiver: values.receiver && new URL(values.receiver).origin,
     supervisor: resolve(supervisor),
@@ -170,9 +156,9 @@ const TURNS = [
 ];
 
 const main = async () => {
-  const { old, next, deploy, receiver, supervisor, clientId, clientSecret, repositoryToken, callerEnv, echoEnv } =
-    settings();
-  process.env.TUMPEL_API_URL = old;
+  const { controlPlane, endpoint, deploy, receiver, supervisor, clientId, clientSecret, ...own } = settings();
+  const { repositoryToken, callerEnv, echoEnv } = own;
+  process.env.TUMPEL_API_URL = controlPlane;
   const { api: signedOut, must, signIn } = await import("@tumpel/control-plane-seed/client");
   const { Ledger, remove } = await import("@tumpel/control-plane-seed/run");
   const limited = { onRequest: ({ request }) => new Request(request, { signal: AbortSignal.timeout(REQUEST_MS) }) };
@@ -237,21 +223,6 @@ const main = async () => {
     for (const { secretSetId } of await named("/v1/secret-sets", PERSONA)) await remove(api, "SecretSet", secretSetId);
   };
 
-  const sameRelease = async () => {
-    const [before, after] = await Promise.all(
-      [old, next].map(async (address) => {
-        const url = `${address}/v1/releases/current`;
-        const response = await fetch(url, { signal: AbortSignal.timeout(REQUEST_MS) }).catch((error) =>
-          fail(`GET ${url} failed: ${error.cause?.message ?? error.message}`),
-        );
-        const body = await response.text();
-        if (response.status !== 200) fail(`GET ${url} answered ${response.status}: ${body.slice(0, 300)}`);
-        return body;
-      }),
-    );
-    if (before !== after) fail(`/v1/releases/current gives other bytes at ${next} than at ${old}`);
-  };
-
   const enterTenant = async () => {
     const tenantId = await derivedId("tenant", clientId);
     const deviceName = `${HOST}-${randomBytes(4).toString("hex")}`;
@@ -296,7 +267,7 @@ const main = async () => {
     rmSync(HOST_DIR, { recursive: true, force: true });
     rmSync(ECHO_LOG, { force: true });
     const { token } = await post("/v1/enrolment-tokens", undefined, { expiresInSeconds: 600 });
-    const enrolled = spawnSync(supervisor, ["enrol", "--endpoint", next, "--token-file", "-", "--name", HOST], {
+    const enrolled = spawnSync(supervisor, ["enrol", "--endpoint", endpoint, "--token-file", "-", "--name", HOST], {
       input: `${token}\n`,
       encoding: "utf8",
       env: echoEnv,
@@ -304,18 +275,18 @@ const main = async () => {
     });
     if (enrolled.error) fail(`${supervisor} enrol did not run: ${enrolled.error.message}`);
     if (enrolled.status !== 0)
-      fail(`enrolling at ${next} ended with ${enrolled.status}: ${enrolled.stderr.trim().split("\n").at(-1)}`);
+      fail(`enrolling at ${endpoint} ended with ${enrolled.status}: ${enrolled.stderr.trim().split("\n").at(-1)}`);
   };
 
-  const connected = async (endpoint, from) => {
+  const connected = async (from) => {
     const hostId = ownHostId();
-    const host = `connected to ${endpoint.replace(/^http/, "ws")}/v1/hosts/${hostId}`;
+    const host = `connected to ${endpoint.replace(/^http/, "ws")}/v1/hosts/${hostId}/orders`;
     await waitFor(`the echo connecting to ${endpoint}`, CONNECT_SECONDS, async () => {
       if (echo.failed) fail(`${supervisor} did not start: ${echo.failed.message}`);
       if (echo.exitCode !== null || echo.signalCode !== null)
         fail(`the echo ended by itself with ${echo.exitCode ?? echo.signalCode}`);
       const log = logged(ECHO_LOG).slice(from);
-      return { value: log.includes(`${host}/channel`) || log.includes(`${host}/orders`) };
+      return { value: log.includes(host) };
     });
     const { usage } = await waitFor("the echo's host reading Online", CONNECT_SECONDS, async () => {
       const host = await get("/v1/hosts/{hostId}", { path: { hostId } });
@@ -327,8 +298,7 @@ const main = async () => {
       );
   };
 
-  const startEcho = async (endpoint) => {
-    writeFileSync(HOST_CONFIG, JSON.stringify({ ...JSON.parse(readFileSync(HOST_CONFIG, "utf8")), endpoint }));
+  const startEcho = async () => {
     const from = logged(ECHO_LOG).length;
     const log = openSync(ECHO_LOG, "a", 0o600);
     const child = spawn(supervisor, ["run", "--echo"], { stdio: ["ignore", log, log], env: echoEnv });
@@ -337,7 +307,7 @@ const main = async () => {
     });
     closeSync(log);
     echo = child;
-    await connected(endpoint, from);
+    await connected(from);
   };
 
   const stopEcho = async () => {
@@ -370,7 +340,7 @@ const main = async () => {
     return (await get("/v1/sessions/{sessionId}/transcript", { path: { sessionId }, query })).lines;
   };
 
-  const sessionAt = (endpoint, personaId) => {
+  const sessionOf = (personaId) => {
     let sessionId;
     const session = () => ({ path: { sessionId } });
     const state = async () => (await get("/v1/sessions/{sessionId}", session())).state;
@@ -406,7 +376,7 @@ const main = async () => {
         }),
       restart: async () => {
         await stopEcho();
-        await startEcho(endpoint);
+        await startEcho();
       },
       deploy: async () => {
         await runDeploy();
@@ -427,12 +397,10 @@ const main = async () => {
         for (const { turnId } of turns) {
           const turn = await turnOf(turnId);
           const steers = await every("/v1/turns/{turnId}/steers", { order: "CreatedAscending" }, { turnId });
-          const lines = await linesOf(sessionId, turnId);
           records.push({
             state: turn.state,
             reason: turn.reason,
-            detail: turn.detail && scrub(turn.detail, [old, next]),
-            lines: lines.map(({ lineSeq, text }) => `${lineSeq} ${scrub(text, [old, next])}`),
+            detail: turn.detail,
             steers: steers.map((steer) => `${steer.prompt}: ${steer.state}`),
           });
         }
@@ -446,24 +414,21 @@ const main = async () => {
   const run = turns.filter(({ deploys }) => !deploys || deploy);
   const leftOut = turns.filter((turn) => !run.includes(turn)).map(({ step }) => step);
 
-  const runTurns = async (endpoint, personaId) => {
-    const results = [];
+  const runTurns = async (personaId) => {
     for (const { step, ends, run: drive } of run) {
       console.log(`  ${step}`);
       const started = Date.now();
-      const on = sessionAt(endpoint, personaId);
+      const on = sessionOf(personaId);
       await drive(on);
       const result = await on.record();
       const seen = result.turns.map(({ state, reason }) => (reason === undefined ? state : `${state} ${reason}`));
       const delivered = result.turns.every(({ steers }) => steers.every((steer) => steer.endsWith(": Delivered")));
       if (seen.join() !== ends.join() || !delivered)
         fail(
-          `at ${endpoint}, turn ${step}: expected ${ends.join(", ")} with every steer Delivered, and got\n${JSON.stringify(result, null, 2)}`,
+          `turn ${step}: expected ${ends.join(", ")} with every steer Delivered, and got\n${JSON.stringify(result, null, 2)}`,
         );
-      results.push({ turn: step, ...result });
       console.log(`     ${seen.join(", ")} (${Math.round((Date.now() - started) / 1000)} s)`);
     }
-    return `${JSON.stringify(results, null, 2)}\n`;
   };
 
   const listen = async () => {
@@ -483,7 +448,7 @@ const main = async () => {
     return { to: (pathname) => calls.filter((call) => call.pathname === pathname), close: () => server.close() };
   };
 
-  const runListeners = async (endpoint, personaId) => {
+  const runListeners = async (personaId) => {
     const calls = await listen();
     const listeners = new Ledger();
     try {
@@ -491,7 +456,7 @@ const main = async () => {
         await api.PATCH("/v1/personas/{personaId}", { params: { path: { personaId } }, body: { tumpelMcp: true } }),
         "PATCH /v1/personas/{personaId}",
       );
-      const lead = sessionAt(endpoint, personaId);
+      const lead = sessionOf(personaId);
       await lead.ended(await lead.start("lead"));
       await post("/v1/subscriptions", undefined, {
         sessionId: lead.id(),
@@ -501,7 +466,7 @@ const main = async () => {
         crewTags: [CREW_TAG],
         expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
       });
-      const crew = sessionAt(endpoint, personaId);
+      const crew = sessionOf(personaId);
       const turnId = await crew.start("wait", [CREW_TAG]);
       await crew.shows(turnId, "wait");
       const { webhookEndpointId } = await post("/v1/webhook-endpoints", undefined, {
@@ -547,39 +512,17 @@ const main = async () => {
     }
   };
 
-  const difference = (one, other) =>
-    spawnSync("git", ["diff", "--no-index", "--no-color", one, other], { encoding: "utf8", timeout: 30_000 }).stdout;
-
   const prove = async () => {
-    await sameRelease();
     await enterTenant();
     const personaId = await createPersona();
     await enrol();
-    const passes = [
-      { file: join(STATE, "1-old.json"), endpoint: old },
-      { file: join(STATE, "2-new.json"), endpoint: next },
-      { file: join(STATE, "3-old.json"), endpoint: old },
-    ];
-    const results = [];
-    for (const { file, endpoint } of passes) {
-      console.log(endpoint);
-      await refuseOtherHosts();
-      await startEcho(endpoint);
-      const result = await runTurns(endpoint, personaId);
-      writeFileSync(file, result);
-      results.push(result);
-      await stopEcho();
+    console.log(endpoint);
+    await startEcho();
+    await runTurns(personaId);
+    if (receiver) {
+      console.log("a turn's end with a session, a webhook and a device that listen");
+      await runListeners(personaId);
     }
-    const [first, second, third] = results;
-    if (first !== third)
-      fail(
-        `the old address gave two different results, so this run says nothing about the new one:\n${difference(passes[0].file, passes[2].file)}`,
-      );
-    if (first !== second) fail(`the new address behaves differently:\n${difference(passes[0].file, passes[1].file)}`);
-    if (!receiver) return;
-    console.log(`${next}, a turn's end with a session, a webhook and a device that listen`);
-    await startEcho(next);
-    await runListeners(next, personaId);
     await stopEcho();
   };
 
@@ -606,9 +549,7 @@ const main = async () => {
       console.log(`Left out, because --deploy was not passed: ${leftOut.join("; ")}`);
       console.log("Pass --deploy a command that deploys, and that ends with an error when it did not deploy");
     }
-    console.log(
-      `No difference: ${run.length} of ${turns.length} turns went the same at ${old}, ${next} and ${old} again.`,
-    );
+    console.log(`${run.length} of ${turns.length} turns went as expected at ${endpoint}.`);
   }
   process.exit(failure === undefined && unclean === undefined ? 0 : 1);
 };

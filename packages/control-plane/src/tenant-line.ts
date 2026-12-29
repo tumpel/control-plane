@@ -93,19 +93,11 @@ export class HostLine {
   }
 
   questionsOn(hostId: string): Question[] {
-    return this.questions(eq(lineTurns.hostId, hostId));
-  }
-
-  questionsOf(sessionId: string): Question[] {
-    return this.questions(eq(lineTurns.sessionId, sessionId));
-  }
-
-  private questions(where: ReturnType<typeof eq>): Question[] {
-    const { hostId, sessionId, turnId, asked } = lineTurns;
+    const { sessionId, turnId, asked } = lineTurns;
     return this.db()
-      .select({ hostId, sessionId, turnId, asked })
+      .select({ hostId: lineTurns.hostId, sessionId, turnId, asked })
       .from(lineTurns)
-      .where(and(where, ne(asked, NOT_ASKED)))
+      .where(and(eq(lineTurns.hostId, hostId), ne(asked, NOT_ASKED)))
       .all()
       .map(({ asked, ...question }) => ({ ...question, boxId: JSON.parse(asked).boxId ?? undefined }));
   }

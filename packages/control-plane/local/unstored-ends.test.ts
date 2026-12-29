@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import type { HostMessage } from "../../control-plane-test/test/channel.ts";
 import { goTurn } from "../../control-plane-test/test/turns.ts";
-import { env, harness, openTenant, RESULT, supervisorApi } from "./hosted-tenant.ts";
+import { env, harness, openTenant, RESULT } from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
 test("a turn's end that the tenant fails to store gets a 500 and counts once when sent again, and a wrong one gets a 422", async () => {
   const { call, connect, start, store, turnOf } = await openTenant("unstored", ["unstored"]);
-  const host = await connect("unstored", [], 0, { origin: supervisorApi, signed: true });
+  const host = await connect("unstored", []);
   const at = new Date().toISOString();
   const ends: ((turnId: string) => HostMessage)[] = [
     (turnId) => ({ type: "TurnComplete", turnId, lastLineSeq: 1, completedAt: at }),

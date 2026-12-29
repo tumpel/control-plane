@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url";
 import type { D1Database } from "@cloudflare/workers-types/index.ts";
 import { GuestProtocol, TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
-import { type Channel, dial } from "../../control-plane-test/test/channel.ts";
+import type { Channel, HostLine } from "../../control-plane-test/test/channel.ts";
+import { dialSigned } from "../../control-plane-test/test/signed-host.ts";
 import { claimTurn, completeTurn, storeSnapshot, type TurnOffer } from "../../control-plane-test/test/turns.ts";
 import { linkInstallation, storeApp } from "../src/github-store.ts";
 import { ANTIGRAVITY_VERSION, CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
@@ -17,6 +18,7 @@ import {
   type ReleaseBaseImage,
   rootfsKey,
 } from "../src/releases.ts";
+import type { TenantWork } from "../src/work.ts";
 import { type Bucket, listenBlockStore } from "./block-store.ts";
 import { listenGitHubStub } from "./github-stub.ts";
 import { localBaseManifest, localRelease } from "./release.ts";
@@ -27,11 +29,12 @@ type LocalEnv = {
   STORE: Bucket;
   R2_BUCKET_NAME: string;
   RELEASES: Bucket & { delete(key: string): Promise<void>; head(key: string): Promise<object | null> };
-  HOST: { getByName(name: string): { pass(ms: number, hostId: string): Promise<number> } };
+  HOST: { getByName(name: string): { pass(ms: number): Promise<number> } };
   TENANT: {
     getByName(name: string): {
       handle(request: object): Promise<object>;
       ring(): Promise<void>;
+      due: TenantWork["due"];
       armedAt(): Promise<number | null>;
       restart(): Promise<void>;
       holdDrop(): Promise<void>;
@@ -70,13 +73,14 @@ export const harness = createTestHarness({
         },
       },
     },
-    supervisorApiAt(),
+    supervisorApiAt("localhost"),
   ],
 });
 
 export const worker = harness.getWorker();
 export const personaIds = { ClaudeCode: "", Antigravity: "" };
-export const origin = (await harness.listen()).url.href;
+const origin = (await harness.listen()).url.href;
+export const supervisorApi = origin.replace(new URL(origin).hostname, "localhost");
 await worker.applyD1Migrations("DB");
 export const env = (await worker.getEnv()) as LocalEnv;
 buckets.resolve({ [env.R2_BUCKET_NAME]: env.STORE });
@@ -91,9 +95,9 @@ export const enrol = async (hostId: string, architecture: "Amd64" | "Arm64"): Pr
   );
 };
 
-export const connect = (hostId: string, received = 0): Channel => {
+export const connect = (hostId: string, line?: HostLine): Channel => {
   const guestProtocol = { guestProtocolOldest: GuestProtocol.Oldest, guestProtocolVersion: GuestProtocol.Version };
-  return dial({ origin, hostId, key: keys.privateKey, guestProtocol, received });
+  return dialSigned({ origin: supervisorApi, hostId, key: keys.privateKey, guestProtocol, line });
 };
 
 export const tenant = () => env.TENANT.getByName("tenant");
@@ -114,11 +118,13 @@ export const publish = async (releaseVersion: string, imageDigest: string): Prom
   return bases[0];
 };
 
+export const pass = (ms: number): Promise<number> => env.HOST.getByName("host").pass(ms);
+
 export const call = async (operation: string, input: object): Promise<unknown> => {
   const request = {
     tenantApiVersion: TenantApiProtocol.Version,
     operation,
-    input: { tenantId: "tenant", now: NOW, ...input },
+    input: { tenantId: "tenant", now: await pass(0), ...input },
   };
   const answer = await env.TENANT.getByName("tenant").handle(request);
   assert.ok("result" in answer, JSON.stringify(answer));
@@ -127,7 +133,7 @@ export const call = async (operation: string, input: object): Promise<unknown> =
 
 export const release = async (releaseVersion: string, imageDigest: string): Promise<ReleaseBaseImage> => {
   const baseImage = await publish(releaseVersion, imageDigest);
-  await env.HOST.getByName("host").pass(RELEASE_CACHE_MS, "host");
+  await pass(RELEASE_CACHE_MS);
   await host.beat({ sessionIds: [], turnIds: [] });
   await call("baseImageReleased", { releaseVersion, baseImage });
   await env.TENANT.getByName("tenant").ring();
@@ -143,15 +149,22 @@ export const finishBuild = async (claimed?: TurnOffer, layer?: string): Promise<
   return storageKey;
 };
 
+export const askRefused = async (): Promise<string> => {
+  const { sessionId, turnId } = await host.next("TurnStart");
+  await host.ready(sessionId);
+  await host.next("TurnNotWanted");
+  return turnId;
+};
+
 export const caller = { kind: "Person", principalId: "principal" };
 
 export const askStart = async (
   noPrebuild: boolean,
   harness: "ClaudeCode" | "Antigravity" = "ClaudeCode",
-  now = NOW,
+  now?: number,
 ): Promise<{ kind: string; started: { session: { sessionId: string } } }> => {
   const { started } = (await call("startSession", {
-    now,
+    ...(now === undefined ? {} : { now }),
     input: {
       principalId: "principal",
       startedBy: caller,
@@ -185,7 +198,6 @@ export const addConfiguration = (repository: string, automaticBuilds: boolean): 
   });
 
 export const buildEach = async (repositories: string[], automaticBuilds: boolean): Promise<void> => {
-  await publish("0.0.1", "b".repeat(64));
   for (const repository of repositories) await addConfiguration(repository, automaticBuilds);
   await tenant().ring();
   for (const _ of repositories) await finishBuild();
@@ -228,6 +240,7 @@ await enrol("host", "Amd64");
 const app = await (await fetch(`${gitHub}/app-manifests/code/conversions`, { method: "POST" })).json();
 await storeApp(env.DB, keyStoreOf({ SECRETS_KEK }), app, null, 1);
 await linkInstallation(env.DB, "tenant", { id: 2001, account: { id: 1001, login: "local-user", type: "User" } }, 1);
+await publish("0.0.1", "b".repeat(64));
 export let host = connect("host");
 await host.welcome;
 
@@ -260,7 +273,7 @@ for (const harness of ["ClaudeCode", "Antigravity"] as const) {
   personaIds[harness] = persona.value.personaId;
 }
 
-export const reconnect = async (hostId: string, received = 0): Promise<void> => {
-  host = connect(hostId, received);
+export const reconnect = async (hostId: string, line?: HostLine): Promise<void> => {
+  host = connect(hostId, line);
   await host.welcome;
 };

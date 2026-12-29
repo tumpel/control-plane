@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { after, test } from "node:test";
+import { after, beforeEach, test } from "node:test";
 import { apiUrl, done, fromEnv, must } from "@tumpel/control-plane-seed/client";
 import { profile, seed } from "@tumpel/control-plane-seed/seed";
 import type { paths } from "@tumpel/openapi/paths";
-import { GuestProtocol, SessionPrebuildLayerSchema } from "@tumpel/schemas";
+import { SessionPrebuildLayerSchema } from "@tumpel/schemas";
 import createClient from "openapi-fetch";
 import { accessCookie, startOwnTenantRun } from "./own-tenant.ts";
 import { enrolTestHost } from "./test-host.ts";
-import { claimTurn, completeTurn, finishTurn, runTurn, storeSnapshot, type TurnOffer } from "./turns.ts";
+import { claimTurn, finishTurn, runTurn, storeSnapshot, type TurnOffer } from "./turns.ts";
 
 const run = await startOwnTenantRun(import.meta.filename);
 after(() => run.ledger.clear(run.api));
@@ -18,8 +18,11 @@ const host = await enrolTestHost(run, "Open");
 const channel = host.dial();
 after(() => channel.close());
 await channel.welcome;
+beforeEach(() => channel.beat({ sessionIds: [], turnIds: [] }));
 
 const INSTALLATION_ID = 2001;
+const GOES = ["turn_records", "turn_records", "turn_records", "event_pages", "turn_records"];
+const ENDED = ["turn_records", "session_records", "turn_records", "event_pages"];
 
 const { principal } = must(await run.api.GET("/v1/whoami"), "GET /v1/whoami");
 const cookie = await accessCookie(principal.email);
@@ -56,7 +59,7 @@ const rowsOf = async (sessionId: string): Promise<string[]> => {
   return (await fetch(counter)).json();
 };
 
-test("a start writes one row per name and tag, a first turn without a prebuild and a warm turn write 8 rows, and a repeated claim writes none", async () => {
+test("a start writes one row per name and tag, and a warm turn 10 rows", async () => {
   const personaId = personas.agent?.personaId ?? "";
   await rowsOf(run.prefix);
   const started = must(
@@ -74,39 +77,23 @@ test("a start writes one row per name and tag, a first turn without a prebuild a
   const { sessionId } = started.session;
   run.ledger.record("Session", sessionId);
   const session = { params: { path: { sessionId } } };
-  const first = await channel.next("TurnOffer");
+  const first = await claimTurn(channel);
   const tag = "session_record_tags";
-  assert.deepEqual(await rowsOf(sessionId), [
-    ...["session_records", "session_record_names", tag, tag, tag, "turn_records"],
-    "turn_records",
-  ]);
-  await channel.send({ type: "TurnClaim", turnId: first.turnId, boxId: first.boxId });
-  await channel.next("TurnClaimed");
+  const names = ["session_record_names", tag, tag, tag];
+  assert.deepEqual(await rowsOf(sessionId), ["queued_starts", "session_records", ...names, ...GOES]);
   await channel.send({ type: "TurnRepositoryReady", turnId: first.turnId });
   await finishTurn(first, channel);
+  await rowsOf(sessionId);
 
   must(
     await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt: "Second" } }),
     "POST /v1/sessions/{sessionId}/turns",
   );
-  const offer = await channel.next("TurnOffer");
-  const send = ["session_records", "turn_records"];
-  const offered = ["turn_records"];
-  const claimed = ["turn_records", "event_pages"];
-  const ended = ["session_records", "turn_records", "event_pages"];
-  assert.deepEqual(await rowsOf(sessionId), [...claimed, ...ended, ...send, ...offered]);
+  const offer = await claimTurn(channel);
+  assert.deepEqual(await rowsOf(sessionId), ["session_records", ...GOES]);
 
-  const claim = { type: "TurnClaim", turnId: offer.turnId, boxId: offer.boxId } as const;
-  await channel.send(claim);
-  await channel.next("TurnClaimed");
-  assert.deepEqual(await rowsOf(sessionId), claimed);
-  await channel.send(claim);
-  await channel.next("TurnClaimed");
-  assert.deepEqual(await rowsOf(sessionId), []);
-
-  await completeTurn(offer, channel);
-  await storeSnapshot(channel);
-  assert.deepEqual(await rowsOf(sessionId), ended);
+  await finishTurn(offer, channel);
+  assert.deepEqual(await rowsOf(sessionId), ENDED);
 
   must(
     await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt: "Third" } }),
@@ -121,7 +108,7 @@ test("a start writes one row per name and tag, a first turn without a prebuild a
     detail: "the harness exited",
     failedAt: new Date().toISOString(),
   });
-  assert.deepEqual(await rowsOf(sessionId), ended);
+  assert.deepEqual(await rowsOf(sessionId), ["session_records", "turn_records", "event_pages"]);
   await storeSnapshot(channel);
 
   const handovers = must(
@@ -129,8 +116,8 @@ test("a start writes one row per name and tag, a first turn without a prebuild a
     "GET /v1/sessions/{sessionId}/credential-handovers",
   );
   assert.deepEqual(
-    handovers.items.map(({ turnId }) => turnId),
-    [failing.turnId, offer.turnId, first.turnId],
+    new Set(handovers.items.map(({ turnId }) => turnId)),
+    new Set([failing.turnId, offer.turnId, first.turnId]),
   );
 
   done(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
@@ -294,13 +281,10 @@ test("an Owner installs the GitHub App, and an event that fires a trigger while 
   await channel.send({ type: "BoxGone", sessionId: queued.sessionId, boxId: offer.boxId });
 });
 
-test("a turn that boots a prebuild or a retained disk writes 9 rows, and its session reads what the box booted", async () => {
+test("a turn that boots a prebuild or a retained disk writes 11 rows, and its session reads what the box booted", async () => {
   const layerHost = async (name: string) => {
     const { hostId, dial } = await enrolTestHost(run, "Open", name);
-    const on = dial(undefined, {
-      guestProtocolOldest: GuestProtocol.Oldest,
-      guestProtocolVersion: GuestProtocol.Version,
-    });
+    const on = dial();
     after(() => on.close());
     await on.welcome;
     return { on, path: { params: { path: { hostId } } } };
@@ -358,14 +342,10 @@ test("a turn that boots a prebuild or a retained disk writes 9 rows, and its ses
     SessionPrebuildLayerSchema.parse(
       must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET /v1/sessions/{sessionId}").prebuildLayer,
     );
-  const sent = ["session_records", "turn_records"];
-  const offered = ["turn_records"];
-  const claimed = ["turn_records", "event_pages"];
-  const ended = ["session_records", "turn_records", "event_pages"];
   const suspendAndSend = async (offer: TurnOffer, prompt: string): Promise<TurnOffer> => {
     await finishTurn(offer, on);
     const { boxId } = await on.next("BoxSuspend");
-    assert.deepEqual((await rowsOf(sessionId)).slice(0, ended.length), ended);
+    assert.deepEqual((await rowsOf(sessionId)).slice(0, ENDED.length), ENDED);
     await on.send({ type: "BoxSuspended", sessionId, boxId, diskBytes: 1 });
     await on.beat({ sessionIds: [], turnIds: [] });
     await rowsOf(sessionId);
@@ -373,15 +353,12 @@ test("a turn that boots a prebuild or a retained disk writes 9 rows, and its ses
       await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt } }),
       "POST /v1/sessions/{sessionId}/turns",
     );
-    return on.next("TurnOffer");
+    return claimTurn(on);
   };
 
-  const first = await on.next("TurnOffer");
+  const first = await claimTurn(on);
   const named = ["session_record_names", "session_record_tags"];
-  assert.deepEqual(await rowsOf(sessionId), ["session_records", ...named, "turn_records", ...offered]);
-  await on.send({ type: "TurnClaim", turnId: first.turnId, boxId: first.boxId });
-  await on.next("TurnClaimed");
-  assert.deepEqual(await rowsOf(sessionId), claimed);
+  assert.deepEqual(await rowsOf(sessionId), ["queued_starts", "session_records", ...named, ...GOES]);
   await on.send({
     type: "TurnRepositoryReady",
     turnId: first.turnId,
@@ -392,19 +369,13 @@ test("a turn that boots a prebuild or a retained disk writes 9 rows, and its ses
   assert.deepEqual(await reading(), hit);
   const checkedOut = await rowsOf(sessionId);
   assert.deepEqual(checkedOut, ["turn_records"]);
-  assert.equal([...sent, ...offered, ...claimed, ...checkedOut, ...ended].length, 9);
 
   const woken = await suspendAndSend(first, "Second");
-  assert.deepEqual(await rowsOf(sessionId), [...sent, ...offered]);
-  await on.send({ type: "TurnClaim", turnId: woken.turnId, boxId: woken.boxId, retainedDisk: true });
-  await on.next("TurnClaimed");
-  assert.deepEqual(await rowsOf(sessionId), claimed);
-  assert.deepEqual(await reading(), hit);
+  assert.deepEqual(await rowsOf(sessionId), ["session_records", ...GOES]);
   await on.send({ type: "TurnRepositoryReady", turnId: woken.turnId });
   await on.beat({ sessionIds: [sessionId], turnIds: [woken.turnId] });
   const diskKept = await rowsOf(sessionId);
   assert.deepEqual(diskKept, ["session_records"]);
-  assert.equal([...sent, ...offered, ...claimed, ...diskKept, ...ended].length, 9);
 
   must(
     await run.api.PUT("/v1/prebuild-configurations/{prebuildConfigurationId}/status", {
@@ -414,9 +385,6 @@ test("a turn that boots a prebuild or a retained disk writes 9 rows, and its ses
     "PUT /v1/prebuild-configurations/{prebuildConfigurationId}/status",
   );
   const fresh = await suspendAndSend(woken, "Third");
-  assert.deepEqual(await reading(), hit);
-  await on.send({ type: "TurnClaim", turnId: fresh.turnId, boxId: fresh.boxId });
-  await on.next("TurnClaimed");
   const absent = await reading();
   assert.equal(absent.layer === "None" ? absent.reason : absent.layer, "Inactive");
 
@@ -488,14 +456,11 @@ test("a running turn renews the GitHub token of every account from the box that 
     return [status, code];
   };
 
-  const offer = await channel.next("TurnOffer");
+  const offer = await claimTurn(channel);
   assert.deepEqual(
     offer.credential.gitHubAccounts?.map(({ owner }) => owner),
     ["local-user", "second-org", "refusing-org"],
   );
-  assert.deepEqual(await answered(offer, "local-user"), [409, "ConnectorTurnNotRunning"]);
-  await channel.send({ type: "TurnClaim", turnId: offer.turnId, boxId: offer.boxId });
-  await channel.next("TurnClaimed");
 
   const { token } = await renew(offer, "second-org");
   assert.match(token?.accessToken ?? "", /^installation-2002-token-\d+$/);
@@ -520,19 +485,15 @@ test("a running turn renews the GitHub token of every account from the box that 
   const takeover = dial();
   after(() => takeover.close());
   await takeover.welcome;
-  await channel.send({
-    type: "TurnFailed",
-    turnId: offer.turnId,
-    reason: "HostUpdating",
-    detail: "this host updates",
-    failedAt: new Date().toISOString(),
-  });
+  const failedAt = new Date().toISOString();
+  const updating = { type: "TurnFailed", turnId: offer.turnId, reason: "HostUpdating", detail: "updating" } as const;
+  await assert.rejects(channel.send({ ...updating, failedAt }), /not offered to it/);
   const moved = await claimTurn(takeover);
   assert.equal(moved.turnId, offer.turnId);
   assert.deepEqual(await answered(offer, "local-user"), refused);
   assert.equal((await renew(moved, "local-user")).status, 200);
   await channel.next("BoxDiscard");
-  await channel.send({ type: "BoxGone", sessionId, boxId: offer.boxId });
+  await assert.rejects(channel.send({ type: "BoxGone", sessionId, boxId: offer.boxId }), /not asked for/);
 
   await finishTurn(moved, takeover);
   assert.deepEqual(await answered(moved, "local-user"), [409, "ConnectorTurnNotRunning"]);

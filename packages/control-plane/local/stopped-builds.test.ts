@@ -25,7 +25,7 @@ const archiveAndDelete = async (sessionId: string): Promise<void> => {
   await store("CREATE TABLE queued_deletions (storage_key TEXT NOT NULL)");
   await store(`CREATE TRIGGER queued_deletion AFTER INSERT ON snapshot_deletions
     BEGIN INSERT INTO queued_deletions VALUES (NEW.storage_key); END`);
-  const input = { tenantId: "tenant", sessionId, now: Date.now() };
+  const input = { tenantId: "tenant", sessionId, now: await pass(0) };
   const { archived } = await tenantApi(env.TENANT, "tenant").call("archiveSession", input);
   assert.equal(archived.kind, "Archived");
   const { keys } = await rowsIn(
@@ -62,14 +62,14 @@ const setStatus = async (id: string, status: "Active" | "Inactive"): Promise<unk
     prebuildConfigurationId: id,
     status,
     principalId: "principal",
-    now: await pass(id, 0),
+    now: await pass(0),
   });
 
-const deleteConfiguration = (id: string): Promise<{ deleted: boolean }> =>
+const deleteConfiguration = async (id: string): Promise<{ deleted: boolean }> =>
   tenantApi(env.TENANT, "tenant").call("deletePrebuildConfiguration", {
     tenantId: "tenant",
     prebuildConfigurationId: id,
-    now: Date.now(),
+    now: await pass(0),
   });
 
 const prebuildState = (id: string): Promise<Record<string, unknown>> =>
@@ -101,47 +101,41 @@ const confirmTeardown = async (id: string, channel: Channel): Promise<void> => {
 };
 
 const stopHarness = async (id: string, channel: Channel): Promise<void> => {
-  assert.equal((await channel.next("TurnCancel")).turnId, id);
+  assert.deepEqual((await channel.next("TurnStop")).turnIds, [id]);
   await channel.send({ type: "TurnFailed", turnId: id, reason: "Cancelled", detail: "cancelled", failedAt });
   const request = await channel.next("SnapshotRequest");
   assert.equal(request.capture, "Work");
   await answerSnapshot(request, channel);
 };
 
-for (const [failing, refuse] of Object.entries<(id: string) => Promise<void>>({
-  question: (id) => env.HOST.getByName(id).refuseAsk(),
-  transcript: () => env.TENANT.getByName("tenant").refuseBucket("STORE", "list"),
-  cancel: (id) => env.HOST.getByName(id).refuseCancel(),
-})) {
-  for (const [action, act, configuration, reads] of [
-    ["pause", (id: string) => setStatus(id, "Inactive"), "Inactive", 0],
-    ["activate", (id: string) => setStatus(id, "Active"), "Active", 1],
-    ["delete", deleteConfiguration, null, 0],
-  ] as const) {
-    test(`the next ${action} stops a build whose stop failed at the ${failing}, and the build never counts as failed`, {
-      timeout: 10_000,
-    }, async (t) => {
-      const id = `${failing}-${action}`;
-      const channel = await runBuild(id);
-      t.after(channel.close);
-      await refuse(id);
-      await assert.rejects(action === "delete" ? deleteConfiguration(id) : setStatus(id, "Inactive"));
-      assert.deepEqual(await prebuildState(id), { configuration: "Inactive", builds: 0, reads: 0, events: 0 });
+for (const [action, act, configuration, reads] of [
+  ["pause", (id: string) => setStatus(id, "Inactive"), "Inactive", 0],
+  ["activate", (id: string) => setStatus(id, "Active"), "Active", 1],
+  ["delete", deleteConfiguration, null, 0],
+] as const) {
+  test(`the next ${action} stops a build whose stop could not read the transcript, and the build never counts as failed`, {
+    timeout: 10_000,
+  }, async (t) => {
+    const id = `transcript-${action}`;
+    const channel = await runBuild(id);
+    t.after(channel.close);
+    await env.TENANT.getByName("tenant").refuseBucket("STORE", "list");
+    await assert.rejects(action === "delete" ? deleteConfiguration(id) : setStatus(id, "Inactive"));
+    assert.deepEqual(await prebuildState(id), { configuration: "Inactive", builds: 0, reads: 0, events: 0 });
 
-      await act(id);
-      assert.deepEqual(await prebuildState(id), { configuration, builds: 0, reads, events: 0 });
-      await stopHarness(id, channel);
-      await confirmTeardown(id, channel);
-      await deleteConfiguration(id);
-    });
-  }
+    await act(id);
+    assert.deepEqual(await prebuildState(id), { configuration, builds: 0, reads, events: 0 });
+    await stopHarness(id, channel);
+    await confirmTeardown(id, channel);
+    await deleteConfiguration(id);
+  });
 }
 
 test("a build that finishes after a failed pause publishes nothing, and the next pause tears its box down", async (t) => {
   const id = "finished-build";
   const channel = await runBuild(id);
   t.after(channel.close);
-  await env.HOST.getByName(id).refuseAsk();
+  await env.TENANT.getByName("tenant").refuseBucket("STORE", "list");
   await assert.rejects(setStatus(id, "Inactive"));
   await channel.send(complete(id));
   await answerSnapshot(await channel.next("SnapshotRequest"), channel);
@@ -163,9 +157,8 @@ test("a host that reconnects with the box of a stored layer tears it down after 
   first.close();
   assert.deepEqual(await deleteConfiguration(id), { deleted: true });
 
-  const second = await dial(id, first.received());
+  const second = await dial(id, first.line, { sessionIds: [id], turnIds: [] });
   t.after(second.close);
-  await second.beat({ sessionIds: [id], turnIds: [] });
   await confirmTeardown(id, second);
 });
 
@@ -188,9 +181,9 @@ test("a setup session that an older release asked for its layer twice stops when
   await store(
     `UPDATE session_records SET details = json_set(details, '$.openTurnIds', json_array('${id}')) WHERE session_id = '${id}'`,
   );
-  await restart("TENANT", "tenant");
+  await restart();
 
-  const second = await dial(id, first.received());
+  const second = await dial(id, first.line, { sessionIds: [id], turnIds: [] });
   t.after(second.close);
   await confirmTeardown(id, second);
   const { state } = await rowsIn("TENANT", "tenant", `SELECT state FROM session_records WHERE session_id = '${id}'`);
@@ -220,7 +213,7 @@ test("a layer that an older stop recorded as a failed snapshot outlives the snap
          '$.snapshotFailures', json('${JSON.stringify([{ ...failure, failedAt, createdAt: 1 }])}'))
      WHERE session_id = '${id}'`,
   );
-  await restart("TENANT", "tenant");
+  await restart();
 
   await channel.send(complete("later"));
   const next = await channel.next("SnapshotRequest");
@@ -244,7 +237,7 @@ test("a setup session with a stored layer reads Stopped when its host is revoked
     tenantId: "tenant",
     hostId: id,
     hostName: id,
-    drainUntil: await pass(id, 0),
+    drainUntil: await pass(0),
     alreadyRevoked: false,
   });
   const { state } = await rowsIn("TENANT", "tenant", `SELECT state FROM session_records WHERE session_id = '${id}'`);

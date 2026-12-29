@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { CloseCode } from "@tumpel/schemas";
 import { claimTurn } from "../../control-plane-test/test/turns.ts";
 import { chunkKey, filesAfter, readEnd } from "../src/transcript.ts";
 import {
@@ -155,7 +154,8 @@ test("a turn with a row fails on lines that are left out, and what comes after i
   await start({}, Date.now());
   const gap = await claimTurn(channel);
   await sendLines(gap, 1, said(1, 2));
-  await sendLines(gap, 4, said(4, 1));
+  await assert.rejects(sendLines(gap, 4, said(4, 1)), /do not follow/);
+  await complete(gap, 4);
   const failed = await turnOf(gap.turnId);
   assert.deepEqual([failed.state, failed.reason, failed.lineCount], ["Failed", "TranscriptGap", 2]);
   await snapshot();
@@ -165,7 +165,7 @@ test("a turn with a row fails on lines that are left out, and what comes after i
   await sendLines(short, 3, [RESULT]);
   await complete(short, 5);
   assert.equal((await turnOf(short.turnId)).reason, "TranscriptGap");
-  await sendLines(short, 4, said(4, 1));
+  await assert.rejects(sendLines(short, 4, said(4, 1)), /not offered to it/);
   assert.deepEqual(await rowOf(short.turnId), { is_open: 0, first_line_seq: 3, last_line_seq: 3, file_count: 1 });
   assert.deepEqual(
     seqs((await pageOf(await request(`/v1/sessions/${gap.sessionId}/transcript`, {}))).lines),
@@ -181,19 +181,17 @@ const ENDS = [
 for (const { leaves, ...end } of ENDS)
   test(`a host sends ${end.type} again when the table of transcripts is overloaded`, async (t) => {
     const id = `overloaded-${end.type}`;
-    const { tenant, start, sendLines, connect, channel, turnOf } = await openTranscript(id);
+    const { tenant, start, sendLines, channel, turnOf } = await openTranscript(id);
+    t.after(channel.close);
     await start({}, Date.now());
     const turn = await claimTurn(channel);
     await sendLines(turn, 1, [RESULT]);
     await tenant().failNext("Table");
-    void channel.send({ ...end, turnId: turn.turnId });
-    assert.equal((await channel.closed).code, CloseCode.StoreFailed);
+    await assert.rejects(channel.send({ ...end, turnId: turn.turnId }));
     assert.equal((await turnOf(turn.turnId)).state, "Running");
 
-    const again = await connect(id, [turn.turnId], channel.received());
-    t.after(again.close);
-    await Promise.all(channel.unacked().map(again.send));
-    await again.next("SnapshotRequest");
+    await channel.send({ ...end, turnId: turn.turnId });
+    await channel.next("SnapshotRequest");
     assert.equal((await turnOf(turn.turnId)).state, leaves);
   });
 

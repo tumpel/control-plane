@@ -4,7 +4,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { type HostMessage, newLine } from "../../control-plane-test/test/channel.ts";
 import { completeTurn, goTurn } from "../../control-plane-test/test/turns.ts";
 import { env, harness, personRequests, planFor, RESULT, REVOKED_HOSTS } from "./hosted-tenant.ts";
-import { openSigned, SIGNED, storeSnapshot } from "./signed-tenant.ts";
+import { openSigned, storeSnapshot } from "./signed-tenant.ts";
 
 after(() => harness.close());
 
@@ -199,15 +199,6 @@ test("a snapshot that still waits on the disk of a host that restarts is stored,
   assert.deepEqual(await endedAfter(false), ["Failed", "SnapshotNotStored", "Stopped"]);
 });
 
-test("a host that goes back to its channel and signs again gets each start where it is", async () => {
-  const { dial, connect, startNow } = await openSigned("switches");
-  for (const open of [dial, () => connect("switches", []), dial]) {
-    const host = await open();
-    const { sessionId } = await startNow();
-    assert.equal((await goTurn(host, sessionId)).sessionId, sessionId);
-  }
-});
-
 test("steers that a host misses without its orders socket go out again oldest first, with the same ids, when it opens", async () => {
   const { dial, startNow, call } = await openSigned("resteered");
   const host = await dial();
@@ -232,7 +223,7 @@ test("steers that a host misses without its orders socket go out again oldest fi
 test("a steer that its host answers while the snapshot is outstanding stays and counts as missed", async () => {
   const { connect, startNow, call } = await openSigned("snapping");
   const line = newLine();
-  const host = await connect("snapping", [], 0, { ...SIGNED, line });
+  const host = await connect("snapping", [], line);
   const turn = await goTurn(host, (await startNow()).sessionId);
   const { turnId } = turn;
   const [arrived, thawed] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
@@ -258,7 +249,7 @@ test("a steer that its host answers while the snapshot is outstanding stays and 
 test("a wake that its host took too late runs in the warm box, though an older turn is first in line", async () => {
   const { tenant, connect, startNow, send, call } = await openSigned("overtaken");
   const line = newLine();
-  const host = await connect("overtaken", [], 0, { ...SIGNED, line });
+  const host = await connect("overtaken", [], line);
   const { sessionId } = await startNow();
   const first = await goTurn(host, sessionId);
   const { subscription } = await planFor(call, sessionId, { events: ["TurnCompleted"] });

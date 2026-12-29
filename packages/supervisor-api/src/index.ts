@@ -10,11 +10,9 @@ import type { UnsignedEnv } from "./unsigned.ts";
 export { HostOrders } from "./host-orders.ts";
 
 interface Env extends RequestsEnv, UnsignedEnv {
-  HOST: { getByName(hostId: string): Pick<Fetcher, "fetch"> & ReturnType<UnsignedEnv["HOST"]["getByName"]> };
   HOST_ORDERS: DurableObjectNamespace<HostOrders>;
 }
 
-const CHANNEL_PATH = /^\/v1\/hosts\/([^/]+)\/channel$/;
 const ORDERS_PATH = /^\/v1\/hosts\/([^/]+)\/orders$/;
 const REQUEST_PATH = /^\/v1\/hosts\/([^/]+)\/(heartbeat|messages)$/;
 const TENANT_MS = 10_000;
@@ -23,11 +21,7 @@ const unsigned = async (request: Request, env: Env, path: string): Promise<Respo
   const call = `${request.method} ${path}`;
   if (call === "POST /v1/hosts/enrol") return (await import("./unsigned.ts")).enrol(request, env);
   if (call === "GET /v1/releases/current") return (await import("./unsigned.ts")).release(env);
-  const hostId = request.method === "GET" ? CHANNEL_PATH.exec(path)?.[1] : undefined;
-  if (hostId === undefined) return null;
-  const passed = new Request(request);
-  passed.headers.set("x-tumpel-door", "SupervisorApi");
-  return env.HOST.getByName(hostId).fetch(passed);
+  return null;
 };
 
 const openOrders = async (request: Request, env: Env, ctx: ExecutionContext, hostId: string): Promise<Response> => {

@@ -58,8 +58,9 @@ if (!existsSync(CLI)) die(`${CLI} is missing; set TUMPEL_PROOF_CLI to a built tu
 if (!existsSync(SUPERVISOR)) die(`${SUPERVISOR} is missing; set TUMPEL_PROOF_SUPERVISOR to a built supervisor`);
 
 const config = JSON.parse(readFileSync(join(ROOT, "packages", "control-plane", "wrangler.jsonc"), "utf8"));
-const settings = (STAGE === "prod" ? config.vars : config.env[STAGE]?.vars)?.TUMPEL_SETTINGS;
-if (!settings) die(`No Worker settings for stage ${STAGE}. Set TUMPEL_STAGE to a configured stage.`);
+const vars = STAGE === "prod" ? config.vars : config.env[STAGE]?.vars;
+if (!vars) die(`No Worker settings for stage ${STAGE}. Set TUMPEL_STAGE to a configured stage.`);
+const { TUMPEL_SETTINGS: settings, SUPERVISOR_API_ORIGIN: SUPERVISOR_API } = vars;
 const snapshotTimeoutMs = (settings.snapshotDeadlineSeconds + 120) * 1000;
 
 mkdirSync(CLI_CONFIG_HOME, { recursive: true });
@@ -196,7 +197,7 @@ const mintToken = () => {
 
 const enrol = (name, envPrefix) => {
   const out = ssh(
-    `${envPrefix} ./tumpel-supervisor enrol --endpoint ${ENDPOINT} --token-file - --name ${name}`,
+    `${envPrefix} ./tumpel-supervisor enrol --endpoint ${SUPERVISOR_API} --token-file - --name ${name}`,
     `${mintToken()}\n`,
   );
   return JSON.parse(out.slice(0, out.lastIndexOf("}") + 1)).hostId;
@@ -365,13 +366,13 @@ const steps = [
       if (copied.status !== 0) fail(`scp the supervisor to ${HOST}: ${copied.stderr.trim()}`);
       const enrolled = ssh(`cat ${STATE_DIR}/supervisor.json 2>/dev/null || true`).trim();
       const current = enrolled ? JSON.parse(enrolled) : null;
-      if (current && (current.endpoint !== ENDPOINT || current.tenantId !== state.tenantId)) {
+      if (current && (current.endpoint !== SUPERVISOR_API || current.tenantId !== state.tenantId)) {
         fail(
           `${HOST} is enrolled with ${current.endpoint} for tenant ${current.tenantId}; use a host of stage ${STAGE} (TUMPEL_PROOF_HOST)`,
         );
       }
       if (current) ssh("./tumpel-supervisor install");
-      else ssh(`./tumpel-supervisor install --endpoint ${ENDPOINT} --token-file -`, `${mintToken()}\n`);
+      else ssh(`./tumpel-supervisor install --endpoint ${SUPERVISOR_API} --token-file -`, `${mintToken()}\n`);
       const t0 = Date.now();
       state.hostId = current?.hostId ?? JSON.parse(ssh(`cat ${STATE_DIR}/supervisor.json`)).hostId;
       await waitFor(`host ${state.hostId} reading Online after install`, 60_000, () => hostOnline(state.hostId));

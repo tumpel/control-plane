@@ -1,6 +1,5 @@
 import type {
   DueWorkSchema,
-  HostDoorSchema,
   HostMessageResultSchema,
   HostReportResultSchema,
   JudgementSchema,
@@ -36,7 +35,6 @@ export type Judgement = z.infer<typeof JudgementSchema>;
 export type Verdicts = z.infer<typeof VerdictsSchema>;
 export type JudgingFailed = z.infer<typeof JudgingFailedSchema>;
 export type NothingToDo = z.infer<typeof NothingToDoSchema>;
-export type HostDoor = z.infer<typeof HostDoorSchema>;
 export type HostReportResult = z.infer<typeof HostReportResultSchema>;
 export type HostMessageResult = z.infer<typeof HostMessageResultSchema>;
 export type OrderUnanswered = z.infer<typeof OrderUnansweredSchema>;
@@ -53,7 +51,6 @@ export interface TenantHosts {
 }
 
 export interface TenantWork {
-  hostDoor(hostId: string, door?: HostDoor): Promise<void>;
   turnReady(hostId: string, ready: TurnReady): Promise<void>;
   wakeSubscription(work: WakeSubscription): Promise<void>;
   outsideCall(work: OutsideWork): Promise<OutsideCall | NothingToDo>;

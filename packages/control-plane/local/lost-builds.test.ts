@@ -9,6 +9,7 @@ import {
 } from "../../control-plane-test/test/turns.ts";
 import {
   archive,
+  askRefused,
   askStart,
   buildEach,
   call,
@@ -62,7 +63,7 @@ const failBuild = async ({ turnId }: TurnOffer, reason: "HarnessExited" | "NoFir
 const evict = async (offer: TurnOffer): Promise<void> => {
   const { sessionId, boxId, turnId } = offer;
   await host.beat({ sessionIds: [sessionId], turnIds: [turnId] }, LOW_MEMORY_MIB);
-  assert.equal((await host.next("TurnCancel")).turnId, turnId);
+  assert.deepEqual((await host.next("TurnStop")).turnIds, [turnId]);
   const failedAt = new Date(NOW).toISOString();
   await host.send({ type: "TurnFailed", turnId, reason: "Cancelled", detail: "cancelled", failedAt });
   await storeSnapshot(host, "half a layer");
@@ -79,7 +80,7 @@ const activate = async (): Promise<void> => {
 };
 
 const passAnHour = async (): Promise<void> => {
-  await env.HOST.getByName("host").pass(HOUR_MS, "host");
+  await env.HOST.getByName("host").pass(HOUR_MS);
   await host.beat({ sessionIds: [], turnIds: [] });
   await tenant().ring();
 };
@@ -135,6 +136,7 @@ test("a build that fails by itself still closes its repository until an Owner se
   assert.deepEqual([await stateOf(SANDBOX.repository), await reads()], [{ state: "Failing" }, []]);
   assert.match((await failureOf(build)).fix, /Read the build log/);
   assert.equal((await askStart(false)).kind, "PrebuildFailing");
+  await askRefused();
   await archive(build);
 
   await activate();
@@ -149,7 +151,7 @@ test("a build whose host was away, whose box never answered, whose layer was not
   await merge("away");
   const lost = await claimTurn(host);
   host.close();
-  await reconnect("host", host.received());
+  await reconnect("host", host.line);
   await host.beat({ sessionIds: [], turnIds: [] });
   await waits(lost, /failed BoxLost/);
 
@@ -172,7 +174,7 @@ test("a build whose host was away, whose box never answered, whose layer was not
 
   await activate();
   const revoked = await claimTurn(host);
-  const now = await env.HOST.getByName("host").pass(0, "host");
+  const now = await env.HOST.getByName("host").pass(0);
   await env.DB.prepare("UPDATE hosts SET state = 'Revoked' WHERE host_id = 'host'").run();
   await call("revokeHost", { hostId: "host", hostName: "host", drainUntil: now, alreadyRevoked: false });
   host.close();

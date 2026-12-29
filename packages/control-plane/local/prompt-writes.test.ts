@@ -3,7 +3,7 @@ import { after, type TestContext, test } from "node:test";
 import { setTimeout as pause } from "node:timers/promises";
 import { newId } from "../src/id.ts";
 import { MINUTE, openCrew, PERSON, promptFilesOf, removeSession, wakeSubscriptions } from "./foreman-crew.ts";
-import { harness, supervisorApi } from "./hosted-tenant.ts";
+import { harness } from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
@@ -22,7 +22,7 @@ const rowsWith = async (store: Store, text: string): Promise<string[]> => {
 };
 
 const openSigned = async (t: TestContext, id: string) => {
-  const crew = await openCrew(t, id, { origin: supervisorApi, signed: true });
+  const crew = await openCrew(t, id);
   const { tenant, call } = crew;
   const at = () => tenant().pass(0);
   const readTurn = async (turnId: string) =>

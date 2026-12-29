@@ -1,14 +1,11 @@
 import type { DurableObjectStorage, Queue } from "@cloudflare/workers-types/index.ts";
-import { and, eq, ne } from "drizzle-orm";
 import { errorOf } from "./backoff.ts";
-import { type DurableStorage, durableDb } from "./db/client.ts";
-import * as tenantSchema from "./db/tenant-schema.ts";
 import type { CopyMessage, CopyWork } from "./old-transcripts.ts";
 import { within } from "./within.ts";
-import type { HostDoor, Work, WorkMessage } from "./work.ts";
+import type { Work, WorkMessage } from "./work.ts";
 
 type WorkQueues = { WORK: Queue<WorkMessage>; CALLS: Queue<WorkMessage>; SESSION_ARCHIVE: Queue<CopyMessage> };
-type WorkStorage = DurableStorage & Pick<DurableObjectStorage, "kv">;
+type WorkStorage = Pick<DurableObjectStorage, "kv">;
 type QueueName = keyof WorkQueues;
 type Unsent = { workId: string; work: Work | CopyWork };
 type Sent = Unsent & { tenantId: string };
@@ -16,7 +13,6 @@ type Sent = Unsent & { tenantId: string };
 export const SEND_TIMEOUT_MS = 10_000;
 const MESSAGES_PER_SEND = 100;
 const QUEUE_NAMES = ["WORK", "CALLS"] as const;
-const { hostReports } = tenantSchema;
 
 export class WorkUnsent extends Error {}
 
@@ -30,57 +26,10 @@ const unsentPrefix = (name: QueueName): string => `unsentWork/${name}/`;
 
 export class CollectedWork {
   private readonly storage: () => WorkStorage;
-  private readonly doors = new Map<string, boolean>();
   private readonly sending = new Map<string, Promise<void>>();
 
   constructor(storage: () => WorkStorage) {
     this.storage = storage;
-  }
-
-  setDoor(hostId: string, door: HostDoor | undefined): void {
-    this.doors.set(hostId, door !== undefined);
-    this.storeDoor(hostId);
-  }
-
-  storeDoor(hostId: string): void {
-    const door = this.doors.get(hostId);
-    if (door === undefined) return;
-    const behindSupervisorApi = Number(door);
-    durableDb(this.storage(), tenantSchema)
-      .update(hostReports)
-      .set({ behindSupervisorApi })
-      .where(and(eq(hostReports.hostId, hostId), ne(hostReports.behindSupervisorApi, behindSupervisorApi)))
-      .run();
-  }
-
-  takesFrom(hostId: string): boolean {
-    const known = this.doors.get(hostId);
-    if (known !== undefined) return known;
-    const row = durableDb(this.storage(), tenantSchema)
-      .select({ behindSupervisorApi: hostReports.behindSupervisorApi })
-      .from(hostReports)
-      .where(eq(hostReports.hostId, hostId))
-      .get();
-    const door = row?.behindSupervisorApi === 1;
-    this.doors.set(hostId, door);
-    return door;
-  }
-
-  movedHosts(): string[] {
-    return durableDb(this.storage(), tenantSchema)
-      .select({ hostId: hostReports.hostId })
-      .from(hostReports)
-      .where(eq(hostReports.behindSupervisorApi, 1))
-      .all()
-      .map(({ hostId }) => hostId);
-  }
-
-  tenantMoved(): boolean {
-    const hosts = durableDb(this.storage(), tenantSchema)
-      .select({ moved: hostReports.behindSupervisorApi, present: hostReports.present })
-      .from(hostReports)
-      .all();
-    return hosts.some(({ moved }) => moved === 1) && !hosts.some(({ moved, present }) => moved === 0 && present === 1);
   }
 
   add(workId: string, work: Work): void {

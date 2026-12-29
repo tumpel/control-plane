@@ -3,6 +3,7 @@ import {
   Tenant as LiveTenant,
   TenantMetrics as LiveTenantMetrics,
 } from "../src/index.ts";
+import { heldClock } from "./held-clock.ts";
 
 export * from "../src/index.ts";
 export { default } from "../src/index.ts";
@@ -11,116 +12,9 @@ let now = Date.UTC(2100, 0);
 Date.now = () => now;
 
 export class HostChannel extends LiveHostChannel {
-  private hungUp: () => void = () => undefined;
-  private readonly hangUp = new Promise<void>((resolve) => {
-    this.hungUp = resolve;
-  });
-  private readonly askStarts = Promise.withResolvers<void>();
-  private readonly askEnds = Promise.withResolvers<void>();
-  private onAsk = <Answer>(answer: () => Promise<Answer>): Promise<Answer> => answer();
-  private readonly cancelRefusals = Promise.withResolvers<void>();
-  private refusesCancel = false;
-  private readonly steerStarts = Promise.withResolvers<void>();
-  private readonly steerEnds = Promise.withResolvers<void>();
-  private holdsSteers = false;
-
-  override async webSocketClose(socket: WebSocket): Promise<void> {
-    await super.webSocketClose(socket);
-    this.hungUp();
-  }
-
-  closeHandled(): Promise<void> {
-    return this.hangUp;
-  }
-
-  override askedSnapshots(): ReturnType<LiveHostChannel["askedSnapshots"]> {
-    return this.onAsk(() => super.askedSnapshots());
-  }
-
-  override askSnapshot(
-    ...input: Parameters<LiveHostChannel["askSnapshot"]>
-  ): ReturnType<LiveHostChannel["askSnapshot"]> {
-    return this.onAsk(() => super.askSnapshot(...input));
-  }
-
-  override send(...input: Parameters<LiveHostChannel["send"]>): ReturnType<LiveHostChannel["send"]> {
-    if (!this.refusesCancel || input[0].type !== "TurnCancel") return super.send(...input);
-    this.refusesCancel = false;
-    this.cancelRefusals.resolve();
-    return Promise.reject(new Error("the host object did not take the cancel"));
-  }
-
-  override async steer(...input: Parameters<LiveHostChannel["steer"]>): Promise<void> {
-    if (this.holdsSteers) {
-      this.holdsSteers = false;
-      this.steerStarts.resolve();
-      await this.steerEnds.promise;
-    }
-    super.steer(...input);
-  }
-
-  holdSteers(): void {
-    this.holdsSteers = true;
-  }
-
-  steersStarted(): Promise<void> {
-    return this.steerStarts.promise;
-  }
-
-  finishSteers(): void {
-    this.steerEnds.resolve();
-  }
-
-  refuseCancel(): void {
-    this.refusesCancel = true;
-  }
-
-  cancelRefused(): Promise<void> {
-    return this.cancelRefusals.promise;
-  }
-
-  restart(): void {
-    this.ctx.abort("the host object restarted");
-  }
-
-  refuseAsk(): void {
-    this.onAsk = () => {
-      this.onAsk = (answer) => answer();
-      this.askStarts.resolve();
-      return Promise.reject(new Error("the host object did not answer"));
-    };
-  }
-
-  holdAsk(): void {
-    this.onAsk = async (answer) => {
-      this.onAsk = (next) => next();
-      const answered = await answer();
-      this.askStarts.resolve();
-      await this.askEnds.promise;
-      return answered;
-    };
-  }
-
-  askStarted(): Promise<void> {
-    return this.askStarts.promise;
-  }
-
-  finishAsk(): void {
-    this.askEnds.resolve();
-  }
-
-  async pass(ms: number, hostId: string): Promise<number> {
+  pass(ms: number): number {
     now += ms;
-    const hosts = this.env.HOST as unknown as DurableObjectNamespace<HostChannel>;
-    await hosts.getByName(hostId).ring();
     return now;
-  }
-
-  async ring(): Promise<void> {
-    const alarm = await this.ctx.storage.getAlarm();
-    if (alarm === null || alarm > now) return;
-    await this.ctx.storage.deleteAlarm();
-    await this.alarm();
   }
 }
 
@@ -154,9 +48,11 @@ export class Tenant extends LiveTenant {
   private endsNext: "Reset" | "Fault" | null = null;
   private readonly dropLands = Promise.withResolvers<void>();
   private readonly dropEnds = Promise.withResolvers<void>();
+  private readonly clockOfTest = heldClock(this.tenantId);
 
   constructor(...[ctx, env]: ConstructorParameters<typeof LiveTenant>) {
     super(ctx, env);
+    this.env = { ...env, CLOCK: this.clockOfTest };
     starts.set(this.tenantId, this.started() + 1);
   }
 
@@ -232,6 +128,7 @@ export class Tenant extends LiveTenant {
   }
 
   async ring(): Promise<void> {
+    await this.clockOfTest.ringDue((work, dueAt) => this.due(work, dueAt, false));
     if ((await this.ctx.storage.getAlarm()) === null) return;
     await this.ctx.storage.deleteAlarm();
     await this.alarm();

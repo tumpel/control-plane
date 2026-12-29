@@ -1,27 +1,26 @@
-import { generateKeyPairSync, type KeyObject } from "node:crypto";
-import { apiUrl, must } from "@tumpel/control-plane-seed/client";
+import { generateKeyPairSync } from "node:crypto";
+import { must } from "@tumpel/control-plane-seed/client";
 import type { Run } from "@tumpel/control-plane-seed/run";
-import { type Channel, dial, type GuestRange, type HostLine, newLine } from "./channel.ts";
+import { type Channel, type Dialled, type HostLine, newLine } from "./channel.ts";
+import { dialSigned } from "./signed-host.ts";
 
 export type TestHost = {
   hostId: string;
+  origin: string;
   installCommand: string;
   line: HostLine;
-  dial(key?: KeyObject, guest?: GuestRange, received?: number, origin?: string): Channel;
+  dial(over?: Partial<Dialled>): Channel;
 };
 
-export const enrolTestHost = async (
-  run: Run,
-  placement: "Open" | "Paused",
-  name = "host",
-  origin = apiUrl,
-): Promise<TestHost> => {
+export const enrolTestHost = async (run: Run, placement: "Open" | "Paused", name = "host"): Promise<TestHost> => {
   const keys = generateKeyPairSync("ed25519");
   const publicKey = Buffer.from(keys.publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
   const { token, installCommand } = must(
     await run.api.POST("/v1/enrolment-tokens", { body: { expiresInSeconds: 600 } }),
     "POST /v1/enrolment-tokens",
   );
+  const origin = / --endpoint (\S+) /.exec(installCommand)?.[1];
+  if (origin === undefined) throw new Error(`the install command names no address: ${installCommand}`);
   const { hostId } = must(
     await run.api.POST("/v1/hosts/enrol", {
       baseUrl: origin,
@@ -47,9 +46,9 @@ export const enrolTestHost = async (
   const line = newLine();
   return {
     hostId,
+    origin,
     installCommand,
     line,
-    dial: (key = keys.privateKey, guestProtocol, received, targetOrigin = origin) =>
-      dial({ origin: targetOrigin, hostId, key, guestProtocol, received, line }),
+    dial: (over) => dialSigned({ origin, hostId, key: keys.privateKey, line, ...over }),
   };
 };

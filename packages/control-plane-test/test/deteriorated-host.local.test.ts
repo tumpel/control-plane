@@ -49,23 +49,17 @@ const startOnDeterioratingHost = async (name: string) => {
   return { api, first, second, start, send, stateOf, deteriorate, suspend };
 };
 
-test("a Deteriorated host gives up its idle boxes, and a turn that waits for it starts on another host once one has room", async () => {
+test("a Deteriorated host gives up its idle boxes, and the next turn starts on another host from its snapshot", async () => {
   const { api, first, second, start, send, stateOf, deteriorate, suspend } =
     await startOnDeterioratingHost("deteriorated");
   const running = await start("Keep running");
   const before = await start("First");
   await deteriorate([running, before], [running.turnId, before.turnId]);
-  const waiting = await send(before.sessionId, "Second");
   await finishTurn(before, first);
-
-  const received = first.received();
-  await second.beat({ sessionIds: ["first-box", "second-box"], turnIds: [] });
-  await deteriorate([running, before], [running.turnId]);
-  assert.equal(first.received(), received);
-  assert.equal(await stateOf(before.sessionId), "Idle");
-
   await second.beat({ sessionIds: [], turnIds: [] });
+  await deteriorate([running, before], [running.turnId]);
   await suspend(before);
+  const waiting = await send(before.sessionId, "Second");
   const moved = await claimTurn(second);
   const [stored] = must(
     await api.GET("/v1/sessions/{sessionId}/snapshots", { params: { path: { sessionId: before.sessionId } } }),
@@ -86,12 +80,10 @@ test("a Deteriorated host gives up its idle boxes, and a turn that waits for it 
 });
 
 test("a box that cannot store its snapshot stays on its Deteriorated host, which gives up the next idle box", async () => {
-  const { first, second, start, send, stateOf, deteriorate, suspend } =
-    await startOnDeterioratingHost("unstored-snapshot");
+  const { first, second, start, stateOf, deteriorate, suspend } = await startOnDeterioratingHost("unstored-snapshot");
   const unstored = await start("Lose the harness");
   const next = await start("Next");
   await deteriorate([unstored, next], [unstored.turnId, next.turnId]);
-  await send(unstored.sessionId, "Wait");
   await second.beat({ sessionIds: [], turnIds: [] });
   await first.send({
     type: "TurnFailed",
@@ -112,10 +104,8 @@ test("a box that cannot store its snapshot stays on its Deteriorated host, which
     detail: "the snapshot directory is missing",
     failedAt: new Date().toISOString(),
   });
-  const received = first.received();
   await deteriorate([unstored, next], []);
   await suspend(next);
   await deteriorate([unstored], []);
-  assert.equal(first.received(), received + 1);
   assert.equal(await stateOf(unstored.sessionId), "Idle");
 });

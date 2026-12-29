@@ -1,6 +1,7 @@
 import live, { type Env, HostChannel as LiveHostChannel, Tenant as LiveTenant } from "../src/index.ts";
 import type { CopyTurn } from "../src/old-transcripts.ts";
 import type { Clock, WorkMessage } from "../src/work.ts";
+import { heldClock } from "./held-clock.ts";
 
 export * from "../src/index.ts";
 
@@ -18,6 +19,7 @@ const READ_DEPTH_REACHED = "get: The request exceeded the maximum Workers subreq
 const wallClock = Date.now;
 let passed = 0;
 let releaseId = "first";
+const wakingTenants = new Set<string>();
 Date.now = () => wallClock() + passed;
 
 const listed: string[] = [];
@@ -187,6 +189,7 @@ export class Tenant extends LiveTenant {
   private resets: Reset | null = null;
   private held: Step | null = null;
   private copies = 0;
+  private readonly clockOfTest = heldClock(String(this.ctx.id.name));
   private readonly arrival = Promise.withResolvers<void>();
   private readonly departure = Promise.withResolvers<void>();
 
@@ -221,6 +224,8 @@ export class Tenant extends LiveTenant {
         this.queued.push(...messages.map(({ body }) => body));
         const judged = messages.filter(({ body }) => body.work.type === "JudgeTurn");
         if (judged.length > 0) await env.CALLS.sendBatch(judged);
+        const wakes = messages.filter(({ body }) => body.work.type === "WakeSubscription");
+        if (wakes.length > 0 && wakingTenants.has(String(ctx.id.name))) await env.WORK.sendBatch(wakes);
         const measured = messages.filter(({ body }) => body.work.type === "RecordMetrics");
         if (measured.length > 0) await env.WORK.sendBatch(measured);
       },
@@ -241,14 +246,15 @@ export class Tenant extends LiveTenant {
     });
     const CLOCK: Clock = {
       schedule: async (input) => {
-        const { tenantId, name, timing, work, dueAt } = input;
+        const { name, timing, work, dueAt } = input;
         tell({ name, work, dueAt, ...(timing.kind === "At" ? {} : { cron: timing.expression }) });
         if (this.ringsForReal) return env.CLOCK.schedule(input);
-        return { tenantId, name, timing, nextAt: dueAt };
+        return this.clockOfTest.schedule(input);
       },
       cancel: async (key) => {
         tell({ name: key.name });
         if (this.ringsForReal) await env.CLOCK.cancel(key);
+        await this.clockOfTest.cancel(key);
       },
     };
     this.env = { ...env, DB, STORE, HOST, SESSION_ARCHIVE, WORK: queue, CALLS: queue, CLOCK };
@@ -363,6 +369,14 @@ export class Tenant extends LiveTenant {
     return told;
   }
 
+  wakeForReal(): void {
+    wakingTenants.add(String(this.ctx.id.name));
+  }
+
+  ringDue(): Promise<void> {
+    return this.clockOfTest.ringDue((work, dueAt) => this.due(work, dueAt, false));
+  }
+
   ringForReal(): void {
     this.ringsForReal = true;
   }
@@ -432,11 +446,11 @@ export class Tenant extends LiveTenant {
     return Date.now();
   }
 
-  async ring(retryCount = 0): Promise<void> {
+  async ring(): Promise<void> {
     const alarm = await this.ctx.storage.getAlarm();
     if (alarm === null || alarm > Date.now()) return;
     await this.ctx.storage.deleteAlarm();
-    await this.alarm({ retryCount, isRetry: retryCount > 0, scheduledTime: alarm });
+    await this.alarm();
   }
 
   reset(release = releaseId): never {

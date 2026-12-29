@@ -110,7 +110,6 @@ import {
   revokeDevice,
   startDeviceCode,
 } from "./device";
-import { enrolHost } from "./enrol-host.ts";
 import type { EventChannel } from "./event-channel.ts";
 import { handleEvents } from "./events.ts";
 import { REPOSITORY_TOKEN } from "./github.ts";
@@ -1650,13 +1649,27 @@ const hostPathOf = (segment: string): Parsed<z.infer<typeof HostPathSchema>> => 
   };
 };
 
+const INSTALL_AGAIN = "Install the host again with the command from the dashboard";
+
+const movedForHosts = ({ pathname }: URL, env: Env, fix = `Use ${env.SUPERVISOR_API_ORIGIN}${pathname}`): Response =>
+  problem(410, {
+    code: "NotFound",
+    title: "This address is no longer for hosts",
+    detail: `Hosts now use ${env.SUPERVISOR_API_ORIGIN}, and ${pathname} no longer answers them here`,
+    fix,
+  });
+
+const handleCurrentRelease = async (request: Request, url: URL, env: Env): Promise<Response> => {
+  if (!request.headers.has("authorization") && !connectorTokens.has(request)) return movedForHosts(url, env);
+  const caller = await deviceCaller(request, env);
+  return caller instanceof Response ? caller : currentRelease(env.RELEASES);
+};
+
 const handleHost = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
   const channel = CHANNEL_PATH.exec(url.pathname);
-  if (request.method === "GET" && channel?.[1]) {
+  if (request.method === "GET" && channel !== null) {
     await nameOpenCall(env, request, channel);
-    const dialled = new Request(request);
-    dialled.headers.delete("x-tumpel-door");
-    return env.HOST.get(env.HOST.idFromName(decodeURIComponent(channel[1]))).fetch(dialled);
+    return movedForHosts(url, env, INSTALL_AGAIN);
   }
   const matched = HOST_PATH.exec(url.pathname);
   const action = matched?.[2];
@@ -2268,10 +2281,10 @@ const ROUTES: Record<string, Route> = {
   "POST /v1/device/token": open((request, _url, env) => handleDeviceToken(request, env)),
   "POST /v1/enrolment-tokens": handleMint,
   "GET /v1/enrolment-tokens": handleListEnrolmentTokens,
-  "POST /v1/hosts/enrol": open((request, _url, env) => enrolHost(request, env)),
+  "POST /v1/hosts/enrol": open(async (_request, url, env) => movedForHosts(url, env)),
   "GET /v1/hosts": handleListHosts,
   "GET /v1/hosts/usage": handleListHostUsage,
-  "GET /v1/releases/current": open((_request, _url, env) => currentRelease(env.RELEASES)),
+  "GET /v1/releases/current": open(handleCurrentRelease),
   "GET /v1/releases/rollout": open(handleReleaseRollout),
   "GET /v1/releases/install.sh": open(handleInstallScript),
   [`GET ${DEVICE_PAGE}`]: open(handleDevicePage),

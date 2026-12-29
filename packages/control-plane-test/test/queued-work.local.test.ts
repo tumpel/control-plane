@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createECDH, createPublicKey, randomBytes, verify } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { after, test } from "node:test";
-import { fromEnv, must } from "@tumpel/control-plane-seed/client";
+import { must } from "@tumpel/control-plane-seed/client";
 import { profile, seed } from "@tumpel/control-plane-seed/seed";
 import { startOwnTenantRun } from "./own-tenant.ts";
 import { listenReceiver, type Received } from "./receiver.ts";
@@ -14,14 +14,14 @@ const REFUSALS = 1;
 const run = await startOwnTenantRun(import.meta.filename);
 after(() => run.ledger.clear(run.api));
 
-test("behind the supervisor API a turn's end wakes its listener, calls a webhook until it answers, and sends a push", async () => {
+test("a turn's end wakes its listener, calls a webhook until it answers, and sends a push", async () => {
   const { personas } = await seed(run, profile("session"));
   const personaId = personas.agent?.personaId ?? "";
   must(
     await run.api.PATCH("/v1/personas/{personaId}", { params: { path: { personaId } }, body: { tumpelMcp: true } }),
     "PATCH /v1/personas/{personaId}",
   );
-  const channel = (await enrolTestHost(run, "Open", "host", fromEnv("TUMPEL_SUPERVISOR_API_URL"))).dial();
+  const channel = (await enrolTestHost(run, "Open")).dial();
   after(() => channel.close());
   await channel.welcome;
 

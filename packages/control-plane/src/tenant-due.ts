@@ -16,7 +16,6 @@ type Due = { work: DueWork; at: number };
 
 const NOTES_AT_ONCE = 25;
 const NOTES = "unsentWork/CLOCK/";
-const KEEPS_HOSTLESS = "clockKeepsHostless";
 const HANDED_OVER_BY = "clockHandedOverBy";
 
 export const tryAgainLater = (ring: Ring | undefined, sent: Sent): void => {
@@ -65,22 +64,12 @@ export const changedDues = (before: SessionRecord | null, session: SessionRecord
   );
 };
 
-export const keepsHostless = ({ kv }: NoteStorage): boolean => kv.get<boolean>(KEEPS_HOSTLESS) === true;
-
 export class ClockNotes {
   private readonly storage: () => NoteStorage;
   private telling: Promise<void> | null = null;
 
   constructor(storage: () => NoteStorage) {
     this.storage = storage;
-  }
-
-  keepsHostless(): boolean {
-    return keepsHostless(this.storage());
-  }
-
-  keepHostless(keeps: boolean): void {
-    this.storage().kv.put(KEEPS_HOSTLESS, keeps);
   }
 
   handedOverBy(versionId: string): boolean {

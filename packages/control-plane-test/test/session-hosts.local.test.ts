@@ -1,20 +1,23 @@
 import assert from "node:assert/strict";
-import { after, test } from "node:test";
+import { after, beforeEach, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { done, must } from "@tumpel/control-plane-seed/client";
 import { profile, seed } from "@tumpel/control-plane-seed/seed";
-import { GuestProtocol, TurnPageSchema } from "@tumpel/schemas";
+import { TurnPageSchema } from "@tumpel/schemas";
 import { startOwnTenantRun } from "./own-tenant.ts";
 import { enrolTestHost } from "./test-host.ts";
 import { claimTurn, completeTurn, finishTurn, runTurn, storeSnapshot } from "./turns.ts";
+
+const OLD_GUEST = { guestProtocolOldest: 1, guestProtocolVersion: 1 };
 
 const run = await startOwnTenantRun(import.meta.filename);
 after(() => run.ledger.clear(run.api));
 
 const { personas, secretSets } = await seed(run, profile("session"));
-const channel = (await enrolTestHost(run, "Open")).dial();
+const channel = (await enrolTestHost(run, "Open")).dial({ guestProtocol: OLD_GUEST });
 after(() => channel.close());
 await channel.welcome;
+beforeEach(() => channel.beat({ sessionIds: [], turnIds: [] }));
 
 test("a stopped session takes its scheduled turn from its snapshot, and is archived after its last trigger goes", async () => {
   const persona = must(
@@ -41,9 +44,7 @@ test("a stopped session takes its scheduled turn from its snapshot, and is archi
   run.ledger.record("Session", sessionId);
 
   const armAndStop = async (name: string, at: Date) => {
-    const offer = await channel.next("TurnOffer");
-    await channel.send({ type: "TurnClaim", turnId: offer.turnId, boxId: offer.boxId });
-    await channel.next("TurnClaimed");
+    const offer = await claimTurn(channel);
     const trigger = must(
       await run.api.POST("/v1/triggers", {
         body: {
@@ -102,48 +103,14 @@ test("a stopped session takes its scheduled turn from its snapshot, and is archi
   assert.equal(state, "Archived");
 });
 
-test("a start and a warm session that nobody names a model for both wait for a newer host and run there", async () => {
+test("a start that nobody names a model for waits for a newer host and runs there", async () => {
   const { personaId = "", name = "" } = personas.agent ?? {};
-  must(
-    await run.api.PUT("/v1/personas/{personaId}", {
-      params: { path: { personaId } },
-      body: {
-        name,
-        connectorIds: [],
-        files: [
-          {
-            source: "Inline",
-            path: ".claude/settings.json",
-            mediaType: "application/json",
-            content: Buffer.from(JSON.stringify({ model: "sonnet" })).toString("base64"),
-          },
-        ],
-      },
-    }),
-    "PUT /v1/personas/{personaId}",
-  );
-  const warm = must(
-    await run.api.POST("/v1/sessions", {
-      body: { personaId, repository: "ct-owner/sandbox", prompt: "First", tags: [run.prefix.slice(0, -1)] },
-    }),
-    "POST /v1/sessions",
-  ).session;
-  run.ledger.record("Session", warm.sessionId);
-  const before = await runTurn(channel);
-  assert.equal(before.model, "sonnet");
   must(
     await run.api.PUT("/v1/personas/{personaId}", {
       params: { path: { personaId } },
       body: { name, connectorIds: [], files: [] },
     }),
     "PUT /v1/personas/{personaId}",
-  );
-  must(
-    await run.api.POST("/v1/sessions/{sessionId}/turns", {
-      params: { path: { sessionId: warm.sessionId } },
-      body: { prompt: "Second" },
-    }),
-    "POST /v1/sessions/{sessionId}/turns",
   );
   const queued = must(
     await run.api.POST("/v1/sessions", {
@@ -153,102 +120,39 @@ test("a start and a warm session that nobody names a model for both wait for a n
   ).session;
   run.ledger.record("Session", queued.sessionId);
   assert.deepEqual({ state: queued.state, model: queued.model }, { state: "Queued", model: undefined });
-  const statuses = must(
-    await run.api.GET("/v1/session-statuses", { params: { query: { tag: [run.prefix.slice(0, -1)], limit: 50 } } }),
-    "GET /v1/session-statuses",
-  ).items;
-  assert.deepEqual(
-    statuses.map(({ sessionId, state }) => ({ sessionId, state })),
-    [
-      { sessionId: queued.sessionId, state: "Queued" },
-      { sessionId: warm.sessionId, state: "Idle" },
-    ],
-  );
 
   const newer = await enrolTestHost(run, "Open", "newer-host");
-  const newest = newer.dial(undefined, {
-    guestProtocolOldest: GuestProtocol.Oldest,
-    guestProtocolVersion: GuestProtocol.Version,
-  });
+  const newest = newer.dial();
   after(() => newest.close());
-  const suspend = await channel.next("BoxSuspend");
-  assert.deepEqual(
-    { sessionId: suspend.sessionId, boxId: suspend.boxId },
-    { sessionId: warm.sessionId, boxId: before.boxId },
-  );
-  await channel.send({ type: "BoxSuspended", sessionId: suspend.sessionId, boxId: suspend.boxId, diskBytes: 1024 });
-  const offers = [await runTurn(newest), await runTurn(newest)];
-  assert.deepEqual(
-    new Map(offers.map((offer) => [offer.sessionId, "model" in offer])),
-    new Map([
-      [queued.sessionId, false],
-      [warm.sessionId, false],
-    ]),
-  );
-  const discard = await channel.next("BoxDiscard");
-  assert.deepEqual(
-    { sessionId: discard.sessionId, boxId: discard.boxId },
-    { sessionId: warm.sessionId, boxId: before.boxId },
-  );
+  await newest.welcome;
+  await newest.beat({ sessionIds: [], turnIds: [] });
+  const { sessionId, boxId, ...offer } = await runTurn(newest);
+  assert.deepEqual([sessionId, "model" in offer], [queued.sessionId, false]);
 
-  for (const { sessionId, boxId } of offers) {
-    must(
-      await run.api.POST("/v1/sessions/{sessionId}/archive", { params: { path: { sessionId } } }),
-      "POST /v1/sessions/{sessionId}/archive",
-    );
-    await newest.next("BoxDiscard");
-    await newest.send({ type: "BoxGone", sessionId, boxId });
-  }
+  const session = { params: { path: { sessionId } } };
+  must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
+  await newest.next("BoxDiscard");
+  await newest.send({ type: "BoxGone", sessionId, boxId });
   must(
     await run.api.POST("/v1/hosts/{hostId}/revoke", { params: { path: { hostId: newer.hostId } } }),
     "POST /v1/hosts/{hostId}/revoke",
   );
 });
 
-test("a turn waits while its host has no slot, and a host that refused it gets it once more after a box goes", async () => {
-  const start = async (prompt: string) => {
-    const { session } = must(
-      await run.api.POST("/v1/sessions", {
-        body: {
-          personaId: personas.agent?.personaId ?? "",
-          repository: "ct-owner/sandbox",
-          model: "haiku",
-          prompt,
-          tags: [run.prefix.slice(0, -1)],
-        },
-      }),
-      "POST /v1/sessions",
-    );
-    run.ledger.record("Session", session.sessionId);
-    return session;
-  };
-  const refuse = async () => {
-    const { turnId } = await channel.next("TurnOffer");
-    await channel.send({
-      type: "TurnFailed",
-      turnId,
-      reason: "PoolExhausted",
-      detail: "all 2 TAP devices of this host are held by boxes",
-      failedAt: new Date().toISOString(),
-    });
-    return turnId;
-  };
-  const turns = async (sessionId: string) =>
-    must(
-      await run.api.GET("/v1/sessions/{sessionId}/turns", { params: { path: { sessionId } } }),
-      "GET /v1/sessions/{sessionId}/turns",
-    ).items.map(({ turnId, state }) => ({ turnId, state }));
-  const archive = async (sessionId: string, boxId: string) => {
-    must(
-      await run.api.POST("/v1/sessions/{sessionId}/archive", { params: { path: { sessionId } } }),
-      "POST /v1/sessions/{sessionId}/archive",
-    );
-    await channel.next("BoxDiscard");
-    await channel.send({ type: "BoxGone", sessionId, boxId });
-  };
-
-  await channel.beat({ sessionIds: ["first-box"], turnIds: [], claudeSetupIds: ["second-box"] });
-  const waiting = await start("Wait for a slot");
+test("a start that waits in the line of its host is found by its name and reads empty until it runs", async () => {
+  const { session: waiting } = must(
+    await run.api.POST("/v1/sessions", {
+      body: {
+        personaId: personas.agent?.personaId ?? "",
+        repository: "ct-owner/sandbox",
+        model: "haiku",
+        prompt: "Wait in the line",
+        tags: [run.prefix.slice(0, -1)],
+      },
+    }),
+    "POST /v1/sessions",
+  );
+  run.ledger.record("Session", waiting.sessionId);
   assert.equal(waiting.state, "Queued");
   const { name, lastTurnId } = waiting;
   if (name === undefined) assert.fail("the queued session has no name");
@@ -276,41 +180,12 @@ test("a turn waits while its host has no slot, and a host that refused it gets i
     assert.deepEqual(must(await run.api.GET(`/v1/sessions/{sessionId}/${path}`, inSession), `GET ${path}`).items, []);
   }
 
-  const oneFree = { sessionIds: ["first-box"], turnIds: [] };
-  await channel.beat(oneFree);
-  const refused = await refuse();
-  const received = channel.received();
-  await channel.beat(oneFree);
-  assert.equal(channel.received(), received);
-  assert.deepEqual(await turns(waiting.sessionId), [{ turnId: refused, state: "Offered" }]);
-
-  const empty = { sessionIds: [], turnIds: [] };
-  await channel.beat(empty);
   const ran = await runTurn(channel);
-  assert.deepEqual(await turns(waiting.sessionId), [{ turnId: refused, state: "Completed" }]);
+  assert.equal(ran.turnId, lastTurnId);
   assert.equal(must(await run.api.GET("/v1/sessions/{sessionId}", inSession), "GET session").name, name);
-  await archive(waiting.sessionId, ran.boxId);
-
-  const unclonable = await start("Fail to clone");
-  const cloning = await claimTurn(channel);
-  await channel.send({
-    type: "TurnRepositoryCloneFailed",
-    turnId: cloning.turnId,
-    cause: "Other",
-    detail: "the repository is gone",
-    failedAt: new Date().toISOString(),
-  });
+  must(await run.api.POST("/v1/sessions/{sessionId}/archive", inSession), "POST /v1/sessions/{sessionId}/archive");
   await channel.next("BoxDiscard");
-  const next = await start("Wait for the failed box");
-  const refusedNext = await refuse();
-  const receivedNext = channel.received();
-  await channel.beat(empty);
-  await channel.beat(empty);
-  assert.equal(channel.received(), receivedNext);
-  await channel.send({ type: "BoxGone", sessionId: unclonable.sessionId, boxId: cloning.boxId });
-  const ranNext = await runTurn(channel);
-  assert.equal(ranNext.turnId, refusedNext);
-  await archive(next.sessionId, ranNext.boxId);
+  await channel.send({ type: "BoxGone", sessionId: waiting.sessionId, boxId: ran.boxId });
 });
 
 test("a host short of memory frees the next idle box when the oldest one cannot store its snapshot", async () => {

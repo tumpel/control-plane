@@ -57,8 +57,6 @@ const toWebhookEndpoint = (db: TenantDb, tenantId: string, row: WebhookEndpointR
   });
 
 export abstract class TenantWebhooks extends TenantSubscriptions {
-  private readonly webhookWakes = new Map<string, number>();
-
   protected listWebhookEndpoints({
     tenantId,
     search,
@@ -148,26 +146,13 @@ export abstract class TenantWebhooks extends TenantSubscriptions {
     });
   }
 
-  protected override appendEvent(event: NewTenantEvent, now: number): number {
-    const eventId = super.appendEvent(event, now);
-    if ("sessionId" in event && event.sessionId !== undefined && this.usesQueue(event.sessionId)) return eventId;
-    for (const { webhookEndpointId, startEventId } of this.endpointsFor(event.event))
-      this.webhookWakes.set(webhookEndpointId, startEventId);
-    return eventId;
-  }
-
-  private endpointsFor(event: string) {
-    return durableDb(this.ctx.storage, tenantSchema)
-      .select({ webhookEndpointId: webhookEndpoints.webhookEndpointId, startEventId: webhookEndpoints.startEventId })
-      .from(webhookEndpoints)
-      .innerJoin(webhookEndpointEvents, eq(webhookEndpointEvents.webhookEndpointId, webhookEndpoints.webhookEndpointId))
+  protected override callListeners(eventId: number, { event }: NewTenantEvent): void {
+    const listening = durableDb(this.ctx.storage, tenantSchema)
+      .select({ webhookEndpointId: webhookEndpointEvents.webhookEndpointId })
+      .from(webhookEndpointEvents)
       .where(eq(webhookEndpointEvents.event, event))
-      .orderBy(webhookEndpoints.createdAt, webhookEndpoints.webhookEndpointId)
       .all();
-  }
-
-  protected override callListeners(eventId: number, event: string, _sessionId: string): void {
-    for (const { webhookEndpointId } of this.endpointsFor(event))
+    for (const { webhookEndpointId } of listening)
       this.work.add(`${webhookEndpointId}/${eventId}`, { type: "CallWebhook", webhookEndpointId, eventId });
   }
 
@@ -202,14 +187,5 @@ export abstract class TenantWebhooks extends TenantSubscriptions {
     if (failing) return;
     const failingSince = new Date().toISOString();
     this.setWebhookEndpointStatus(webhookEndpointId, { delivery: "Failing", detail, failingSince });
-  }
-
-  protected takeWebhookWakes(): { webhookEndpointId: string; cursorEventId: number }[] {
-    const wakes = [...this.webhookWakes].map(([webhookEndpointId, cursorEventId]) => ({
-      webhookEndpointId,
-      cursorEventId,
-    }));
-    this.webhookWakes.clear();
-    return wakes;
   }
 }
