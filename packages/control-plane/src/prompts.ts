@@ -9,6 +9,14 @@ export type StoredPrompt = PromptText & { promptId: string };
 export type Texts = ReadonlyMap<string, PromptText & { lastEventId?: number }>;
 export type Shown = PromptText & { promptFile?: string };
 
+export const PromptMoveSchema = z.object({
+  workId: z.string(),
+  tenantId: z.string(),
+  work: z.object({ afterTurnId: z.string() }),
+});
+export type PromptMove = z.infer<typeof PromptMoveSchema>;
+export type MovePrompts = PromptMove["work"];
+
 const CALL_MS = 10_000;
 
 export const turnPromptKey = (tenantId: string, turnId: string): string => `${tenantId}/prompts/${turnId}.json`;

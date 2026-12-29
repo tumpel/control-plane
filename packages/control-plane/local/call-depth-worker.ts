@@ -126,8 +126,8 @@ export class Tenant extends LiveTenant {
       get:
         (queue, name) =>
         async (messages: { body: object; delaySeconds?: number }[]): Promise<unknown> => {
+          if (this.fails("Archive")) throw new Error("the queue is full");
           if (messages.some(({ body }) => "work" in body)) {
-            if (this.fails("Archive")) throw new Error("the queue is full");
             if (movingTenants.has(String(ctx.id.name)))
               await env.SESSION_ARCHIVE.sendBatch(messages.map(({ body }) => ({ body: body as ArchiveMessage })));
             return;

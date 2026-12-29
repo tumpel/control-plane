@@ -4,7 +4,7 @@ import { backoff, errorOf } from "./backoff.ts";
 import { durableDb } from "./db/client.ts";
 import { snapshotDeletions } from "./db/tenant-schema.ts";
 import type { Env } from "./index";
-import type { PromptMove } from "./work.ts";
+import { PromptMoveSchema } from "./prompts.ts";
 
 const QUEUE_BATCH_LIMIT = 100;
 
@@ -13,12 +13,6 @@ export const SnapshotDeletionMessageSchema = z.object({
   storageKey: z.string(),
 });
 export type SnapshotDeletionMessage = z.infer<typeof SnapshotDeletionMessageSchema>;
-
-const PromptMoveSchema: z.ZodType<PromptMove> = z.object({
-  workId: z.string(),
-  tenantId: z.string(),
-  work: z.object({ afterTurnId: z.string() }),
-});
 
 const ArchiveMessageSchema = z.union([SnapshotDeletionMessageSchema, PromptMoveSchema]);
 export type ArchiveMessage = z.infer<typeof ArchiveMessageSchema>;

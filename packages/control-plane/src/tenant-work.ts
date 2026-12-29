@@ -1,8 +1,9 @@
 import type { DurableObjectStorage, Queue } from "@cloudflare/workers-types/index.ts";
 import { errorOf } from "./backoff.ts";
 import { newOrderedId } from "./id.ts";
+import type { MovePrompts, PromptMove } from "./prompts.ts";
 import { within } from "./within.ts";
-import type { MovePrompts, PromptMove, Work, WorkMessage } from "./work.ts";
+import type { Work, WorkMessage } from "./work.ts";
 
 type WorkQueues = { WORK: Queue<WorkMessage>; CALLS: Queue<WorkMessage>; SESSION_ARCHIVE: Queue<PromptMove> };
 type WorkStorage = Pick<DurableObjectStorage, "kv">;

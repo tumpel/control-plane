@@ -31,7 +31,7 @@ import {
   sql,
 } from "drizzle-orm";
 import { z } from "zod";
-import { errorOf } from "./backoff.ts";
+import { backoff, errorOf } from "./backoff.ts";
 import { turnFailureDetail } from "./bounded-detail.ts";
 import type { ConfigWrite } from "./configs.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
@@ -65,7 +65,7 @@ import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./pers
 import { causeOf } from "./problems.ts";
 import { readPrompts } from "./prompt-answers.ts";
 import { textsInRows } from "./prompt-moves.ts";
-import { type PromptText, storePrompt } from "./prompts.ts";
+import { type MovePrompts, type PromptText, storePrompt } from "./prompts.ts";
 import {
   type Boot,
   closeRun,
@@ -150,7 +150,6 @@ import type {
   Judgement,
   JudgeTurn,
   JudgingFailed,
-  MovePrompts,
   NothingToDo,
   OutsideCall,
   OutsideCallEnd,
@@ -248,6 +247,8 @@ type SecretSetRow = typeof tenantSchema.secretSets.$inferSelect;
 
 const RESET_INTERVAL_MS = 5_000;
 const FIRST_MOVE_SECONDS = 60;
+const FIRST_ARCHIVE_RETRY_SECONDS = 5;
+const ARCHIVE_RETRIES = 10;
 
 export class Tenant extends TenantSmartSubscriptions implements TenantWork, TenantHosts {
   private readonly tenantDb: DurableDb<typeof tenantSchema>;
@@ -255,6 +256,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   private readonly greetings = new Map<string, string>();
   private readonly telemetry = new HostTelemetry(this.env, this.ctx.storage, { getByName: () => this });
   private readonly opened: Promise<void>;
+  private archiveRefuses = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -584,14 +586,10 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     } catch (error: unknown) {
       if (!(error instanceof WorkUnsent)) throw error;
       if (request.operation === "hostMessage") return { result: { unprocessed: error.message } };
-      this.unsent(error);
+      console.error(`WorkUnsent: tenant ${this.tenantName()} hands it over at its next call: ${error.message}`);
     }
     if ("result" in response) await readPrompts(this.env.STORE, request.operation, response.result);
     return response;
-  }
-
-  private unsent(error: Error): void {
-    console.error(`WorkUnsent: tenant ${this.tenantName()} hands it over at its next call: ${error.message}`);
   }
 
   private handOver(): void {
@@ -815,7 +813,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
         console.log(
           `PromptsMoved: tenant ${tenantId} keeps every prompt of an ended turn, steer, trigger and subscription in a file`,
         );
-      await Promise.all([this.work.sendMoves(this.env, tenantId), this.sendDeletions(tenantId)]);
+      await this.sendToArchive(tenantId);
     });
   }
 
@@ -827,11 +825,41 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     await told;
     await (sender === undefined ? this.offerDue(tenantId) : this.releaseRooms(tenantId));
     this.wakeEvents();
-    this.ctx.waitUntil(this.work.sendMoves(this.env, tenantId).catch((error: WorkUnsent) => this.unsent(error)));
+    const archived = this.archiveRefuses
+      ? Promise.resolve()
+      : this.sendToArchive(tenantId).catch((error: unknown) => this.archiveRefused(tenantId, error));
+    this.ctx.waitUntil(archived);
     await Promise.all([
       this.clock.tell(this.env.CLOCK, tenantId).finally(() => this.work.send(this.env, tenantId)),
-      this.sendDeletions(tenantId),
+      sender === undefined ? archived : undefined,
     ]);
+  }
+
+  private archiveRefused(tenantId: string, refusal: unknown): void {
+    if (this.archiveRefuses) return;
+    this.archiveRefuses = true;
+    this.ctx.waitUntil(this.sendToArchiveAgain(tenantId, refusal));
+  }
+
+  private async sendToArchiveAgain(tenantId: string, refusal: unknown): Promise<void> {
+    let refused = refusal;
+    for (let retry = 0; retry < ARCHIVE_RETRIES; retry += 1) {
+      console.error(`ArchiveUnsent: tenant ${tenantId} tries again: ${errorOf(refused).message}`);
+      const seconds = backoff(FIRST_ARCHIVE_RETRY_SECONDS, retry);
+      await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+      try {
+        await this.sendToArchive(tenantId);
+        this.archiveRefuses = false;
+        return;
+      } catch (error: unknown) {
+        refused = error;
+      }
+    }
+    console.error(`ArchiveUnsent: tenant ${tenantId} tries again when it next starts: ${errorOf(refused).message}`);
+  }
+
+  private async sendToArchive(tenantId: string): Promise<void> {
+    await Promise.all([this.work.sendMoves(this.env, tenantId), this.sendDeletions(tenantId)]);
   }
 
   private sendDeletions(tenantId: string): Promise<void> {

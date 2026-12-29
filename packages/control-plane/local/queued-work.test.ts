@@ -105,14 +105,21 @@ test("a queue that took its work does not get it again when the other queue refu
   assert.deepEqual(await kindsTaken(), new Set(["WakeSubscription"]));
 });
 
-test("a host's message is taken while the queue refuses the move of old prompts", async (t) => {
-  const { tenant, channel } = await openListeners(t, "moving");
+test("a host's message is taken while the archive queue refuses, and calls do not make it try again", async (t) => {
+  const { tenant, store, channel, turnOf } = await openListeners(t, "moving");
   const end = await completed(channel);
   await assert.rejects(tenant().reset("later"));
+  await store(
+    "INSERT INTO snapshot_deletions (storage_key, attempts, retry_at) VALUES ('moving/prompts/gone.json', 0, 1)",
+  );
   await tenant().failNext("Archive", Number.POSITIVE_INFINITY);
+  harness.clearLogs();
   await channel.send(end);
   const kinds = new Set((await tenant().takeQueued()).map(({ work }) => work.type));
   assert.deepEqual(kinds, new Set(["CallWebhook", "SendPush", "WakeSubscription"]));
+  for (let call = 0; call < 3; call += 1) await turnOf("lead");
+  const refused = harness.getLogs().filter(({ message }) => message.startsWith("ArchiveUnsent"));
+  assert.equal(refused.length, 1);
 });
 
 test("the Worker wakes the session, and gives up a call that keeps failing after its last try", async (t) => {
