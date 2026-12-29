@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { setTimeout as pause } from "node:timers/promises";
-import { type Channel, DialSocket, type HostMessage } from "../../control-plane-test/test/channel.ts";
+import { type Channel, DialSocket, type HostMessage, newLine } from "../../control-plane-test/test/channel.ts";
 import { completeTurn, goTurn } from "../../control-plane-test/test/turns.ts";
 import {
   apiOrigin,
@@ -374,4 +374,52 @@ test("a host that goes back to its channel and signs again gets each start where
     const { sessionId } = await startNow();
     assert.equal((await goTurn(host, sessionId)).sessionId, sessionId);
   }
+});
+
+test("steers that a host misses without its orders socket go out again oldest first, with the same ids, when it opens", async () => {
+  const { dial, startNow, call } = await openSigned("resteered");
+  const host = await dial();
+  const { turnId } = await goTurn(host, (await startNow()).sessionId);
+  host.close();
+  await host.closed;
+  const left = await call("steerTurn", { turnId, steer: { prompt: "left" }, now: Date.now() });
+  const right = await call("steerTurn", { turnId, steer: { prompt: "right" }, now: Date.now() });
+  host.reopen?.();
+  const [first, second] = [await host.next("TurnSteer"), await host.next("TurnSteer")];
+  assert.deepEqual([first.prompt, second.prompt], ["left", "right"]);
+  assert.deepEqual(left, { sent: { kind: "HostSilent", host: "resteered", steerId: first.steerId } });
+  assert.deepEqual(right, { sent: { kind: "HostSilent", host: "resteered", steerId: second.steerId } });
+  await host.send({ type: "TurnSteerDelivered", turnId, steerId: first.steerId });
+  assert.partialDeepStrictEqual(await call("listSteers", { turnId }), {
+    steers: [
+      { prompt: "right", state: "Pending" },
+      { prompt: "left", state: "Delivered" },
+    ],
+  });
+});
+
+test("a steer that its host answers while the snapshot is outstanding stays and counts as missed", async () => {
+  const { connect, startNow, call } = await openSigned("snapping");
+  const line = newLine();
+  const host = await connect("snapping", [], 0, { ...SIGNED, line });
+  const turn = await goTurn(host, (await startNow()).sessionId);
+  const { turnId } = turn;
+  const [arrived, thawed] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  line.beforeRead = () => {
+    arrived.resolve();
+    return thawed.promise;
+  };
+  const steering = call("steerTurn", { turnId, steer: { prompt: "too late" }, now: Date.now() });
+  await arrived.promise;
+  await completeTurn(turn, host);
+  thawed.resolve();
+  assert.partialDeepStrictEqual(await steering, { sent: { kind: "Sent", steer: { state: "Pending" } } });
+  await storeSnapshot(host);
+  assert.partialDeepStrictEqual(await call("listSteers", { turnId }), {
+    steers: [{ prompt: "too late", state: "TurnEnded" }],
+  });
+  const ends = { events: ["TurnCompleted"], sessionId: null, triggerId: null, afterEventId: 0 };
+  assert.partialDeepStrictEqual(await call("listEvents", ends), {
+    listed: { page: { events: [{ missedSteers: 1 }] } },
+  });
 });

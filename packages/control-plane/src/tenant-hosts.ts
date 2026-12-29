@@ -121,7 +121,10 @@ export class SignedHost implements HostLink {
   }
 
   async steer(steers: TurnSteer[]): Promise<void> {
-    for (const steer of steers) this.give(steer);
+    const oldestFirst = async (): Promise<void> => {
+      for (const steer of steers) await this.tenant.line.order(this.hostId, steer, Date.now());
+    };
+    this.tenant.waitUntil(oldestFirst());
   }
 
   async send(message: StoredControlMessage, prepared?: PreparedMessage): Promise<OfferSent> {

@@ -32,6 +32,7 @@ export type HostLine = {
   answers: boolean;
   refusal?: string;
   refusesStops?: boolean;
+  beforeRead?: () => Promise<void>;
   turns: Map<string, WaitingTurn & { sessionId: string }>;
 };
 
@@ -42,7 +43,7 @@ export const answerTo = ({ orderId, order }: Order, { turns, refusal, refusesSto
     const waiting = order.turnIds.flatMap((turnId) => turns.get(turnId) ?? []);
     return { type: "LineTurns", orderId, waiting: waiting.map(({ sessionId: _, ...turn }) => turn) };
   }
-  if (order.type === "TurnStart" && refusal !== undefined)
+  if ((order.type === "TurnStart" || order.type === "TurnSteer") && refusal !== undefined)
     return { type: "OrderRefused", orderId, reason: "LineNotStored", detail: refusal };
   if (order.type === "TurnStart") {
     const { turnId, sessionId, prompt, goal } = order;
@@ -52,6 +53,12 @@ export const answerTo = ({ orderId, order }: Order, { turns, refusal, refusesSto
     return { type: "OrderRefused", orderId, reason: "NotRunning", detail: "the turn does not run on this host now" };
   if (order.type === "TurnStop") for (const turnId of order.turnIds) turns.delete(turnId);
   return { type: "OrderTaken", orderId };
+};
+
+export const whenRead = ({ answers, beforeRead }: HostLine, read: () => void): void => {
+  if (!answers) return;
+  if (beforeRead === undefined) read();
+  else void beforeRead().then(read);
 };
 
 export type Channel = {
@@ -66,6 +73,7 @@ export type Channel = {
   resend(): Promise<void>[];
   close(): void;
   standing?(): components["schemas"]["Channel.HostStanding"];
+  reopen?(): void;
 };
 
 export const newInbox = (line: HostLine): Pick<Channel, "next"> & { arrive: (message: Pushed) => void } => {
@@ -185,10 +193,11 @@ export const dial = ({
         ?.frame.reject(new Error(`the control plane refused frame ${envelope.seq}: ${envelope.reason}`));
     }
     if (envelope.type === "TurnSteer") arrive(envelope);
-    if (envelope.type === "Order" && line.answers) {
-      write(answerTo(envelope, line));
-      arrive(envelope.order);
-    }
+    if (envelope.type === "Order")
+      whenRead(line, () => {
+        write(answerTo(envelope, line));
+        arrive(envelope.order);
+      });
     if (envelope.type !== "Frame") return;
     cursor = envelope.seq;
     arrive(envelope.message);
