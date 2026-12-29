@@ -4,7 +4,7 @@ import { z } from "zod";
 export type CompactPart = z.infer<typeof CompactTranscriptPartSchema>;
 export type Compactor = (line: unknown) => CompactPart[];
 
-type Harness = z.infer<typeof HarnessSchema>;
+export type Harness = z.infer<typeof HarnessSchema>;
 
 const TOOL_ARGUMENT_CHARS = 400;
 
@@ -28,7 +28,20 @@ const toolCall = (name: string, input: Record<string, unknown>): CompactPart => 
 
 const failure = (text: string): CompactPart => ({ kind: "Report", text: `[error] ${oneLine(text)}` });
 
-export const unparsed = (text: string): CompactPart => ({ kind: "Report", text: oneLine(text) });
+const unparsed = (text: string): CompactPart => ({ kind: "Report", text: oneLine(text) });
+
+type ParsedJson = { ok: true; value: unknown } | { ok: false };
+
+export const parsedJson = (text: string): ParsedJson => {
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch {
+    return { ok: false };
+  }
+};
+
+export const partsOf = (compact: Compactor, text: string, json: ParsedJson): CompactPart[] =>
+  json.ok ? compact(json.value) : [unparsed(text)];
 
 const partText = (part: CompactPart): string => {
   if (part.kind !== "ToolCall") return part.text;

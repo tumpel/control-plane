@@ -170,6 +170,7 @@ import { WorkUnsent } from "./tenant-work.ts";
 import { groupTurnMemory, listTurnMemory, recordTurnMemory } from "./turn-memory.ts";
 import { splitTurnMemory } from "./turn-memory-metrics.ts";
 import { type DueResend, dueResends, pendingResend, retryResend, takeResend } from "./turn-resend.ts";
+import { transcriptUnprocessed } from "./turn-transcripts.ts";
 import { uniquely } from "./unique-write.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
@@ -1414,7 +1415,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     }),
     hostMessage: async ({ tenantId, hostId, message }) => {
       labelRows({ message: message.type });
-      const answer = await this.hostMessage(tenantId, hostId, message);
+      const answer = await this.hostMessage(tenantId, hostId, message).catch(transcriptUnprocessed);
       return answer !== null && "unprocessed" in answer ? answer : { reply: answer };
     },
   };

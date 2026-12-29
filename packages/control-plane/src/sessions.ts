@@ -86,19 +86,12 @@ import {
 } from "./tenant-sessions.ts";
 import { ticketBranch, ticketPrompt } from "./ticket-prompt.ts";
 import {
-  chunksFrom,
-  chunksWithin,
   DEFAULT_PAGE_BYTES,
-  decodeLines,
   emptyPage,
+  filesAfter,
   pageOf,
-  type Range,
-  type StoredChunk,
-  type TranscriptCursor,
-  type TranscriptLine,
   type TranscriptPage,
   transcriptPage,
-  transcriptPrefix,
 } from "./transcript.ts";
 import { dropRoute } from "./trigger-routes.ts";
 
@@ -1266,29 +1259,7 @@ export const getTurnFailure = async (env: Env, caller: Caller, turnId: string): 
   });
 };
 
-const readChunk = async (env: Env, storageKey: string, range: Range): Promise<TranscriptLine[]> => {
-  const object = await env.STORE.get(storageKey, { range });
-  if (object === null) throw new Error(`transcript chunk ${storageKey} is indexed but missing from the store`);
-  return decodeLines(await object.text());
-};
-
-const linesOf = async (env: Env, cursor: TranscriptCursor): Promise<TranscriptLine[]> =>
-  cursor.kind === "Lines" ? [] : readChunk(env, cursor.storageKey, cursor.range);
-
 const COMPACT_READ_RAW_BYTES_PER_PAGE_BYTE = 8;
-
-const compactChunks = async (
-  env: Env,
-  prefix: string,
-  cursor: TranscriptCursor,
-  turnId: string | null,
-  maxBytes: number,
-): Promise<StoredChunk[]> => {
-  if (cursor.kind === "Lines") return [];
-  const listed = await chunksFrom(env.STORE, prefix, cursor.storageKey, cursor.range.length);
-  const other = turnId === null ? -1 : listed.findIndex((chunk) => chunk.turnId !== turnId);
-  return chunksWithin(other === -1 ? listed : listed.slice(0, other), maxBytes * COMPACT_READ_RAW_BYTES_PER_PAGE_BYTE);
-};
 
 const COMPACT_HARNESSES = [
   ...new Set(HARNESS_CATALOG.filter((entry) => entry.compactTranscript).map((entry) => entry.harness)),
@@ -1305,16 +1276,11 @@ export const readTranscript = async (
   const maxBytes = query.maxBytes ?? DEFAULT_PAGE_BYTES;
   const chunkLines = settingsOf(env).transcriptChunkLines;
   const limit = query.limit ?? (compact ? null : chunkLines);
-  const readAfter = (after: number): Promise<TenantResult<"transcriptCursor">> =>
-    tenantOf(env, caller).call("transcriptCursor", {
-      tenantId: caller.tenantId,
-      sessionId,
-      after,
-      turnId: query.turnId ?? null,
-    });
-  const { cursor } = await readAfter(query.after ?? 0);
+  const { tenantId } = caller;
+  const turnId = query.turnId ?? null;
+  const asked = { tenantId, sessionId, after: query.after ?? 0, turnId };
+  const { cursor } = await tenantOf(env, caller).call("transcriptCursor", asked);
   if (cursor === null) return sessionNotFound(sessionId);
-  let page = emptyPage(cursor.start);
   const compactor = compact ? compactorOf(cursor.harness) : null;
   if (compact && compactor === null) {
     return refuse(422, {
@@ -1324,33 +1290,16 @@ export const readTranscript = async (
       fix: "Read the transcript without compact",
     });
   }
-  if (compactor !== null) {
-    const prefix = transcriptPrefix(caller.tenantId, sessionId);
-    for (const chunk of await compactChunks(env, prefix, cursor, query.turnId ?? null, maxBytes)) {
-      const read = await readChunk(env, chunk.storageKey, { offset: 0, length: chunk.size });
-      page = pageOf(
-        page,
-        read.filter((line) => line.lineSeq > page.cursor),
-        compactor,
-        limit,
-        maxBytes,
-        withParts,
-      );
-      if (page.full) break;
-    }
-    return ok(transcriptPage(page, true, cursor, sessionId));
+  const { start, lastLineSeq } = cursor;
+  let page = emptyPage(start);
+  let left = compact ? maxBytes * COMPACT_READ_RAW_BYTES_PER_PAGE_BYTE : Number.POSITIVE_INFINITY;
+  for await (const { lines, size } of filesAfter(env, { tenantId, sessionId }, turnId, start, lastLineSeq)) {
+    const unread = lines.filter((line) => line.lineSeq > page.cursor);
+    page = pageOf(page, unread, compactor, limit, maxBytes, withParts);
+    left -= size;
+    if (page.full || left <= 0) break;
   }
-  let read = cursor;
-  for (;;) {
-    const fetched = (await linesOf(env, read)).filter((line) => line.lineSeq > page.cursor);
-    page = pageOf(page, fetched, null, limit, maxBytes);
-    if (page.full || fetched.length === 0 || page.cursor >= read.lastLineSeq) {
-      return ok(transcriptPage(page, false, read, sessionId));
-    }
-    const { cursor: next } = await readAfter(page.cursor);
-    if (next === null) return sessionNotFound(sessionId);
-    read = next;
-  }
+  return ok(transcriptPage(page, compact, cursor, sessionId));
 };
 
 export const listStopFailures = async (

@@ -1,8 +1,7 @@
-import { HostChannel as LiveHostChannel, Tenant as LiveTenant } from "../src/index.ts";
+import live, { type Env, HostChannel as LiveHostChannel, Tenant as LiveTenant } from "../src/index.ts";
 import type { WorkMessage } from "../src/work.ts";
 
 export * from "../src/index.ts";
-export { default } from "../src/index.ts";
 
 const CALL_DEPTH_LIMIT = 16;
 const HOST_LOOKUP_MS = 20;
@@ -15,6 +14,23 @@ const READ_DEPTH_REACHED = "get: The request exceeded the maximum Workers subreq
 const wallClock = Date.now;
 let passed = 0;
 Date.now = () => wallClock() + passed;
+
+const listed: string[] = [];
+const listing = <Store extends Env["STORE"]>(store: Store): Store =>
+  new Proxy(store, {
+    get: (target, name) => {
+      if (name !== "list") return Reflect.get(target, name).bind(target);
+      return (options: Parameters<Store["list"]>[0]) => {
+        listed.push(options?.prefix ?? "");
+        return target.list(options);
+      };
+    },
+  });
+
+export default {
+  ...live,
+  fetch: (request, env, ctx) => live.fetch(request, { ...env, STORE: listing(env.STORE) }, ctx),
+} satisfies ExportedHandler<Env>;
 
 type Failure = "Depth" | "Read" | "Lookup" | "Queue";
 type Step = "Lookup" | "Fleet" | "Wake" | "Revoked";
@@ -121,7 +137,7 @@ export class Tenant extends LiveTenant {
         return (query: string) => this.slowed(query, db.prepare(query));
       },
     });
-    const STORE = new Proxy(env.STORE, {
+    const STORE = new Proxy(listing(env.STORE), {
       get: (store, name) => {
         if (name === "get" && this.fails("Read")) return () => Promise.reject(new Error(READ_DEPTH_REACHED));
         return Reflect.get(store, name).bind(store);
@@ -199,6 +215,10 @@ export class Tenant extends LiveTenant {
     const { queued } = this;
     this.queued = [];
     return queued;
+  }
+
+  takeListed(): string[] {
+    return listed.splice(0);
   }
 
   resetOn(reset: Reset): void {

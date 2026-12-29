@@ -21,12 +21,13 @@ import { supervisorApiAt } from "./supervisor-api.ts";
 import { vapidSecrets, vapidVars } from "./vapid.ts";
 
 type LocalEnv = {
-  DB: { prepare(query: string): { run(): Promise<unknown> } };
+  DB: { prepare(query: string): { run(): Promise<{ results: unknown[] }> } };
   TENANT: {
     getByName(name: string): TenantWork & {
       handle(request: object): Promise<object>;
       failNext(failure: "Depth" | "Read" | "Lookup" | "Queue", failures?: number): Promise<void>;
       takeQueued(): Promise<WorkMessage[]>;
+      takeListed(): Promise<string[]>;
       resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
       hold(step: "Lookup" | "Fleet" | "Wake" | "Revoked"): Promise<void>;
       reached(): Promise<void>;

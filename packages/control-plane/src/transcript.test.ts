@@ -1,15 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Compactor, compactorOf, compactText } from "./compact.ts";
-import {
-  emptyPage,
-  endOf,
-  pageOf,
-  parsedJson,
-  partsOf,
-  type TranscriptLine,
-  transcriptBatchFrame,
-} from "./transcript.ts";
+import { type Compactor, compactorOf, compactText, parsedJson, partsOf } from "./compact.ts";
+import { emptyPage, endOf, pageOf, type TranscriptLine, transcriptBatchFrame } from "./transcript.ts";
 
 const line = (lineSeq: number, text: string): TranscriptLine => ({
   sessionId: "ses_1",

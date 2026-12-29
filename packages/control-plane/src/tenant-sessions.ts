@@ -22,7 +22,6 @@ import {
   type StartPrebuildFailingSchema,
   type SteerSchema,
   StopFailureSchema,
-  TranscriptLineSchema,
   TurnFailedEventSchema,
   TurnFailureSchema,
   type TurnImageSchema,
@@ -84,15 +83,7 @@ import {
   UNNAMED_MODEL_CHANNEL_PROTOCOL,
 } from "./channel/protocol.ts";
 import { SIZED_SETUP_BOX } from "./claude-setup.ts";
-import {
-  addCost,
-  compactorOf,
-  type HarnessResult,
-  harnessResultOf,
-  type ReadHarnessResult,
-  type ReportedCost,
-  reportedCost,
-} from "./compact.ts";
+import { compactorOf, harnessResultOf, type ReportedCost } from "./compact.ts";
 import { TURN_TOKEN_PURPOSE, turnToken } from "./connector-oauth.ts";
 import {
   connectorUses,
@@ -314,14 +305,8 @@ import {
   chunkKey,
   chunksAfter,
   deletePrefix,
-  encodeChunk,
-  firstChunkAfter,
-  parsedJson,
-  partsOf,
-  type ResultChunk,
   resultMetadata,
   type TranscriptCursor,
-  type TranscriptLine,
   transcriptBatchFrame,
   transcriptPrefix,
 } from "./transcript";
@@ -329,6 +314,21 @@ import { cloneFailureOf, layerFault, advancesStreak as reasonAdvancesStreak, set
 import { usedMibOf } from "./turn-memory.ts";
 import { costBasisOf } from "./turn-metrics.ts";
 import { mintTurnToken, TUMPEL_CONNECTOR_ID, TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
+import {
+  addOutcome,
+  closeTranscript,
+  encodeLines,
+  fitted,
+  forgetTranscripts,
+  readLines,
+  type SentLines,
+  type StoredLines,
+  sessionFiles,
+  storeLines,
+  type TurnOutcome,
+  type TurnTranscript,
+  transcriptOf,
+} from "./turn-transcripts.ts";
 
 export type Session = z.infer<typeof SessionSchema>;
 export type Turn = z.infer<typeof TurnSchema>;
@@ -590,14 +590,6 @@ export type TurnRow = {
   details: TurnDetails;
 };
 
-type PendingRow = {
-  session_id: string;
-  line_seq: number;
-  turn_id: string;
-  text: string;
-  created_at: number;
-};
-
 const storedDiskFree = ({
   disk_available_mib,
   disk_floor_mib,
@@ -633,8 +625,8 @@ type TurnSpan = { first: number; last: number };
 type RunningTail = {
   span: TurnSpan | null;
   last: number;
-  result: HarnessResult | null;
-  cost: ReportedCost;
+  outcome: TurnOutcome;
+  row: TurnTranscript | null;
 };
 
 type EndedTranscript = { lineCount: number; lastLineSeq: number; cost: ReportedCost };
@@ -646,17 +638,21 @@ type SnapshotStored = {
   queued: boolean;
 };
 
-const withChunk = (
-  tail: RunningTail,
-  { firstLineSeq: first, lastLineSeq: last, result, cost }: Omit<ResultChunk, "storageKey" | "turnId" | "size">,
-): RunningTail => ({
+const withChunk = (tail: RunningTail, { first, last }: TurnSpan, outcome: TurnOutcome): RunningTail => ({
   span:
     tail.span === null
       ? { first, last }
       : { first: Math.min(tail.span.first, first), last: Math.max(tail.span.last, last) },
   last: Math.max(tail.last, last),
-  result: result ?? tail.result,
-  cost: addCost(tail.cost, cost),
+  outcome: addOutcome(tail.outcome, outcome),
+  row: null,
+});
+
+const tailOf = (row: TurnTranscript): RunningTail => ({
+  span: { first: row.firstLineSeq, last: row.lastLineSeq },
+  last: row.lastLineSeq,
+  outcome: row.outcome,
+  row,
 });
 
 const sumOf = <Each>(each: readonly Each[], amount: (one: Each) => number): number =>
@@ -771,13 +767,6 @@ const NONE_STALE: StaleHosts = new Map();
 type ColdSessionState = "Stopped" | "Suspended" | "Archived";
 
 type Placed = Pick<SessionRow, "host_id" | "box_id">;
-const lastResult = (readResult: ReadHarnessResult, lines: readonly unknown[]): HarnessResult | null => {
-  for (const line of lines.toReversed()) {
-    const result = readResult(line);
-    if (result !== null) return result;
-  }
-  return null;
-};
 
 const bootedImage = (image: BootImage): TurnImage =>
   image.kind === "Full"
@@ -1069,16 +1058,6 @@ const toSnapshot = (tenantId: string, sessionId: string, snapshot: StoredSnapsho
     updatedAt: "sizeBytes" in snapshot ? snapshot.updatedAt : snapshot.createdAt,
   });
 
-const toLine = (tenantId: string, row: PendingRow): TranscriptLine =>
-  TranscriptLineSchema.parse({
-    sessionId: row.session_id,
-    lineSeq: row.line_seq,
-    tenantId,
-    turnId: row.turn_id,
-    text: row.text,
-    createdAt: row.created_at,
-  });
-
 const iso = (at: number): string => new Date(at).toISOString();
 
 const boxSizeOf = (session: SessionRow): BoxSize => ({
@@ -1226,28 +1205,34 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return tail;
   }
 
-  private runningTail(tenantId: string, turn: TurnRow): Promise<RunningTail> {
+  private async runningTail(
+    tenantId: string,
+    turn: TurnRow,
+    readRow: (db: Env["DB"], turnId: string) => Promise<TurnTranscript | undefined> = transcriptOf,
+  ): Promise<RunningTail> {
+    const row = this.runningTails.has(turn.turn_id) ? undefined : await readRow(this.env.DB, turn.turn_id);
+    if (row !== undefined) return tailOf(row);
     return this.runningTails.get(turn.turn_id) ?? this.rememberTail(turn.turn_id, this.listRunningTail(tenantId, turn));
+  }
+
+  private closedTail(tenantId: string, turn: TurnRow): Promise<RunningTail> {
+    return this.runningTail(tenantId, turn, (db, turnId) => closeTranscript(db, turnId, Date.now()));
   }
 
   private async listRunningTail(tenantId: string, turn: TurnRow): Promise<RunningTail> {
     const session = this.sessionRow(turn.session_id);
     if (session === null) throw new Error(`turn ${turn.turn_id} runs in session ${turn.session_id}, which is gone`);
-    const chunks = await chunksAfter(
-      this.env.STORE,
-      transcriptPrefix(tenantId, turn.session_id),
-      session.last_line_seq,
-    );
     let tail: RunningTail = {
       span: null,
       last: session.last_line_seq,
-      result: turn.details.result ?? null,
-      cost: "None",
+      outcome: { result: turn.details.result, cost: "None" },
+      row: null,
     };
-    for (const chunk of chunks) {
+    const prefix = transcriptPrefix(tenantId, turn.session_id);
+    for await (const chunk of chunksAfter(this.env.STORE, prefix, session.last_line_seq)) {
       tail =
         chunk.turnId === turn.turn_id
-          ? withChunk(tail, chunk)
+          ? withChunk(tail, { first: chunk.firstLineSeq, last: chunk.lastLineSeq }, chunk)
           : { ...tail, last: Math.max(tail.last, chunk.lastLineSeq) };
     }
     return tail;
@@ -1258,19 +1243,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return linesIn(await this.runningTail(tenantId, turn));
   }
 
-  private async lastLineSeq(tenantId: string, session: SessionRow, turn: TurnRow): Promise<number> {
-    if (turn.state !== "Running") return session.last_line_seq;
-    return (await this.runningTail(tenantId, turn)).last;
-  }
-
   private async endedTranscript(tenantId: string, turn: TurnRow): Promise<EndedTranscript> {
     if (turn.state !== "Running") {
       const session = this.sessionRow(turn.session_id);
       if (session === null) throw new Error(`turn ${turn.turn_id} ends in session ${turn.session_id}, which is gone`);
       return { lineCount: turn.line_count, lastLineSeq: session.last_line_seq, cost: "None" };
     }
-    const tail = await this.runningTail(tenantId, turn);
-    return { lineCount: linesIn(tail), lastLineSeq: tail.last, cost: tail.cost };
+    const tail = await this.closedTail(tenantId, turn);
+    return { lineCount: linesIn(tail), lastLineSeq: tail.last, cost: tail.outcome.cost };
   }
 
   private recordCost(turnId: string, cost: ReportedCost): void {
@@ -5857,8 +5837,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return deleted;
   }
 
-  protected deleteTexts(tenantId: string, sessionId: string): Promise<void> {
-    return deletePrefix(this.env.STORE, transcriptPrefix(tenantId, sessionId));
+  protected async deleteTexts(tenantId: string, sessionId: string): Promise<void> {
+    const { DB, STORE } = this.env;
+    const owner = { tenantId, sessionId };
+    const { lineCount, storageKeys } = await sessionFiles(DB, owner);
+    await this.deleteObjects(storageKeys);
+    if (lineCount < (this.records.session(sessionId)?.lastLineSeq ?? 0))
+      await deletePrefix(STORE, transcriptPrefix(tenantId, sessionId));
+    await forgetTranscripts(DB, owner);
   }
 
   private async deleteArchived(tenantId: string, sessionId: string, now: number): Promise<SessionDeleted> {
@@ -6789,21 +6775,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const running = read.find((turn) => turn.state === "Running");
     const tail = running === undefined ? null : await this.runningTail(tenantId, running);
     const ended = turnId === null ? session.last_line_seq : before + (asked?.lineCount ?? 0);
-    const start = Math.max(after, before);
-    const known = {
+    return {
+      kind: "Lines",
       sessionState: SessionStateSchema.parse(session.state),
       harness: HarnessSchema.parse(session.harness),
-      start,
+      start: Math.max(after, before),
       lastLineSeq: tail?.last ?? ended,
       inFlight: read.some((turn) => IN_FLIGHT.includes(turn.state)),
     };
-    const chunk =
-      start >= known.lastLineSeq
-        ? null
-        : await firstChunkAfter(this.env.STORE, transcriptPrefix(tenantId, sessionId), start);
-    if (chunk !== null && (turnId === null || chunk.turnId === turnId))
-      return { ...known, kind: "Chunk", storageKey: chunk.storageKey, range: { offset: 0, length: chunk.size } };
-    return { ...known, kind: "Lines" };
   }
 
   protected async prepareOffer(
@@ -7541,7 +7520,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (message.type === "TurnSteerDelivered") return this.steerDelivered(turn.turn_id, message.steerId);
     if (message.type === "TurnLines")
       return this.appendLines(tenantId, session, turn, message.firstLineSeq, message.lines, now);
-    const held = await this.lastLineSeq(tenantId, session, turn);
+    const { last: held, outcome } = await this.closedTail(tenantId, turn);
     if (message.lastLineSeq !== held) {
       return this.failTurn(
         tenantId,
@@ -7551,7 +7530,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         iso(now),
       );
     }
-    const incomplete = await this.incompleteResult(tenantId, session, turn);
+    const incomplete = this.incompleteResult(session, outcome);
     if (incomplete !== null) {
       return this.failTurn(tenantId, turn.turn_id, "HarnessExitedWithoutResult", incomplete, iso(now));
     }
@@ -7619,10 +7598,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
   }
 
-  private async incompleteResult(tenantId: string, session: SessionRow, turn: TurnRow): Promise<string | null> {
+  private incompleteResult(session: SessionRow, { result }: TurnOutcome): string | null {
     if (this.setupBuild(session.session_id) !== null) return null;
     if (harnessResultOf(HarnessSchema.parse(session.harness)) === null) return null;
-    const { result } = await this.runningTail(tenantId, turn);
     if (result === "StoppedAtToolCall")
       return "the harness stopped with a tool call open. Send the turn again to continue it.";
     if (result === "Success") return null;
@@ -7682,10 +7660,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     texts: string[],
     now: number,
   ): Promise<void> {
-    const last = await this.lastLineSeq(tenantId, session, turn);
-    const lastLineSeq = firstLineSeq + texts.length - 1;
-    if (lastLineSeq <= last) return;
-    if (firstLineSeq > last + 1) {
+    const { last, row } = await this.runningTail(tenantId, turn);
+    const sent = { firstLineSeq, texts, now };
+    const stored =
+      row === null
+        ? await this.storeListed(tenantId, session, turn, last, sent)
+        : await storeLines(this.env, row, sent);
+    if (stored.kind === "Held" || stored.kind === "Closed") return;
+    if (stored.kind === "Gap") {
       return this.failTurn(
         tenantId,
         turn.turn_id,
@@ -7698,37 +7680,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         true,
       );
     }
-    const fresh = texts.slice(last + 1 - firstLineSeq);
-    const lines = fresh.map((text, at) =>
-      toLine(tenantId, {
-        session_id: session.session_id,
-        line_seq: last + 1 + at,
-        turn_id: turn.turn_id,
-        text,
-        created_at: now,
-      }),
-    );
-    const storageKey = chunkKey(tenantId, session.session_id, turn.turn_id, last + 1, lastLineSeq);
-    const harness = HarnessSchema.parse(session.harness);
-    const readResult = harnessResultOf(harness);
-    const compactor = compactorOf(harness);
-    const printed = lines.map((line) => ({ line, json: parsedJson(line.text) }));
-    const values = printed.flatMap(({ json }) => (json.ok ? [json.value] : []));
-    const result = readResult === null ? null : lastResult(readResult, values);
-    const read = printed.map(({ line, json }) => ({
-      line,
-      parts: compactor === null ? [] : partsOf(compactor, line.text, json),
-    }));
-    const cost = reportedCost(read.flatMap(({ parts }) => parts));
-    await this.env.STORE.put(storageKey, encodeChunk(lines).body, {
-      customMetadata: resultMetadata(result, cost),
-    });
-    this.rememberTail(
-      turn.turn_id,
-      this.runningTail(tenantId, turn).then((tail) =>
-        withChunk(tail, { firstLineSeq: last + 1, lastLineSeq, result: result ?? undefined, cost }),
-      ),
-    );
+    const { read } = stored;
+    const compacts = compactorOf(HarnessSchema.parse(session.harness)) !== null;
 
     const sockets = this.ctx.getWebSockets();
     if (sockets.length === 0) return;
@@ -7748,17 +7701,41 @@ export abstract class TenantSessions extends DurableObject<Env> {
       turnId: turn.turn_id,
       after: last,
       sessionState: SessionStateSchema.parse(session.state),
-      lastLineSeq,
+      lastLineSeq: last + read.length,
     };
     for (const [isCompact, followers] of [
       [false, raw],
       [true, compact],
     ] as const) {
-      if (followers.size === 0 || (isCompact && compactor === null)) continue;
+      if (followers.size === 0 || (isCompact && !compacts)) continue;
       const frame = transcriptBatchFrame(read, isCompact, batch);
       const data = JSON.stringify(frame);
       for (const socket of followers) sendEvent(socket, data);
     }
+  }
+
+  private async storeListed(
+    tenantId: string,
+    session: SessionRow,
+    turn: TurnRow,
+    last: number,
+    sent: SentLines,
+  ): Promise<StoredLines> {
+    const { session_id: sessionId } = session;
+    const { turn_id: turnId } = turn;
+    const fits = fitted({ tenantId, sessionId, turnId, lastLineSeq: last }, sent);
+    if (fits.kind !== "Fits") return fits;
+    const { lines } = fits;
+    const span = { first: last + 1, last: last + lines.length };
+    const { read, outcome } = readLines(HarnessSchema.parse(session.harness), lines);
+    await this.env.STORE.put(chunkKey(tenantId, sessionId, turnId, span.first, span.last), encodeLines(lines), {
+      customMetadata: resultMetadata(outcome),
+    });
+    this.rememberTail(
+      turnId,
+      this.runningTail(tenantId, turn).then((tail) => withChunk(tail, span, outcome)),
+    );
+    return { kind: "Stored", read };
   }
 
   private async failTurn(

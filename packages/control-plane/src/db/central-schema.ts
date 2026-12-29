@@ -384,3 +384,21 @@ export const triggerRoutes = sqliteTable(
   },
   (table) => [index("trigger_routes_tenant_event").on(table.tenantId, table.source, table.event)],
 );
+
+export const turnTranscripts = sqliteTable(
+  "turn_transcripts",
+  {
+    turnId: text("turn_id").primaryKey(),
+    tenantId: text("tenant_id").notNull(),
+    hostId: text("host_id").notNull(),
+    sessionId: text("session_id").notNull(),
+    harness: text("harness").notNull(),
+    isOpen: integer("is_open").notNull(),
+    firstLineSeq: integer("first_line_seq").notNull(),
+    lastLineSeq: integer("last_line_seq").notNull(),
+    fileCount: integer("file_count").notNull(),
+    outcome: text("outcome").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [index("turn_transcripts_session").on(table.tenantId, table.sessionId, table.firstLineSeq)],
+);
