@@ -358,8 +358,8 @@ export class Tenant extends LiveTenant {
     if (input[0].turn !== null) this.copies += 1;
   }
 
-  keepCopyPlace(place: CopyTurn): void {
-    this.ctx.storage.kv.put("copyingOldTurns", place);
+  keepCopyPlace(key: string, place: CopyTurn): void {
+    this.ctx.storage.kv.put(key, place);
   }
 
   copiesEnded(): number {

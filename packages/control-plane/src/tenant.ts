@@ -306,7 +306,7 @@ type SecretSetRow = typeof tenantSchema.secretSets.$inferSelect;
 const USAGE_KEY = "usage";
 const COPYING_KEY = "copyingOldTurns";
 const GIVEN_UP = "givenUpCopy/";
-const copyingKey = (turn: OldTurn | null): string =>
+const copyingKey = (turn: Pick<OldTurn, "turnId"> | null): string =>
   turn === null ? COPYING_KEY : `${COPYING_KEY}/${rangeOf(turn.turnId)}`;
 const RESET_INTERVAL_MS = 5_000;
 const FromHostSchema = z.object({ hostId: z.string() });
@@ -1105,7 +1105,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     });
   }
 
-  private copying(turn: OldTurn | null): CopyTurn | undefined {
+  private copying(turn: Pick<OldTurn, "turnId"> | null): CopyTurn | undefined {
     return this.ctx.storage.kv.get<CopyTurn>(copyingKey(turn));
   }
 
@@ -1115,11 +1115,9 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
 
   private startCopy(): void {
     const single = this.copying(null);
-    const ranges = this.copyingRanges();
-    for (const { turn } of ranges) this.queueCopy(turn);
+    for (const { turn } of this.copyingRanges()) this.queueCopy(turn);
     if (single?.turn) this.queueCopy(single.turn);
-    const isNew = ranges.length === 0 && RANGES.some((range) => endedAfter(this.ctx.storage, range, 1).length > 0);
-    if (single || isNew) this.queueCopy(null);
+    if (single || RANGES.some((range) => endedAfter(this.ctx.storage, range, 1).length > 0)) this.queueCopy(null);
   }
 
   private queueCopy(turn: OldTurn | null): void {
@@ -1175,12 +1173,15 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   }
 
   private async startRanges(tenantId: string, after: (turnId: string) => Promise<OldTurn | null>): Promise<void> {
+    let isCopied = true;
     for (const range of RANGES) {
-      const first = await after(range);
-      if (first !== null && this.copying(first) === undefined) this.queueCopy(first);
+      const goesOn = this.copying({ turnId: range }) !== undefined;
+      const first = goesOn ? null : await after(range);
+      if (first !== null) this.queueCopy(first);
+      isCopied &&= !goesOn && first === null;
     }
     this.ctx.storage.kv.delete(COPYING_KEY);
-    if (this.copyingRanges().length === 0) this.rangeEnded(tenantId, null);
+    if (isCopied) this.rangeEnded(tenantId, null);
   }
 
   private goOnCopying(tenantId: string, turn: OldTurn, next: OldTurn | null, left: OldTurn | null): void {
