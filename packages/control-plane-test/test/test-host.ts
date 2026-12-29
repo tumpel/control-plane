@@ -6,7 +6,7 @@ import { type Channel, dial, type GuestRange, type HostLine, newLine } from "./c
 export type TestHost = {
   hostId: string;
   line: HostLine;
-  dial(key?: KeyObject, guest?: GuestRange, received?: number): Channel;
+  dial(key?: KeyObject, guest?: GuestRange, received?: number, origin?: string): Channel;
 };
 
 export const enrolTestHost = async (
@@ -47,7 +47,7 @@ export const enrolTestHost = async (
   return {
     hostId,
     line,
-    dial: (key = keys.privateKey, guestProtocol, received) =>
-      dial({ origin, hostId, key, guestProtocol, received, line }),
+    dial: (key = keys.privateKey, guestProtocol, received, targetOrigin = origin) =>
+      dial({ origin: targetOrigin, hostId, key, guestProtocol, received, line }),
   };
 };
