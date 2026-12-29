@@ -3,7 +3,10 @@ import { apiUrl, must } from "@tumpel/control-plane-seed/client";
 import type { Run } from "@tumpel/control-plane-seed/run";
 import { type Channel, dial, type GuestRange } from "./channel.ts";
 
-export type TestHost = { hostId: string; dial(key?: KeyObject, guest?: GuestRange, received?: number): Channel };
+export type TestHost = {
+  hostId: string;
+  dial(key?: KeyObject, guest?: GuestRange, received?: number, origin?: string): Channel;
+};
 
 export const enrolTestHost = async (
   run: Run,
@@ -41,6 +44,7 @@ export const enrolTestHost = async (
   }
   return {
     hostId,
-    dial: (key = keys.privateKey, guestProtocol, received) => dial({ origin, hostId, key, guestProtocol, received }),
+    dial: (key = keys.privateKey, guestProtocol, received, targetOrigin = origin) =>
+      dial({ origin: targetOrigin, hostId, key, guestProtocol, received }),
   };
 };
