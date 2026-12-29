@@ -1,13 +1,12 @@
-import type { TenantRecords, TurnRecord } from "./tenant-records.ts";
+import type { SessionRecord, TenantRecords, TurnRecord } from "./tenant-records.ts";
 
 export type DueResend = { turn: TurnRecord; attempts: number };
 
 export const pendingResend = (records: TenantRecords, { sessionId, turnId }: TurnRecord): boolean =>
   records.session(sessionId)?.details.resend?.turnId === turnId;
 
-export const dueResends = (records: TenantRecords, now: string): DueResend[] =>
-  records
-    .openSessions()
+export const dueResends = (records: TenantRecords, sessions: SessionRecord[], now: string): DueResend[] =>
+  sessions
     .flatMap(({ details: { resend } }) => (resend === undefined || resend.resendAt > now ? [] : [resend]))
     .sort((a, b) => (a.resendAt < b.resendAt ? -1 : 1))
     .map(({ turnId, attempts }) => ({ turn: records.presentTurn(turnId), attempts }));

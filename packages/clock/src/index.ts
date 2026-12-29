@@ -1,10 +1,12 @@
 import { WorkerEntrypoint, WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
-import { and, asc, eq, gt } from "drizzle-orm";
+import { and, asc, eq, gt, lte } from "drizzle-orm";
 import { backoff } from "../../control-plane/src/backoff.ts";
 import { nextCronMoment } from "../../control-plane/src/cron.ts";
 import { clockSchedules } from "../../control-plane/src/db/central-schema.ts";
 import { centralDb } from "../../control-plane/src/db/client.ts";
+import { newId } from "../../control-plane/src/id.ts";
 import type {
+  CancelInput,
   Schedule,
   ScheduleInput,
   ScheduleKey,
@@ -37,9 +39,6 @@ const TEN_TRIES = {
   timeout: "30 seconds",
 } as const;
 
-const nextMoment = (timing: ScheduleWhen, after: number): string =>
-  timing.kind === "At" ? new Date(timing.at).toISOString() : nextCronMoment(timing, after);
-
 const startRing = async (env: Env, ring: RingParams): Promise<void> => {
   const id = `${ring.ringId}-${Date.parse(ring.nextAt)}`;
   const { errors } = await env.RING.createBatch({ instances: [{ id, params: ring }] });
@@ -53,21 +52,27 @@ const isSchedule = ({ tenantId, name }: ScheduleKey) =>
 const isRingOf = (ring: RingParams) => and(isSchedule(ring), eq(clockSchedules.ringId, ring.ringId));
 
 export class Clock extends WorkerEntrypoint<Env> {
-  async schedule({ tenantId, name, timing, work }: ScheduleInput): Promise<Schedule | ScheduleRefused> {
-    let nextAt: string;
+  async schedule({ tenantId, name, timing, work, dueAt, change }: ScheduleInput): Promise<Schedule | ScheduleRefused> {
     try {
-      nextAt = nextMoment(timing, Date.now());
+      if (timing.kind === "Cron") nextCronMoment(timing, Date.now());
     } catch (error) {
       return { kind: "ScheduleRefused", detail: `${name} has no next moment: ${String(error)}` };
     }
-    const ring = { ringId: crypto.randomUUID(), nextAt };
-    const stored = { timing: JSON.stringify(timing), work: JSON.stringify(work), ...ring };
-    const accepted = startRing(this.env, { tenantId, name, ...ring }).then(() =>
-      centralDb(this.env.DB)
+    const nextAt = new Date(dueAt).toISOString();
+    const ring = { ringId: newId(), nextAt };
+    const stored = { timing: JSON.stringify(timing), work: JSON.stringify(work), change, ...ring };
+    const accepted = startRing(this.env, { tenantId, name, ...ring }).then(async () => {
+      const written = await centralDb(this.env.DB)
         .insert(clockSchedules)
         .values({ tenantId, name, ...stored })
-        .onConflictDoUpdate({ target: [clockSchedules.tenantId, clockSchedules.name], set: stored }),
-    );
+        .onConflictDoUpdate({
+          target: [clockSchedules.tenantId, clockSchedules.name],
+          set: stored,
+          setWhere: lte(clockSchedules.change, change),
+        })
+        .returning({ name: clockSchedules.name });
+      if (written.length === 0) throw new Error(`${name} already has a newer change than ${change}`);
+    });
     const tooLate = scheduler.wait(ACCEPT_TIMEOUT_MS).then(() => {
       throw new Error(`${name} was not stored within ${ACCEPT_TIMEOUT_MS} ms. Schedule it again.`);
     });
@@ -75,8 +80,10 @@ export class Clock extends WorkerEntrypoint<Env> {
     return { tenantId, name, timing, nextAt };
   }
 
-  async cancel(key: ScheduleKey): Promise<void> {
-    await centralDb(this.env.DB).delete(clockSchedules).where(isSchedule(key));
+  async cancel({ change, ...key }: CancelInput): Promise<void> {
+    await centralDb(this.env.DB)
+      .delete(clockSchedules)
+      .where(and(isSchedule(key), lte(clockSchedules.change, change)));
   }
 
   async list({ tenantId, after, limit = PAGE_LIMIT }: ScheduleListInput): Promise<SchedulePage> {
@@ -112,7 +119,7 @@ export class Ring extends WorkflowEntrypoint<Env, RingParams> {
         return null;
       }
       const timing: ScheduleWhen = JSON.parse(row.timing);
-      const following = timing.kind === "At" ? null : nextMoment(timing, Math.max(Date.now(), Date.parse(nextAt)));
+      const following = timing.kind === "At" ? null : nextCronMoment(timing, Math.max(Date.now(), Date.parse(nextAt)));
       return { work: row.work, following };
     });
     if (due === null) return;

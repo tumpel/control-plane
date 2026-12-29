@@ -5,7 +5,15 @@ import { type Address, env, openTenant, RESULT, supervisorApi } from "./hosted-t
 
 export const PERSON = { kind: "Person", principalId: "principal" };
 
-type Turn = { turnId: string; sessionId: string; state: string; reason?: string; prompt: string; detail?: string };
+type Turn = {
+  turnId: string;
+  sessionId: string;
+  state: string;
+  reason?: string;
+  prompt: string;
+  detail?: string;
+  sender?: object;
+};
 
 export const failure = (turnId: string, reason: "Cancelled" | "HarnessExited" | "StorageFailed"): HostMessage => ({
   type: "TurnFailed",

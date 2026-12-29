@@ -11,6 +11,7 @@ export type Kind =
   | "Host"
   | "Session"
   | "Crew"
+  | "Trigger"
   | "WebhookEndpoint"
   | "PushSubscription"
   | "GitHubInstallation"
@@ -42,6 +43,10 @@ const REMOVE: Record<Kind, { asked: string; remove: (api: Api, id: string) => An
   Crew: {
     asked: "DELETE /v1/crews/{crewId}",
     remove: (api, crewId) => api.DELETE("/v1/crews/{crewId}", { params: { path: { crewId } } }),
+  },
+  Trigger: {
+    asked: "DELETE /v1/triggers/{triggerId}",
+    remove: (api, triggerId) => api.DELETE("/v1/triggers/{triggerId}", { params: { path: { triggerId } } }),
   },
   WebhookEndpoint: {
     asked: "DELETE /v1/webhook-endpoints/{webhookEndpointId}",
@@ -83,6 +88,10 @@ export class Ledger {
 
   async remove(api: Api, kind: Kind, id: string): Promise<void> {
     await remove(api, kind, id);
+    this.forget(kind, id);
+  }
+
+  forget(kind: Kind, id: string): void {
     const at = this.#created.findIndex((record) => record.kind === kind && record.id === id);
     if (at !== -1) this.#created.splice(at, 1);
   }

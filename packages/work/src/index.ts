@@ -22,9 +22,14 @@ const post = async ({ url, headers, body }: OutsideCall): Promise<CallEnd> => {
   return { kind: "Answered", status: response.status };
 };
 
-const perform = async (tenant: TenantWork, work: Work, lastTry: boolean): Promise<void> => {
-  if (work.type === "TriggerDue") throw new Error(`nothing fires trigger ${work.triggerId} from the queue`);
+const perform = async (tenant: TenantWork, workId: string, work: Work, lastTry: boolean): Promise<void> => {
   if (work.type === "WakeSubscription") return within(TENANT_TIMEOUT_MS, "the tenant", tenant.wakeSubscription(work));
+  if (work.type !== "CallWebhook" && work.type !== "SendPush")
+    return within(
+      TENANT_TIMEOUT_MS,
+      "the tenant",
+      tenant.due(work, workId.slice(workId.lastIndexOf("/") + 1), lastTry),
+    );
   const call = await within(TENANT_TIMEOUT_MS, "the tenant", tenant.outsideCall(work));
   if (call.kind === "NothingToDo") return;
   const end = await post(call);
@@ -37,7 +42,7 @@ export default {
     for (const message of messages) {
       const { workId, tenantId, work } = WorkMessageSchema.parse(message.body);
       try {
-        await perform(env.TENANT.getByName(tenantId), work, message.attempts >= env.TRIES);
+        await perform(env.TENANT.getByName(tenantId), workId, work, message.attempts >= env.TRIES);
         message.ack();
       } catch (error: unknown) {
         console.error(

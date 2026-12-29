@@ -34,6 +34,7 @@ before(async () => {
         vars: { DASHBOARD_ORIGIN: "http://dashboard.localhost" },
         secrets: { SECRETS_KEK: randomBytes(32).toString("base64") },
       },
+      { configPath: "../clock/wrangler.jsonc", env: "dev" },
       {
         config: {
           name: ORDER_GIVER,
