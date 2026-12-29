@@ -2,20 +2,20 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { setTimeout as pause } from "node:timers/promises";
 import { completeTurn, goTurn } from "../../control-plane-test/test/turns.ts";
-import { env, harness, openTenant, supervisorApi } from "./hosted-tenant.ts";
+import { env, harness } from "./hosted-tenant.ts";
+import { openSigned, storeSnapshot } from "./signed-tenant.ts";
 
 after(() => harness.close());
 
 const QUEUE_MESSAGE_BYTES = 128_000;
 
-const openSigned = async (id: string) => {
-  const opened = await openTenant(id, [id]);
-  const host = await opened.connect(id, [], 0, { origin: supervisorApi, signed: true });
-  return { ...opened, host, restart: () => assert.rejects(opened.tenant().reset()) };
+const open = async (id: string) => {
+  const opened = await openSigned(id);
+  return { ...opened, host: await opened.dial(), restart: () => assert.rejects(opened.tenant().reset()) };
 };
 
 test("the points of a report are on the queue before its answer, and a store that fails gets them again", async () => {
-  const { tenant, host, restart } = await openSigned("stored-points");
+  const { tenant, host, restart } = await open("stored-points");
   const instrument = { unit: "s", kind: "Turn" as const, description: "How long it took" };
   const points = Array.from({ length: 500 }, (_, at) => ({
     metric: `turn.step_${at % 2}`,
@@ -65,7 +65,7 @@ test("the points of a report are on the queue before its answer, and a store tha
 });
 
 test("people see that an update waits for an idle host after the tenant restarts", async () => {
-  const { host, call, restart } = await openSigned("stored-step");
+  const { host, call, restart } = await open("stored-step");
   const step = {
     fromSha256: "0".repeat(64),
     toSha256: "1".repeat(64),
@@ -82,22 +82,14 @@ test("people see that an update waits for an idle host after the tenant restarts
 });
 
 test("a question asked while the session is busy is answered once it is free, though the tenant restarted", async () => {
-  const { host, call, start, restart, store } = await openSigned("stored-question");
-  const { sessionId } = await start({}, Date.now());
+  const { host, startNow, send, restart, store } = await open("stored-question");
+  const { sessionId } = await startNow();
   const first = await goTurn(host, sessionId);
-  await call("sendTurn", {
-    sessionId,
-    send: { prompt: "next" },
-    caller: { kind: "Person", principalId: "principal" },
-    hosts: [],
-    now: Date.now(),
-  });
+  await send(sessionId, "next");
   await completeTurn(first, host);
   await host.ready(sessionId, first.boxId);
   await restart();
-  const { snapshotId, storageKey } = await host.next("SnapshotRequest");
-  await env.STORE.put(storageKey, "snapshot");
-  await host.send({ type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
+  await storeSnapshot(host);
   const { prompt, boxId } = (await host.next("TurnGo")).offer;
   assert.deepEqual([prompt, boxId], ["next", first.boxId]);
   assert.deepEqual(await store("SELECT count(*) AS lined FROM line_turns"), [{ lined: 0 }]);
