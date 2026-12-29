@@ -66,7 +66,6 @@ import {
   DeleteWebhookEndpointResultSchema,
   DetachPrebuildConfigurationSecretSetInputSchema,
   DetachPrebuildConfigurationSecretSetResultSchema,
-  DispatchGrantSchema,
   FollowEventsInputSchema,
   FollowEventsResultSchema,
   ForgetHostUsageInputSchema,
@@ -156,8 +155,6 @@ import {
   ListTurnsResultSchema,
   ListWebhookEndpointsInputSchema,
   ListWebhookEndpointsResultSchema,
-  OfferReadySchema,
-  OfferWithdrawnSchema,
   OpenInputSchema,
   OpenResultSchema,
   OpenRouterCallbackInputSchema,
@@ -182,7 +179,6 @@ import {
   PrebuildListQuerySchema,
   PrebuildPushedInputSchema,
   PrebuildPushedResultSchema,
-  PrepareOfferInputSchema as PrepareTurnOfferInputSchema,
   ReadSessionLifecycleInputSchema,
   ReadSessionLifecycleResultSchema,
   ReadSubscriptionSettingsInputSchema,
@@ -298,18 +294,8 @@ import { ListSecretSetsInput } from "./secret-set-list.ts";
 const UnprocessedSchema = z.object({ unprocessed: z.string() });
 export type Unprocessed = z.infer<typeof UnprocessedSchema>;
 const PastBudgetSchema = z.object({ pastBudget: z.literal(true) });
-const _PrepareOfferInputSchema = PrepareTurnOfferInputSchema.extend({ boxId: StoredTurnOfferSchema.shape.boxId });
 const HostSilentSchema = z.object({ kind: z.literal("HostSilent"), host: z.string(), steerId: z.string() });
 const SteerSentSchema = z.object({ sent: z.union([SteerTurnResultSchema.shape.sent, HostSilentSchema]) });
-export const PrepareOfferResultSchema = z.object({
-  prepared: z.union([
-    OfferReadySchema.extend({
-      credential: DispatchGrantSchema,
-      harnessVersion: StoredTurnOfferSchema.shape.harnessVersion,
-    }),
-    OfferWithdrawnSchema,
-  ]),
-});
 const SessionFilterInput = SessionFilterSchema.extend({
   startedAfter: z.int().optional(),
   startedBefore: z.int().optional(),
