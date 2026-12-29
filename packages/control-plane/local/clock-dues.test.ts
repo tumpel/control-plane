@@ -129,17 +129,23 @@ test("a subscription ends when its time rings, also when its session has not sta
     assert.deepEqual(await store(`SELECT state FROM ${table} WHERE session_id = '${id}'`), [{ state: "Ended" }]);
 });
 
-test("a person's change is answered while the clock is down, and the clock hears of it once it is back", async (t) => {
+test("a person's change goes to the queue while the clock is down, and the queue tells the clock once it is back", async (t) => {
   const { tenant, told, wakeAt, foreman, turnsOf } = await openClocked(t, "person");
   await told();
+  await tenant().takeQueued();
   await tenant().failNext("Clock", 2);
   const first = await wakeAt(foreman, "first");
-  assert.equal((await told()).size, 0);
-  assert.equal(await turnsOf(foreman), 1);
+  const [passedOn, ...others] = await tenant().takeQueued();
+  assert.ok(passedOn?.work.type === "TriggerDue");
+  assert.deepEqual([passedOn.work.triggerId, others], [first, []]);
+  const { work, workId } = passedOn;
+  const deliver = (): Promise<void> => tenant().due(work, workId.slice(workId.lastIndexOf("/") + 1), false);
+  await assert.rejects(deliver());
   assert.equal((await told()).size, 0);
 
-  assert.equal(await turnsOf(foreman), 1);
+  await deliver();
   assert.deepEqual([...(await told()).keys()], [`trigger/${first}`]);
+  assert.equal(await turnsOf(foreman), 1);
 });
 
 test("a trigger that finds its host offline goes with a later try, and only the last try refuses it", async (t) => {

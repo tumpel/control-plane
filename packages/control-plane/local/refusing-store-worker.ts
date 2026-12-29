@@ -118,15 +118,12 @@ export class RecoveredTenant extends LiveTenant {
     await migrateDurableObject(this.ctx.storage, newest);
   }
 
-  async hostKeeps(message: Extract<HostMessage, { type: "TurnComplete" }>): Promise<boolean> {
+  async completionRefusal(message: Extract<HostMessage, { type: "TurnComplete" }>): Promise<string> {
     const itself = this.env.TENANT.getByName(await this.ctx.storage.getCurrentBookmark());
     const tenantId = String(this.ctx.id.name);
     return tenantApi({ getByName: () => itself }, tenantId)
       .call("hostMessage", { tenantId, hostId: "host", message })
-      .then(
-        () => false,
-        () => true,
-      );
+      .then(() => "none", String);
   }
 
   restart(): void {

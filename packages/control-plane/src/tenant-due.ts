@@ -1,11 +1,11 @@
-import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
+import type { DurableObjectStorage, Queue } from "@cloudflare/workers-types/index.ts";
 import { newOrderedId } from "./id.ts";
 import type { SessionRecord } from "./tenant-records.ts";
 import type { ScheduleWhen } from "./tenant-schedules.ts";
 import type { Sent } from "./tenant-sessions.ts";
-import { SEND_TIMEOUT_MS, workUnsent } from "./tenant-work.ts";
+import { ClockUnsent, SEND_TIMEOUT_MS, workUnsent } from "./tenant-work.ts";
 import { within } from "./within.ts";
-import type { Clock, DueWork } from "./work.ts";
+import type { Clock, DueWork, WorkMessage } from "./work.ts";
 
 export type Ring = { only: string; dueAt: string; lastTry: boolean };
 
@@ -105,11 +105,20 @@ export class ClockNotes {
     if (this.telling !== null) await this.telling;
     if (!this.owesClock()) return;
     this.telling ??= this.tellAll(clock, tenantId)
-      .catch(workUnsent("the clock did not take the times of this change"))
+      .catch(workUnsent("the clock did not take the times of this change", ClockUnsent))
       .finally(() => {
         this.telling = null;
       });
     await this.telling;
+  }
+
+  async passOn(queue: Queue<WorkMessage>, tenantId: string): Promise<void> {
+    const [work] = this.notes().flatMap(({ change }) => (change.kind === "Schedule" ? [change.work] : []));
+    if (work === undefined) return;
+    const workId = `${nameOf(work)}/${new Date().toISOString()}`;
+    await within(SEND_TIMEOUT_MS, "the work queue", queue.send({ workId, tenantId, work })).catch(
+      workUnsent("neither the clock nor the queue took the times of this change"),
+    );
   }
 
   private notes(): Note[] {

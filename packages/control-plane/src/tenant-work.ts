@@ -14,11 +14,12 @@ const MESSAGES_PER_SEND = 100;
 const QUEUE_NAMES = ["WORK", "CALLS"] as const;
 
 export class WorkUnsent extends Error {}
+export class ClockUnsent extends WorkUnsent {}
 
 export const workUnsent =
-  (refusal: string) =>
+  (refusal: string, Unsent = WorkUnsent) =>
   (error: unknown): never => {
-    throw new WorkUnsent(`${refusal}: ${errorOf(error).message}`);
+    throw new Unsent(`${refusal}: ${errorOf(error).message}`);
   };
 
 const unsentPrefix = (name: QueueName): string => `unsentWork/${name}/`;

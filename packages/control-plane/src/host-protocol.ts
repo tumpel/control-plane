@@ -79,14 +79,3 @@ export type PreparedOffer =
 export type PreparedClaudeSetup =
   | { kind: "Ready"; message: ClaudeSetupBoxOffer | ClaudeSetupBoxCode }
   | { kind: "Withdrawn"; message: Extract<ControlMessage, { type: "ClaudeSetupBoxDiscard" }> };
-
-const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
-
-export const decodeBase64 = (text: string): Uint8Array<ArrayBuffer> | null =>
-  BASE64.test(text) ? Uint8Array.from(atob(text), (char) => char.charCodeAt(0)) : null;
-
-export const encodeBase64 = (bytes: Uint8Array): string => {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary);
-};

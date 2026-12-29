@@ -16,7 +16,7 @@ type Recovered = {
   finishExport(): Promise<void>;
   stopped(): Promise<never>;
   seedRefusal(): Promise<string>;
-  hostKeeps(message: Extract<HostMessage, { type: "TurnComplete" }>): Promise<boolean>;
+  completionRefusal(message: Extract<HostMessage, { type: "TurnComplete" }>): Promise<string>;
   recoveryStart(at: string, fault: "None"): Promise<StartOutcome>;
   recoveryStatus(): Promise<{ held: boolean; runs: RunPhase[] }>;
   recoveryRead(at: string, runId: string, part: string): Promise<ReadOutcome>;
@@ -125,7 +125,8 @@ for (const [point, release] of Object.entries({
     const held = env.TENANT.getByName(started.restoreBookmark);
     assert.match(await held.seedRefusal(), /is held at the recovery restore point/);
     const completedAt = new Date().toISOString();
-    assert.equal(await held.hostKeeps({ type: "TurnComplete", turnId: "running", lastLineSeq: 0, completedAt }), true);
+    const completion = { type: "TurnComplete", turnId: "running", lastLineSeq: 0, completedAt } as const;
+    assert.match(await held.completionRefusal(completion), /is held at the recovery restore point/);
     const stopped = assert.rejects(held.stopped());
     await held.finishExport();
     await stopped;
