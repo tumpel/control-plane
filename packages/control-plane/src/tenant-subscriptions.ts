@@ -26,6 +26,7 @@ import { newId } from "./id.ts";
 import { keyset, orderedBy, PAGE_LIMIT, pageOf, searched, TIMESTAMP_ORDER } from "./paging.ts";
 import { carries, placeOn, pressureOn } from "./placement.ts";
 import { type PromptText, promptKey, promptText, type StoredPrompt, shownText, type Texts } from "./prompts.ts";
+import { noticeOf } from "./refused-wakes.ts";
 import { subscriptionSettingsOf } from "./subscription-settings.ts";
 import { epochMillis } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
@@ -773,7 +774,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }
 
   protected sentTogether(turn: TurnRecord): TurnRecord[] {
-    return this.withFolded(turn).filter(({ details }) => details.subscription === undefined);
+    return this.withFolded(turn).filter(({ sessionId, turnId, details }) => {
+      const isNotice = turnId !== turn.turnId && noticeOf(this.records, sessionId, turnId) !== undefined;
+      return details.subscription === undefined && !isNotice;
+    });
   }
 
   protected async textTogether(turn: TurnRecord): Promise<PromptText> {
