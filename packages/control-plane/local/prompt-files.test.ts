@@ -330,8 +330,7 @@ test("a host at the new address runs long prompts that are in no row, and each r
   assert.deepEqual([state, kept], ["Failed", "never ran"]);
 
   await fail(both);
-  for (const message of await tenant().takeQueued())
-    if (message.work.type === "WakeSubscription") await env.WORK.send(message);
+  await wakeSubscriptions(tenant);
   const heard = await claimOffer();
   assert.match(heard.prompt, /The plan[\s\S]*TurnFailed/);
   assert.equal((await readTurn(heard.turnId)).prompt, heard.prompt);

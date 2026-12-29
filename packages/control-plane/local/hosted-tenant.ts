@@ -121,7 +121,6 @@ const SIGNED_HOSTS = [
   "snapping",
   "signs",
   "writes",
-  "refills",
   ...REVOKED_HOSTS,
 ];
 export const RESULT = JSON.stringify({ type: "result", subtype: "success", is_error: false });

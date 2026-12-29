@@ -59,7 +59,7 @@ import { wakeSignals } from "./wake-signals.ts";
 
 export type Trigger = z.infer<typeof TriggerSchema>;
 export type TriggerRouteDelta =
-  | { kind: "Project"; trigger: StoredTrigger }
+  | { kind: "Project"; trigger: Trigger }
   | { kind: "Drop"; triggerId: string; updatedAt?: number }
   | null;
 type TriggerCreate = z.infer<typeof TriggerCreateSchema>;
