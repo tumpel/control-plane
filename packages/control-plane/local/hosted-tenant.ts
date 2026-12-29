@@ -49,7 +49,7 @@ type LocalEnv = {
         copiesEnded(): Promise<number>;
         takeQueued(): Promise<WorkMessage[]>;
         takeListed(): Promise<string[]>;
-        refuseWrites(owner: string): Promise<void>;
+        refuseFiles(part: string): Promise<void>;
         deleteAtOnce(): Promise<void>;
         takeHeard(): Promise<string[]>;
         takeDeliveries(count: number): Promise<{ metrics: unknown; stored: boolean }[]>;
@@ -58,7 +58,7 @@ type LocalEnv = {
         takeDeletionDelays(): Promise<(number | undefined)[]>;
         alarmAt(): Promise<number | null>;
         resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
-        hold(step: "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row" | "Write"): Promise<void>;
+        hold(step: "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row"): Promise<void>;
         reached(): Promise<void>;
         release(): Promise<void>;
         reset(release?: string): Promise<void>;
@@ -109,7 +109,7 @@ export const REVOKED_HOSTS = [
 const SIGNED_HOSTS = [
   "again",
   "taken",
-  "raced",
+  "half-set",
   "warned",
   "passes",
   "refuses",

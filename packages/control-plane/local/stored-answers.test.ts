@@ -132,7 +132,7 @@ test(
     const asksWhileBusy = async (turn: typeof first, prompt: string) => {
       await send(sessionId, prompt);
       await completeTurn(turn, host);
-      await tenant().refuseWrites("/prompts/");
+      await tenant().refuseFiles("/prompts/");
       await host.ready(sessionId, first.boxId);
       assert.deepEqual(await asked(), [{ boxId: first.boxId }]);
       await restart();

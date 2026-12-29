@@ -99,7 +99,7 @@ import * as tenantSchema from "./db/tenant-schema.ts";
 import { inJsonList, rowId, singleRow } from "./db/values.ts";
 import { deployDraining, type RunningTurns } from "./deploy-drain";
 import { generateDataKey, seal, unseal } from "./envelope.ts";
-import { type FoldCandidate, foldPrompts, type PromptFragment } from "./fold-prompt.ts";
+import { type FoldCandidate, foldPrompts } from "./fold-prompt.ts";
 import {
   AGENT_SCOPE,
   botLogin,
@@ -1064,7 +1064,7 @@ const PROMPT_KEPT_MS = 60_000;
 
 const newDrain = (): Drain => ({ reads: null, refused: new Set(), evicts: true, failsWaiting: true });
 
-const offerPrompt = (harness: string, turn: Pick<TurnRow, "turn_id" | "prompt" | "goal">): string => {
+const offerPrompt = (harness: string, turn: TurnRow): string => {
   if (turn.goal === null) return turn.prompt;
   const goalFold = GOAL_FOLDS.get(harness);
   if (goalFold === undefined) throw new Error(`turn ${turn.turn_id} carries a goal, and ${harness} takes none`);
@@ -1407,18 +1407,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private foldedPrompt(harness: string, head: TurnRow, texts: Texts, next: () => FoldCandidate | null): OfferedPrompt {
     const own = this.offeredPrompt(harness, { ...head, goal: null }, texts);
     if (own.kind === "Uncomposable") return own;
-    const { turn_id: turnId, goal } = head;
-    const first = { turnId, source: this.promptSource(turnId), prompt: own.prompt, goal };
-    return { kind: "Composed", prompt: this.foldedOffer(harness, first, next) };
-  }
-
-  private foldedOffer(harness: string, head: PromptFragment, next: () => FoldCandidate | null): string {
-    const { turnId, goal } = head;
     const limit =
-      (goal === null ? undefined : GOAL_FOLDS.get(harness)?.limit) ?? TurnOfferSchema.shape.prompt.maxLength;
+      (head.goal === null ? undefined : GOAL_FOLDS.get(harness)?.limit) ?? TurnOfferSchema.shape.prompt.maxLength;
     if (limit === null) throw new Error("the turn offer schema sets no prompt limit");
-    const finish = (prompt: string) => offerPrompt(harness, { turn_id: turnId, prompt, goal });
-    return foldPrompts({ ...head, goal: null }, next, finish, limit);
+    const prompt = foldPrompts(
+      { turnId: head.turn_id, source: this.promptSource(head.turn_id), prompt: own.prompt, goal: null },
+      next,
+      (merged) => offerPrompt(harness, { ...head, prompt: merged }),
+      limit,
+    );
+    return { kind: "Composed", prompt };
   }
 
   private fold(harness: string, turn: TurnRow, waiting: boolean, texts: Texts, lined: Lined[] = []): OfferedPrompt {
@@ -1460,14 +1458,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
       const place = at - 1 - recorded.length;
       const turn = behind[place];
-      if (turn === undefined) {
-        const { model, details } = this.records.presentSession(head.session_id);
-        const own = { model, model_source: details.modelSource };
-        return this.lineCandidate(head, own, lined[place - behind.length], texts, (taken, commit) => {
-          this.leaveLine(taken, head.host_id, head.box_id);
-          join(taken.turnId, commit);
-        });
-      }
+      if (turn === undefined) return this.lineCandidate(head, lined[place - behind.length], texts, join);
       if (!runsAlike(turn, head)) return null;
       const fragment = this.fragmentPrompt(turn, texts);
       if (fragment.kind === "Uncomposable") return null;
@@ -1487,20 +1478,23 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private lineCandidate(
-    head: RunModel,
-    own: RunModel,
+    head: TurnRow,
     lined: Lined | undefined,
     texts: Texts,
-    take: (lined: Lined, commit?: () => void) => void,
+    join: (turnId: string, commit?: () => void) => void,
   ): FoldCandidate | null {
     if (lined === undefined) return null;
-    const runs = lined.model === "" ? own : calledModelOf(lined.model);
+    const { model, details } = this.records.presentSession(head.session_id);
+    const runs = lined.model === "" ? { model, model_source: details.modelSource } : calledModelOf(lined.model);
     const fragment = this.lineFragment(lined, texts);
     if (!runsAlike(runs, head) || fragment.kind === "Uncomposable") return null;
     const { turnId, goal = null } = lined;
     return {
       fragment: { turnId, source: fragment.source, prompt: fragment.prompt, goal },
-      accept: () => take(lined, fragment.commit),
+      accept: () => {
+        this.leaveLine(lined, head.host_id, head.box_id);
+        join(turnId, fragment.commit);
+      },
     };
   }
 
@@ -5251,6 +5245,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): Promise<boolean> {
     const found = this.sessionOrStart(sessionId);
     if (found === null) throw new Error(`turn ${turnId} waits in the line for session ${sessionId}, which is gone`);
+    if (this.sessionBusy(sessionId)) return false;
     const model = this.line.turn(turnId)?.model ?? "";
     const runs = await this.offerModel(tenantId, turnId, found, model === "" ? found : calledModelOf(model));
     if (runs === null) return false;
@@ -5258,12 +5253,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const from =
       found.host_id === "" ? host : ((await hostOf(this.env.DB, tenantId, found.host_id))?.name ?? "removed");
     const read = await this.textsOf(sessionId);
-    if (this.sessionBusy(sessionId)) return false;
-    const written = await this.writeWaiting(found, runs, waiting, read);
+    const written = await this.writeWaiting(found, waiting, read);
     const texts = new Map([...read, ...[...written].map(([each, { text }]) => [each, text] as const)]);
     const now = Date.now();
     const left = this.records.transaction((): Placed | false | null => {
-      const [head, ...rest] = this.linedOf(waiting, written).filter((lined) => written.has(lined.turnId));
+      const [head, ...rest] = this.linedOf(waiting, written);
       const start = this.queuedStartRow("session_id", sessionId);
       const session = this.sessionOrStart(sessionId);
       if (session === null || head?.turnId !== turnId) return null;
@@ -5313,7 +5307,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }
       return warm || isCold(session.state) ? null : session;
     });
-    await this.deleteUnowned(waiting);
     if (left === false) return false;
     if (this.records.session(sessionId) !== null) await this.discardLeftDisk(sessionId, hostId);
     if (left !== null) await this.discardBox(sessionId, left.host_id, left.box_id);
@@ -5396,26 +5389,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async writeWaiting(
-    { session_id: sessionId, persona_id: personaId, harness }: SessionRow,
-    runs: RunModel,
+    { session_id: sessionId, persona_id: personaId }: SessionRow,
     waiting: TurnReady["waiting"],
     texts: Texts,
   ): Promise<Map<string, WrittenPrompt>> {
     const session = this.records.session(sessionId);
     const connectorIds = session?.details.connectorIds ?? personaConnectorIds(this.ctx.storage, personaId);
-    const lined = this.linedOf(waiting).map((each) => ({ ...each, text: this.waitingText(connectorIds, each, texts) }));
-    const [head, ...rest] = lined;
-    if (head === undefined) return new Map();
-    const { turnId, text } = head;
-    const all = new Map([...texts, ...lined.map((each) => [each.turnId, each.text] as const)]);
-    const first = { turnId, source: this.lineFragment(head, all).source, prompt: text.prompt, goal: text.goal ?? null };
-    const together = [head];
-    this.foldedOffer(harness, first, () => {
-      const next = rest[together.length - 1];
-      return this.lineCandidate(runs, runs, next, all, () => next !== undefined && together.push(next));
-    });
-    const written = together.map(async (each) => {
-      return [each.turnId, { text: each.text, column: await this.putTurn(each.turnId, each.text) }] as const;
+    const written = this.linedOf(waiting).map(async (lined) => {
+      const text = this.waitingText(connectorIds, lined, texts);
+      return [lined.turnId, { text, column: await this.putTurn(lined.turnId, text) }] as const;
     });
     return new Map(await Promise.all(written));
   }
@@ -5447,13 +5429,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     throw failed.reason;
   }
 
-  private async deleteUnowned(waiting: TurnReady["waiting"]): Promise<void> {
-    const unowned = waiting.filter(
-      ({ turnId }) => this.records.turn(turnId) === null && this.queuedOwner(turnId) === null,
-    );
-    await this.deleteObjects(unowned.map(({ turnId }) => turnPromptKey(this.tenantName(), turnId)));
-  }
-
   private promptOwed(turnId: string): boolean {
     if (this.line.turn(turnId) !== null) return false;
     return this.records.turn(turnId)?.prompt.startsWith(PROMPT_ON_HOST) ?? this.queuedOwner(turnId) !== null;
@@ -5466,7 +5441,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const written = await Promise.all(
       ended.map(async (each) => ({ ...each, ...(await this.putTurn(each.turnId, each)) })),
     );
-    await this.deleteUnowned(ended);
     this.records.transaction(() => {
       for (const { turnId, prompt, goal } of written) {
         if (this.records.turn(turnId) !== null) this.records.updateTurn(turnId, { prompt, details: { goal } });

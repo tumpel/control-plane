@@ -708,22 +708,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       ),
       triggerId,
     }));
-    const written: (StoredPrompt & { triggerId: string })[] = [];
-    const unwritten = () => {
-      const held = present.filter(({ triggerId }) => wakeTrigger(this.db(), triggerId) !== null);
-      return wakes.filter(
-        (wake) =>
-          repeatedOf(held, wake) === undefined && written.every(({ triggerId }) => triggerId !== wake.triggerId),
-      );
-    };
-    for (let owed = unwritten(); owed.length > 0; owed = unwritten()) {
-      const texts = owed.map(({ triggerId, details: { prompt } }) => ({ triggerId, prompt }));
-      const more = await this.writePrompts(texts).catch((error: unknown) => {
-        this.dropPrompts(this.filesOf(written));
-        throw error;
-      });
-      written.push(...more);
-    }
+    const written = await this.writePrompts(wakes.map(({ triggerId, details: { prompt } }) => ({ triggerId, prompt })));
     const set = this.placeWakes(input, wakes, present, written);
     await this.deleteObjects(
       this.filesOf(written.filter(({ triggerId }) => wakeTrigger(this.db(), triggerId) === null)),

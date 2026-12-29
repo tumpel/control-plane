@@ -133,60 +133,42 @@ test("prompts that ran together all run again after the plan limit, and the deli
   assert.ok(!delivered.prompt.includes("second prompt"));
 });
 
-test("a refused write holds up no other prompt and loses no stop, also after a restart", async (t) => {
-  const { tenant, call, claimOffer, complete, startJob, at, readTurn, send, channel } = await openSigned(t, "taken");
-  const job = await startJob();
-  const next = await send(job.sessionId, "a".repeat(50_000));
-  const other = await send(job.sessionId, "b".repeat(49_950));
-  await tenant().refuseWrites(other);
-  await complete(job);
-  const ran = await claimOffer();
-  assert.deepEqual([ran.turnId, ran.prompt], [next, "a".repeat(50_000)]);
-  assert.equal((await channel().next("TurnStart")).turnId, other);
-
-  await assert.rejects(call("cancelTurn", { turnId: other, cancelledBy: "a person", now: await at() }));
+test("a stop whose prompt cannot be written is not lost, also after a restart", async (t) => {
+  const { tenant, call, startJob, at, readTurn, send, channel } = await openSigned(t, "taken");
+  const { sessionId } = await startJob();
+  const turnId = await send(sessionId, "never ran");
+  await tenant().refuseFiles(turnId);
+  await assert.rejects(call("cancelTurn", { turnId, cancelledBy: "a person", now: await at() }));
   await assert.rejects(tenant().reset());
-  const waiting = [{ turnId: other, prompt: "b".repeat(49_950) }];
-  await channel().send({ type: "TurnReady", sessionId: job.sessionId, waiting });
-  assert.deepEqual((await channel().next("TurnNotWanted")).turnIds, [other]);
-  const { state, prompt } = await readTurn(other);
-  assert.deepEqual([state, prompt], ["Failed", "b".repeat(49_950)]);
+  await channel().send({ type: "TurnReady", sessionId, waiting: [{ turnId, prompt: "never ran" }] });
+  assert.deepEqual((await channel().next("TurnNotWanted")).turnIds, [turnId]);
+  const { state, prompt } = await readTurn(turnId);
+  assert.deepEqual([state, prompt], ["Failed", "never ran"]);
 });
 
-test("a wake set whose last write is refused, after a wake went meanwhile, leaves no file behind", async (t) => {
-  const id = "raced";
+test("a wake set of which one write is refused leaves no row and no file behind", async (t) => {
+  const id = "half-set";
   const { tenant, call, store, foreman, at } = await openSigned(t, id);
   const source = { kind: "GitHub", event: "status", conditions: [] };
-  const setWakes = async (triggers: { triggerId: string; prompt: string }[]) =>
+  const [written, refused] = [newId(), newId()];
+  await tenant().refuseFiles(refused);
+  await assert.rejects(
     call("setWakeTriggers", {
       sessionId: foreman,
       wakeName: "pr-1",
-      triggers: triggers.map((trigger) => ({ ...trigger, source })),
+      triggers: [written, refused].map((triggerId) => ({ triggerId, prompt: triggerId, source })),
       principalId: "principal",
       caller: PERSON,
       now: await at(),
-    });
-  const [held, repeated, added] = [newId(), newId(), newId()];
-  await setWakes([{ triggerId: held, prompt: "kept" }]);
-  await tenant().deleteAtOnce();
-  await tenant().refuseWrites(repeated);
-  await tenant().hold("Write");
-  const set = assert.rejects(
-    setWakes([
-      { triggerId: repeated, prompt: "kept" },
-      { triggerId: added, prompt: "new" },
-    ]),
+    }),
   );
-  await tenant().reached();
-  await call("deleteTrigger", { triggerId: held, now: await at() });
-  await tenant().release();
-  await set;
   assert.deepEqual(await store("SELECT * FROM wake_triggers"), []);
   const staged = async () => {
     const owners = (await promptFilesOf(id)).map((key) => key.split("/")[2] ?? "");
-    return owners.filter((owner) => [held, repeated, added].includes(owner));
+    return owners.filter((owner) => [written, refused].includes(owner));
   };
-  assert.ok((await staged()).includes(added));
+  assert.deepEqual(await staged(), [written]);
+  await tenant().deleteAtOnce();
   await call("getSession", { sessionId: foreman });
   for (let tries = 0; (await staged()).length > 0 && tries < 100; tries += 1) await pause(100);
   assert.deepEqual(await staged(), []);

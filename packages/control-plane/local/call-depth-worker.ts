@@ -84,7 +84,7 @@ export default {
 
 type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Archive" | "Clock" | "Table" | "Judge";
 type Told = { name: string; dueAt?: string; cron?: string; work?: WorkMessage["work"] };
-type Step = "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row" | "Write";
+type Step = "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row";
 type Delivery = { metrics: unknown; stored: boolean };
 type Reset = { messageType: string; when: "Before" | "After" };
 
@@ -178,7 +178,7 @@ export class Tenant extends LiveTenant {
   private deliveries: Delivery[] = [];
   private noticed: () => void = () => undefined;
   private told: Told[] = [];
-  private refusedWrite: string | null = null;
+  private refusedFiles: string | null = null;
   private deletesAtOnce = false;
   private ringsForReal = false;
   private deletionDelays: (number | undefined)[] = [];
@@ -204,13 +204,12 @@ export class Tenant extends LiveTenant {
     const STORE = new Proxy(listing(env.STORE), {
       get: (store, name) => {
         if (name === "get" && this.fails("Read")) return () => Promise.reject(new Error(READ_DEPTH_REACHED));
-        if (name === "put")
-          return async (key: string, value: string, options?: R2PutOptions) => {
-            await this.reach("Write");
-            if (this.refusedWrite !== null && key.includes(this.refusedWrite)) throw new Error("the store refuses");
-            return store.put(key, value, options);
-          };
-        return Reflect.get(store, name).bind(store);
+        const call = Reflect.get(store, name).bind(store);
+        if (name !== "get" && name !== "put") return call;
+        return async (key: string, ...input: unknown[]) => {
+          if (this.refusedFiles !== null && key.includes(this.refusedFiles)) throw new Error("the store refuses");
+          return call(key, ...input);
+        };
       },
     });
     const HOST = this.requests.callsTo(env.HOST, async (method) => {
@@ -350,8 +349,8 @@ export class Tenant extends LiveTenant {
     this.deletesAtOnce = true;
   }
 
-  refuseWrites(owner: string): void {
-    this.refusedWrite = owner;
+  refuseFiles(part: string): void {
+    this.refusedFiles = part;
   }
 
   takeListed(): string[] {
