@@ -529,3 +529,46 @@ test("a steer that a host took but never delivered goes out again when the host 
   const again = await back.next("TurnSteer");
   assert.deepEqual([again.turnId, again.steerId, again.prompt], [turnId, steerId, "left"]);
 });
+
+for (const [told, column] of [
+  [
+    "a write limit",
+    (_turnId: string, at: string) =>
+      `details = json_set(details, '$.rateLimitWakes', json('[{"wakeAt":"${at}","action":"POST","refusedAt":"${at}","attempts":0}]'))`,
+  ],
+  [
+    "refused wake-up triggers",
+    (turnId: string) => `refused_wakes = '{"wakeNames":["pr"],"notice":{"turnId":"${turnId}","wakeNames":["pr"]}}'`,
+  ],
+] as const) {
+  test(`a turn that Tumpel sends itself about ${told} can be read while it waits in the line`, async (t) => {
+    const { store, channel, startNow, complete, turnsOf, sessionOf } = await openLine(t, `own-${told.length}`);
+    const { sessionId } = await startNow();
+    const first = await goTurn(channel(), sessionId);
+    await channel().next("TurnStart");
+    const at = new Date().toISOString();
+    const soon = new Date(Date.now() + 1_000).toISOString();
+    await store(`UPDATE session_records SET ${column(first.turnId, at)} WHERE session_id = '${sessionId}'`);
+    if (told === "a write limit") await complete(first);
+    else
+      await channel().send({
+        type: "TurnFailed",
+        turnId: first.turnId,
+        reason: "PlanLimitReached",
+        detail: "ended",
+        failedAt: at,
+        resetsAt: soon,
+      });
+    const { turnId, prompt } = await channel().next("TurnStart");
+    while ((await turnsOf(sessionId)).length < 2);
+    assert.deepEqual(
+      (await turnsOf(sessionId)).map((turn) => [turn.turnId, turn.state]),
+      [
+        [turnId, "Offered"],
+        [first.turnId, told === "a write limit" ? "Completed" : "Failed"],
+      ],
+    );
+    assert.equal((await sessionOf(sessionId)).state, "Idle");
+    assert.equal((await goTurn(channel(), sessionId, first.boxId)).prompt, prompt);
+  });
+}
