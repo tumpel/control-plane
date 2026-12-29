@@ -1165,7 +1165,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): void;
 
   private readonly drainsTouched = new Set<string>();
-  private readonly deleting = new Map<string, Promise<SessionDeleted>>();
+  protected readonly deleting = new Map<string, Promise<SessionDeleted>>();
 
   private sessionRow(sessionId: string): SessionRow | null {
     const session = this.records.session(sessionId);
@@ -5747,9 +5747,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected async deleteTexts(tenantId: string, sessionId: string): Promise<void> {
     const { DB, STORE } = this.env;
     const owner = { tenantId, sessionId };
-    const { lineCount, storageKeys } = await sessionFiles(DB, owner);
+    const { lineCount, hasOldFiles, storageKeys } = await sessionFiles(DB, owner);
     await this.deleteObjects(storageKeys);
-    if (lineCount < (this.records.session(sessionId)?.lastLineSeq ?? 0))
+    if (hasOldFiles || lineCount < (this.records.session(sessionId)?.lastLineSeq ?? 0))
       await deletePrefix(STORE, transcriptPrefix(tenantId, sessionId));
     await forgetTranscripts(DB, owner);
   }
