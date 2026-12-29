@@ -148,15 +148,7 @@ import { eventCursor, type ListEventsInput, type Listed, listEvents } from "./te
 import { openOrdersOf, serveHost, storeHostMessage } from "./tenant-hosts.ts";
 import type { Question } from "./tenant-line.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
-import {
-  memberRows,
-  SESSION_TAG_LIMIT,
-  type SendRefusedBy,
-  type SentBy,
-  type SessionDeleted,
-  sealContext,
-  type TurnSend,
-} from "./tenant-sessions";
+import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, type SessionDeleted, sealContext } from "./tenant-sessions";
 import { TenantSmartSubscriptions } from "./tenant-smart-subscriptions.ts";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
 import { SEND_TIMEOUT_MS, WorkUnsent, workUnsent } from "./tenant-work.ts";
@@ -230,17 +222,8 @@ type SealedMember = { member: MemberUpdate; sealed: string; kept?: { updatedAt: 
 
 const DEFAULT_PERSONA = { name: "Default", harness: "ClaudeCode" } as const;
 const DEFAULT_SECRET_SET = "Default";
-const DUE_SEND_RETRIES = 10;
-const DUE_SEND_RETRY_BASE_MS = 30_000;
-
-type DueSend = {
-  sender: SentBy;
-  attempts: number;
-  ring: Ring | undefined;
-  take: () => boolean;
-  retry: (at: string) => void;
-  sendFailed: (error: unknown) => void;
-};
+const RESEND_RETRIES = 10;
+const RESEND_RETRY_BASE_MS = 30_000;
 
 type PersonaRow = typeof tenantSchema.personas.$inferSelect & { maxIdleSeconds: number | null };
 
@@ -392,69 +375,45 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     ring: Ring | undefined,
   ): Promise<void> {
     const { turn, attempts } = resend;
+    const { sessionId } = turn;
     const { sender, caller } = this.resentBy(turn);
-    await this.sendDue(tenantId, turn.sessionId, send, caller, hosts, now, {
-      sender,
-      attempts,
-      ring,
-      take: () => takeResend(this.records, turn),
-      retry: (at) => retryResend(this.records, resend, at),
-      sendFailed,
-    });
-  }
-
-  private async sendDue(
-    tenantId: string,
-    sessionId: string,
-    send: TurnSend,
-    caller: TenantInput<"sendTurn">["caller"],
-    hosts: TenantInput<"sendTurn">["hosts"],
-    now: number,
-    due: DueSend,
-  ): Promise<void> {
-    const record = this.sendRefused(caller, hosts, now, due.take);
+    const take = (): boolean => takeResend(this.records, turn);
+    const record = this.sendRefused(caller, hosts, now, take);
     let recording = false;
     const sent = await this.sendTurn(
       tenantId,
       sessionId,
       send,
-      due.sender,
+      sender,
       hosts,
       now,
-      () => (due.take() ? null : { kind: "NotFound" }),
+      () => (take() ? null : { kind: "NotFound" }),
       (launch, session, refusal) => {
-        tryAgainLater(due.ring, refusal);
+        tryAgainLater(ring, refusal);
         recording = true;
         record(launch, session, refusal);
       },
     ).catch((error: unknown) => {
-      if (!recording) due.sendFailed(error);
+      if (!recording) sendFailed(error);
       throw error;
     });
     if (sent.kind === "Sent" || sent.kind === "Stranded" || sent.kind === "Unplaced") return;
-    tryAgainLater(due.ring, sent);
-    if (sent.kind === "Draining" && due.ring === undefined && due.attempts < DUE_SEND_RETRIES) {
-      due.retry(new Date(now + backoff(DUE_SEND_RETRY_BASE_MS, due.attempts)).toISOString());
+    tryAgainLater(ring, sent);
+    if (sent.kind === "Draining" && ring === undefined && attempts < RESEND_RETRIES) {
+      const resendAt = new Date(now + backoff(RESEND_RETRY_BASE_MS, attempts)).toISOString();
+      retryResend(this.records, resend, resendAt);
       await this.armAlarm();
       return;
     }
     const session = await this.readSession(tenantId, sessionId);
     if (session === null) {
-      due.take();
+      take();
       return;
     }
     const failure = sendFailure(sent, sessionId, session, hosts);
     const code = refusalCode(failure) ?? "ImageNotReleased";
-    await this.recordSendRefusal(
-      {
-        tenantId,
-        caller,
-        sessionId,
-        now,
-        refusal: startRefusal(code, failure.problem.detail),
-      },
-      due.take,
-    );
+    const refusal = startRefusal(code, failure.problem.detail);
+    await this.recordSendRefusal({ tenantId, caller, sessionId, now, refusal }, take);
   }
 
   private countWakeRefused(
