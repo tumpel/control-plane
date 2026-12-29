@@ -278,7 +278,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       await this.holdDataKey();
       await this.sealPlaintext();
       reconnectFollowers(this.ctx.getWebSockets());
-      if (boot.kind === "Finished" || !this.clock.handedOverBy(this.env.CF_VERSION_METADATA.id)) await this.handOver();
+      if (boot.kind === "Finished" || this.clock.handedOverBy() !== this.env.CF_VERSION_METADATA.id)
+        await this.handOver();
       if (boot.kind !== "Finished") return;
       await closeRun(this.ctx.storage, this.env.STORE, boot.run);
     });
@@ -287,10 +288,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   async alarm(): Promise<void> {
     await this.opened;
     if (this.recoveryHeld) return;
-    await reportingRows(this.env, this.tenantName(), { operation: "alarm" }, async () => {
-      await this.takeOverWebhooks(this.tenantName());
-      await this.finish();
-    });
+    await reportingRows(this.env, this.tenantName(), { operation: "alarm" }, () => this.finish());
   }
 
   private checkTriggerStart(tenantId: string, trigger: Trigger, now: number): Outcome<HarnessCatalogEntry> {
@@ -612,6 +610,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   }
 
   private async handOver(): Promise<void> {
+    const { id } = this.env.CF_VERSION_METADATA;
     for (const session of this.records.openSessions()) this.sessionStored(null, session);
     this.noteExpiries();
     this.noteDrains();
@@ -620,7 +619,9 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     this.judgeAllDue();
     this.handOverPushes();
     this.startCopy();
-    this.clock.handOverBy(this.env.CF_VERSION_METADATA.id);
+    const taken = this.takeOverWebhooks(this.tenantName(), this.clock.handedOverBy(), id);
+    this.ctx.waitUntil(taken.then(() => this.finish()));
+    this.clock.handOverBy(id);
     await ringTenantAlarm(this.ctx.storage, Date.now());
   }
 

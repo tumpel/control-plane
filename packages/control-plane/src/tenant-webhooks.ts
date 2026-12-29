@@ -3,7 +3,7 @@ import {
   type WebhookDeliveryStatusSchema,
   WebhookEndpointSchema,
 } from "@tumpel/schemas";
-import { and, eq, exists } from "drizzle-orm";
+import { and, eq, exists, isNotNull } from "drizzle-orm";
 import type { z } from "zod";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
@@ -25,6 +25,8 @@ type WebhookDeliveryStatus = z.infer<typeof WebhookDeliveryStatusSchema>;
 
 const { webhookEndpointEvents, webhookEndpoints, webhookFailings } = tenantSchema;
 type TenantDb = DurableDb<typeof tenantSchema>;
+
+const TAKEN_OVER_BY = "webhooksTakenOverBy";
 
 const selectWebhookEndpoints = (db: TenantDb) =>
   db
@@ -149,9 +151,15 @@ export abstract class TenantWebhooks extends TenantSubscriptions {
     });
   }
 
-  protected async takeOverWebhooks(tenantId: string): Promise<void> {
-    const endpoints = selectWebhookEndpoints(durableDb(this.ctx.storage, tenantSchema)).all();
-    await Promise.all(endpoints.map(({ webhookEndpointId }) => this.takeOverWebhook(tenantId, webhookEndpointId)));
+  protected async takeOverWebhooks(tenantId: string, before: string | undefined, versionId: string): Promise<void> {
+    const { kv } = this.ctx.storage;
+    if (kv.get<string>(TAKEN_OVER_BY) !== before) {
+      const refused = selectWebhookEndpoints(durableDb(this.ctx.storage, tenantSchema))
+        .where(isNotNull(webhookFailings.failingSince))
+        .all();
+      await Promise.all(refused.map(({ webhookEndpointId }) => this.takeOverWebhook(tenantId, webhookEndpointId)));
+    }
+    kv.put(TAKEN_OVER_BY, versionId);
   }
 
   private async takeOverWebhook(tenantId: string, webhookEndpointId: string): Promise<void> {
@@ -159,12 +167,8 @@ export abstract class TenantWebhooks extends TenantSubscriptions {
     const sentUpTo = await within(SEND_TIMEOUT_MS, "the webhook sender", sender.sentUpTo());
     const endpoint = this.getWebhookEndpoint(tenantId, webhookEndpointId);
     if (sentUpTo === null || endpoint === null) return;
-    const lastEventId = this.records.lastEventId();
-    this.records.transaction(() => {
-      for (const { eventId } of this.records.eventsAfter(sentUpTo, endpoint.events))
-        this.work.add(`${webhookEndpointId}/${eventId}`, { type: "CallWebhook", webhookEndpointId, eventId });
-    });
-    await within(SEND_TIMEOUT_MS, "the webhook sender", sender.handOver(lastEventId));
+    for (const { eventId } of this.records.eventsAfter(sentUpTo, endpoint.events))
+      this.work.add(`${webhookEndpointId}/${eventId}`, { type: "CallWebhook", webhookEndpointId, eventId });
   }
 
   protected override callListeners(eventId: number, { event }: NewTenantEvent): void {

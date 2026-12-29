@@ -389,6 +389,14 @@ export class Tenant extends LiveTenant {
     return this.ctx.storage.getAlarm();
   }
 
+  runReleaseBefore(): void {
+    this.ctx.storage.kv.put("clockHandedOverBy", "the release before");
+  }
+
+  webhooksTakenOverBy(): string | undefined {
+    return this.ctx.storage.kv.get<string>("webhooksTakenOverBy");
+  }
+
   resetOn(reset: Reset): void {
     this.resets = reset;
   }

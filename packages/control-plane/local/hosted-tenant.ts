@@ -59,6 +59,8 @@ type LocalEnv = {
         ringDue(): Promise<void>;
         takeDeletionDelays(): Promise<(number | undefined)[]>;
         alarmAt(): Promise<number | null>;
+        runReleaseBefore(): Promise<void>;
+        webhooksTakenOverBy(): Promise<string | undefined>;
         resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
         hold(step: "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row"): Promise<void>;
         reached(): Promise<void>;
