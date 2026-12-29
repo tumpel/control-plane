@@ -135,7 +135,6 @@ test("a queued turn waits when its host closes and its credential is refused whi
   void leaves.send(boxGone("full-leaves"));
   await tenant().reached();
   leaves.close();
-  await leaves.closed;
   await store("DELETE FROM secret_set_github_users");
   await tenant().release();
 
@@ -153,7 +152,6 @@ test("a turn that its updating host hands over waits for a host when the next on
   const { turnId } = await updates.next("TurnOffer");
   const gone = await connect("gone", []);
   gone.close();
-  await gone.closed;
   const failedAt = new Date().toISOString();
   await updates.send({ type: "TurnFailed", turnId, reason: "HostUpdating", detail: "updating", failedAt });
   const { sessionId, boxId } = await updates.next("BoxDiscard");

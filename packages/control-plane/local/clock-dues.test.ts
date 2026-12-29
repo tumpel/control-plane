@@ -9,11 +9,16 @@ after(() => harness.close());
 
 const openClocked = async (t: TestContext, tenantId: string) => {
   const crew = await openCrew(t, tenantId);
-  const { tenant, call } = crew;
+  const { tenant, call, channel, foreman } = crew;
+  await tenant().ring();
   const told = async () => new Map((await tenant().takeTold()).map((each) => [each.name, each]));
   return {
     ...crew,
     told,
+    passHeard: async (ms: number, sessionIds: string[] = []): Promise<void> => {
+      await tenant().pass(ms);
+      await channel().beat({ sessionIds: [foreman, ...sessionIds], turnIds: [] });
+    },
     ring: async (rung: Told | undefined, lastTry = false): Promise<void> => {
       assert.ok(rung?.work && rung.dueAt);
       await tenant().due(rung.work, rung.dueAt, lastTry);
@@ -32,7 +37,7 @@ const openClocked = async (t: TestContext, tenantId: string) => {
 };
 
 test("a session stops when its time rings, once, and no alarm is set for it", async (t) => {
-  const { tenant, told, ring, startJob, complete, sessionOf, channel } = await openClocked(t, "steps");
+  const { tenant, told, ring, passHeard, startJob, complete, sessionOf, channel } = await openClocked(t, "steps");
   const job = await startJob({});
   await told();
   await complete(job);
@@ -42,7 +47,7 @@ test("a session stops when its time rings, once, and no alarm is set for it", as
 
   await ring({ ...step, dueAt: new Date(await tenant().pass(0)).toISOString() });
   assert.equal((await sessionOf(job.sessionId)).state, "Idle");
-  await tenant().pass(Date.parse(step.dueAt) - (await tenant().pass(0)));
+  await passHeard(Date.parse(step.dueAt) - (await tenant().pass(0)), [job.sessionId]);
   await ring(step);
   assert.equal((await sessionOf(job.sessionId)).state, "Stopping");
   assert.equal((await channel().next("BoxSuspend")).sessionId, job.sessionId);
@@ -80,7 +85,10 @@ test("a trigger tells the clock each change of its times", async (t) => {
 });
 
 test("the clock hears the stored moment of a cron trigger, also when it has passed", async (t) => {
-  const { tenant, store, told, ring, schedule, sessionOf, foreman, turnsOf } = await openClocked(t, "passed");
+  const { tenant, passHeard, store, told, ring, schedule, sessionOf, foreman, turnsOf } = await openClocked(
+    t,
+    "passed",
+  );
   const minutely = await schedule("minutely", { ...NIGHTLY, expression: "* * * * *" }, foreman);
   const { dueAt } = (await told()).get(`trigger/${minutely}`) ?? {};
   assert.ok(dueAt);
@@ -89,6 +97,7 @@ test("the clock hears the stored moment of a cron trigger, also when it has pass
   await sessionOf(foreman);
   const passed = (await told()).get(`trigger/${minutely}`);
   assert.equal(passed?.dueAt, dueAt);
+  await passHeard(0);
   await ring(passed);
   await ring(passed);
   assert.equal(await turnsOf(foreman), 2);
@@ -97,11 +106,11 @@ test("the clock hears the stored moment of a cron trigger, also when it has pass
 });
 
 test("a cron trigger starts a session when its moment rings, and stays armed", async (t) => {
-  const { tenant, store, told, ring, schedule, claimOffer } = await openClocked(t, "minutely");
+  const { passHeard, store, told, ring, schedule, claimOffer } = await openClocked(t, "minutely");
   const minutely = await schedule("minutely", { ...NIGHTLY, expression: "* * * * *" });
   const armed = (await told()).get(`trigger/${minutely}`);
   assert.ok(armed?.dueAt);
-  await tenant().pass(MINUTE);
+  await passHeard(MINUTE);
   await ring(armed);
   assert.equal((await claimOffer()).prompt, "look");
   const [due] = await store("SELECT due_at AS dueAt FROM trigger_schedule_dues");
@@ -141,7 +150,7 @@ test("a person's change is answered while the clock is down, and the alarm only 
 
 test("a trigger that finds its host offline goes with a later try, and only the last try refuses it", async (t) => {
   const crew = await openClocked(t, "offline");
-  const { tenant, told, ring, reconnect, wakeAt, claimOffer, turnsOf, eventsOf, foreman } = crew;
+  const { tenant, told, ring, reconnect, wakeAt, claimOffer, complete, turnsOf, eventsOf, foreman } = crew;
   const wakes = [];
   for (const name of ["later", "never"]) {
     const triggerId = await wakeAt(foreman, name);
@@ -153,18 +162,23 @@ test("a trigger that finds its host offline goes with a later try, and only the 
   assert.equal(await turnsOf(foreman), 1);
   await reconnect([foreman]);
   await ring(later);
-  assert.match((await claimOffer()).prompt, /look again/);
+  const woken = await claimOffer();
+  assert.match(woken.prompt, /look again/);
+  await complete(woken);
   await tenant().pass(MINUTE);
   await ring(never, true);
   assert.equal((await eventsOf(foreman)).filter((event) => event === "TriggerStartRefused").length, 1);
 });
 
 test("a person's turn that waited for its plan and finds its host silent goes with a later try", async (t) => {
-  const { tenant, told, ring, startJob, fail, claimOffer, turnsOf, channel } = await openClocked(t, "resent");
+  const { tenant, passHeard, told, ring, startJob, fail, claimOffer, turnsOf, channel } = await openClocked(
+    t,
+    "resent",
+  );
   const job = await startJob({});
   await fail(job, new Date((await tenant().pass(0)) + MINUTE).toISOString());
   const resend = (await told()).get(`resend/${job.sessionId}`);
-  await tenant().pass(2 * MINUTE);
+  await passHeard(2 * MINUTE, [job.sessionId]);
   channel().line.answers = false;
   await assert.rejects(ring(resend));
   channel().line.answers = true;

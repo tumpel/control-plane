@@ -371,7 +371,6 @@ test("steers that a host misses without its orders socket go out again oldest fi
   const host = await dial();
   const { turnId } = await goTurn(host, (await startNow()).sessionId);
   host.close();
-  await host.closed;
   const left = await call("steerTurn", { turnId, steer: { prompt: "left" }, now: Date.now() });
   const right = await call("steerTurn", { turnId, steer: { prompt: "right" }, now: Date.now() });
   host.reopen?.();
@@ -417,7 +416,7 @@ test("a steer that its host answers while the snapshot is outstanding stays and 
 test("a wake that its host took too late runs in the warm box, though an older turn is first in line", async () => {
   const { tenant, connect, startNow, send, call } = await openSigned("overtaken");
   const line = newLine();
-  const host = await connect("overtaken", [], 0, { ...SIGNED, line });
+  const host = await connect("overtaken", [], line);
   const { sessionId } = await startNow();
   const first = await goTurn(host, sessionId);
   const { subscription } = await planFor(call, sessionId, { events: ["TurnCompleted"] });

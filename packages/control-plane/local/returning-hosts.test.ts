@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { goTurn } from "../../control-plane-test/test/turns.ts";
+import { claimTurn, goTurn } from "../../control-plane-test/test/turns.ts";
 import { mergeOwnLimits } from "../src/limits.ts";
 import { env, harness, planFor, turnRequests } from "./hosted-tenant.ts";
 import { failure, openLine, PERSON } from "./open-line.ts";
@@ -12,14 +12,13 @@ after(() => harness.close());
 test("a waiting turn keeps its place while its host is gone, and the same question gets the same answer", async (t) => {
   const { startNow, turnOf, sessionOf, waitingTurns, disconnect, reconnect } = await openLine(t, "away");
   const { sessionId } = await startNow();
-  await disconnect();
+  disconnect();
   assert.deepEqual(await waitingTurns(), [0]);
   const back = await reconnect();
   const offer = await goTurn(back, sessionId);
   assert.equal((await turnOf(offer.turnId)).state, "Running");
-  await disconnect();
-  const again = await reconnect([]);
-  assert.equal((await again.next("TurnGo")).offer.turnId, offer.turnId);
+  disconnect();
+  const again = await reconnect([offer.turnId]);
   assert.equal((await turnOf(offer.turnId)).state, "Running");
   assert.equal((await sessionOf(sessionId)).state, "Running");
   await again.send({ type: "TurnReady", sessionId, waiting: [{ turnId: offer.turnId, prompt: offer.prompt }] });
@@ -31,7 +30,7 @@ test("a waiting turn is stopped while its host is gone, and the host's question 
   const { sessionId } = await startNow();
   await goTurn(channel(), sessionId);
   const { turn } = await send(sessionId, "later");
-  await disconnect();
+  disconnect();
   assert.match((await turnOf(turn.turnId)).prompt, /^This prompt waits on host stopped, which doesn't answer now$/);
   assert.equal((await cancel(turn.turnId)).cancelled.kind, "Cancelled");
   assert.equal((await turnOf(turn.turnId)).reason, "Cancelled");
@@ -48,7 +47,7 @@ test("a waiting turn that its host lost ends when the host connects, and the oth
   await goTurn(channel(), sessionId);
   const { turn: kept } = await send(sessionId, "kept");
   const { turn: lost } = await send(sessionId, "lost");
-  await disconnect();
+  disconnect();
   line.turns.delete(lost.turnId);
   const back = await reconnect([sessionId]);
   const ended = await turnOf(lost.turnId);
@@ -70,7 +69,7 @@ test("the events of a subscription whose waiting turn is lost come with its next
   await complete(ran);
   const wake = { type: "WakeSubscription" as const, subscriptionId: subscription.subscriptionId };
   await tenant().wakeSubscription(wake);
-  await disconnect();
+  disconnect();
   line.turns.clear();
   await tenant().takeQueued();
   const back = await reconnect([lead.sessionId, crew.sessionId]);
@@ -88,11 +87,11 @@ test("an event that a silent host doesn't take waits in the control plane until 
   const crew = await startNow();
   const ran = await goTurn(channel(), crew.sessionId);
   await complete(ran);
-  await disconnect();
+  disconnect();
   await tenant().wakeSubscription({ type: "WakeSubscription", subscriptionId: subscription.subscriptionId });
   const back = await reconnect([leading.turnId]);
   await complete(leading);
-  const offer = await back.next("TurnOffer");
+  const offer = await claimTurn(back);
   assert.equal(offer.sessionId, lead.sessionId);
   assert.match(offer.prompt, new RegExp(ran.turnId));
 });
@@ -102,7 +101,7 @@ test("a follow-up that is lost before its session starts still reads failed once
   const { sessionId } = await startNow();
   const { turn: lost } = await send(sessionId, "lost");
   const { turn: kept } = await send(sessionId, "kept");
-  await disconnect();
+  disconnect();
   line.turns.delete(lost.turnId);
   const back = await reconnect([]);
   const failed = await turnOf(lost.turnId);
@@ -119,7 +118,7 @@ test("a host that doesn't say which turns wait in its line keeps its connection,
   const { sessionId } = await startNow();
   const leading = await goTurn(channel(), sessionId);
   const { turn } = await send(sessionId, "lost");
-  await disconnect();
+  disconnect();
   line.turns.clear();
   line.answers = false;
   await reconnect([leading.turnId]);
@@ -127,7 +126,7 @@ test("a host that doesn't say which turns wait in its line keeps its connection,
   assert.equal((await turnOf(leading.turnId)).state, "Completed");
   assert.equal((await turnOf(turn.turnId)).state, "Unknown");
   line.answers = true;
-  await disconnect();
+  disconnect();
   await reconnect([]);
   assert.equal((await turnOf(turn.turnId)).reason, "HostDropped");
 });
@@ -138,7 +137,7 @@ test("a steer that a host took but never delivered goes out again when the host 
   const { turnId } = await goTurn(channel(), sessionId);
   await call("steerTurn", { turnId, steer: { prompt: "left" }, now: Date.now() });
   const { steerId } = await channel().next("TurnSteer");
-  await disconnect();
+  disconnect();
   const back = await reconnect([turnId]);
   const again = await back.next("TurnSteer");
   assert.deepEqual([again.turnId, again.steerId, again.prompt], [turnId, steerId, "left"]);
@@ -176,11 +175,12 @@ test("a wake that Tumpel sends waits for a host that reconnects, and is refused 
   assert.equal((await request(`/v1/crews/${limited}`, { method: "DELETE" })).status, 429);
   await complete(writing);
 
-  await disconnect();
+  disconnect();
   assert.equal((await send(pushed, "from a person")).kind, "Unplaced");
   const { fired: waits } = (await call("triggerFired", { triggerId: "first", ...push, now: Date.now() })) as Fired;
   assert.equal(waits.kind, "Sent");
   const due = await tenant().pass(60_000);
+  await channel().beat({ sessionIds: [pushed, scheduled, limited], turnIds: [] });
   const told = (await tenant().takeTold()).filter(({ work }) =>
     ["TriggerDue", "LimitWakeDue"].includes(work?.type ?? ""),
   );
@@ -189,7 +189,7 @@ test("a wake that Tumpel sends waits for a host that reconnects, and is refused 
   const wakes = `SELECT json_extract(details, '$.rateLimitWakes') AS due FROM session_records WHERE session_id = '${limited}'`;
   assert.deepEqual(await store(wakes), [{ due: "[]" }]);
   const back = await reconnect([]);
-  const offers = [await back.next("TurnOffer"), await back.next("TurnOffer"), await back.next("TurnOffer")];
+  const offers = [await claimTurn(back), await claimTurn(back), await claimTurn(back)];
   const prompts = new Map(offers.map(({ sessionId, prompt }) => [sessionId, prompt]));
   assert.equal(prompts.get(pushed), "pushed");
   assert.equal(prompts.get(scheduled), "scheduled");
@@ -199,9 +199,8 @@ test("a wake that Tumpel sends waits for a host that reconnects, and is refused 
   await goTurn(back, busy);
   const second = [{ triggerId: "second", source, prompt: "pushed" }];
   await call("setWakeTriggers", { sessionId: busy, wakeName: "push", triggers: second, ...by });
-  await disconnect();
-  await call("hostGone", { hostId: "rewoken", heardAt: new Date().toISOString() });
-  const offline = await tenant().pass(0);
+  disconnect();
+  const offline = await tenant().pass(60_000);
   const { fired: refused } = (await call("triggerFired", { triggerId: "second", ...push, now: offline })) as Fired;
   assert.equal(refused.kind, "Refused");
 });

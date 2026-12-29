@@ -869,8 +869,10 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   }
 
   async hostListens(hostId: string): Promise<void> {
-    await this.opened;
-    await this.pushSteersOn(hostId);
+    await this.serveWork("hostListens", async () => {
+      await Promise.all([this.pushSteersOn(hostId), this.endLostTurns(this.tenantName(), hostId)]);
+      await this.finish();
+    });
   }
 
   async hostReported(hostId: string, sent: unknown): Promise<HostReportResult> {

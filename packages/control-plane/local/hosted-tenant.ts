@@ -18,7 +18,7 @@ import { personaFileKey } from "../src/persona-files.ts";
 import { baseManifestKey, CURRENT_RELEASE_KEY, kernelKey, rootfsKey } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { mintTurnToken, TURN_TOKEN_SIGNING_PURPOSE } from "../src/turn-token.ts";
-import type { DueWork, TenantWork, WorkMessage } from "../src/work.ts";
+import type { DueWork, TenantHosts, TenantWork, WorkMessage } from "../src/work.ts";
 import { listenGitHubStub } from "./github-stub.ts";
 import { localBaseManifest, localRelease } from "./release.ts";
 import { supervisorApiAt } from "./supervisor-api.ts";
@@ -30,6 +30,7 @@ type LocalEnv = {
   DB: D1Database;
   TENANT: {
     getByName(name: string): TenantWork &
+      Pick<TenantHosts, "hostListens"> &
       OldTurns & {
         handle(request: object): Promise<object>;
         failNext(

@@ -154,12 +154,12 @@ export const ended = async (turnId: string): Promise<Record<string, unknown>> =>
   return { state, reason: failure?.reason, stored, failed };
 };
 
-export const stopSession = (sessionId: string): Promise<unknown> =>
+export const stopSession = async (sessionId: string): Promise<unknown> =>
   tenantApi(env.TENANT, "tenant").call("stopSession", {
     tenantId: "tenant",
     sessionId,
     cancelledBy: "a person",
-    now: Date.now(),
+    now: await pass(0),
   });
 
 export const pass = (ms: number): Promise<number> => env.HOST.getByName("clock").pass(ms);

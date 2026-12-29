@@ -59,12 +59,10 @@ export const openLine = async (t: TestContext, id: string, line: HostLine = newL
       (await call("cancelTurn", { turnId, cancelledBy: "a person", now: Date.now() })) as {
         cancelled: { kind: string };
       },
-    disconnect: async (): Promise<void> => {
-      channel.close();
-      await channel.closed;
-    },
+    disconnect: (): void => channel.close(),
     reconnect: async (held: string[] = []): Promise<Channel> => {
       channel = await connect(id, held, line);
+      await opened.tenant().hostListens(id);
       return channel;
     },
   };

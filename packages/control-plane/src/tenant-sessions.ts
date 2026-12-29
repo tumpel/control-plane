@@ -3163,7 +3163,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (unnamed.length > 0 && !(await this.unnamedModelHost(hostId))) {
       for (const turn of unnamed) this.requeue(turn.turn_id, turn, this.boxUnborn(turn) ? "Stopped" : "Idle");
     }
-    await this.endLostTurns(tenantId, hostId);
     await this.offerHeld(tenantId, null);
   }
 
@@ -4844,7 +4843,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return (this.hostHeadroom(hostId)?.channel_protocol ?? 0) >= LINE_CHANNEL_PROTOCOL;
   }
 
-  private async endLostTurns(tenantId: string, hostId: string): Promise<void> {
+  protected async endLostTurns(tenantId: string, hostId: string): Promise<void> {
     const waiting = this.line.on(hostId);
     if (waiting.length === 0) return;
     const kept = this.speaksLine(hostId) ? await this.line.kept(hostId, waiting) : [];

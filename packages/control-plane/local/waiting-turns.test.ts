@@ -31,7 +31,6 @@ test("a turn sent while its host restarts waits, can be cancelled, and is offere
   });
   assert.equal((await sessionOf(sessionId)).state, "Idle");
   before.close();
-  await before.closed;
 
   const request = await turnRequests("restarts", "caller", Date.now());
   const cancelled = await sendAs(request, sessionId);
@@ -69,7 +68,6 @@ test("a turn that waits for a host that is gone runs on another host when its wo
   const away = await connect("other-stored", ["caller"]);
   t.after(away.close);
   before.close();
-  await before.closed;
 
   const waiting = await sendAs(await turnRequests("stored", "caller", Date.now()), sessionId);
   await call("hostGone", { hostId: "home-stored", heardAt: iso() });
@@ -102,7 +100,6 @@ test("a turn that waits for a host that is gone stays on that host when its work
   const away = await connect("other-unstored", ["caller"]);
   t.after(away.close);
   before.close();
-  await before.closed;
 
   const waiting = await sendAs(await turnRequests("unstored", "caller", Date.now()), sessionId);
   await call("hostGone", { hostId: "home-unstored", heardAt: iso() });
@@ -133,7 +130,6 @@ test("a turn whose host is marked gone during its offer moves on the next heartb
   const away = await connect("other-midway", ["caller"]);
   t.after(away.close);
   before.close();
-  await before.closed;
   await away.beat({ sessionIds: ["caller"], turnIds: ["caller"] });
 
   const request = await turnRequests("midway", "caller", Date.now());
@@ -165,7 +161,6 @@ test("a turn that waits for its restarting host ends HostRevoked when that host 
   });
   assert.equal((await sessionOf(sessionId)).state, "Idle");
   before.close();
-  await before.closed;
 
   const { turnId } = await sendAs(await turnRequests("revoked", "caller", Date.now()), sessionId);
   const now = Date.now();

@@ -25,7 +25,7 @@ const archiveAndDelete = async (sessionId: string): Promise<void> => {
   await store("CREATE TABLE queued_deletions (storage_key TEXT NOT NULL)");
   await store(`CREATE TRIGGER queued_deletion AFTER INSERT ON snapshot_deletions
     BEGIN INSERT INTO queued_deletions VALUES (NEW.storage_key); END`);
-  const input = { tenantId: "tenant", sessionId, now: Date.now() };
+  const input = { tenantId: "tenant", sessionId, now: await pass(0) };
   const { archived } = await tenantApi(env.TENANT, "tenant").call("archiveSession", input);
   assert.equal(archived.kind, "Archived");
   const { keys } = await rowsIn(
@@ -65,11 +65,11 @@ const setStatus = async (id: string, status: "Active" | "Inactive"): Promise<unk
     now: await pass(0),
   });
 
-const deleteConfiguration = (id: string): Promise<{ deleted: boolean }> =>
+const deleteConfiguration = async (id: string): Promise<{ deleted: boolean }> =>
   tenantApi(env.TENANT, "tenant").call("deletePrebuildConfiguration", {
     tenantId: "tenant",
     prebuildConfigurationId: id,
-    now: Date.now(),
+    now: await pass(0),
   });
 
 const prebuildState = (id: string): Promise<Record<string, unknown>> =>

@@ -161,7 +161,7 @@ test("a steer whose host reconnects before it answers goes out again with the sa
   };
   const steering = call("steerTurn", { turnId, steer: { prompt: "left" }, now: Date.now() });
   await arrived.promise;
-  await disconnect();
+  disconnect();
   const { steerId } = await (await reconnect([turnId])).next("TurnSteer");
   await channel().send({ type: "TurnSteerDelivered", turnId, steerId });
   assert.partialDeepStrictEqual(await steering, { sent: { kind: "Sent", steer: { steerId, state: "Delivered" } } });
