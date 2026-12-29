@@ -89,6 +89,7 @@ import type { z } from "zod";
 import { accessVerifier, type Verification, type Verify } from "./access";
 import { handleArbiters } from "./arbiters.ts";
 import { boundedTo } from "./bounded-detail.ts";
+import { logRefused } from "./budgets.ts";
 import { CHANNEL_PATH } from "./channel/protocol.ts";
 import { handleClaudeSetups } from "./claude-setups";
 import { idOf } from "./client-rate.ts";
@@ -265,8 +266,10 @@ import { requestFailed } from "./problems.ts";
 import { handlePushSubscriptions } from "./push-subscriptions.ts";
 import {
   admitCaller,
-  type EdgeGuard,
+  type BudgetEnv,
   guardAddress,
+  guardCaller,
+  guardIngress,
   nameCall,
   nameCaller,
   nameOpenCall,
@@ -310,7 +313,7 @@ export { Tenant } from "./tenant";
 export { TenantMetrics } from "./tenant-metrics";
 export { WebhookSender } from "./webhook-sender.ts";
 
-export interface Env extends SignerEnv, MetricSinkEnv {
+export interface Env extends SignerEnv, MetricSinkEnv, BudgetEnv {
   R2_BUCKET_NAME: string;
   R2_ACCESS_KEY_ID?: string;
   R2_SECRET_ACCESS_KEY?: string;
@@ -339,7 +342,6 @@ export interface Env extends SignerEnv, MetricSinkEnv {
   TUMPEL_SETTINGS: unknown;
   OPERATOR_TENANT_ID?: string;
   TUMPEL_RECOVERY?: unknown;
-  EDGE_GUARD: EdgeGuard;
   ACCESS_ISSUER: string;
   ACCESS_AUD: string;
   ACCESS_PROOF_COMMON_NAME?: string;
@@ -443,7 +445,10 @@ const turnCaller = async (env: Env, token: string, now: number): Promise<SignedI
     await keyStoreOf(env).signingKey(TURN_TOKEN_SIGNING_PURPOSE),
     token,
     now,
-    async (tenantId, turnId) => (await tenantApi(env.TENANT, tenantId).call("getTurn", { tenantId, turnId })).turn,
+    async ({ tenantId, sessionId, turnId }) => {
+      await guardCaller(env, tenantId, "Session", sessionId);
+      return (await tenantApi(env.TENANT, tenantId).call("getTurn", { tenantId, turnId })).turn;
+    },
   );
 
 const PERSONA_ROUTE = /^\/v1\/personas\/[^/]+$/;
@@ -538,7 +543,7 @@ const deviceCaller = async (request: Request, env: Env): Promise<Caller | Respon
   const token = connectorTokens.get(request) ?? bearerOf(request);
   const now = Date.now();
   const caller =
-    (await callerForDeviceToken(env.DB, token, now)) ??
+    (await callerForDeviceToken(env.DB, token, now, (caller) => nameCaller(env, caller))) ??
     (await callerForAccessToken(env.DB, token, now)) ??
     (await turnCaller(env, token, now));
   if (caller === null) {
@@ -2046,7 +2051,7 @@ const mcpCaller = async (request: Request, env: Env): Promise<Caller | Response>
   const now = Date.now();
   const caller =
     (await callerForAccessToken(env.DB, token, now)) ??
-    (await callerForDeviceToken(env.DB, token, now)) ??
+    (await callerForDeviceToken(env.DB, token, now, (caller) => nameCaller(env, caller))) ??
     (await turnCaller(env, token, now));
   if (caller === null) {
     return mcpRefusal(
@@ -2462,7 +2467,6 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
     const download = await handleReleaseDownload(request, url, env);
     if (download) return download;
   }
-  await guardAddress(env, request);
   if (wantsHtml(request)) {
     return htmlPage(env, url, 404, (links) => noSuchPage(links, url.pathname));
   }
@@ -2475,7 +2479,11 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
 };
 
 const logged = (env: Env, answered: Response): Response => {
-  const { call, tenantId, client, turnId } = senderOf(env);
+  const { call, tenantId, client, turnId, refused } = senderOf(env);
+  if (refused !== null) {
+    logRefused(refused);
+    return answered;
+  }
   console.log(
     JSON.stringify({
       message: "RequestAnswered",
@@ -2490,14 +2498,21 @@ const logged = (env: Env, answered: Response): Response => {
   return answered;
 };
 
-const answer = async (request: Request, url: URL, env: Env): Promise<Response> => {
+const answerCounted = async (request: Request, url: URL, env: Env): Promise<Response> => {
   if (url.hostname === env.ISSUER_HOSTNAME) return handleIssuerHost(request, url, env);
-  if (request.method === "OPTIONS") return noContent();
   const bounded = await withinBodyBound(request, bodyBoundOf(request.method, url.pathname));
   if (!(bounded instanceof Response)) return routeRequest(bounded, url, env);
   refuseBody(env, bounded);
   await routeRequest(request, url, env);
   return bounded;
+};
+
+const answer = async (request: Request, url: URL, env: Env): Promise<Response> => {
+  await guardIngress(env, request);
+  if (request.method === "OPTIONS" && url.hostname !== env.ISSUER_HOSTNAME) return noContent();
+  const answered = await answerCounted(request, url, env);
+  await guardAddress(env, request);
+  return answered;
 };
 
 const statusClass = (status: number): "1xx" | "2xx" | "3xx" | "4xx" | "5xx" => {

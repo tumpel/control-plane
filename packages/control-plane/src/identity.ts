@@ -14,7 +14,7 @@ import { type CentralDb, centralDb } from "./db/client.ts";
 import { boundValue, singleRow } from "./db/values.ts";
 import { derivedId, newId } from "./id.ts";
 import type { TenantTier } from "./limits.ts";
-import { verifyTurnToken } from "./turn-token.ts";
+import { type TurnClaims, verifyTurnToken } from "./turn-token.ts";
 
 export type Whoami = z.infer<typeof WhoamiSchema>;
 export type Membership = z.infer<typeof MembershipSchema>;
@@ -175,6 +175,7 @@ export const callerForDeviceToken = async (
   binding: D1Database,
   token: string,
   now: number,
+  admit: (caller: SignedInCaller) => Promise<void>,
 ): Promise<SignedInCaller | null> => {
   if (!TOKEN_PATTERN.test(token)) return null;
   const db = centralDb(binding);
@@ -195,13 +196,15 @@ export const callerForDeviceToken = async (
     .where(eq(devices.tokenSha256, await sha256Hex(token)))
     .get();
   if (row === undefined) return null;
-  if (now - row.lastUsedAt >= LAST_USED_RESOLUTION_MS) {
-    await db.update(devices).set({ lastUsedAt: now }).where(eq(devices.deviceId, row.deviceId)).run();
-  }
-  return {
+  const caller: SignedInCaller = {
     ...personCaller(row.tenantId, row.principalId, PrincipalRoleSchema.parse(row.role)),
     client: { kind: "Device", deviceId: row.deviceId, name: row.name },
   };
+  await admit(caller);
+  if (now - row.lastUsedAt >= LAST_USED_RESOLUTION_MS) {
+    await db.update(devices).set({ lastUsedAt: now }).where(eq(devices.deviceId, row.deviceId)).run();
+  }
+  return caller;
 };
 
 export const callerForTurnToken = async (
@@ -209,11 +212,11 @@ export const callerForTurnToken = async (
   key: CryptoKey,
   token: string,
   now: number,
-  readTurn: (tenantId: string, turnId: string) => Promise<{ sessionId: string; state: string } | null>,
+  readTurn: (claims: TurnClaims) => Promise<{ sessionId: string; state: string } | null>,
 ): Promise<SignedInCaller | null> => {
   const claims = await verifyTurnToken(key, token, now);
   if (claims === null) return null;
-  const turn = await readTurn(claims.tenantId, claims.turnId);
+  const turn = await readTurn(claims);
   if (turn?.state !== "Running" || turn.sessionId !== claims.sessionId) return null;
   const membership = await membershipRole(centralDb(db), claims.tenantId, claims.principalId);
   if (membership === undefined) return null;

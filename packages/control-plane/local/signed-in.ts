@@ -26,7 +26,7 @@ type LocalTenant = {
   handle(request: TenantRequest): Promise<TenantResponse>;
 };
 type LocalEnv = {
-  DB: { prepare(query: string): { run(): Promise<unknown> } };
+  DB: { prepare(query: string): { run(): Promise<unknown>; first(): Promise<Record<string, unknown> | null> } };
   HOST: { getByName(name: string): { pass(ms: number, hostId: string): Promise<number> } };
   TENANT: { getByName(name: string): LocalTenant };
 };
@@ -64,7 +64,21 @@ const listenRecorder = async (points: Point[]): Promise<string> => {
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 };
 
-export const openWorker = async (edgeLimit: number, vars: Record<string, unknown> = {}) => {
+type Budgets = Partial<Record<string, number>>;
+
+const withBudgets = <C extends { ratelimits: { name: string; simple: object }[] }>(
+  config: C,
+  budget: number,
+  others: Budgets,
+): C => ({
+  ...config,
+  ratelimits: config.ratelimits.map((limited) => ({
+    ...limited,
+    simple: { ...limited.simple, limit: others[limited.name] ?? budget },
+  })),
+});
+
+export const openWorker = async (budget: number, vars: Record<string, unknown> = {}, others: Budgets = {}) => {
   const config = unstable_readConfig({ config: `${root}/wrangler.jsonc` });
   const gitHub = await listenGitHubStub();
   const points: Point[] = [];
@@ -73,15 +87,11 @@ export const openWorker = async (edgeLimit: number, vars: Record<string, unknown
     workers: [
       {
         config: {
-          ...config,
+          ...withBudgets(config, budget, others),
           main: "local/clocked-worker.ts",
           triggers: { crons: [] },
           analytics_engine_datasets: [],
           services: [{ binding: "METRICS", service: "metrics-recorder" }],
-          ratelimits: config.ratelimits.map((edge: { simple: object }) => ({
-            ...edge,
-            simple: { ...edge.simple, limit: edgeLimit },
-          })),
           vars: {
             ...config.vars,
             DASHBOARD_ORIGIN: "http://dashboard.localhost",
@@ -101,7 +111,7 @@ export const openWorker = async (edgeLimit: number, vars: Record<string, unknown
           vars: { RECORDER_ORIGIN: await listenRecorder(points) },
         },
       },
-      supervisorApiAt(),
+      { config: withBudgets(supervisorApiAt().config, budget, others) },
     ],
   });
   const worker = harness.getWorker();

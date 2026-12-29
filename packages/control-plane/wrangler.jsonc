@@ -76,7 +76,16 @@
       "deviceSlowDownStepSeconds": 5
     }
   },
-  "ratelimits": [{ "name": "EDGE_GUARD", "namespace_id": "1005", "simple": { "limit": 30000, "period": 60 } }],
+  "ratelimits": [
+    { "name": "EDGE_GUARD", "namespace_id": "1005", "simple": { "limit": 30000, "period": 60 } },
+    { "name": "ADDRESS_BUDGET", "namespace_id": "1013", "simple": { "limit": 300, "period": 60 } },
+    { "name": "SIGN_IN_BUDGET", "namespace_id": "1006", "simple": { "limit": 150, "period": 60 } },
+    { "name": "DEVICE_BUDGET", "namespace_id": "1007", "simple": { "limit": 350, "period": 60 } },
+    { "name": "SESSION_BUDGET", "namespace_id": "1008", "simple": { "limit": 750, "period": 60 } },
+    { "name": "MCP_BUDGET", "namespace_id": "1009", "simple": { "limit": 450, "period": 60 } },
+    { "name": "WEBHOOK_BUDGET", "namespace_id": "1010", "simple": { "limit": 800, "period": 60 } },
+    { "name": "TENANT_LIMIT", "namespace_id": "1012", "simple": { "limit": 2000, "period": 60 } }
+  ],
   "durable_objects": {
     "bindings": [
       { "name": "TENANT", "class_name": "Tenant" },
@@ -170,7 +179,16 @@
           "deviceSlowDownStepSeconds": 5
         }
       },
-      "ratelimits": [{ "name": "EDGE_GUARD", "namespace_id": "2005", "simple": { "limit": 30000, "period": 60 } }],
+      "ratelimits": [
+        { "name": "EDGE_GUARD", "namespace_id": "2005", "simple": { "limit": 30000, "period": 60 } },
+        { "name": "ADDRESS_BUDGET", "namespace_id": "2013", "simple": { "limit": 300, "period": 60 } },
+        { "name": "SIGN_IN_BUDGET", "namespace_id": "2006", "simple": { "limit": 150, "period": 60 } },
+        { "name": "DEVICE_BUDGET", "namespace_id": "2007", "simple": { "limit": 350, "period": 60 } },
+        { "name": "SESSION_BUDGET", "namespace_id": "2008", "simple": { "limit": 750, "period": 60 } },
+        { "name": "MCP_BUDGET", "namespace_id": "2009", "simple": { "limit": 450, "period": 60 } },
+        { "name": "WEBHOOK_BUDGET", "namespace_id": "2010", "simple": { "limit": 800, "period": 60 } },
+        { "name": "TENANT_LIMIT", "namespace_id": "2012", "simple": { "limit": 2000, "period": 60 } }
+      ],
       "durable_objects": {
         "bindings": [
           { "name": "TENANT", "class_name": "Tenant" },
