@@ -97,6 +97,7 @@ for (const { failure, reason, subscribed, refused } of [
     const turn = await turnOf(queued.turnId);
     assert.deepEqual({ state: turn.state, reason: turn.reason }, { state: "Failed", reason });
     assert.deepEqual(await store("SELECT * FROM offer_tries"), []);
+    await tenant().failNext(failure, 0);
     const { subscriptionId } = subscription;
     const read = (await call("getSubscription", { subscriptionId })) as { subscription: { state: string } };
     assert.equal(read.subscription.state, subscribed);

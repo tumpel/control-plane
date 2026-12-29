@@ -15,7 +15,7 @@ import { and, count, eq, lte, type SQL, sql } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
-import type { ConfigTrigger } from "./configs.ts";
+import type { ConfigTrigger, ConfigWrite } from "./configs.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { inJsonList } from "./db/values.ts";
@@ -26,7 +26,7 @@ import { newId } from "./id.ts";
 import { WAKE_TRIGGER_LIMITS } from "./limits.ts";
 import { absentKey, keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { SettingsUnreadError, UNNAMED_MODEL } from "./persona-model.ts";
-import { promptKey, readPrompt, shownText } from "./prompts.ts";
+import { promptKey, readPrompt, type StoredPrompt, shownText } from "./prompts.ts";
 import { forgetRefusedWakes, wakeAccepted } from "./refused-wakes.ts";
 import { placed, sendFailure, sessionNotFound } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
@@ -101,13 +101,16 @@ const wakeOf = (
   },
 });
 
-const contentOf = (
-  { name, source, event, details }: Omit<WakeTrigger, "triggerId">,
-  prompt: string | undefined = details.prompt,
-): string => {
+const contentOf = ({ name, source, event, details }: WakeTrigger): string => {
   const { promptId: _promptId, ...content } = WakeTriggerDetailsSchema.parse(details);
-  return JSON.stringify([name, source, event, { ...content, prompt }]);
+  return JSON.stringify([name, source, event, content]);
 };
+
+const repeatedOf = (present: WakeTrigger[], wake: WakeTrigger): WakeTrigger | undefined =>
+  present.find((stored) => contentOf(stored) === contentOf(wake));
+
+type ConfigText = StoredPrompt & { triggerId: string };
+export type ConfigTexts = ReadonlyMap<ConfigWrite, ConfigText>;
 
 type PlacedRefusal = { kind: "ConnectorNotAttached"; place: number } | Extract<WakeSet, { kind: "LimitReached" }>;
 
@@ -605,13 +608,28 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return durableDb(this.ctx.storage, tenantSchema);
   }
 
-  protected createTrigger(
+  protected async createTrigger(
     tenantId: string,
     create: TriggerCreate,
     principalId: string,
     now: number,
     caller: TenantInput<"createTrigger">["caller"],
-  ): Created {
+  ): Promise<Created> {
+    const triggerId = newId();
+    const text = await this.writePrompt(triggerId, { prompt: create.prompt });
+    const refused = this.addTrigger(triggerId, { ...create, ...text }, principalId, now, caller);
+    if (refused === null) return { kind: "Created", trigger: this.presentTrigger(tenantId, triggerId) };
+    await this.deleteObjects(this.filesOf([{ triggerId, promptId: text.promptId }]));
+    return refused;
+  }
+
+  private addTrigger(
+    triggerId: string,
+    create: TriggerCreate & StoredPrompt,
+    principalId: string,
+    now: number,
+    caller: TenantInput<"createTrigger">["caller"],
+  ): Exclude<Created, { kind: "Created" }> | null {
     if (!this.personaHeld(create.personaId)) return { kind: "PersonaNotFound" };
     const { sessionId, handover } = create;
     if (handover !== undefined) {
@@ -624,7 +642,6 @@ export abstract class TenantTriggers extends TenantWebhooks {
     }
     const wokenId = sessionId ?? handover?.sessionId;
     if (this.triggerNameTaken(create.name)) return { kind: "NameTaken" };
-    const triggerId = newId();
     if (wokenId === undefined) {
       this.records.transaction(() => this.insertTrigger(triggerId, create, principalId, now));
     } else {
@@ -632,17 +649,17 @@ export abstract class TenantTriggers extends TenantWebhooks {
       this.insertWake(triggerId, wokenId, create, { principalId, armedBySessionId }, now);
       if (sessionId !== undefined) wakeAccepted(this.records, sessionId, create.name);
     }
-    return { kind: "Created", trigger: this.presentTrigger(tenantId, triggerId) };
+    return null;
   }
 
   private insertWake(
     triggerId: string,
     sessionId: string,
-    { name, source, prompt, personaId, model, handover }: TriggerCreate,
+    { name, source, prompt, promptId, personaId, model, handover }: TriggerCreate & StoredPrompt,
     by: { principalId: string; armedBySessionId: string | undefined },
     now: number,
   ): void {
-    const shared = { ...by, prompt, personaId, model };
+    const shared = { ...by, prompt, promptId, personaId, model };
     if (source.kind === "Schedule") {
       const { when, repository } = source;
       const dueAt = nextScheduleDue(when, now);
@@ -664,24 +681,47 @@ export abstract class TenantTriggers extends TenantWebhooks {
     this.storeWakes(sessionId, held, [...held, wake], now, () => insertWakeTrigger(this.db(), { ...wake, triggerId }));
   }
 
-  private async wakeTexts(sessionId: string, wakeName: string): Promise<Map<string, string>> {
+  private async wakesWithText(sessionId: string, wakeName: string): Promise<WakeTrigger[]> {
     const held = this.heldWakes().filter((wake) => wake.sessionId === sessionId && wake.wakeName === wakeName);
     const wakes = held.flatMap(({ triggerId }) => wakeTrigger(this.db(), triggerId) ?? []);
-    const shown = wakes.map((wake) => triggerOfWake(this.tenantName(), wake));
-    await Promise.all(shown.map((trigger) => readPrompt(this.env.STORE, trigger)));
-    return new Map(shown.map(({ triggerId, prompt }) => [triggerId, prompt]));
+    const texts = wakes.map(async (wake) => {
+      const shown = triggerOfWake(this.tenantName(), wake);
+      await readPrompt(this.env.STORE, shown);
+      return { ...wake, details: { ...wake.details, prompt: shown.prompt } };
+    });
+    return Promise.all(texts);
   }
 
-  protected async setWakeTriggers({
-    tenantId,
-    sessionId,
-    wakeName,
-    triggers: wanted,
-    principalId,
-    caller,
-    now,
-  }: TenantInput<"setWakeTriggers">): Promise<WakeSet> {
-    const texts = await this.wakeTexts(sessionId, wakeName);
+  protected async setWakeTriggers(input: TenantInput<"setWakeTriggers">): Promise<WakeSet> {
+    const { sessionId, wakeName, triggers: wanted, principalId, caller, now } = input;
+    const present = await this.wakesWithText(sessionId, wakeName);
+    const session = this.records.session(sessionId);
+    if (session === null) return { kind: "NotFound" };
+    const armedBySessionId = caller.kind === "Turn" ? caller.sessionId : undefined;
+    const { personaId } = session;
+    const wakes = wanted.map(({ triggerId, source, prompt }, index) => ({
+      ...wakeOf(
+        { sessionId, wakeName, name: `wake-${sessionId}-${wakeName}-${index + 1}` },
+        source,
+        { principalId, armedBySessionId, prompt, personaId, model: undefined },
+        now,
+      ),
+      triggerId,
+    }));
+    const written = await this.writePrompts(wakes.map(({ triggerId, details: { prompt } }) => ({ triggerId, prompt })));
+    const set = this.placeWakes(input, wakes, present, written);
+    await this.deleteObjects(
+      this.filesOf(written.filter(({ triggerId }) => wakeTrigger(this.db(), triggerId) === null)),
+    );
+    return set;
+  }
+
+  private placeWakes(
+    { tenantId, sessionId, wakeName, triggers: wanted, caller, now }: TenantInput<"setWakeTriggers">,
+    wakes: WakeTrigger[],
+    present: WakeTrigger[],
+    written: (StoredPrompt & { triggerId: string })[],
+  ): WakeSet {
     const session = this.records.session(sessionId);
     if (session === null) return { kind: "NotFound" };
     const ended = endedState(session);
@@ -701,17 +741,6 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (untargeted?.kind === "LimitReached" && caller.kind === "Turn") this.wakeRefused(caller, wakeName);
     if (untargeted !== null) return untargeted;
 
-    const armedBySessionId = caller.kind === "Turn" ? caller.sessionId : undefined;
-    const { personaId } = session;
-    const wakes = wanted.map(({ triggerId, source, prompt }, index) => ({
-      ...wakeOf(
-        { sessionId, wakeName, name: `wake-${sessionId}-${wakeName}-${index + 1}` },
-        source,
-        { principalId, armedBySessionId, prompt, personaId, model: undefined },
-        now,
-      ),
-      triggerId,
-    }));
     const listed = this.listedTriggers();
     const named = db
       .select({ triggerId: listed.triggerId, name: listed.name, lastRunAt: listed.lastRunAt })
@@ -728,10 +757,14 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const refused = wakes.findIndex((wake) => taken.includes(wake.name));
     if (refused !== -1) return { kind: "NameTaken", place: refused + 1 };
 
-    const current = replaced.flatMap((id) => wakeTrigger(db, id) ?? []);
-    const set = wakes.map(
-      (wake) => current.find((stored) => contentOf(stored, texts.get(stored.triggerId)) === contentOf(wake)) ?? wake,
-    );
+    const kept = present.filter(({ triggerId }) => replaced.includes(triggerId));
+    const set = wakes.map((wake) => {
+      const { prompt, promptId } = {
+        ...wake.details,
+        ...written.find(({ triggerId }) => triggerId === wake.triggerId),
+      };
+      return repeatedOf(kept, wake) ?? { ...wake, details: { ...wake.details, prompt, promptId } };
+    });
     const removedTriggerIds = replaced.filter((id) => set.every((wake) => wake.triggerId !== id));
     this.storeWakes(sessionId, held, [...others, ...set], now, () => {
       if (removedTriggerIds.length > 0) {
@@ -806,13 +839,28 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return refusal;
   }
 
-  protected updateTrigger(
+  protected async updateTrigger(
     tenantId: string,
     triggerId: string,
     patch: TriggerPatch,
     principalId: string,
     now: number,
-  ): Updated {
+  ): Promise<Updated> {
+    const text = patch.prompt === undefined ? null : await this.writePrompt(triggerId, { prompt: patch.prompt });
+    const refused = this.changeTrigger(tenantId, triggerId, patch, text, principalId, now);
+    if (refused === null) return { kind: "Updated", trigger: this.presentTrigger(tenantId, triggerId) };
+    if (text !== null) await this.deleteObjects(this.filesOf([{ triggerId, promptId: text.promptId }]));
+    return refused;
+  }
+
+  private changeTrigger(
+    tenantId: string,
+    triggerId: string,
+    patch: TriggerPatch,
+    text: StoredPrompt | null,
+    principalId: string,
+    now: number,
+  ): Exclude<Updated, { kind: "Updated" }> | null {
     const current = this.getTrigger(tenantId, triggerId);
     if (current === null) return { kind: "NotFound" };
     if (current.sessionId !== undefined || current.handover !== undefined) return { kind: "Targeted" };
@@ -823,14 +871,15 @@ export abstract class TenantTriggers extends TenantWebhooks {
     this.records.transaction(() =>
       this.replaceTrigger(
         triggerId,
-        { ...current, ...patch, prompt: patch.prompt },
+        { ...current, ...patch },
+        text,
         patch.source === undefined,
         current.source,
         principalId,
         writtenAt,
       ),
     );
-    return { kind: "Updated", trigger: this.presentTrigger(tenantId, triggerId) };
+    return null;
   }
 
   protected deleteTrigger(triggerId: string): boolean {
@@ -851,10 +900,24 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return { kind: "Drop", triggerId };
   }
 
+  protected async writeConfigTexts(writes: ConfigWrite[]): Promise<ConfigTexts> {
+    const texts = writes.flatMap((write) => {
+      if (write.kind !== "CreateTrigger" && write.kind !== "UpdateTrigger") return [];
+      const triggerId = write.kind === "CreateTrigger" ? newId() : write.triggerId;
+      return [{ write, triggerId, prompt: write.trigger.prompt }];
+    });
+    return new Map((await this.writePrompts(texts)).map(({ write, ...text }) => [write, text]));
+  }
+
+  protected deleteConfigTexts(texts: ConfigTexts): Promise<void> {
+    return this.deleteObjects(this.filesOf([...texts.values()]));
+  }
+
   protected writeConfigTrigger(
     tenantId: string,
-    triggerId: string | null,
+    creates: boolean,
     trigger: ConfigTrigger,
+    text: ConfigText | undefined,
     principalId: string,
     now: number,
   ): TriggerRouteDelta {
@@ -867,16 +930,17 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (persona === undefined) {
       throw new Error(`trigger ${trigger.name} names persona ${personaName}, which the apply did not hold`);
     }
-    const write = { ...fields, personaId: persona.personaId };
-    if (triggerId === null) {
-      const createdId = newId();
-      this.insertTrigger(createdId, write, principalId, now);
+    if (text === undefined) throw new Error(`trigger ${trigger.name} is applied before its prompt was written`);
+    const { triggerId } = text;
+    const write = { ...fields, ...text, personaId: persona.personaId };
+    if (creates) {
+      this.insertTrigger(triggerId, write, principalId, now);
       return write.source.kind === "Schedule"
         ? null
-        : { kind: "Project", trigger: this.presentTrigger(tenantId, createdId) };
+        : { kind: "Project", trigger: this.presentTrigger(tenantId, triggerId) };
     }
     const previous = this.previousSource(tenantId, triggerId, trigger.name);
-    this.replaceTrigger(triggerId, write, false, previous, principalId, now, true);
+    this.replaceTrigger(triggerId, write, text, false, previous, principalId, now, true);
     const updated = this.presentTrigger(tenantId, triggerId);
     if (updated.source.kind !== "Schedule") return { kind: "Project", trigger: updated };
     if (previous.kind !== "Schedule") return { kind: "Drop", triggerId, updatedAt: updated.updatedAt };
@@ -1165,7 +1229,12 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return this.db().select().from(listed).where(eq(listed.name, name)).get() !== undefined;
   }
 
-  private insertTrigger(triggerId: string, trigger: TriggerCreate, principalId: string, now: number): void {
+  private insertTrigger(
+    triggerId: string,
+    trigger: TriggerCreate & StoredPrompt,
+    principalId: string,
+    now: number,
+  ): void {
     const { source } = trigger;
     this.db()
       .insert(triggers)
@@ -1177,6 +1246,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
         model: trigger.model ?? UNNAMED_MODEL,
         modelNamed: Number(trigger.model !== undefined),
         prompt: trigger.prompt,
+        promptId: trigger.promptId,
         principalId,
         createdAt: now,
         updatedAt: now,
@@ -1191,16 +1261,17 @@ export abstract class TenantTriggers extends TenantWebhooks {
 
   private replaceTrigger(
     triggerId: string,
-    trigger: Omit<TriggerCreate, "prompt"> & { prompt: string | undefined },
+    trigger: Omit<TriggerCreate, "prompt">,
+    text: StoredPrompt | null,
     metadataOnly: boolean,
     previous: PreviousSource,
     principalId: string,
     now: number,
     preservePause = false,
   ): void {
-    const { source, prompt } = trigger;
+    const { source } = trigger;
     const db = this.db();
-    if (prompt !== undefined)
+    if (text !== null)
       this.dropPrompts(this.filesOf(db.select().from(triggers).where(eq(triggers.triggerId, triggerId)).all()));
     db.update(triggers)
       .set({
@@ -1209,7 +1280,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
         personaId: trigger.personaId,
         model: trigger.model ?? UNNAMED_MODEL,
         modelNamed: Number(trigger.model !== undefined),
-        ...(prompt === undefined ? {} : { prompt, promptId: "" }),
+        ...(text === null ? {} : { prompt: text.prompt, promptId: text.promptId }),
         principalId,
         updatedAt: sql`MAX(${now}, ${triggers.updatedAt} + 1)`,
       })

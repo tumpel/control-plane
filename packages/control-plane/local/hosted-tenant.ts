@@ -49,6 +49,8 @@ type LocalEnv = {
         copiesEnded(): Promise<number>;
         takeQueued(): Promise<WorkMessage[]>;
         takeListed(): Promise<string[]>;
+        refuseFiles(part: string): Promise<void>;
+        deleteAtOnce(): Promise<void>;
         takeHeard(): Promise<string[]>;
         takeDeliveries(count: number): Promise<{ metrics: unknown; stored: boolean }[]>;
         takeTold(): Promise<Told[]>;
@@ -105,6 +107,10 @@ export const REVOKED_HOSTS = [
   "0e1a7c52-6a53-4c1e-9d0b-3f4f5b1c2d03",
 ];
 const SIGNED_HOSTS = [
+  "again",
+  "taken",
+  "half-set",
+  "warned",
   "passes",
   "refuses",
   "overloads",
@@ -122,6 +128,7 @@ const SIGNED_HOSTS = [
   "overtaken",
   "snapping",
   "signs",
+  "writes",
   "stored-points",
   "stored-pair",
   "stored-step",

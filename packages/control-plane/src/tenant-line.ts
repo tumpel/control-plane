@@ -164,7 +164,7 @@ export class HostLine {
   }
 
   async tellHosts(
-    storePrompts: (waiting: Extract<OrderAnswer, { type: "LineTurns" }>["waiting"]) => void,
+    storePrompts: (waiting: Extract<OrderAnswer, { type: "LineTurns" }>["waiting"]) => Promise<void>,
   ): Promise<void> {
     const left = this.left.splice(0);
     const calls = new Map(left.map(({ hostId, since }) => [`${hostId}/${since}`, { hostId, since }]));
@@ -175,8 +175,8 @@ export class HostLine {
           const turnIds = turns.slice(start, start + TURNS_PER_ORDER).map(({ turnId }) => turnId);
           const read = await this.order(hostId, { type: "LineRead", turnIds }, since);
           if (read.type !== "LineTurns") return;
-          storePrompts(read.waiting);
-          await this.order(hostId, { type: "TurnStop", turnIds }, since);
+          await storePrompts(read.waiting);
+          await this.order(hostId, { type: "TurnStop", turnIds }, Date.now());
         }
       }),
     );

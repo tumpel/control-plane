@@ -732,7 +732,7 @@ const wakeOf = (name: string) => ({
   prompt: "prompt",
 });
 
-test("a wake trigger writes two rows when it is created and one more than a send when it fires", async () => {
+test("a wake trigger writes two rows when it is created and three more than a send when it fires", async () => {
   const created: number[] = [];
   let triggerId = "";
   for (const name of ["status", "checks", "review"]) {
@@ -757,7 +757,7 @@ test("a wake trigger writes two rows when it is created and one more than a send
     return { kind: (fired as { kind: string }).kind, written: (await rowsOf("triggerFired")).written };
   };
   const send = 2;
-  assert.deepEqual(await fire("first"), { kind: "Sent", written: 1 + send });
+  assert.deepEqual(await fire("first"), { kind: "Sent", written: 3 + send });
   assert.deepEqual(await fire("second"), { kind: "NotFound", written: 0 });
 });
 
@@ -846,7 +846,7 @@ test("a subscription of a queued session writes its row and an index entry, and 
   await call("archiveSession", { sessionId: session.sessionId, now: Date.now() });
 });
 
-test("a set of wake triggers writes two rows per new one, two for the signal past the soft limit and one per dropped one, a repeat writes none and a refused one writes its wake name once", async () => {
+test("a set of wake triggers writes two rows per new one, two for the signal past the soft limit and three per dropped one, a repeat writes none and a refused one writes its wake name once", async () => {
   const sessionId = "running-4";
   const wake = (field: string) => ({
     source: {
@@ -897,7 +897,7 @@ test("a set of wake triggers writes two rows per new one, two for the signal pas
 
   const replaced = await set("pr-1", ["sha", "label", "author"].map(wake));
   assert.deepEqual(replaced.set.triggers[0], first.set.triggers[0]);
-  assert.equal(replaced.written, 6);
+  assert.equal(replaced.written, 10);
   assert.deepEqual((await call("listTriggers", { sessionId, order: "NameAscending" })).triggers, replaced.set.triggers);
   await rowsOf("listTriggers");
 
@@ -916,7 +916,7 @@ test("a set of wake triggers writes two rows per new one, two for the signal pas
   assert.deepEqual([taken.set, taken.written], [{ kind: "NameTaken", place: 2 }, 0]);
 
   const emptied = await set("pr-1", []);
-  assert.deepEqual([emptied.set.triggers, emptied.written], [[], 3]);
+  assert.deepEqual([emptied.set.triggers, emptied.written], [[], 9]);
 });
 
 test("a turn stored without a sender names who started the session only when it is the first", async () => {
