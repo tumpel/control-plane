@@ -589,7 +589,6 @@ export type TurnRow = {
   cost_micro_usd: number;
   takes_steers: boolean;
   reserved_mib: number | undefined;
-  ready_at: number;
   details: TurnDetails;
 };
 
@@ -711,7 +710,6 @@ const toTurnRow = (turn: TurnRecord, offering = false): TurnRow => ({
   cost_micro_usd: turn.costMicroUsd,
   takes_steers: turn.takesSteers === 1,
   reserved_mib: reservedMibOf(turn),
-  ready_at: turn.readyAt,
   details: turn.details,
 });
 
@@ -2029,8 +2027,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return false;
   }
 
-  private markOffered(turnId: string, readyAt = 0): TurnRow {
-    return this.turnOf(this.records.updateTurn(turnId, { phase: "Offered", unheldHeartbeats: 0, readyAt }));
+  private markOffered(turnId: string): TurnRow {
+    return this.turnOf(this.records.updateTurn(turnId, { phase: "Offered", unheldHeartbeats: 0 }));
   }
 
   private presentTurnRow(turnId: string): TurnRow {
@@ -5174,19 +5172,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async askedAgain({ hostId, sessionId, turnId, boxId }: Question): Promise<TurnReady | null> {
-    const taken = this.records.turn(turnId);
-    const turnIds =
-      taken === null ? this.line.of(sessionId).map((turn) => turn.turnId) : [turnId, ...taken.details.foldedTurnIds];
+    const turnIds = this.line.of(sessionId).map((turn) => turn.turnId);
     const waiting = await this.line.prompts(hostId, turnIds);
-    if (waiting === null) return null;
+    if (waiting === null || this.line.turn(turnId)?.hostId !== hostId) return null;
     if (waiting.some((turn) => turn.turnId === turnId)) return { type: "TurnReady", sessionId, boxId, waiting };
-    if (taken === null) this.line.ask(turnId, null);
-    else this.goArrived(turnId);
+    this.line.ask(turnId, null);
     return null;
-  }
-
-  private goArrived(turnId: string): void {
-    if ((this.records.turn(turnId)?.readyAt ?? 0) > 0) this.records.updateTurn(turnId, { readyAt: 0 });
   }
 
   private async answerReady(tenantId: string, hostId: string, ready: TurnReady): Promise<void> {
@@ -5228,12 +5219,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected questionsOn(hostId: string): Question[] {
-    const taken = this.inFlightOn(hostId)
-      .filter(({ ready_at, offer_sent }) => ready_at > 0 && offer_sent === 1)
-      .map(({ turn_id: turnId, session_id: sessionId }) => {
-        return { hostId, sessionId, turnId, boxId: this.keptDisk(sessionId)?.boxId };
-      });
-    return [...taken, ...this.line.questionsOn(hostId).filter(({ sessionId }) => !this.sessionBusy(sessionId))];
+    return this.line.questionsOn(hostId).filter(({ sessionId }) => !this.sessionBusy(sessionId));
   }
 
   private async takeFromLine(
@@ -5282,7 +5268,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
           details: { name: this.wakeName(this.records.presentSession(sessionId)) },
         });
         this.leaveLine(head, hostId, moved.box_id);
-        this.storeRun(this.markOffered(turnId, now), runs);
+        this.storeRun(this.markOffered(turnId), runs);
         this.fold(session.harness, this.presentTurnRow(turnId), true, texts, rest);
       } else {
         const subscriptions = this.records.queuedSubscriptions(sessionId);
@@ -5293,7 +5279,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         const { input } = start.start;
         const prompted = { ...start.start, input: { ...input, start: { ...input.start, prompt: head.prompt } } };
         this.insertStart({ ...moved, ...runs }, turnId, prompted);
-        this.fold(session.harness, this.markOffered(turnId, now), true, texts, rest);
+        this.fold(session.harness, this.markOffered(turnId), true, texts, rest);
         const started = this.records.presentSession(sessionId);
         for (const lost of sends) {
           const { failure, ...send } = lostSend(lost);
@@ -7714,7 +7700,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         takesSteers: Number(takesSteers),
         boxMemory: toBoxMemory({ reservedMib: this.records.presentSession(turn.session_id).boxMemoryMib }),
         updatedAt: now,
-        readyAt: requestSignedAt() ?? (this.signsRequests(turn.host_id) ? now : 0),
+        readyAt: requestSignedAt() ?? 0,
         details: retainedDisk ? { offeredBoot: undefined } : {},
       });
       if (this.records.presentSession(turn.session_id).state !== "Running")
@@ -7726,7 +7712,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async turnEvent(tenantId: string, { turn, session }: OfferedTurn, message: TurnEvent): Promise<void> {
     const now = Date.now();
-    if (turn.state === "Running" && turn.ready_at > 0) this.goArrived(turn.turn_id);
     if (message.type === "TurnRepositoryReady") return this.recordCheckout(turn, session, message);
     if (message.type === "TurnImageFetching") return;
     if (turn.state !== "Running") return;

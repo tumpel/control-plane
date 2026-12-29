@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { newLine, type Schemas } from "../../control-plane-test/test/channel.ts";
+import type { Schemas } from "../../control-plane-test/test/channel.ts";
 import { completeTurn, goTurn } from "../../control-plane-test/test/turns.ts";
 import { env, harness } from "./hosted-tenant.ts";
-import { openSigned, SIGNED } from "./signed-tenant.ts";
+import { openSigned } from "./signed-tenant.ts";
 
 after(() => harness.close());
 
@@ -14,9 +14,8 @@ const BOUND = { timeout: 30_000 };
 
 const open = async (id: string) => {
   const opened = await openSigned(id);
-  const line = newLine();
-  const host = await opened.connect(id, [], 0, { ...SIGNED, line });
-  return { ...opened, host, line, restart: () => assert.rejects(opened.tenant().reset()) };
+  const host = await opened.dial();
+  return { ...opened, host, restart: () => assert.rejects(opened.tenant().reset()) };
 };
 
 const measured = async (id: string) => {
@@ -122,56 +121,42 @@ test("people see that an update waits for an idle host after the tenant restarts
   });
 });
 
-const asksWhileBusy = async (id: string) => {
-  const opened = await open(id);
-  const { host, startNow, send, store } = opened;
-  const { sessionId } = await startNow();
-  const first = await goTurn(host, sessionId);
-  await send(sessionId, "next");
-  await completeTurn(first, host);
-  await host.ready(sessionId, first.boxId);
-  const asked = () => store("SELECT json_extract(asked, '$.boxId') AS boxId FROM line_turns");
-  assert.deepEqual(await asked(), [{ boxId: first.boxId }]);
-  const { snapshotId, storageKey } = await host.next("SnapshotRequest");
-  await env.STORE.put(storageKey, "snapshot");
-  const frees = () => host.send({ type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
-  const answered = async () => {
-    const { prompt, boxId } = (await host.next("TurnGo")).offer;
-    assert.deepEqual([prompt, boxId], ["next", first.boxId]);
-  };
-  return { ...opened, asked, frees, answered };
-};
-
 test(
-  "a question asked while the session is busy is answered once it is free, whenever the tenant restarts",
+  "a question asked while the session is busy is answered once it is free, though the tenant restarted",
   BOUND,
   async () => {
-    const { tenant, store, restart, asked, frees, answered } = await asksWhileBusy("stored-question");
-    const stateOfNext = async () => (await store("SELECT state FROM turn_records ORDER BY created_at DESC LIMIT 1"))[0];
-    await restart();
+    const { tenant, host, startNow, send, store, restart } = await open("stored-question");
+    const { sessionId } = await startNow();
+    const first = await goTurn(host, sessionId);
+    const asked = () => store("SELECT json_extract(asked, '$.boxId') AS boxId FROM line_turns");
+    const asksWhileBusy = async (turn: typeof first, prompt: string) => {
+      await send(sessionId, prompt);
+      await completeTurn(turn, host);
+      await host.ready(sessionId, first.boxId);
+      assert.deepEqual(await asked(), [{ boxId: first.boxId }]);
+      await restart();
+      const { snapshotId, storageKey } = await host.next("SnapshotRequest");
+      await env.STORE.put(storageKey, "snapshot");
+      return () => host.send({ type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
+    };
+    const answered = async (prompt: string) => {
+      const { offer } = await host.next("TurnGo");
+      assert.deepEqual([offer.prompt, offer.boxId, await asked()], [prompt, first.boxId, []]);
+      return offer;
+    };
+    const frees = await asksWhileBusy(first, "next");
+    await frees();
+    const next = await answered("next");
+
+    const freesAgain = await asksWhileBusy(next, "last");
     await tenant().hold("Row");
-    const preparing = assert.rejects(frees());
+    const preparing = assert.rejects(freesAgain());
     await tenant().reached();
-    assert.deepEqual([await asked(), await stateOfNext()], [[], { state: "Offered" }]);
+    assert.deepEqual(await asked(), []);
     await restart();
     await preparing;
-    await tenant().resetOn({ messageType: "SnapshotDone", when: "Answered" });
-    await assert.rejects(frees());
-    assert.deepEqual(await stateOfNext(), { state: "Running" });
-    await frees();
-    await answered();
+    await freesAgain();
+    await host.ready(sessionId, first.boxId);
+    await answered("last");
   },
 );
-
-test("a question whose prompts could not be read is answered when the host connects again", BOUND, async () => {
-  const { host, line, asked, frees, answered } = await asksWhileBusy("stored-reconnect");
-  line.beforeRead = () => {
-    host.close();
-    return new Promise(() => undefined);
-  };
-  await frees();
-  assert.equal((await asked()).length, 1);
-  line.beforeRead = undefined;
-  host.reopen?.();
-  await answered();
-});

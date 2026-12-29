@@ -55,7 +55,7 @@ type LocalEnv = {
         ringForReal(): Promise<void>;
         takeDeletionDelays(): Promise<(number | undefined)[]>;
         alarmAt(): Promise<number | null>;
-        resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" | "Answered" }): Promise<void>;
+        resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
         hold(step: "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row"): Promise<void>;
         reached(): Promise<void>;
         release(): Promise<void>;
@@ -124,7 +124,6 @@ const SIGNED_HOSTS = [
   "signs",
   "stored-points",
   "stored-pair",
-  "stored-reconnect",
   "stored-step",
   "stored-question",
   "unstored",

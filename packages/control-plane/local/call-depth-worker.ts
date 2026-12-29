@@ -86,7 +86,7 @@ type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Archive" | "Clock" | "Ta
 type Told = { name: string; dueAt?: string; cron?: string; work?: WorkMessage["work"] };
 type Step = "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row";
 type Delivery = { metrics: unknown; stored: boolean };
-type Reset = { messageType: string; when: "Before" | "After" | "Answered" };
+type Reset = { messageType: string; when: "Before" | "After" };
 
 type Request = { callDepth: number };
 type Stub = Record<string, (...input: unknown[]) => Promise<unknown>>;
@@ -310,13 +310,9 @@ export class Tenant extends LiveTenant {
     return queued;
   }
 
-  override async hostSent(...input: Parameters<LiveTenant["hostSent"]>): ReturnType<LiveTenant["hostSent"]> {
-    const { type } = input[2] as { type: string };
-    this.heard.push(type);
-    const answer = await super.hostSent(...input);
-    if (this.resets?.when !== "Answered" || this.resets.messageType !== type) return answer;
-    await this.ctx.storage.sync();
-    return this.reset();
+  override hostSent(...input: Parameters<LiveTenant["hostSent"]>): ReturnType<LiveTenant["hostSent"]> {
+    this.heard.push((input[2] as { type: string }).type);
+    return super.hostSent(...input);
   }
 
   override recordMetrics(...input: Parameters<LiveTenant["recordMetrics"]>): Promise<void> {
@@ -438,8 +434,7 @@ export class Tenant extends LiveTenant {
       const request = JSON.stringify(own);
       if (request.includes('"TurnLines"') && this.fails("Depth")) throw new Error(DEPTH_REACHED);
       const { resets } = this;
-      if (resets === null || resets.when === "Answered" || !request.includes(`"${resets.messageType}"`))
-        return super.handle(...own);
+      if (resets === null || !request.includes(`"${resets.messageType}"`)) return super.handle(...own);
       this.resets = null;
       if (resets.when === "After") {
         await super.handle(...own);

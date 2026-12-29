@@ -982,7 +982,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   async hostListens(hostId: string): Promise<void> {
     await this.opened;
     await this.pushSteersOn(hostId);
-    for (const question of this.questionsOn(hostId)) await this.turnReady(hostId, question);
   }
 
   async hostReported(hostId: string, sent: unknown): Promise<HostReportResult> {
@@ -1049,10 +1048,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
           throw causeOf(failure);
         },
       );
-      const answered = message.type === "TurnReady" ? message.sessionId : undefined;
-      const question = this.questionsOn(hostId).find(
-        ({ sessionId }) => sessionId !== answered && !this.answering.has(sessionId),
-      );
+      const question = this.questionsOn(hostId).find(({ sessionId }) => !this.answering.has(sessionId));
       if (question !== undefined) await this.turnReady(hostId, question);
       return stored;
     });
