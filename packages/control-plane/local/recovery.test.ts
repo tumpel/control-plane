@@ -17,7 +17,6 @@ type Recovered = {
   stopped(): Promise<never>;
   seedRefusal(): Promise<string>;
   hostKeeps(message: Extract<HostMessage, { type: "TurnComplete" }>): Promise<boolean>;
-  alarmAtOpen(): Promise<number | null>;
   recoveryStart(at: string, fault: "None"): Promise<StartOutcome>;
   recoveryStatus(): Promise<{ held: boolean; runs: RunPhase[] }>;
   recoveryRead(at: string, runId: string, part: string): Promise<ReadOutcome>;
@@ -135,7 +134,6 @@ for (const [point, release] of Object.entries({
     const run = (await present.recoveryStatus()).runs.at(-1);
     assert.ok(run?.phase === "Finished");
     assert.equal(run.finished.identical, true);
-    assert.ok(Number(await present.alarmAtOpen()) >= Date.parse(run.finished.finishedAt));
     const exported = new Map<string, string[]>();
     for (const table of Object.keys(run.exported.rows)) {
       const parts = run.exported.parts.filter((key) => key.includes(`/${table}-`));

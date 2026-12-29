@@ -29,13 +29,12 @@ type LocalEnv = {
   STORE: Bucket;
   R2_BUCKET_NAME: string;
   RELEASES: Bucket & { delete(key: string): Promise<void>; head(key: string): Promise<object | null> };
-  HOST: { getByName(name: string): { pass(ms: number): Promise<number> } };
+  TENANT_METRICS: { getByName(name: string): { pass(ms: number): Promise<number> } };
   TENANT: {
     getByName(name: string): {
       handle(request: object): Promise<object>;
       ring(): Promise<void>;
       due: TenantWork["due"];
-      armedAt(): Promise<number | null>;
       restart(): Promise<void>;
       holdDrop(): Promise<void>;
       dropLanded(): Promise<void>;
@@ -91,9 +90,6 @@ export const enrol = async (hostId: string, architecture: "Amd64" | "Arm64"): Pr
     `INSERT INTO hosts (host_id, tenant_id, name, state, architecture, cpu_count, memory_bytes, public_key, supervisor_version, created_at, updated_at)
      VALUES ('${hostId}', 'tenant', '${hostId}', 'Enrolled', '${architecture}', 8, 68719476736, '${publicKey}', '1', 1, 1)`,
   ).run();
-  await (await worker.getDurableObjectStorage("HOST", { name: hostId })).exec(
-    `INSERT INTO host (host_id, public_key, revoked) VALUES ('${hostId}', '${publicKey}', 0)`,
-  );
 };
 
 export const connect = (hostId: string, line?: HostLine): Channel => {
@@ -119,7 +115,7 @@ export const publish = async (releaseVersion: string, imageDigest: string): Prom
   return bases[0];
 };
 
-export const pass = (ms: number): Promise<number> => env.HOST.getByName("host").pass(ms);
+export const pass = (ms: number): Promise<number> => env.TENANT_METRICS.getByName("clock").pass(ms);
 
 export const call = async (operation: string, input: object): Promise<unknown> => {
   const request = {

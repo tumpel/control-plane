@@ -1,4 +1,3 @@
-import { resendable } from "../src/channel/failure.ts";
 import { type Migration, migrateDurableObject } from "../src/durable-migrate.ts";
 import type { HostMessage } from "../src/host-protocol.ts";
 import { Tenant as LiveTenant } from "../src/index.ts";
@@ -6,8 +5,6 @@ import { tenantApi } from "../src/tenant-api.ts";
 
 export * from "../src/index.ts";
 export { default } from "../src/index.ts";
-
-const OVERDUE = 1;
 
 type TenantEnv = ConstructorParameters<typeof LiveTenant>[1];
 
@@ -66,7 +63,6 @@ export class Tenant extends LiveTenant {
 export class RecoveredTenant extends LiveTenant {
   private readonly letExport: () => void;
   private readonly stored: Promise<string>;
-  private readonly armedAtOpen: Promise<number | null>;
 
   constructor(ctx: DurableObjectState, env: TenantEnv & { TENANT_ID: string }) {
     const { STORE } = env;
@@ -80,9 +76,7 @@ export class RecoveredTenant extends LiveTenant {
       firstStored = resolve;
     });
     Object.defineProperty(ctx, "id", { value: { name: env.TENANT_ID } });
-    const alarm = ctx.storage.getAlarm.bind(ctx.storage);
     Object.assign(ctx.storage, {
-      getAlarm: async () => (await alarm()) ?? OVERDUE,
       getCurrentBookmark: async () => bookmark,
       getBookmarkForTime: async (time: Date) => `${bookmark} at ${time.toISOString()}`,
       onNextSessionRestoreBookmark: (next: string) => STORE.put("next-session", next),
@@ -115,7 +109,6 @@ export class RecoveredTenant extends LiveTenant {
     super(ctx, { ...env, STORE: waiting });
     this.letExport = letExport;
     this.stored = stored;
-    this.armedAtOpen = ctx.blockConcurrencyWhile(() => ctx.storage.getAlarm());
   }
 
   async become(oldest: Migration[], rows: string, newest: Migration[]): Promise<void> {
@@ -125,10 +118,6 @@ export class RecoveredTenant extends LiveTenant {
     await migrateDurableObject(this.ctx.storage, newest);
   }
 
-  alarmAtOpen(): Promise<number | null> {
-    return this.armedAtOpen;
-  }
-
   async hostKeeps(message: Extract<HostMessage, { type: "TurnComplete" }>): Promise<boolean> {
     const itself = this.env.TENANT.getByName(await this.ctx.storage.getCurrentBookmark());
     const tenantId = String(this.ctx.id.name);
@@ -136,7 +125,7 @@ export class RecoveredTenant extends LiveTenant {
       .call("hostMessage", { tenantId, hostId: "host", message })
       .then(
         () => false,
-        (error) => resendable(error, message.type),
+        () => true,
       );
   }
 

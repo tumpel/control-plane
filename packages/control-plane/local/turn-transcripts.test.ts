@@ -1,14 +1,8 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { claimTurn } from "../../control-plane-test/test/turns.ts";
-import { chunkKey, filesAfter, readEnd } from "../src/transcript.ts";
-import {
-  encodeLines,
-  storeLines,
-  type TranscriptStores,
-  type TurnTranscript,
-  transcriptOf,
-} from "../src/turn-transcripts.ts";
+import { filesAfter, readEnd } from "../src/transcript.ts";
+import { storeLines, type TranscriptStores, type TurnTranscript, transcriptOf } from "../src/turn-transcripts.ts";
 import { openJudged } from "./foreman-crew.ts";
 import { arbiter, env, harness, openTenant, personRequests, RESULT } from "./hosted-tenant.ts";
 
@@ -24,9 +18,6 @@ const giveRow = (tenantId: string, { sessionId, turnId }: Turn, firstLineSeq: nu
     `INSERT INTO turn_transcripts (turn_id, tenant_id, host_id, session_id, harness, is_open, first_line_seq, last_line_seq, file_count, outcome, updated_at)
      VALUES ('${turnId}', '${tenantId}', '${tenantId}', '${sessionId}', 'ClaudeCode', 1, ${firstLineSeq}, ${firstLineSeq - 1}, 0, '{"cost":"None"}', 1)`,
   ).run();
-
-const dropRow = ({ turnId }: Turn): Promise<unknown> =>
-  env.DB.prepare(`DELETE FROM turn_transcripts WHERE turn_id = '${turnId}'`).run();
 
 const rowOf = async (turnId: string): Promise<unknown> =>
   (
@@ -110,13 +101,12 @@ test("a turn with a row keeps its lines in numbered files, reads back from any l
   assert.deepEqual([await filesOf(`${id}/lines/`), await rowOf(turn.turnId)], [[], undefined]);
 });
 
-test("a session reads and goes in one piece when only some of its turns have a row", async (t) => {
-  const id = "mixed";
-  const { channel, call, start, sendLines, complete, snapshot, request } = await openTranscript(id);
+test("a session of several turns reads in one piece from any line, and by turn", async (t) => {
+  const id = "several";
+  const { channel, start, sendLines, complete, snapshot, request } = await openTranscript(id);
   t.after(channel.close);
   await start({}, Date.now());
   const first = await claimTurn(channel);
-  await dropRow(first);
   await sendLines(first, 1, said(1, 3));
   await sendLines(first, 4, [RESULT]);
   await complete(first, 4);
@@ -129,7 +119,6 @@ test("a session reads and goes in one piece when only some of its turns have a r
   await snapshot();
   await request(`/v1/sessions/${first.sessionId}/turns`, GO_ON);
   const third = await claimTurn(channel);
-  await dropRow(third);
   await sendLines(third, 8, [...said(8, 2), RESULT]);
   await complete(third, 10);
   await snapshot();
@@ -142,9 +131,6 @@ test("a session reads and goes in one piece when only some of its turns have a r
   assert.deepEqual(seqs((await pageOf(await request(`${path}?turnId=${first.turnId}`, {}))).lines), [1, 2, 3, 4]);
   assert.deepEqual(seqs((await pageOf(await request(`${path}?turnId=${second.turnId}`, {}))).lines), [5, 6, 7]);
   assert.deepEqual(seqs((await pageOf(await request(`${path}?turnId=${third.turnId}`, {}))).lines), [8, 9, 10]);
-
-  await call("deleteSession", { sessionId: first.sessionId });
-  assert.deepEqual([await filesOf(`${id}/lines/`), await filesOf(`${id}/transcripts/`)], [[], []]);
 });
 
 test("a turn with a row fails on lines that are left out, and what comes after its end is stored nowhere", async (t) => {
@@ -213,15 +199,6 @@ const storeTurn = async (turn: Turn, firstLineSeq: number, ...batches: string[][
     row = (await transcriptOf(stores.DB, turn.turnId)) ?? assert.fail("no row");
   }
 };
-const storeListed = async ({ sessionId, turnId }: Turn, firstLineSeq: number, batch: string[]): Promise<void> => {
-  const lines = batch.map((text, at) => ({
-    ...{ tenantId: sessionId, sessionId, turnId, text },
-    ...{ lineSeq: firstLineSeq + at, createdAt: 1 },
-  }));
-  const last = firstLineSeq + batch.length - 1;
-  await stores.STORE.put(chunkKey(sessionId, sessionId, turnId, firstLineSeq, last), encodeLines(lines));
-};
-
 test("a batch that is stored again after its row was lost is there once", async () => {
   const turn = { sessionId: "once", turnId: "once" };
   await storeTurn(turn, 1, said(1, 3));
@@ -238,14 +215,14 @@ test("a page ends at its last line while the turn goes on", async () => {
   assert.deepEqual(await textsOf(filesAfter(stores, owner, null, 1, 3)), said(2, 2));
 });
 
-test("the end of a session reads through turns with and without a row, within its bytes", async () => {
+test("the end of a session reads through its turns, within its bytes", async () => {
   const id = "ends";
   const owner = { tenantId: id, sessionId: id };
   const turn = (turnId: string): Turn => ({ sessionId: id, turnId });
   await storeTurn(turn("ends-a"), 1, ["too long ago ".repeat(70_000)], ["a"]);
-  await storeListed(turn("ends-b"), 3, ["b"]);
+  await storeTurn(turn("ends-b"), 3, ["b"]);
   await storeTurn(turn("ends-c"), 4, ["c"], ["d"]);
-  await storeListed(turn("ends-later"), 6, ["later"]);
+  await storeTurn(turn("ends-later"), 6, ["later"]);
   const read: string[] = [];
   const STORE = new Proxy(stores.STORE, {
     get: (store, name) => {

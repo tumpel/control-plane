@@ -5851,7 +5851,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const current = this.sessionRow(session.session_id);
     if (current?.box_id !== session.box_id || current.host_id !== hostId || current.state === "Archived") return;
-    const _requeued = this.records.transaction(() => {
+    this.records.transaction(() => {
       const reoffered = this.inFlightTurns(session.session_id).filter(
         (turn) =>
           turn.state === "Offered" &&

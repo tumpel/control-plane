@@ -219,8 +219,6 @@ before(async () => {
   await store(`
     INSERT INTO personas (persona_id, tenant_id, name, harness, tumpel_mcp, created_at, updated_at)
     VALUES ('persona', 'tenant', 'persona', 'ClaudeCode', 1, 1, 1)`);
-  const host = await worker.getDurableObjectStorage("HOST", { name: "host" });
-  await host.exec("INSERT INTO host (host_id, public_key, revoked) VALUES ('host', 'key', 0)");
   await storeSessions("archived", ARCHIVED, "Archived", "Completed");
   await storeSessions("running", HELD, "Running", "Running");
   await storeSessions("elsewhere", ELSEWHERE, "Running", "Running", "other-host");
@@ -544,8 +542,6 @@ test("a session that fails is pushed to the person who started it", async () => 
     now,
   });
   await storeSessions("lost", 1, "Idle", "Completed", "lost-host");
-  const host = await worker.getDurableObjectStorage("HOST", { name: "lost-host" });
-  await host.exec("INSERT INTO host (host_id, public_key, revoked) VALUES ('lost-host', 'key', 1)");
   await call("revokeHost", {
     hostId: "lost-host",
     hostName: "lost-host",

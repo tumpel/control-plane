@@ -27,7 +27,7 @@ const metricsStore = createServer((_, outgoing) => {
 });
 await new Promise<void>((resolve) => metricsStore.listen(0, "127.0.0.1", resolve));
 
-const { harness, worker, db, supervisorApi, points, inTenant, signIn, request } = await openWorker(1_000_000, {
+const { harness, db, supervisorApi, points, inTenant, signIn, request } = await openWorker(1_000_000, {
   ANALYTICS_API_ORIGIN: `http://127.0.0.1:${(metricsStore.address() as AddressInfo).port}`,
   METRICS_ACCOUNT_ID: "account",
   METRICS_READ_TOKEN: "token",
@@ -81,8 +81,6 @@ test("a turn shows what its box reserved from its claim and what it used from a 
        VALUES ('host', 'measured', 'host', 'Enrolled', 'Amd64', 8, 68719476736, '${publicKey}', '1', 1, 1)`,
     )
     .run();
-  const host = await worker.getDurableObjectStorage("HOST", { name: "host" });
-  await host.exec(`INSERT INTO host (host_id, public_key, revoked) VALUES ('host', '${publicKey}', 0)`);
   await inTenant("measured", "UPDATE session_records SET box_memory_mib = 3072");
   await inTenant("measured", `UPDATE turn_records SET state = 'Offered', phase = 'Offered', created_at = ${JANUARY}`);
   const boxMemory = async () =>

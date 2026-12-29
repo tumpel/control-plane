@@ -26,7 +26,7 @@ type LocalTenant = {
 };
 type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown>; first(): Promise<Record<string, unknown> | null> } };
-  HOST: { getByName(name: string): { pass(ms: number): Promise<number> } };
+  TENANT_METRICS: { getByName(name: string): { pass(ms: number): Promise<number> } };
   TENANT: { getByName(name: string): LocalTenant };
   RELEASES: { put(key: string, value: string): Promise<unknown> };
 };
@@ -191,7 +191,7 @@ export const openWorker = async (budget: number, vars: Record<string, unknown> =
     supervisorApi: origin.replace(new URL(origin).hostname, "localhost"),
     points,
     webhookSecret: gitHub.webhookSecret,
-    pass: (ms: number): Promise<number> => env.HOST.getByName("clock").pass(ms),
+    pass: (ms: number): Promise<number> => env.TENANT_METRICS.getByName("clock").pass(ms),
     ring: (tenantId: string): Promise<void> => env.TENANT.getByName(tenantId).ring(),
     tenant: (tenantId: string): LocalTenant => env.TENANT.getByName(tenantId),
     inTenant,

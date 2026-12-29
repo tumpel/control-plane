@@ -28,11 +28,7 @@ const archiveAndDelete = async (sessionId: string): Promise<void> => {
   const input = { tenantId: "tenant", sessionId, now: await pass(0) };
   const { archived } = await tenantApi(env.TENANT, "tenant").call("archiveSession", input);
   assert.equal(archived.kind, "Archived");
-  const { keys } = await rowsIn(
-    "TENANT",
-    "tenant",
-    "SELECT json_group_array(storage_key) AS keys FROM queued_deletions",
-  );
+  const { keys } = await rowsIn("tenant", "SELECT json_group_array(storage_key) AS keys FROM queued_deletions");
   await store("DROP TRIGGER queued_deletion");
   await store("DROP TABLE queued_deletions");
   for (const storageKey of JSON.parse(String(keys)))
@@ -41,7 +37,7 @@ const archiveAndDelete = async (sessionId: string): Promise<void> => {
 
 const runBuild = async (id: string): Promise<Channel> => {
   await enrol(id);
-  await runTurn(id, id, { result: "Success" });
+  await runTurn(id, id);
   await store(`UPDATE session_records SET persona_id = '${id}', model = 'prebuild' WHERE session_id = '${id}'`);
   await store(`UPDATE turn_records SET details = json_set(details, '$.model', 'prebuild') WHERE turn_id = '${id}'`);
   await store(
@@ -74,7 +70,6 @@ const deleteConfiguration = async (id: string): Promise<{ deleted: boolean }> =>
 
 const prebuildState = (id: string): Promise<Record<string, unknown>> =>
   rowsIn(
-    "TENANT",
     "tenant",
     `SELECT (SELECT state FROM prebuild_configurations WHERE prebuild_configuration_id = '${id}') AS configuration,
        (SELECT count(*) FROM prebuild_records WHERE session_id = '${id}') AS builds,
@@ -119,7 +114,7 @@ for (const [action, act, configuration, reads] of [
     const id = `transcript-${action}`;
     const channel = await runBuild(id);
     t.after(channel.close);
-    await env.TENANT.getByName("tenant").refuseBucket("STORE", "list");
+    await env.TENANT.getByName("tenant").refuseTranscripts();
     await assert.rejects(action === "delete" ? deleteConfiguration(id) : setStatus(id, "Inactive"));
     assert.deepEqual(await prebuildState(id), { configuration: "Inactive", builds: 0, reads: 0, events: 0 });
 
@@ -135,7 +130,7 @@ test("a build that finishes after a failed pause publishes nothing, and the next
   const id = "finished-build";
   const channel = await runBuild(id);
   t.after(channel.close);
-  await env.TENANT.getByName("tenant").refuseBucket("STORE", "list");
+  await env.TENANT.getByName("tenant").refuseTranscripts();
   await assert.rejects(setStatus(id, "Inactive"));
   await channel.send(complete(id));
   await answerSnapshot(await channel.next("SnapshotRequest"), channel);
@@ -186,7 +181,7 @@ test("a setup session that an older release asked for its layer twice stops when
   const second = await dial(id, first.line, { sessionIds: [id], turnIds: [] });
   t.after(second.close);
   await confirmTeardown(id, second);
-  const { state } = await rowsIn("TENANT", "tenant", `SELECT state FROM session_records WHERE session_id = '${id}'`);
+  const { state } = await rowsIn("tenant", `SELECT state FROM session_records WHERE session_id = '${id}'`);
   assert.equal(state, "Stopped");
   await archiveAndDelete(id);
   assert.ok(await env.STORE.head(storageKey));
@@ -205,7 +200,7 @@ test("a layer that an older stop recorded as a failed snapshot outlives the snap
   await store(
     `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
      VALUES ('later', '${id}', 1, 'Running', 'Working', 1, '${id}', 'box', 2, 2, 'prompt',
-       json_set('${TURN_DETAILS}', '$.previousTurnId', '${id}', '$.result', 'Success'))`,
+       json_set('${TURN_DETAILS}', '$.previousTurnId', '${id}'))`,
   );
   await store(
     `UPDATE session_records SET state = 'Running', last_turn_id = 'later', last_turn_state = 'Open',
@@ -213,6 +208,9 @@ test("a layer that an older stop recorded as a failed snapshot outlives the snap
          '$.snapshotFailures', json('${JSON.stringify([{ ...failure, failedAt, createdAt: 1 }])}'))
      WHERE session_id = '${id}'`,
   );
+  await env.DB.prepare(
+    `INSERT INTO turn_transcripts SELECT 'later', tenant_id, host_id, session_id, harness, 1, 1, 0, 0, outcome, updated_at FROM turn_transcripts WHERE turn_id = '${id}'`,
+  ).run();
   await restart();
 
   await channel.send(complete("later"));
@@ -240,7 +238,7 @@ test("a setup session with a stored layer reads Stopped when its host is revoked
     drainUntil: await pass(0),
     alreadyRevoked: false,
   });
-  const { state } = await rowsIn("TENANT", "tenant", `SELECT state FROM session_records WHERE session_id = '${id}'`);
+  const { state } = await rowsIn("tenant", `SELECT state FROM session_records WHERE session_id = '${id}'`);
   assert.equal(state, "Stopped");
   await deleteConfiguration(id);
 });
@@ -270,11 +268,11 @@ test("a delete that could not drop its base image hold keeps the configuration, 
   const base = "b".repeat(64);
   await store(`INSERT INTO prebuild_base_images VALUES ('${base}', '${"e".repeat(64)}', '${"f".repeat(64)}', 1)`);
   await env.RELEASES.put(baseHoldKey(base, "tenant"), "{}");
-  await env.TENANT.getByName("tenant").refuseBucket("RELEASES", "delete");
+  await env.TENANT.getByName("tenant").refuseDrop();
   await assert.rejects(deleteConfiguration(id));
   assert.equal((await prebuildState(id)).configuration, "Inactive");
 
   assert.deepEqual(await deleteConfiguration(id), { deleted: true });
   assert.equal(await env.RELEASES.head(baseHoldKey(base, "tenant")), null);
-  assert.equal((await rowsIn("TENANT", "tenant", "SELECT count(*) AS bases FROM prebuild_base_images")).bases, 0);
+  assert.equal((await rowsIn("tenant", "SELECT count(*) AS bases FROM prebuild_base_images")).bases, 0);
 });
