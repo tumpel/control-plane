@@ -245,6 +245,7 @@ test("a wake that Tumpel sends waits for a host that reconnects, and is refused 
   };
   const first = [{ triggerId: "first", source, prompt: "pushed" }];
   await call("setWakeTriggers", { sessionId: pushed, wakeName: "push", triggers: first, ...by });
+  await tenant().takeTold();
   const when = { kind: "At", at: new Date(now + 60_000).toISOString() };
   const later = { name: "later", source: { kind: "Schedule", when }, personaId: "persona", prompt: "scheduled" };
   await call("createTrigger", { trigger: { ...later, sessionId: scheduled }, ...by });
@@ -263,7 +264,11 @@ test("a wake that Tumpel sends waits for a host that reconnects, and is refused 
   const { fired: waits } = (await call("triggerFired", { triggerId: "first", ...push, now: Date.now() })) as Fired;
   assert.equal(waits.kind, "Sent");
   const due = await tenant().pass(60_000);
-  await tenant().ring();
+  const told = (await tenant().takeTold()).filter(({ work }) =>
+    ["TriggerDue", "LimitWakeDue"].includes(work?.type ?? ""),
+  );
+  assert.equal(told.length, 2);
+  for (const { work, dueAt } of [...told, ...told]) if (work && dueAt) await tenant().due(work, dueAt, false);
   const wakes = `SELECT json_extract(details, '$.rateLimitWakes') AS due FROM session_records WHERE session_id = '${limited}'`;
   assert.deepEqual(await store(wakes), [{ due: "[]" }]);
   const back = await reconnect([], received);

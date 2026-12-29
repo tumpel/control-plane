@@ -1,21 +1,10 @@
 import assert from "node:assert/strict";
 import { after, type TestContext, test } from "node:test";
 import { CloseCode } from "@tumpel/schemas";
-import { mergeOwnLimits } from "../src/limits.ts";
 import { DAY, MINUTE, openCrew, PERSON } from "./foreman-crew.ts";
-import {
-  type Address,
-  env,
-  harness,
-  openTenant,
-  planFor,
-  supervisorApi,
-  type Told,
-  turnRequests,
-} from "./hosted-tenant.ts";
+import { type Address, env, harness, openTenant, planFor, supervisorApi, type Told } from "./hosted-tenant.ts";
 
 const LAST_ALARM_RETRY = 6;
-const ONE = { perMinute: 1, burst: 1 };
 const MOVED: Address = { origin: supervisorApi };
 const NIGHTLY = { kind: "Cron", expression: "0 3 * * *", timeZone: "UTC" };
 
@@ -215,34 +204,14 @@ test("a ring for a trigger that was paused at the old address cancels its schedu
   assert.deepEqual((await told()).get(name), { name });
 });
 
-test("a turn over its write limit asks the clock for its session's wake, and is woken once", async (t) => {
-  const crew = await openClocked(t, "limit");
-  const { tenant, call, told, ring, startJob, complete, claimOffer, turnsOf, line } = crew;
-  const { sessionId, turnId } = await startJob({});
-  await told();
-  const now = await tenant().pass(0);
-  const limits = { writes: { soft: ONE, hard: ONE } };
-  await mergeOwnLimits(env.DB, "limit", limits, now);
-  await call("setLimits", { limits, now });
-  const request = await turnRequests("limit", sessionId, now, turnId);
-  const write = async () => (await request(`/v1/crews/${sessionId}`, { method: "DELETE" })).status;
-  assert.deepEqual([await write(), await write()], [404, 429]);
-  const wake = (await told()).get(`limit-wake/${sessionId}`);
-  assert.ok(wake?.dueAt);
-  await complete({ sessionId, turnId, prompt: "" });
-  await tenant().pass(Date.parse(wake.dueAt) - (await tenant().pass(0)));
-  line.answers = false;
-  await assert.rejects(ring(wake));
-  line.answers = true;
-  await ring(wake);
-  await ring(wake);
-  assert.match((await claimOffer()).prompt, /hard limit for writes/);
-  assert.equal(await turnsOf(sessionId), 2);
-});
-
-test("a trigger that finds its host silent goes with a later try, and only the last try refuses it", async (t) => {
-  const { tenant, told, ring, wakeAt, claimOffer, turnsOf, eventsOf, line, foreman } = await openClocked(t, "silent");
-  await told();
+test("a trigger that finds its host offline goes with a later try, and only the last try refuses it", async (t) => {
+  const crew = await openClocked(t, "offline");
+  const { tenant, call, told, ring, reconnect, wakeAt, claimOffer, turnsOf, eventsOf, foreman, channel } = crew;
+  const goOffline = async (): Promise<void> => {
+    channel().close();
+    await env.HOST.getByName("offline").untilClosed();
+    await call("hostGone", { hostId: "offline", heardAt: new Date(await tenant().pass(0)).toISOString() });
+  };
   const wakes = [];
   for (const name of ["later", "never"]) {
     const triggerId = await wakeAt(foreman, name);
@@ -250,15 +219,30 @@ test("a trigger that finds its host silent goes with a later try, and only the l
   }
   const [later, never] = wakes;
   await tenant().pass(MINUTE);
-  line.answers = false;
+  await goOffline();
   await assert.rejects(ring(later));
   assert.equal(await turnsOf(foreman), 1);
-  line.answers = true;
+  await reconnect([foreman], MOVED);
   await ring(later);
   assert.match((await claimOffer()).prompt, /look again/);
-  line.answers = false;
+  await goOffline();
   await ring(never, true);
   assert.equal((await eventsOf(foreman)).filter((event) => event === "TriggerStartRefused").length, 1);
+});
+
+test("a person's turn that waited for its plan and finds its host silent goes with a later try", async (t) => {
+  const { tenant, told, ring, startJob, fail, claimOffer, turnsOf, line } = await openClocked(t, "resent");
+  const job = await startJob({});
+  await fail(job, new Date((await tenant().pass(0)) + MINUTE).toISOString());
+  const resend = (await told()).get(`resend/${job.sessionId}`);
+  await tenant().pass(2 * MINUTE);
+  line.answers = false;
+  await assert.rejects(ring(resend));
+  line.answers = true;
+  await ring(resend);
+  await ring(resend);
+  assert.equal((await claimOffer()).prompt, job.prompt);
+  assert.equal(await turnsOf(job.sessionId), 2);
 });
 
 test("a snapshot that has to go later waits on the deletion queue, and no alarm is set for it", async (t) => {
