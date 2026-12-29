@@ -1,6 +1,6 @@
 import type { D1Database, R2Bucket } from "@cloudflare/workers-types/index.ts";
 import { HarnessSchema } from "@tumpel/schemas";
-import { and, asc, eq, gt, inArray, lte } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, lt, lte } from "drizzle-orm";
 import { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { turnTranscripts } from "./db/central-schema.ts";
@@ -58,13 +58,19 @@ const BYTES_PER_FILE = 262_144;
 const LOOKS_AT_ONCE = 6;
 const KEYS_PER_DELETE = 1000;
 
-export const endedAfter = (storage: DurableStorage, after: string, limit: number): string[] =>
-  durableDb(storage, { turnRecords })
+export const RANGES = ["", ..."123456789abcdef"];
+
+export const rangeOf = (turnId: string): string => RANGES.findLast((start) => turnId >= start) ?? "";
+
+export const endedAfter = (storage: DurableStorage, after: string, limit: number): string[] => {
+  const end = RANGES.find((start) => start > after);
+  return durableDb(storage, { turnRecords })
     .select({ turnId: turnRecords.turnId })
     .from(turnRecords)
     .where(
       and(
         gt(turnRecords.turnId, after),
+        end === undefined ? undefined : lt(turnRecords.turnId, end),
         inArray(turnRecords.state, ["Completed", "Failed"]),
         gt(turnRecords.lineCount, 0),
       ),
@@ -73,6 +79,7 @@ export const endedAfter = (storage: DurableStorage, after: string, limit: number
     .limit(limit)
     .all()
     .map(({ turnId }) => turnId);
+};
 
 const withRow = async (db: D1Database, tenantId: string, after: string, last: string): Promise<Set<string>> => {
   const { turnId } = turnTranscripts;
@@ -111,36 +118,49 @@ export const oldTurnAfter = async (
 
 type OldFile = { storageKey: string; firstLineSeq: number; lastLineSeq: number; size: number };
 
-const fileEndingAt = async (store: R2Bucket, turn: OldTurn, lastLineSeq: number): Promise<OldFile | null> => {
-  const { tenantId, sessionId, turnId } = turn;
-  const look = async (firstLineSeq: number): Promise<OldFile | null> => {
-    const storageKey = chunkKey(tenantId, sessionId, turnId, firstLineSeq, lastLineSeq);
-    const head = await fromStore(store.head(storageKey));
-    return head && { storageKey, firstLineSeq, lastLineSeq, size: head.size };
-  };
-  const earliest = Math.max(turn.firstLineSeq, lastLineSeq - LINES_PER_FILE + 1);
-  for (let first = lastLineSeq; first >= earliest; first -= LOOKS_AT_ONCE) {
-    const looks = Array.from({ length: Math.min(LOOKS_AT_ONCE, first - earliest + 1) }, (_, back) =>
-      look(first - back),
-    );
-    const found = (await Promise.all(looks)).find((file) => file !== null);
-    if (found) return found;
-  }
-  return null;
-};
+const likelyFiles = (last: number): [number, number][] => [
+  [last, 1],
+  [last, 2],
+  [last - 1, 1],
+  [last - 2, 1],
+  [last - 3, 1],
+  [last - 4, 1],
+];
+
+const filesEndingAt = (last: number): [number, number][] =>
+  Array.from({ length: LINES_PER_FILE }, (_, more) => [last, more + 1]);
 
 const oldFiles = async (store: R2Bucket, turn: OldTurn): Promise<OldFile[] | null> => {
+  const { tenantId, sessionId, turnId } = turn;
   const newestFirst: OldFile[] = [];
+  const found = new Map<number, OldFile>();
+  const looked = new Set<string>();
+  const look = async (storageKey: string, firstLineSeq: number, lastLineSeq: number): Promise<void> => {
+    looked.add(storageKey);
+    const head = await fromStore(store.head(storageKey));
+    if (head) found.set(lastLineSeq, { storageKey, firstLineSeq, lastLineSeq, size: head.size });
+  };
   for (let last = turn.lastLineSeq; last >= turn.firstLineSeq; ) {
-    const file = await fileEndingAt(store, turn, last);
-    if (file === null) {
+    const file = found.get(last);
+    if (file) {
+      newestFirst.push(file);
+      last = file.firstLineSeq - 1;
+      continue;
+    }
+    const looks = new Map<string, [number, number]>();
+    for (const [end, lines] of [...likelyFiles(last), ...filesEndingAt(last)]) {
+      const first = end - lines + 1;
+      const storageKey = chunkKey(tenantId, sessionId, turnId, first, end);
+      if (first >= turn.firstLineSeq && !looked.has(storageKey)) looks.set(storageKey, [first, end]);
+      if (looks.size === LOOKS_AT_ONCE) break;
+    }
+    if (looks.size === 0) {
       console.error(
-        `TranscriptNotCopied: turn ${turn.turnId} of tenant ${turn.tenantId} has no old file that ends at line ${last}, and stays with today's reader`,
+        `TranscriptNotCopied: turn ${turnId} of tenant ${tenantId} has no old file that ends at line ${last}, and stays with today's reader`,
       );
       return null;
     }
-    newestFirst.push(file);
-    last = file.firstLineSeq - 1;
+    await Promise.all([...looks].map(([storageKey, [first, end]]) => look(storageKey, first, end)));
   }
   return newestFirst.toReversed();
 };

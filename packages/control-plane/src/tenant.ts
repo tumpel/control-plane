@@ -82,7 +82,15 @@ import {
 } from "./limits.ts";
 import { meteredState } from "./metered-state.ts";
 import { writeRateRefused } from "./metrics-sink.ts";
-import { type CopyTurn, endedAfter, type OldTurn, type OldTurns, oldTurnAfter } from "./old-transcripts.ts";
+import {
+  type CopyTurn,
+  endedAfter,
+  type OldTurn,
+  type OldTurns,
+  oldTurnAfter,
+  RANGES,
+  rangeOf,
+} from "./old-transcripts.ts";
 import { labelRows, reportingRows } from "./operation-rows.ts";
 import { absentKey, keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
@@ -301,6 +309,8 @@ type SecretSetRow = typeof tenantSchema.secretSets.$inferSelect;
 const USAGE_KEY = "usage";
 const COPYING_KEY = "copyingOldTurns";
 const GIVEN_UP = "givenUpCopy/";
+const copyingKey = (turn: Pick<OldTurn, "turnId"> | null): string =>
+  turn === null ? COPYING_KEY : `${COPYING_KEY}/${rangeOf(turn.turnId)}`;
 const RESET_INTERVAL_MS = 5_000;
 const FromHostSchema = z.object({ hostId: z.string() });
 
@@ -1102,18 +1112,24 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     });
   }
 
-  private copying(): CopyTurn | undefined {
-    return this.ctx.storage.kv.get<CopyTurn>(COPYING_KEY);
+  private copying(turn: Pick<OldTurn, "turnId"> | null): CopyTurn | undefined {
+    return this.ctx.storage.kv.get<CopyTurn>(copyingKey(turn));
+  }
+
+  private copyingRanges(): CopyTurn[] {
+    return [...this.ctx.storage.kv.list<CopyTurn>({ prefix: `${COPYING_KEY}/` })].map(([, copy]) => copy);
   }
 
   private startCopy(): void {
-    const copy = this.copying();
-    if (copy || endedAfter(this.ctx.storage, "", 1).length > 0) this.queueCopy(copy?.turn ?? null);
+    const single = this.copying(null);
+    for (const { turn } of this.copyingRanges()) this.queueCopy(turn);
+    if (single?.turn) this.queueCopy(single.turn);
+    if (single || RANGES.some((range) => endedAfter(this.ctx.storage, range, 1).length > 0)) this.queueCopy(null);
   }
 
   private queueCopy(turn: OldTurn | null): void {
     const copy: CopyTurn = { type: "CopyTurn", run: this.env.CF_VERSION_METADATA.id, turn };
-    this.ctx.storage.kv.put<CopyTurn>(COPYING_KEY, copy);
+    this.ctx.storage.kv.put<CopyTurn>(copyingKey(turn), copy);
     this.work.addCopy(`${copy.run}/${turn?.turnId ?? ""}`, copy);
   }
 
@@ -1125,16 +1141,19 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       if (this.isNewest(copy)) {
         const after = (turnId: string): Promise<OldTurn | null> =>
           oldTurnAfter(this.ctx.storage, this.records, givesUp ? null : this.env.DB, tenantId, turnId);
-        const next = await after(turn?.turnId ?? "");
-        const left = next ?? (await after(""));
-        if (this.isNewest(copy)) this.goOnCopying(tenantId, next, left);
+        if (turn === null) await this.startRanges(tenantId, after);
+        else {
+          const next = await after(turn.turnId);
+          const left = next ?? (await after(rangeOf(turn.turnId)));
+          if (this.isNewest(copy)) this.goOnCopying(tenantId, turn, next, left);
+        }
       }
       await this.work.sendCopy(this.env, tenantId);
     });
   }
 
   private isNewest({ run, turn }: CopyTurn): boolean {
-    const copy = this.copying();
+    const copy = this.copying(turn);
     return copy?.run === run && copy.turn?.turnId === turn?.turnId;
   }
 
@@ -1160,16 +1179,33 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     return deleted;
   }
 
-  private goOnCopying(tenantId: string, next: OldTurn | null, left: OldTurn | null): void {
+  private async startRanges(tenantId: string, after: (turnId: string) => Promise<OldTurn | null>): Promise<void> {
+    let isCopied = true;
+    for (const range of RANGES) {
+      const goesOn = this.copying({ turnId: range }) !== undefined;
+      const first = goesOn ? null : await after(range);
+      if (first !== null) this.queueCopy(first);
+      isCopied &&= !goesOn && first === null;
+    }
+    this.ctx.storage.kv.delete(COPYING_KEY);
+    if (isCopied) this.rangeEnded(tenantId, null);
+  }
+
+  private goOnCopying(tenantId: string, turn: OldTurn, next: OldTurn | null, left: OldTurn | null): void {
     if (next !== null) {
       this.queueCopy(next);
       return;
     }
-    this.ctx.storage.kv.delete(COPYING_KEY);
+    this.ctx.storage.kv.delete(copyingKey(turn));
+    this.rangeEnded(tenantId, left);
+  }
+
+  private rangeEnded(tenantId: string, left: OldTurn | null): void {
+    const open = `${this.copyingRanges().length} of ${RANGES.length} ranges go on`;
     console.log(
       left === null
-        ? `TranscriptsCopied: every turn of tenant ${tenantId} that ended has its row`
-        : `TranscriptsLeft: tenant ${tenantId} may have turns without a row, from turn ${left.turnId} on, and the next release tries again`,
+        ? `TranscriptsCopied: every turn that ended has its row in a range of tenant ${tenantId}, and ${open}`
+        : `TranscriptsLeft: tenant ${tenantId} may have turns without a row in a range, from turn ${left.turnId} on, the next release tries again, and ${open}`,
     );
   }
 
