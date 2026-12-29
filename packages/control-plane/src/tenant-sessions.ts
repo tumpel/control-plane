@@ -215,6 +215,7 @@ import {
   type StoredPrompt,
   type Texts,
   turnPromptKey,
+  type Unread,
 } from "./prompts.ts";
 import {
   keepRefusedWake,
@@ -5714,9 +5715,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected async cancelTurn(tenantId: string, turnId: string, cancelledBy: string, now: number): Promise<CancelTurn> {
     const cancelled = this.cancelStored(tenantId, turnId, cancelledBy, now);
     await this.tellHosts();
-    if (cancelled.kind !== "Cancelled") return cancelled;
-    const turn = await this.readTurn(tenantId, turnId);
-    return turn === null ? cancelled : { kind: "Cancelled", turn };
+    const turn = this.getTurn(tenantId, turnId);
+    return cancelled.kind === "Cancelled" && turn !== null ? { kind: "Cancelled", turn } : cancelled;
   }
 
   private cancelStored(tenantId: string, turnId: string, cancelledBy: string, now: number): CancelTurn {
@@ -6351,14 +6351,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.getSession(tenantId, sessionId, this.staleHosts());
   }
 
-  protected async withPrompt(session: Session): Promise<Session> {
-    const { lastTurn } = session;
-    if (lastTurn.prompt !== PROMPT_IN_FILE) return session;
-    const storageKey = turnPromptKey(this.tenantName(), lastTurn.turnId);
-    return { ...session, lastTurn: { ...lastTurn, ...(await promptText(this.env.STORE, storageKey, { prompt: "" })) } };
-  }
-
-  protected async readBulkSessions(tenantId: string, sessionIds: string[]): Promise<Session[]> {
+  protected readBulkSessions(tenantId: string, sessionIds: string[]): Session[] {
     const stale = this.staleHosts();
     const placed = new Map(this.records.sessions(sessionIds).map((session) => [session.sessionId, session]));
     const found: Session[] = [];
@@ -6370,7 +6363,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
           : toSession(tenantId, this.sessionView(held), stale);
       if (session !== undefined) found.push(session);
     }
-    return Promise.all(found.map((session) => this.withPrompt(session)));
+    return found;
   }
 
   private sessionView(session: SessionRecord, running = this.records.runningTurn(session)): SessionView {
@@ -6765,11 +6758,25 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.shownTurn(tenantId, { ...row, prompt, goal, line_count: lineCount }, session, this.staleHosts());
   }
 
+  protected async unreadPrompt({ turnId, promptId, triggerId, subscriptionId }: Unread): Promise<Partial<PromptText>> {
+    const tenantId = this.tenantName();
+    const ownerId = triggerId ?? subscriptionId;
+    if (ownerId !== undefined && promptId)
+      return promptText(this.env.STORE, promptKey(tenantId, ownerId, promptId), { prompt: "" });
+    if (turnId === undefined || this.storedPrompt(turnId) !== "") return {};
+    return promptText(this.env.STORE, turnPromptKey(tenantId, turnId), { prompt: "" });
+  }
+
+  private storedPrompt(turnId: string): string | undefined {
+    const owner = this.queuedOwner(turnId);
+    const send = owner === null ? undefined : this.queuedSends(owner).find((each) => each.turn_id === turnId);
+    const start = this.queuedStartRow("turn_id", turnId);
+    return this.records.turn(turnId)?.prompt ?? (send && lostSend(send).prompt) ?? start?.start.input.start.prompt;
+  }
+
   private async readWaiting(tenantId: string, turnId: string): Promise<Turn | null> {
     const turn = this.queuedTurn(tenantId, turnId);
     const lined = this.line.turn(turnId);
-    if (turn !== null && turn.prompt === PROMPT_IN_FILE)
-      return { ...turn, ...(await promptText(this.env.STORE, turnPromptKey(tenantId, turnId), { prompt: "" })) };
     if (turn === null || lined === null) return turn;
     const now = Date.now();
     const { hostId } = lined;

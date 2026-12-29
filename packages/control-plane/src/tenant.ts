@@ -84,7 +84,7 @@ import { writeRateRefused } from "./metrics-sink.ts";
 import { labelRows, reportingRows } from "./operation-rows.ts";
 import { absentKey, keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
-import type { PromptText } from "./prompts.ts";
+import { type PromptText, unreadIn } from "./prompts.ts";
 import type { AdmissionRefused } from "./rate-limit.ts";
 import { dueWakes, retryWake, storeWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
 import {
@@ -166,7 +166,6 @@ import {
   SESSION_TAG_LIMIT,
   type SendRefusedBy,
   type SentBy,
-  type Session,
   sealContext,
   type TurnSend,
 } from "./tenant-sessions";
@@ -178,7 +177,6 @@ import { splitTurnMemory } from "./turn-memory-metrics.ts";
 import { type DueResend, dueResends, pendingResend, retryResend, takeResend } from "./turn-resend.ts";
 import { uniquely } from "./unique-write.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
-import type { StoredTrigger } from "./wake-records.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
 import { within } from "./within.ts";
 import type {
@@ -876,6 +874,10 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       console.error(`WorkUnsent: tenant ${this.tenantName()} sends it again at its next call: ${error.message}`);
       await armTenantAlarm(this.ctx.storage, [Date.now() + SEND_TIMEOUT_MS]);
     }
+    if ("result" in response)
+      await Promise.all(
+        unreadIn(response.result).map(async (each) => Object.assign(each, await this.unreadPrompt(each))),
+      );
     return response;
   }
 
@@ -1099,10 +1101,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     await this.deleteSnapshotObjects(storageKey);
   }
 
-  private async shown<Answer extends { kind: string }>(answer: Answer | (Answer & { session: Session })) {
-    return "session" in answer ? { ...answer, session: await this.withPrompt(answer.session) } : answer;
-  }
-
   private async finish(): Promise<void> {
     const tenantId = this.tenantName();
     await this.tellHosts();
@@ -1177,11 +1175,11 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     getRuling: ({ tenantId, rulingId }) => ({ found: this.getRuling(tenantId, rulingId) }),
     recordRulingOutcome: (input) => ({ recorded: this.recordRulingOutcome(input) }),
     listPersonas: (input) => this.pagePersonas(input),
-    listConfigResources: async ({ tenantId }) => ({
+    listConfigResources: ({ tenantId }) => ({
       personas: this.listPersonas(tenantId),
       arbiters: this.allArbiters(tenantId),
       crews: this.allCrews(tenantId),
-      triggers: await Promise.all(this.allTriggers(tenantId).map((trigger) => this.shownTrigger(trigger))),
+      triggers: this.allTriggers(tenantId),
       sessionLifecycle: tenantTimeouts(this.tenantDb),
       onboardedSecretSetIds: this.onboardedSecretSetIds(),
       openSessions: this.openSessions(),
@@ -1348,7 +1346,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       ),
     }),
     stopSession: async ({ tenantId, sessionId, cancelledBy, now }) => ({
-      stopped: await this.shown(await this.stopSession(tenantId, sessionId, cancelledBy, now)),
+      stopped: await this.stopSession(tenantId, sessionId, cancelledBy, now),
     }),
     steerTurn: async ({ tenantId, turnId, steer, now }) => ({
       sent: await this.steerTurn(tenantId, turnId, steer.prompt, now),
@@ -1358,7 +1356,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       cancelled: await this.cancelTurn(tenantId, turnId, cancelledBy, now),
     }),
     archiveSession: async ({ tenantId, sessionId, now }) => ({
-      archived: await this.shown(await this.archiveSession(tenantId, sessionId, now)),
+      archived: await this.archiveSession(tenantId, sessionId, now),
     }),
     archiveBulkSessions: async ({ tenantId, sessionIds, now }) => {
       const results: TenantResult<"archiveBulkSessions">["results"] = [];
@@ -1371,12 +1369,12 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       created: await this.createSubscription(tenantId, subscription, now),
     }),
     listSubscriptions: (input) => this.listSubscriptions(input),
-    getSubscription: async ({ tenantId, subscriptionId }) => ({
-      subscription: await this.getSubscription(tenantId, subscriptionId),
+    getSubscription: ({ tenantId, subscriptionId }) => ({
+      subscription: this.getSubscription(tenantId, subscriptionId),
     }),
-    pauseSubscription: async (input) => ({ paused: await this.pauseSubscription(input) }),
-    resumeSubscription: async ({ tenantId, subscriptionId, now }) => ({
-      resumed: await this.resumeSubscription(tenantId, subscriptionId, now),
+    pauseSubscription: (input) => ({ paused: this.pauseSubscription(input) }),
+    resumeSubscription: ({ tenantId, subscriptionId, now }) => ({
+      resumed: this.resumeSubscription(tenantId, subscriptionId, now),
     }),
     deleteSubscription: ({ subscriptionId, now }) => ({ deleted: this.deleteSubscription(subscriptionId, now) }),
     setSmartSubscription: (input) => ({ set: this.setSmartSubscription(input) }),
@@ -1392,19 +1390,16 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       return { set };
     },
     listTriggers: (input) => this.listTriggers(input),
-    getTrigger: async ({ tenantId, triggerId }) => {
-      const trigger = this.getTrigger(tenantId, triggerId);
-      return { trigger: trigger && (await this.shownTrigger(trigger)) };
-    },
+    getTrigger: ({ tenantId, triggerId }) => ({ trigger: this.getTrigger(tenantId, triggerId) }),
     pauseTrigger: async ({ tenantId, triggerId, now }) => {
       const trigger = this.pauseTrigger(tenantId, triggerId, now);
       if (trigger?.source.kind === "Schedule") await this.armAlarm();
-      return { trigger: trigger && (await this.shownTrigger(trigger)) };
+      return { trigger };
     },
     resumeTrigger: async ({ tenantId, triggerId, now }) => {
       const trigger = this.resumeTrigger(tenantId, triggerId, now);
       if (trigger?.source.kind === "Schedule") await this.armAlarm();
-      return { trigger: trigger && (await this.shownTrigger(trigger)) };
+      return { trigger };
     },
     updateTrigger: async ({ tenantId, triggerId, patch, principalId, now }) => {
       const updated = await this.updateTrigger(tenantId, triggerId, patch, principalId, now);
@@ -1421,33 +1416,24 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     }),
     connectorDelivered: (input, tenantApiVersion) => this.connectorDelivered(input, tenantApiVersion),
     changeMerged: (input) => ({ merged: this.changeMerged(input) }),
-    completeSubscription: async ({ tenantId, subscriptionId, now }) => ({
-      completed: await this.completeSubscription(tenantId, subscriptionId, now),
+    completeSubscription: ({ tenantId, subscriptionId, now }) => ({
+      completed: this.completeSubscription(tenantId, subscriptionId, now),
     }),
     readSubscriptionSettings: () => ({ settings: subscriptionSettingsOf(this.tenantDb) }),
     setSubscriptionSettings: ({ settings }) => {
       writeSubscriptionSettings(this.tenantDb, settings);
       return { settings: subscriptionSettingsOf(this.tenantDb) };
     },
-    setBulkSessionTags: async (input) => {
-      const { results } = this.setBulkSessionTags(input);
-      const shown = results.map(async (result) => ({ ...result, tagged: await this.shown(result.tagged) }));
-      return { results: await Promise.all(shown) };
-    },
-    patchSession: async (input) => ({ patched: await this.shown(await this.patchSession(input)) }),
-    patchSessionTags: async ({ tenantId, sessionId, patch, now }) => ({
-      tagged: await this.shown(this.patchSessionTags(tenantId, sessionId, patch, now)),
+    setBulkSessionTags: (input) => this.setBulkSessionTags(input),
+    patchSession: async (input) => ({ patched: await this.patchSession(input) }),
+    patchSessionTags: ({ tenantId, sessionId, patch, now }) => ({
+      tagged: this.patchSessionTags(tenantId, sessionId, patch, now),
     }),
     deleteSession: async ({ tenantId, sessionId }) => ({
       deleted: await this.deleteSession(tenantId, sessionId, Date.now()),
     }),
-    getSession: async ({ tenantId, sessionId }) => {
-      const session = await this.readSession(tenantId, sessionId);
-      return { session: session && (await this.withPrompt(session)) };
-    },
-    getBulkSessions: async ({ tenantId, sessionIds }) => ({
-      sessions: await this.readBulkSessions(tenantId, sessionIds),
-    }),
+    getSession: async ({ tenantId, sessionId }) => ({ session: await this.readSession(tenantId, sessionId) }),
+    getBulkSessions: ({ tenantId, sessionIds }) => ({ sessions: this.readBulkSessions(tenantId, sessionIds) }),
     readSessionView: async (input) => ({ view: await this.readSessionView(input) }),
     listSessions: ({ tenantId, filter }) => this.listSessions(tenantId, filter),
     listSessionStatuses: (input) => this.listSessionStatuses(input),
@@ -2713,13 +2699,13 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     }
     const refused = this.configBindingRefusal(tenantId, writes);
     if (refused !== null) return refused;
-    const projected: StoredTrigger[] = [];
+    const projectedTriggers: Trigger[] = [];
     const droppedRoutes: { triggerId: string; updatedAt?: number }[] = [];
     const written = uniquely(() =>
       this.records.transaction(() => {
         for (const write of writes) {
           const delta = this.writeConfig(tenantId, write, sealed, texts, now);
-          if (delta?.kind === "Project") projected.push(delta.trigger);
+          if (delta?.kind === "Project") projectedTriggers.push(delta.trigger);
           else if (delta?.kind === "Drop") {
             droppedRoutes.push(
               delta.updatedAt === undefined
@@ -2738,7 +2724,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     ) {
       await this.armAlarm();
     }
-    const projectedTriggers = await Promise.all(projected.map((trigger) => this.shownTrigger(trigger)));
     return { kind: "Applied", projectedTriggers, droppedRoutes };
   }
 }

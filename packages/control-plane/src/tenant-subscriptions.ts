@@ -24,7 +24,7 @@ import type { HostRecord } from "./hosts";
 import { newId } from "./id.ts";
 import { keyset, orderedBy, PAGE_LIMIT, pageOf, searched, TIMESTAMP_ORDER } from "./paging.ts";
 import { carries, placeOn, pressureOn } from "./placement.ts";
-import { type PromptText, promptKey, promptText, type StoredPrompt, type Texts } from "./prompts.ts";
+import { PROMPT_IN_FILE, type PromptText, promptKey, promptText, type StoredPrompt, type Texts } from "./prompts.ts";
 import { subscriptionSettingsOf } from "./subscription-settings.ts";
 import { epochMillis } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
@@ -89,12 +89,13 @@ const JudgedSchema = TurnJudgedEventSchema.pick({ foremanSessionId: true, atRest
 
 const PLAN_IN_FILE = "This turn carries the plan and the events of its subscription";
 
-const toSubscription = (tenantId: string, record: SubscriptionRecord, plan: PromptText): Subscription => {
-  const { details, state, crewId, promptId: _promptId, ...columns } = record;
+const toSubscription = (tenantId: string, record: SubscriptionRecord): Subscription & { promptId: string } => {
+  const { details, state, crewId, promptId, ...columns } = record;
   const { events, crewTags, spineItem, crewFailuresInARow, deliveryFailuresInARow, pause, end } = details;
-  return SubscriptionSchema.parse({
+  const shown = SubscriptionSchema.parse({
     ...columns,
-    ...plan,
+    prompt: columns.prompt || PROMPT_IN_FILE,
+    goal: columns.goal || PROMPT_IN_FILE,
     tenantId,
     crewId: crewId ?? undefined,
     spineItem,
@@ -106,6 +107,7 @@ const toSubscription = (tenantId: string, record: SubscriptionRecord, plan: Prom
     ...(state === "Paused" ? pause : {}),
     ...(state === "Ended" ? end : {}),
   });
+  return { ...shown, promptId };
 };
 
 export const carriesTags = ({ details: { crewTags } }: SubscriptionRecord, tags: readonly string[]): boolean =>
@@ -185,13 +187,9 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return dirty;
   }
 
-  protected async getSubscription(tenantId: string, subscriptionId: string): Promise<Subscription | null> {
+  protected getSubscription(tenantId: string, subscriptionId: string): Subscription | null {
     const row = this.records.subscription(subscriptionId);
-    return row === null ? null : this.shownSubscription(tenantId, row);
-  }
-
-  private async shownSubscription(tenantId: string, row: SubscriptionRecord): Promise<Subscription> {
-    return toSubscription(tenantId, row, await this.planOf(row));
+    return row === null ? null : toSubscription(tenantId, row);
   }
 
   private planOf({ subscriptionId, promptId, prompt, goal }: SubscriptionRecord): Promise<PromptText> {
@@ -263,8 +261,9 @@ export abstract class TenantSubscriptions extends TenantSessions {
       order,
       (row) => ({ id: row.subscriptionId, key: row[field] }),
       async (row) => {
-        const { prompt: _prompt, ...summary } = await this.shownSubscription(tenantId, toSubscriptionRecord(row));
-        return SubscriptionSummarySchema.parse(summary);
+        const record = toSubscriptionRecord(row);
+        const { goal } = await this.planOf(record);
+        return SubscriptionSummarySchema.parse({ ...toSubscription(tenantId, record), goal });
       },
     );
     return { subscriptions: await Promise.all(items), nextCursor };
@@ -274,8 +273,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const subscriptionId = newId();
     const plan = await this.writePrompt(subscriptionId, create);
     const refused = this.addSubscription(subscriptionId, create, plan, now);
-    if (refused === null)
-      return { kind: "Created", subscription: await this.presentSubscription(tenantId, subscriptionId) };
+    if (refused === null) return { kind: "Created", subscription: this.presentSubscription(tenantId, subscriptionId) };
     await this.deleteObjects([this.planKey({ subscriptionId, promptId: plan.promptId })]);
     return refused;
   }
@@ -334,29 +332,29 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return null;
   }
 
-  protected async pauseSubscription({
+  protected pauseSubscription({
     tenantId,
     subscriptionId,
     message,
     now,
     caller,
-  }: TenantInput<"pauseSubscription">): Promise<Paused> {
+  }: TenantInput<"pauseSubscription">): Paused {
     const row = this.records.subscription(subscriptionId);
     if (row === null) return { kind: "NotFound" };
-    if (row.state === "Ended") return { kind: "Ended", subscription: await this.shownSubscription(tenantId, row) };
+    if (row.state === "Ended") return { kind: "Ended", subscription: toSubscription(tenantId, row) };
     const { sessionId } = row;
     this.records.transaction(() => {
       if (row.state === "Active") this.pause(row, { kind: "ByRequest", message }, now);
       if (caller.kind === "Turn" && caller.sessionId === sessionId)
         this.appendEvent({ event: "QuestionAsked", subscriptionId, sessionId, question: message }, now);
     });
-    return { kind: "Changed", subscription: await this.presentSubscription(tenantId, subscriptionId) };
+    return { kind: "Changed", subscription: this.presentSubscription(tenantId, subscriptionId) };
   }
 
-  protected async resumeSubscription(tenantId: string, subscriptionId: string, now: number): Promise<Resumed> {
+  protected resumeSubscription(tenantId: string, subscriptionId: string, now: number): Resumed {
     const row = this.records.subscription(subscriptionId);
     if (row === null) return { kind: "NotFound" };
-    if (row.state === "Ended") return { kind: "Ended", subscription: await this.shownSubscription(tenantId, row) };
+    if (row.state === "Ended") return { kind: "Ended", subscription: toSubscription(tenantId, row) };
     if (row.state === "Paused") {
       if (row.details.crewTags.length > 0) {
         const persona = this.sessionPersona(row.sessionId);
@@ -385,15 +383,15 @@ export abstract class TenantSubscriptions extends TenantSessions {
         this.wake(subscriptionId, now);
       });
     }
-    return { kind: "Changed", subscription: await this.presentSubscription(tenantId, subscriptionId) };
+    return { kind: "Changed", subscription: this.presentSubscription(tenantId, subscriptionId) };
   }
 
-  protected async completeSubscription(tenantId: string, subscriptionId: string, now: number): Promise<Completed> {
+  protected completeSubscription(tenantId: string, subscriptionId: string, now: number): Completed {
     const row = this.records.subscription(subscriptionId);
     if (row === null) return { kind: "NotFound" };
-    if (row.state === "Ended") return { kind: "Ended", subscription: await this.shownSubscription(tenantId, row) };
+    if (row.state === "Ended") return { kind: "Ended", subscription: toSubscription(tenantId, row) };
     this.records.transaction(() => this.end(row, "GoalMet", now));
-    return { kind: "Changed", subscription: await this.presentSubscription(tenantId, subscriptionId) };
+    return { kind: "Changed", subscription: this.presentSubscription(tenantId, subscriptionId) };
   }
 
   protected deleteSubscription(subscriptionId: string, now: number): boolean {
@@ -895,8 +893,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return row;
   }
 
-  private presentSubscription(tenantId: string, subscriptionId: string): Promise<Subscription> {
-    return this.shownSubscription(tenantId, this.subscriptionRow(subscriptionId));
+  private presentSubscription(tenantId: string, subscriptionId: string): Subscription {
+    return toSubscription(tenantId, this.subscriptionRow(subscriptionId));
   }
 
   protected override retireSession(sessionId: string, by: "Stop" | "Archive"): void {

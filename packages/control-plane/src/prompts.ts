@@ -33,3 +33,18 @@ export const putPrompt = async (
   await within(CALL_MS, "the prompt store", store.put(storageKey, JSON.stringify({ prompt, goal })));
   return { prompt: "", goal: undefined };
 };
+
+export type Unread = {
+  prompt: string;
+  turnId?: string;
+  triggerId?: string;
+  subscriptionId?: string;
+  promptId?: string;
+};
+
+export const unreadIn = (answer: unknown): Unread[] => {
+  if (typeof answer !== "object" || answer === null) return [];
+  const { prompt } = answer as Unread;
+  const unread = prompt === "" || prompt === PROMPT_IN_FILE ? [answer as Unread] : [];
+  return [...unread, ...Object.values(answer).flatMap(unreadIn)];
+};

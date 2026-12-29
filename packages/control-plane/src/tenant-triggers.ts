@@ -617,7 +617,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return durableDb(this.ctx.storage, tenantSchema);
   }
 
-  protected async createTrigger(
+  protected createTrigger(
     tenantId: string,
     create: TriggerCreate,
     principalId: string,
@@ -628,7 +628,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const text = await this.writePrompt(triggerId, { prompt: create.prompt });
     const refused = this.addTrigger(triggerId, { ...create, ...text }, principalId, now, caller);
     if (refused === null)
-      return { kind: "Created", trigger: await this.shownTrigger(this.presentTrigger(tenantId, triggerId)) };
+      return { kind: "Created", trigger: this.presentTrigger(tenantId, triggerId) };
     await this.deleteObjects(this.filesOf([{ triggerId, promptId: text.promptId }]));
     return refused;
   }
@@ -856,7 +856,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return refusal;
   }
 
-  protected async updateTrigger(
+  protected updateTrigger(
     tenantId: string,
     triggerId: string,
     patch: TriggerPatch,
@@ -866,7 +866,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const text = patch.prompt === undefined ? null : await this.writePrompt(triggerId, { prompt: patch.prompt });
     const refused = this.changeTrigger(tenantId, triggerId, patch, text, principalId, now);
     if (refused === null)
-      return { kind: "Updated", trigger: await this.shownTrigger(this.presentTrigger(tenantId, triggerId)) };
+      return { kind: "Updated", trigger: this.presentTrigger(tenantId, triggerId) };
     if (text !== null) await this.deleteObjects(this.filesOf([{ triggerId, promptId: text.promptId }]));
     return refused;
   }
