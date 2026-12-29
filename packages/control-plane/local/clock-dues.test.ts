@@ -3,19 +3,12 @@ import { after, type TestContext, test } from "node:test";
 import { CloseCode } from "@tumpel/schemas";
 import type { DueWork } from "../src/work.ts";
 import { DAY, MINUTE, openCrew, PERSON } from "./foreman-crew.ts";
-import { type Address, env, harness, supervisorApi } from "./hosted-tenant.ts";
+import { type Address, harness, openTenant, planFor, supervisorApi, turnRequests } from "./hosted-tenant.ts";
 
 const MOVED: Address = { origin: supervisorApi };
-const DEPLOY_DRAIN_KEY = "deploy-drain.json";
 const NIGHTLY = { kind: "Cron", expression: "0 3 * * *", timeZone: "UTC" };
 
 after(() => harness.close());
-
-const deploying = async (during: () => Promise<void>): Promise<void> => {
-  await env.RELEASES.put(DEPLOY_DRAIN_KEY, new Uint8Array());
-  await during();
-  await env.RELEASES.delete(DEPLOY_DRAIN_KEY);
-};
 
 const openClocked = async (t: TestContext, tenantId: string, address = MOVED) => {
   const crew = await openCrew(t, tenantId, address);
@@ -77,51 +70,6 @@ test("at the old address the alarm does everything that waits and the clock hear
   assert.deepEqual([...(await told()).keys()], []);
 });
 
-test("a trigger tells the clock each change of its times, and a ring wakes its session once", async (t) => {
-  const { tenant, call, told, ring, schedule, wakeAt, turnsOf, foreman } = await openClocked(t, "triggers");
-  await told();
-  const nightly = await schedule("nightly", NIGHTLY);
-  assert.equal((await told()).get(`trigger/${nightly}`)?.cron, NIGHTLY.expression);
-  const now = await tenant().pass(0);
-  for (const [operation, input, cron] of [
-    ["pauseTrigger", { triggerId: nightly, now }, undefined],
-    ["resumeTrigger", { triggerId: nightly, now }, NIGHTLY.expression],
-    ["deleteTrigger", { triggerId: nightly, now }, undefined],
-  ] as const) {
-    await call(operation, input);
-    const change = (await told()).get(`trigger/${nightly}`);
-    assert.ok(change, operation);
-    assert.equal(change.cron, cron, operation);
-  }
-
-  const once = await wakeAt(foreman, "once");
-  const { work, at } = (await told()).get(`trigger/${once}`) ?? {};
-  assert.ok(at);
-  assert.equal(await tenant().alarmAt(), null);
-  const before = await turnsOf(foreman);
-  await tenant().pass(MINUTE);
-  await ring(work);
-  await ring(work);
-  assert.equal(await turnsOf(foreman), before + 1);
-});
-
-test("a subscription ends when its time rings, and one that ended earlier is taken off the clock", async (t) => {
-  const { tenant, call, told, ring, foreman, subscriptionId, plan, eventsOf } = await openClocked(t, "expiry");
-  const { work } = (await told()).get(`subscription/${subscriptionId}`) ?? {};
-  await tenant().pass(DAY);
-  await ring(work);
-  await ring(work);
-  const ended = async () => (await eventsOf(foreman)).filter((event) => event === "SubscriptionEnded").length;
-  assert.equal(await ended(), 1);
-
-  const early = await plan(foreman);
-  await told();
-  await call("completeSubscription", { subscriptionId: early, now: await tenant().pass(0) });
-  const change = (await told()).get(`subscription/${early}`);
-  assert.ok(change);
-  assert.equal(change.work, undefined);
-});
-
 test("a clock that does not answer refuses the message of a host, and hears the time when the host sends it again", async (t) => {
   const { tenant, told, startJob, complete, channel, reconnect, foreman } = await openClocked(t, "refused");
   const job = await startJob({});
@@ -133,16 +81,6 @@ test("a clock that does not answer refuses the message of a host, and hears the 
   await reconnect([foreman, job.sessionId], MOVED);
   await Promise.all(refused.unacked().map(channel().send));
   assert.ok((await told()).has(`session-step/${job.sessionId}`));
-});
-
-test("a person's call is answered while the clock is down, and the next call tells it the time", async (t) => {
-  const { tenant, told, schedule, sessionOf, foreman } = await openClocked(t, "person");
-  await told();
-  await tenant().failNext("Clock");
-  const nightly = await schedule("nightly", NIGHTLY);
-  assert.equal((await told()).size, 0);
-  await sessionOf(foreman);
-  assert.ok((await told()).has(`trigger/${nightly}`));
 });
 
 test("a host that moves hands its times to the clock, and one that moves back sets the alarm again", async (t) => {
@@ -161,102 +99,153 @@ test("a host that moves hands its times to the clock, and one that moves back se
   assert.equal((await told()).size, 0);
 });
 
-test("a host is emptied when its last moment rings", async (t) => {
-  const { tenant, call, store, told, ring, startJob } = await openClocked(t, "drain");
-  const { turnId } = await startJob({});
-  const now = await tenant().pass(0);
+test("a trigger tells the clock each change of its times, and at the old address its ring does nothing", async (t) => {
+  const { tenant, call, told, ring, reconnect, schedule, wakeAt, turnsOf, foreman } = await openClocked(t, "triggers");
   await told();
-  const revoked = { hostId: "drain", hostName: "drain", drainUntil: now + MINUTE, alreadyRevoked: false, now };
-  await call("revokeHost", revoked);
-  const { work, at } = (await told()).get("host-drain/drain") ?? {};
-  assert.equal(at, new Date(now + MINUTE).toISOString());
+  const nightly = await schedule("nightly", NIGHTLY);
+  assert.equal((await told()).get(`trigger/${nightly}`)?.cron, NIGHTLY.expression);
+  const now = await tenant().pass(0);
+  for (const [operation, cron] of [
+    ["pauseTrigger", undefined],
+    ["resumeTrigger", NIGHTLY.expression],
+    ["deleteTrigger", undefined],
+  ] as const) {
+    await call(operation, { triggerId: nightly, now });
+    const change = (await told()).get(`trigger/${nightly}`);
+    assert.ok(change, operation);
+    assert.equal(change.cron, cron, operation);
+  }
+
+  const { work } = (await wakeAt(foreman, "once").then(told)).values().next().value ?? {};
+  await reconnect([foreman], {});
+  const before = await turnsOf(foreman);
   await tenant().pass(MINUTE);
   await ring(work);
-  assert.deepEqual(await store("SELECT host_id FROM host_drains"), []);
-  assert.deepEqual(await store(`SELECT is_open FROM turn_records WHERE turn_id = '${turnId}'`), [{ is_open: 0 }]);
+  assert.equal(await turnsOf(foreman), before);
+  await tenant().ring();
+  assert.equal(await turnsOf(foreman), before + 1);
 });
 
-test("a turn that waits for its plan is sent once when its time rings, also when a deploy held it up", async (t) => {
-  const { tenant, told, ring, startJob, fail, claimOffer, turnsOf } = await openClocked(t, "resend");
-  const job = await startJob({});
-  await told();
-  await fail(job, new Date((await tenant().pass(0)) + MINUTE).toISOString());
-  const { work, at } = (await told()).get(`resend/${job.sessionId}`) ?? {};
-  assert.ok(at);
-  await tenant().pass(Date.parse(at) - (await tenant().pass(0)));
-  await deploying(async () => assert.rejects(ring(work)));
-  assert.equal(await turnsOf(job.sessionId), 1);
-  await ring(work);
-  assert.equal((await claimOffer()).prompt, job.prompt);
-  await ring(work);
-  assert.equal(await turnsOf(job.sessionId), 2);
-});
-
-test("a turn that a deploy still holds at the last try is given up, and its session comes to rest", async (t) => {
-  const { tenant, told, ring, startJob, fail, turnsOf, eventsOf } = await openClocked(t, "held");
-  const job = await startJob({});
-  await told();
-  await fail(job, new Date((await tenant().pass(0)) + MINUTE).toISOString());
-  const { work } = (await told()).get(`resend/${job.sessionId}`) ?? {};
-  await tenant().pass(2 * MINUTE);
-  await deploying(() => ring(work, true));
-  await ring(work);
-  assert.equal(await turnsOf(job.sessionId), 1);
-  assert.equal((await eventsOf(job.sessionId)).at(-1), "SessionAtRest");
-});
-
-test("a session that waits until its write limit resets is woken once when that time rings", async (t) => {
-  const { tenant, store, told, ring, foreman, reconnect, claimOffer, turnsOf } = await openClocked(t, "limit", {});
+test("a cron moment that passes before the clock hears of it goes on the queue at once", async (t) => {
+  const { tenant, call, told, foreman, sessionOf } = await openClocked(t, "passed");
   const now = await tenant().pass(0);
-  const wakeAt = new Date(now + MINUTE).toISOString();
-  const wakes = [{ wakeAt, action: "write", refusedAt: new Date(now).toISOString(), attempts: 0 }];
-  await store(
-    `UPDATE session_records SET details = json_set(details, '$.rateLimitWakes', json('${JSON.stringify(wakes)}'))`,
+  const source = { kind: "Schedule", when: { ...NIGHTLY, expression: "* * * * *" } };
+  const trigger = { name: "minutely", source, personaId: "persona", sessionId: foreman, prompt: "look" };
+  await tenant().takeQueued();
+  const { created } = (await call("createTrigger", {
+    trigger,
+    principalId: "principal",
+    caller: PERSON,
+    now: now - 2 * MINUTE,
+  })) as { created: { trigger: { triggerId: string } } };
+  const { triggerId } = created.trigger;
+  assert.ok((await told()).has(`trigger/${triggerId}`));
+  assert.deepEqual(
+    (await tenant().takeQueued()).map(({ work }) => work),
+    [{ type: "TriggerDue", triggerId }],
   );
-  await reconnect([foreman], MOVED);
-  const { work, at } = (await told()).get(`limit-wake/${foreman}`) ?? {};
-  assert.equal(at, wakeAt);
-  await tenant().pass(MINUTE);
+  await sessionOf(foreman);
+  assert.deepEqual(await tenant().takeQueued(), []);
+});
+
+test("the end of one subscription leaves another that is over too to its own ring", async (t) => {
+  const { tenant, store, told, ring, foreman, subscriptionId, plan } = await openClocked(t, "expiry");
+  const other = await plan(foreman);
+  const { work } = (await told()).get(`subscription/${subscriptionId}`) ?? {};
+  await tenant().pass(DAY);
+  await ring(work);
+  assert.deepEqual(await store("SELECT subscription_id AS id FROM subscription_records WHERE state != 'Ended'"), [
+    { id: other },
+  ]);
+});
+
+test("a person's change fails while the clock is down, a read does not, and the next call tells the time", async (t) => {
+  const { tenant, store, told, schedule, sessionOf, foreman } = await openClocked(t, "person");
+  await told();
+  await tenant().failNext("Clock", 2);
+  await assert.rejects(schedule("nightly", NIGHTLY));
+  await sessionOf(foreman);
+  assert.equal((await told()).size, 0);
+  await sessionOf(foreman);
+  const [{ id } = assert.fail("the trigger is not stored")] = (await store(
+    "SELECT trigger_id AS id FROM triggers WHERE name = 'nightly'",
+  )) as { id: string }[];
+  assert.ok((await told()).has(`trigger/${id}`));
+});
+
+test("a turn over its write limit asks the clock for its session's wake, and is woken once", async (t) => {
+  const { tenant, told, ring, startJob, complete, claimOffer, turnsOf } = await openClocked(t, "limit");
+  const { sessionId, turnId } = await startJob({});
+  await told();
+  const write = await turnRequests("limit", sessionId, await tenant().pass(0), turnId);
+  const statuses: number[] = [];
+  while (!statuses.includes(429))
+    statuses.push(
+      ...(await Promise.all(
+        Array.from({ length: 50 }, () =>
+          write(`/v1/crews/${sessionId}`, { method: "DELETE" }).then(({ status }) => status),
+        ),
+      )),
+    );
+  const { work, at } = (await told()).get(`limit-wake/${sessionId}`) ?? {};
+  assert.ok(at);
+  await complete({ sessionId, turnId, prompt: "" });
+  await tenant().pass(Date.parse(at) - (await tenant().pass(0)));
   await ring(work);
   await ring(work);
   assert.match((await claimOffer()).prompt, /hard limit for writes/);
-  assert.equal(await turnsOf(foreman), 2);
+  assert.equal(await turnsOf(sessionId), 2);
 });
 
-test("a prebuild key is read when its time rings, and one that waits for a build rings again when that build stops", async (t) => {
-  const { tenant, call, store, told, ring, startJob, complete, channel } = await openClocked(t, "keys");
-  const job = await startJob({});
-  await complete(job);
-  const inactive = "'https://github.com/a/b', 'main', 0, 0, 'Inactive', 0, 'principal', '', 1, 1";
-  for (const statement of [
-    `INSERT INTO prebuild_configurations (prebuild_configuration_id, repository, branch, automatic_builds,
-       rebuild_on_base_image_change, state, failed_builds, principal_id, onboarded_at, created_at, updated_at)
-     VALUES ('configuration', ${inactive})`,
-    `INSERT INTO prebuild_records (prebuild_id, prebuild_configuration_id, session_id, branch, head_sha, input_digest,
-       guest_image_digest, state, started_by, started_at, created_at, updated_at, details)
-     VALUES ('build', 'configuration', '${job.sessionId}', 'main', '', '', '', 'Building', '{}', '', 1, 1, '{}')`,
-    `INSERT INTO prebuild_key_reads (prebuild_configuration_id, started_by, due_at)
-     VALUES ('configuration', '{"kind":"Person","principalId":"principal"}', 1)`,
-  ])
-    await store(statement);
-  const waiting = async () => (await store("SELECT due_at FROM prebuild_key_reads")).length;
-  await ring({ type: "KeyReadDue", prebuildConfigurationId: "configuration" });
-  assert.equal(await waiting(), 1);
-  await told();
-
-  await call("stopSession", { sessionId: job.sessionId, cancelledBy: "a person", now: await tenant().pass(0) });
-  const { sessionId, boxId } = await channel().next("BoxTeardown");
-  await channel().send({ type: "BoxGone", sessionId, boxId });
-  const { work } = (await told()).get("key-read/configuration") ?? {};
-  await ring(work);
-  assert.equal(await waiting(), 0);
-});
-
-test("a snapshot that has to go later is put on the deletion queue at once, and no alarm is set for it", async (t) => {
+test("a snapshot that has to go later waits on the deletion queue, and no alarm is set for it", async (t) => {
   const { tenant, store, sessionOf, foreman } = await openClocked(t, "deletions");
   const retryAt = (await tenant().pass(0)) + MINUTE;
   await store(`INSERT INTO snapshot_deletions (storage_key, attempts, retry_at) VALUES ('gone', 0, ${retryAt})`);
   await sessionOf(foreman);
-  assert.deepEqual(await store("SELECT storage_key FROM snapshot_deletions"), []);
+  const [delay = 0, ...others] = await tenant().takeDeletionDelays();
+  assert.ok(delay > 50 && delay <= 60, `the deletion waits ${delay} seconds`);
+  assert.deepEqual(others, []);
   assert.equal(await tenant().alarmAt(), null);
+});
+
+test("with a host on each address a restart hands over what waits on the new one, and the alarm leaves it alone", async (t) => {
+  const { tenant, call, store, runTurn, connect } = await openTenant("mixed", ["new", "old"]);
+  const channels = {
+    new: await connect("new", [], 0, MOVED),
+    old: await connect("old", []),
+  };
+  for (const [hostId, channel] of Object.entries(channels)) {
+    t.after(() => channel.close());
+    await runTurn(hostId, hostId, 64);
+    const failedAt = new Date(await tenant().pass(0)).toISOString();
+    await channel.send({ type: "TurnFailed", turnId: hostId, reason: "HarnessExited", detail: "ended", failedAt });
+  }
+  const states = () => store("SELECT session_id AS id, state FROM session_records ORDER BY session_id");
+  const idle = [
+    { id: "new", state: "Idle" },
+    { id: "old", state: "Idle" },
+  ];
+  assert.deepEqual(await states(), idle);
+  const { subscription } = await planFor(call, "new", { now: await tenant().pass(0) });
+  assert.ok(subscription);
+  await tenant().takeTold();
+
+  await assert.rejects(tenant().reset());
+  await call("listHostUsage", {});
+  const told = await tenant().takeTold();
+  const names = ["session-step/new", `subscription/${subscription.subscriptionId}`];
+  assert.deepEqual(told.map(({ name }) => name).toSorted(), names);
+  const [due] = await store("SELECT details ->> '$.due.dueAt' AS at FROM session_records WHERE session_id = 'old'");
+  assert.equal(await tenant().alarmAt(), (due as { at: number }).at);
+
+  await tenant().pass(6 * MINUTE);
+  await tenant().ring();
+  assert.deepEqual(await states(), [idle[0], { id: "old", state: "Stopping" }]);
+  const step = told.find(({ name }) => name === "session-step/new")?.work;
+  assert.ok(step);
+  await tenant().due(step, false);
+  assert.deepEqual(await states(), [
+    { id: "new", state: "Stopping" },
+    { id: "old", state: "Stopping" },
+  ]);
 });

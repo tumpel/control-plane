@@ -1,3 +1,4 @@
+import { nextCronMoment } from "../src/cron.ts";
 import { HostChannel as LiveHostChannel, Tenant as LiveTenant } from "../src/index.ts";
 import type { Clock, WorkMessage } from "../src/work.ts";
 
@@ -107,6 +108,8 @@ export class Tenant extends LiveTenant {
   private readonly handling = new Set<Promise<unknown>>();
   private queued: WorkMessage[] = [];
   private told: Told[] = [];
+  private ringsForReal = false;
+  private deletionDelays: (number | undefined)[] = [];
   private failure: Failure | null = null;
   private failures = 0;
   private resets: Reset | null = null;
@@ -141,14 +144,28 @@ export class Tenant extends LiveTenant {
       if (this.fails("Clock")) throw new Error("the clock is down");
       this.told.push(told);
     };
+    const SESSION_ARCHIVE = new Proxy(env.SESSION_ARCHIVE, {
+      get:
+        (queue, name) =>
+        async (messages: { delaySeconds?: number }[]): Promise<unknown> => {
+          this.deletionDelays.push(...messages.map(({ delaySeconds }) => delaySeconds));
+          return Reflect.get(queue, name).call(queue, messages);
+        },
+    });
     const CLOCK: Clock = {
-      schedule: async ({ tenantId, name, timing, work }) => {
+      schedule: async (input) => {
+        const { tenantId, name, timing, work } = input;
         tell({ name, work, ...(timing.kind === "At" ? { at: timing.at } : { cron: timing.expression }) });
-        return { tenantId, name, timing, nextAt: new Date().toISOString() };
+        if (this.ringsForReal) return env.CLOCK.schedule(input);
+        const nextAt = timing.kind === "At" ? timing.at : nextCronMoment(timing, Date.now());
+        return { tenantId, name, timing, nextAt };
       },
-      cancel: async ({ name }) => tell({ name }),
+      cancel: async (key) => {
+        tell({ name: key.name });
+        if (this.ringsForReal) await env.CLOCK.cancel(key);
+      },
     };
-    this.env = { ...env, DB, STORE, HOST, WORK: queue, CALLS: queue, CLOCK };
+    this.env = { ...env, DB, STORE, HOST, SESSION_ARCHIVE, WORK: queue, CALLS: queue, CLOCK };
   }
 
   private slowed(query: string, statement: D1PreparedStatement): D1PreparedStatement {
@@ -202,6 +219,14 @@ export class Tenant extends LiveTenant {
     const { told } = this;
     this.told = [];
     return told;
+  }
+
+  ringForReal(): void {
+    this.ringsForReal = true;
+  }
+
+  takeDeletionDelays(): (number | undefined)[] {
+    return this.deletionDelays.splice(0);
   }
 
   alarmAt(): Promise<number | null> {

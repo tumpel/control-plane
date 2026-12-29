@@ -6,12 +6,17 @@ import { within } from "./within.ts";
 import type { Clock, DueWork } from "./work.ts";
 
 type NoteStorage = Pick<DurableObjectStorage, "kv">;
-type Note = { name: string; change: { kind: "Schedule"; timing: ScheduleWhen; work: DueWork } | { kind: "Cancel" } };
+type Change = { kind: "Schedule"; timing: ScheduleWhen; dueAt: string; work: DueWork } | { kind: "Cancel" };
+type Note = { name: string; change: Change };
 type Due = { work: DueWork; at: number };
 
 const NOTES_AT_ONCE = 25;
 const NOTES = "unsentWork/CLOCK/";
 const KEEPS_HOSTLESS = "clockKeepsHostless";
+const UNTOLD = "the clock did not take the times of this change";
+
+export const clockUntold = (error: unknown): error is Error =>
+  error instanceof Error && error.message.startsWith(UNTOLD);
 
 const nameOf = (work: DueWork): string => {
   switch (work.type) {
@@ -59,10 +64,17 @@ export const keepsHostless = ({ kv }: NoteStorage): boolean => kv.get<boolean>(K
 
 export class ClockNotes {
   private readonly storage: () => NoteStorage;
+  private readonly passed: (workId: string, work: DueWork) => void;
   private telling: Promise<void> | null = null;
+  private notes = 0;
 
-  constructor(storage: () => NoteStorage) {
+  constructor(storage: () => NoteStorage, passed: (workId: string, work: DueWork) => void) {
     this.storage = storage;
+    this.passed = passed;
+  }
+
+  noted(): number {
+    return this.notes;
   }
 
   keepsHostless(): boolean {
@@ -73,12 +85,13 @@ export class ClockNotes {
     this.storage().kv.put(KEEPS_HOSTLESS, keeps);
   }
 
-  schedule(work: DueWork, timing: ScheduleWhen): void {
-    this.note({ name: nameOf(work), change: { kind: "Schedule", timing, work } });
+  schedule(work: DueWork, timing: ScheduleWhen, dueAt: string): void {
+    this.note({ name: nameOf(work), change: { kind: "Schedule", timing, dueAt, work } });
   }
 
   scheduleAt(work: DueWork, at: number): void {
-    this.schedule(work, { kind: "At", at: new Date(at).toISOString() });
+    const dueAt = new Date(at).toISOString();
+    this.schedule(work, { kind: "At", at: dueAt }, dueAt);
   }
 
   cancel(work: DueWork): void {
@@ -93,7 +106,7 @@ export class ClockNotes {
     if (this.telling !== null) await this.telling;
     if (!this.untold()) return;
     this.telling ??= this.tellAll(clock, tenantId)
-      .catch(workUnsent("the clock did not take the times of this change"))
+      .catch(workUnsent(UNTOLD))
       .finally(() => {
         this.telling = null;
       });
@@ -101,6 +114,7 @@ export class ClockNotes {
   }
 
   private note(note: Note): void {
+    this.notes += 1;
     this.storage().kv.put<Note>(`${NOTES}${note.name}`, note);
   }
 
@@ -120,9 +134,10 @@ export class ClockNotes {
     const { name, change } = note;
     if (change.kind === "Cancel") await clock.cancel({ tenantId, name });
     else {
-      const { timing, work } = change;
+      const { timing, dueAt, work } = change;
       const answer = await clock.schedule({ tenantId, name, timing, work });
-      if ("kind" in answer) console.error(`ScheduleRefused: tenant ${tenantId}: ${answer.detail}`);
+      if ("kind" in answer) throw new Error(answer.detail);
+      if (Date.parse(dueAt) < Date.parse(answer.nextAt)) this.passed(`${name}/${dueAt}`, work);
     }
     const { kv } = this.storage();
     if (JSON.stringify(kv.get(`${NOTES}${name}`)) === JSON.stringify(note)) kv.delete(`${NOTES}${name}`);

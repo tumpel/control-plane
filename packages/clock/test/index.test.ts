@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { v7 } from "uuid";
 import { createTestHarness, type TestHarness } from "wrangler";
 import type {
   Schedule,
@@ -139,6 +140,17 @@ test("a replaced schedule calls back only with the new work, a cancelled one nev
     [{ workId: `replaced/${passed}`, tenantId: "tenant", work: work("new") }],
   );
   assert.deepEqual(await messagesOf("cancelled"), []);
+});
+
+test("a request that the clock got before a newer one never takes its place", async () => {
+  const input = { tenantId: "tenant", name: "ordered", work: work("ordered") };
+  await scheduled({ ...input, timing: { kind: "At", at: "2031-01-01T00:00:00.000Z" } });
+  await inside.DB.prepare("UPDATE clock_schedules SET ring_id = ? WHERE name = 'ordered'")
+    .bind(v7({ msecs: Date.now() + 60_000 }))
+    .run();
+  await scheduled({ ...input, timing: { kind: "At", at: "2030-01-01T00:00:00.000Z" } });
+  const { items } = await clock.list({ tenantId: "tenant" });
+  assert.equal(items.find(({ name }) => name === "ordered")?.nextAt, "2031-01-01T00:00:00.000Z");
 });
 
 test("after a gap a Cron schedule calls back once and goes on from now", async () => {

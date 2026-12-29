@@ -25,6 +25,8 @@ type LocalEnv = {
       failNext(failure: "Depth" | "Read" | "Lookup" | "Queue" | "Clock", failures?: number): Promise<void>;
       takeQueued(): Promise<WorkMessage[]>;
       takeTold(): Promise<{ name: string; at?: string; cron?: string; work?: DueWork }[]>;
+      ringForReal(): Promise<void>;
+      takeDeletionDelays(): Promise<(number | undefined)[]>;
       alarmAt(): Promise<number | null>;
       resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
       hold(step: "Lookup" | "Fleet" | "Wake"): Promise<void>;
@@ -102,7 +104,6 @@ export const harness = createTestHarness({
       config: {
         ...config,
         main: "local/call-depth-worker.ts",
-        services: [],
         triggers: { crons: [] },
       },
       vars: {
@@ -137,6 +138,7 @@ export const harness = createTestHarness({
         queues: { consumers: consumers.map((consumer) => ({ ...consumer, max_retries: QUEUE_TRIES - 1 })) },
       },
     },
+    { configPath: "../clock/wrangler.jsonc" },
     {
       config: {
         name: DEAD_LETTERS,

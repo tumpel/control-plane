@@ -1,9 +1,10 @@
 import { WorkerEntrypoint, WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
-import { and, asc, eq, gt } from "drizzle-orm";
+import { and, asc, eq, gt, lt } from "drizzle-orm";
 import { backoff } from "../../control-plane/src/backoff.ts";
 import { nextCronMoment } from "../../control-plane/src/cron.ts";
 import { clockSchedules } from "../../control-plane/src/db/central-schema.ts";
 import { centralDb } from "../../control-plane/src/db/client.ts";
+import { newOrderedId } from "../../control-plane/src/id.ts";
 import type {
   Schedule,
   ScheduleInput,
@@ -54,19 +55,24 @@ const isRingOf = (ring: RingParams) => and(isSchedule(ring), eq(clockSchedules.r
 
 export class Clock extends WorkerEntrypoint<Env> {
   async schedule({ tenantId, name, timing, work }: ScheduleInput): Promise<Schedule | ScheduleRefused> {
+    const ringId = newOrderedId();
     let nextAt: string;
     try {
       nextAt = nextMoment(timing, Date.now());
     } catch (error) {
       return { kind: "ScheduleRefused", detail: `${name} has no next moment: ${String(error)}` };
     }
-    const ring = { ringId: crypto.randomUUID(), nextAt };
+    const ring = { ringId, nextAt };
     const stored = { timing: JSON.stringify(timing), work: JSON.stringify(work), ...ring };
     const accepted = startRing(this.env, { tenantId, name, ...ring }).then(() =>
       centralDb(this.env.DB)
         .insert(clockSchedules)
         .values({ tenantId, name, ...stored })
-        .onConflictDoUpdate({ target: [clockSchedules.tenantId, clockSchedules.name], set: stored }),
+        .onConflictDoUpdate({
+          target: [clockSchedules.tenantId, clockSchedules.name],
+          set: stored,
+          setWhere: lt(clockSchedules.ringId, ringId),
+        }),
     );
     const tooLate = scheduler.wait(ACCEPT_TIMEOUT_MS).then(() => {
       throw new Error(`${name} was not stored within ${ACCEPT_TIMEOUT_MS} ms. Schedule it again.`);

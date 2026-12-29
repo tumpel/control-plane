@@ -1097,7 +1097,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     (before, session) => this.sessionStored(before, session),
   );
   protected readonly work = new CollectedWork(() => this.ctx.storage);
-  protected readonly clock = new ClockNotes(() => this.ctx.storage);
+  protected readonly clock = new ClockNotes(
+    () => this.ctx.storage,
+    (workId, work) => this.work.add(workId, work),
+  );
   protected readonly refusedTurns = new Map<string, Set<string>>();
 
   protected abstract settleRest(sessionIds: string[]): void;
@@ -1149,8 +1152,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected sessionDueTimes(sendingTurnId?: string): number[] {
     const awaiting = this.awaitingSessions();
-    return this.records.openSessions().flatMap((session) => {
-      if (this.work.takesFrom(session.hostId)) return [];
+    return this.sessionsOfRing().flatMap((session) => {
       const { resend, rateLimitWakes } = session.details;
       const step = this.dueStep(session, awaiting);
       return [
@@ -1159,6 +1161,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
         ...(step === null ? [] : [step.dueAt]),
       ];
     });
+  }
+
+  protected sessionsOfRing(only?: string): SessionRecord[] {
+    const sessions = only === undefined ? this.records.openSessions() : this.records.sessions([only]);
+    return sessions.filter(({ hostId }) => this.work.takesFrom(hostId) === (only !== undefined));
   }
 
   private sessionRow(sessionId: string): SessionRow | null {
@@ -3493,7 +3500,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .select({ hostId: hostDrains.hostId })
       .from(hostDrains)
       .where(and(lte(hostDrains.revokeAt, now), only === undefined ? undefined : eq(hostDrains.hostId, only)))
-      .all();
+      .all()
+      .filter(({ hostId }) => this.work.takesFrom(hostId) === (only !== undefined));
     for (const { hostId } of due) await this.finishRevoke(tenantId, hostId, now);
   }
 
@@ -5204,7 +5212,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected async takeDueSteps(tenantId: string, now: number, only?: string): Promise<void> {
     const awaiting = this.awaitingSessions();
-    const due = (only === undefined ? this.records.openSessions() : this.records.sessions([only]))
+    const due = this.sessionsOfRing(only)
       .flatMap((session) => {
         const next = this.dueStep(session, awaiting);
         return next === null || next.dueAt > now ? [] : [{ sessionId: session.sessionId, ...next }];

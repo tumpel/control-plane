@@ -11,6 +11,7 @@ const CONTROL_PLANE = join(ROOT, "packages", "control-plane");
 const CLOCK = join(ROOT, "packages", "clock");
 const DASHBOARD = join(ROOT, "packages", "dashboard-site");
 const SUPERVISOR_API = join(ROOT, "packages", "supervisor-api");
+const WORK = join(ROOT, "packages", "work");
 const STAGE = process.env.TUMPEL_STAGE ?? "dev";
 const BUILDER_BUCKET = "tumpel-builder-secrets";
 const HANDOFF_OBJECT = `infra-outputs-${STAGE}.json`;
@@ -107,6 +108,7 @@ try {
   ]);
   wrangler(CONTROL_PLANE, ["d1", "migrations", "apply", "DB", "--remote", "--config", config]);
   wrangler(CLOCK, ["deploy", "--config", clockConfig]);
+  wrangler(WORK, ["deploy"]);
   const dashboardRedirects = JSON.stringify([`${dashboardOrigin}/auth/callback`]);
   wrangler(CONTROL_PLANE, [
     "d1",
@@ -147,5 +149,4 @@ try {
   unlinkSync(clockConfig);
 }
 wrangler(SUPERVISOR_API, ["deploy"]);
-wrangler(join(ROOT, "packages", "work"), ["deploy"]);
 console.log(`Deployed ${apiOrigin} and ${dashboardOrigin}.`);

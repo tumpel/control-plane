@@ -358,11 +358,17 @@ export abstract class TenantSubscriptions extends TenantSessions {
       .map(({ subscriptionId }) => subscriptionId);
   }
 
-  protected expireSubscriptions(now: number): void {
+  protected expireSubscriptions(now: number, only?: string): void {
     const due = durableDb(this.ctx.storage, tenantSchema)
       .select({ subscriptionId: subscriptionRecords.subscriptionId })
       .from(subscriptionRecords)
-      .where(and(sql`${subscriptionRecords.state} != 'Ended'`, lte(epochMillis(subscriptionRecords.expiresAt), now)))
+      .where(
+        and(
+          sql`${subscriptionRecords.state} != 'Ended'`,
+          lte(epochMillis(subscriptionRecords.expiresAt), now),
+          only === undefined ? undefined : eq(subscriptionRecords.subscriptionId, only),
+        ),
+      )
       .all();
     for (const { subscriptionId } of due)
       this.records.transaction(() => this.end(this.subscriptionRow(subscriptionId), "Expired", now));
@@ -374,8 +380,11 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   protected sessionStored(before: SessionRecord | null, session: SessionRecord): void {
     const { sessionId, hostId } = session;
-    if (!this.work.takesFrom(hostId)) return;
     const moved = before?.hostId !== hostId;
+    if (!this.work.takesFrom(hostId)) {
+      this.subscriptionAlarmDirty ||= moved && before !== null;
+      return;
+    }
     for (const { work, at } of changedDues(moved ? null : before, session, Date.now())) this.clock.scheduleAt(work, at);
     if (moved) for (const row of this.records.openSubscriptions(sessionId)) this.noteExpiry(row);
   }

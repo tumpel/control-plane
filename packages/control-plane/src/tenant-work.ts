@@ -64,6 +64,15 @@ export class CollectedWork {
     return door;
   }
 
+  movedHosts(): string[] {
+    return durableDb(this.storage(), tenantSchema)
+      .select({ hostId: hostReports.hostId })
+      .from(hostReports)
+      .where(eq(hostReports.behindSupervisorApi, 1))
+      .all()
+      .map(({ hostId }) => hostId);
+  }
+
   tenantMoved(): boolean {
     const hosts = durableDb(this.storage(), tenantSchema)
       .select({ moved: hostReports.behindSupervisorApi, present: hostReports.present })
@@ -73,7 +82,7 @@ export class CollectedWork {
   }
 
   add(workId: string, work: Work): void {
-    const name = work.type === "WakeSubscription" ? "WORK" : "CALLS";
+    const name = work.type === "CallWebhook" || work.type === "SendPush" ? "CALLS" : "WORK";
     this.storage().kv.put<Unsent>(`${unsentPrefix(name)}${workId}`, { workId, work });
   }
 

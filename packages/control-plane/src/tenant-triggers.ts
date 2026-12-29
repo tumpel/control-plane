@@ -346,17 +346,17 @@ export abstract class TenantTriggers extends TenantWebhooks {
     });
   }
 
-  private noteSchedule(triggerId: string, when: ScheduleWhen | null): void {
+  private noteSchedule(triggerId: string, next: { when: ScheduleWhen; dueAt: string } | null): void {
     if (!this.clock.keepsHostless()) return;
     const work = { type: "TriggerDue" as const, triggerId };
-    if (when === null) this.clock.cancel(work);
-    else this.clock.schedule(work, when);
+    if (next === null) this.clock.cancel(work);
+    else this.clock.schedule(work, next.when, next.dueAt);
   }
 
   protected noteSchedules(tenantId: string): void {
-    for (const { triggerId } of this.armedSchedules()) {
+    for (const { triggerId, dueAt } of this.armedSchedules()) {
       const { source } = this.presentTrigger(tenantId, triggerId);
-      if (source.kind === "Schedule") this.noteSchedule(triggerId, source.when);
+      if (source.kind === "Schedule") this.noteSchedule(triggerId, { when: source.when, dueAt });
     }
   }
 
@@ -522,9 +522,10 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const { source } = current;
     if (source.kind !== "Schedule") return current;
     if ((pause && source.state.kind === "Paused") || (!pause && source.state.kind === "Armed")) return current;
+    const dueAt = pause ? null : nextScheduleDue(source.when, now);
     this.records.transaction(() => {
-      this.setScheduleState(triggerId, pause ? null : nextScheduleDue(source.when, now), now);
-      this.noteSchedule(triggerId, pause ? null : source.when);
+      this.setScheduleState(triggerId, dueAt, now);
+      this.noteSchedule(triggerId, dueAt === null ? null : { when: source.when, dueAt });
       if (pause && current.sessionId !== undefined) this.wakeGone(current.sessionId, now);
     });
     return this.presentTrigger(tenantId, triggerId);
@@ -596,6 +597,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const shared = { ...by, prompt, personaId, model };
     if (source.kind === "Schedule") {
       const { when, repository } = source;
+      const dueAt = nextScheduleDue(when, now);
       insertWakeSchedule(this.db(), {
         triggerId,
         sessionId,
@@ -603,10 +605,10 @@ export abstract class TenantTriggers extends TenantWebhooks {
         createdAt: now,
         updatedAt: now,
         state: "Armed",
-        dueAt: nextScheduleDue(when, now),
+        dueAt,
         details: { ...shared, wakes: handover === undefined ? "Session" : "Handover", when, repository },
       });
-      this.noteSchedule(triggerId, when);
+      this.noteSchedule(triggerId, { when, dueAt });
       return;
     }
     const wake = wakeOf({ sessionId, wakeName: name, name }, source, shared, now);
@@ -1317,10 +1319,9 @@ export abstract class TenantTriggers extends TenantWebhooks {
       db.insert(tenantSchema.triggerAtSchedules).values({ triggerId, at: when.at }).run();
     }
     if (arm) {
-      db.insert(tenantSchema.triggerScheduleDues)
-        .values({ triggerId, dueAt: nextScheduleDue(when, now) })
-        .run();
-      this.noteSchedule(triggerId, when);
+      const dueAt = nextScheduleDue(when, now);
+      db.insert(tenantSchema.triggerScheduleDues).values({ triggerId, dueAt }).run();
+      this.noteSchedule(triggerId, { when, dueAt });
     }
     if (repository !== undefined) {
       db.insert(tenantSchema.triggerStartRepositories).values({ triggerId, repository }).run();
