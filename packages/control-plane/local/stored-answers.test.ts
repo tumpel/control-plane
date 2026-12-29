@@ -56,6 +56,7 @@ test("the points of a report are on the queue before its answer, and a store tha
     "CREATE TRIGGER refuses BEFORE INSERT ON metric BEGIN SELECT RAISE(ABORT, 'an unknown fault'); END",
   );
   await assert.rejects(tenant().recordMetrics(first));
+  await tenant().recordMetrics({ ...first, metrics: { ...telemetry, instruments: [], turns: points.slice(0, 1) } });
   assert.deepEqual(await declared(), []);
   await metrics.exec("DROP TRIGGER refuses");
   for (const message of queued) await env.WORK.send(message);

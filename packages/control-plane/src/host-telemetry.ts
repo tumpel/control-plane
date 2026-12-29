@@ -1,4 +1,3 @@
-import { z } from "zod";
 import type { MetricBatch } from "./channel/protocol.ts";
 import type { Env } from "./index";
 import { metricSink } from "./metrics-sink.ts";
@@ -19,10 +18,6 @@ import type { WorkMessage } from "./work.ts";
 
 const METRIC_KIND_PREFIX = "metricKind:";
 const STORAGE_KEYS_PER_CALL = 128;
-
-const STORE_ON_PREVIOUS_CODE = undefined;
-
-const RecordedKindsSchema = z.array(z.object({ metric: z.string(), kind: z.string() }));
 
 export const queueMetrics = async (
   queue: Queue<WorkMessage>,
@@ -91,9 +86,14 @@ export class HostTelemetry {
     }
     const metrics = this.env.TENANT_METRICS.getByName(tenantId);
     for (const part of metricBatches(batch, METRICS_LIMITS)) {
-      const recorded: unknown = await metrics.record(part);
-      const kinds = recorded === STORE_ON_PREVIOUS_CODE ? [] : RecordedKindsSchema.parse(recorded);
-      for (const fresh of chunksOf(kinds.filter(({ metric }) => !known.has(metric)))) {
+      const recorded = await metrics.recordOrRefuse(part);
+      if ("refusal" in recorded) {
+        console.error(
+          `TelemetryRejected: host ${hostId} sent a telemetry batch the metrics store refused: ${recorded.refusal}`,
+        );
+        continue;
+      }
+      for (const fresh of chunksOf(recorded.kinds.filter(({ metric }) => !known.has(metric)))) {
         await this.storage.put(
           Object.fromEntries(fresh.map(({ metric, kind }) => [METRIC_KIND_PREFIX + metric, kind])),
         );

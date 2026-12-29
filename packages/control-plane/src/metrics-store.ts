@@ -105,6 +105,8 @@ export const metricBatches = (batch: MetricBatch, limits: MetricsLimits): Metric
 
 const BUILT_IN_PREFIX = "arbiter.";
 
+export class MetricsRefused extends Error {}
+
 export const declareInstruments = (
   db: MetricsDb,
   instruments: MetricBatch["instruments"],
@@ -124,7 +126,7 @@ export const declareInstruments = (
       .where(ne(sql`substr(${instrumentTable.metric}, 1, ${BUILT_IN_PREFIX.length})`, BUILT_IN_PREFIX))
       .get();
     if ((declared?.count ?? 0) >= limits.instrumentsPerTenant) {
-      throw new Error(
+      throw new MetricsRefused(
         `metric ${metric} would pass the limit of ${limits.instrumentsPerTenant} metrics per tenant; send points only for the metrics the host already declared`,
       );
     }

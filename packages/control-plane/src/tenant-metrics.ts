@@ -36,6 +36,7 @@ import {
   isBuiltIn,
   kindRefusal,
   METRICS_LIMITS,
+  MetricsRefused,
   metricPointsOf,
   metricsOf,
   pointCount,
@@ -58,7 +59,7 @@ export class TenantMetrics extends DurableObject<Env> {
   record(batch: unknown): { metric: string; kind: string }[] {
     const parsed = MetricBatchSchema.safeParse(batch);
     if (!parsed.success) {
-      throw new Error(
+      throw new MetricsRefused(
         `the metric batch does not match MetricBatch in typespec: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "batch"}: ${issue.message}`).join("; ")}; fix the points its sender built`,
       );
     }
@@ -68,13 +69,13 @@ export class TenantMetrics extends DurableObject<Env> {
       );
     }
     const reserved = builtInRefusal(parsed.data);
-    if (reserved !== null) throw new Error(reserved);
+    if (reserved !== null) throw new MetricsRefused(reserved);
     const db = durableDb(this.ctx.storage, metricsSchema);
     const kinds = this.ctx.storage.transactionSync(() => {
       declareInstruments(db, parsed.data.instruments, Date.now(), METRICS_LIMITS);
       const declared = declaredKinds(db, metricsOf(parsed.data));
       const refusal = kindRefusal(parsed.data, (metric) => declared.find((each) => each.metric === metric)?.kind);
-      if (refusal !== null) throw new Error(refusal);
+      if (refusal !== null) throw new MetricsRefused(refusal);
       return declared;
     });
     const sink = metricSink(this.env);
@@ -82,6 +83,15 @@ export class TenantMetrics extends DurableObject<Env> {
       sink.write(point);
     }
     return kinds;
+  }
+
+  recordOrRefuse(batch: unknown): { kinds: { metric: string; kind: string }[] } | { refusal: string } {
+    try {
+      return { kinds: this.record(batch) };
+    } catch (error: unknown) {
+      if (error instanceof MetricsRefused) return { refusal: error.message };
+      throw error;
+    }
   }
 
   recordBuiltIn(batch: unknown): void {
