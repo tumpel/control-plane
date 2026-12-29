@@ -32,6 +32,7 @@ export type HostLine = {
   answers: boolean;
   refusal?: string;
   refusesStops?: boolean;
+  beforeRead?: () => Promise<void>;
   turns: Map<string, WaitingTurn & { sessionId: string }>;
 };
 
@@ -186,8 +187,12 @@ export const dial = ({
     }
     if (envelope.type === "TurnSteer") arrive(envelope);
     if (envelope.type === "Order" && line.answers) {
-      write(answerTo(envelope, line));
-      arrive(envelope.order);
+      const read = () => {
+        write(answerTo(envelope, line));
+        arrive(envelope.order);
+      };
+      if (line.beforeRead === undefined) read();
+      else void line.beforeRead().then(read);
     }
     if (envelope.type !== "Frame") return;
     cursor = envelope.seq;

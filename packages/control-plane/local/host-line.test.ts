@@ -84,7 +84,7 @@ test("a start that its host doesn't answer fails within three seconds and never 
   assert.deepEqual((await channel().next("TurnNotWanted")).turnIds, [turnId]);
 });
 
-test("a steer goes to the host at once, and a host that gives no answer is told apart", async (t) => {
+test("a steer goes to the host at once, and a stop that its host doesn't answer is told apart", async (t) => {
   const { call, channel, line, startNow } = await openLine(t, "steered");
   const { sessionId } = await startNow();
   const { turnId } = await goTurn(channel(), sessionId);
@@ -97,12 +97,79 @@ test("a steer goes to the host at once, and a host that gives no answer is told 
   await channel().send({ type: "TurnSteerDelivered", turnId, steerId });
 
   line.answers = false;
-  const unread = await call("steerTurn", { turnId, steer: { prompt: "right" }, now: Date.now() });
-  assert.deepEqual(unread, { sent: { kind: "HostSilent", host: "steered" } });
   const stop = { sessionId, cancelledBy: "a person", now: Date.now() };
   assert.deepEqual(await call("stopSession", stop), {
     stopped: { kind: "CancelUnspoken", turnId, host: "steered" },
   });
+});
+
+const openSteered = async (t: TestContext, id: string) => {
+  const opened = await openLine(t, id);
+  const { call, channel, startNow } = opened;
+  const { sessionId } = await startNow();
+  const turn = await goTurn(channel(), sessionId);
+  const { turnId } = turn;
+  const steer = async (prompt: string) =>
+    ((await call("steerTurn", { turnId, steer: { prompt }, now: Date.now() })) as { sent: object }).sent;
+  const steers = async () => {
+    const listed = (await call("listSteers", { turnId })) as {
+      steers: { steerId: string; prompt: string; state: string }[];
+    };
+    return listed.steers.map(({ steerId, prompt, state }) => ({ steerId, prompt, state }));
+  };
+  const missed = async (event: string) => {
+    const filter = { events: [event], sessionId, triggerId: null, afterEventId: 0 };
+    const { listed } = (await call("listEvents", filter)) as {
+      listed: { page: { events: { missedSteers?: number }[] } };
+    };
+    return listed.page.events.map(({ missedSteers }) => missedSteers);
+  };
+  return { ...opened, turn, steer, steers, missed };
+};
+
+test("a steer that its host answers too late stays in the list, whether the harness reads it or not", async (t) => {
+  const { channel, line, complete, turn, steer, steers, missed } = await openSteered(t, "thawing");
+  const thawed = Promise.withResolvers<void>();
+  line.beforeRead = () => thawed.promise;
+  const asked = Date.now();
+  const sent = await steer("late");
+  assert.ok(Date.now() - asked < ANSWER_MS + LATE_MS);
+  const [late] = await steers();
+  assert.ok(late);
+  assert.deepEqual(late, { steerId: late.steerId, prompt: "late", state: "Pending" });
+  assert.deepEqual(sent, { kind: "HostSilent", host: "thawing", steerId: late.steerId });
+
+  thawed.resolve();
+  assert.equal((await channel().next("TurnSteer")).steerId, late.steerId);
+  await channel().send({ type: "TurnSteerDelivered", turnId: turn.turnId, steerId: late.steerId });
+  assert.deepEqual(await steers(), [{ ...late, state: "Delivered" }]);
+
+  line.answers = false;
+  await steer("never read");
+  await complete(turn);
+  assert.deepEqual(
+    (await steers()).map(({ prompt, state }) => [prompt, state]),
+    [
+      ["never read", "TurnEnded"],
+      ["late", "Delivered"],
+    ],
+  );
+  assert.deepEqual(await missed("TurnCompleted"), [1]);
+});
+
+test("a steer whose turn ends before its host answers is refused and never counts as missed", async (t) => {
+  const { channel, line, turn, steer, steers, missed } = await openSteered(t, "ending");
+  const arrived = Promise.withResolvers<void>();
+  line.beforeRead = () => {
+    arrived.resolve();
+    return new Promise(() => undefined);
+  };
+  const steering = steer("too late");
+  await arrived.promise;
+  await channel().send(failure(turn.turnId, "HarnessExited"));
+  assert.deepEqual(await steering, { kind: "NotRunning", state: "Failed" });
+  assert.deepEqual(await steers(), []);
+  assert.deepEqual(await missed("TurnFailed"), [undefined]);
 });
 
 test("a host that is revoked ends the turns in its line with their prompts", async (t) => {

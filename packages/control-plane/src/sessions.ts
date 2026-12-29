@@ -1222,7 +1222,13 @@ export const steerTurn = async (
       fix: "Send the prompt as the session's next turn instead",
     });
   }
-  if (sent.kind === "HostSilent") return hostSilent(sent.host, `turn ${turnId} may not get this steer`, "steer again");
+  if (sent.kind === "HostSilent") {
+    return hostSilent(
+      sent.host,
+      `steer ${sent.steerId} may still reach turn ${turnId}`,
+      `look for steer ${sent.steerId} in the turn's list of steers before you send it again: Pending means it may still arrive, Delivered means the harness read it, and TurnEnded means the turn ended first`,
+    );
+  }
   return refuse(409, {
     code: "SteerUnsupported",
     title: "Turn takes no steer",

@@ -503,7 +503,7 @@ export type SteerSent =
   | { kind: "Sent"; steer: Steer }
   | { kind: "NotFound" }
   | { kind: "NotRunning"; state: Turn["state"] }
-  | { kind: "HostSilent"; host: string }
+  | { kind: "HostSilent"; host: string; steerId: string }
   | { kind: "Unsupported"; detail: string };
 
 export type CancelTurn =
@@ -5470,8 +5470,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private steerRefusal(
     tenantId: string,
     turnId: string,
+    stale: StaleHosts = this.staleHosts(),
   ): Extract<SteerSent, { kind: "NotFound" | "NotRunning" }> | null {
-    const turn = this.getTurn(tenantId, turnId, this.staleHosts());
+    const turn = this.getTurn(tenantId, turnId, stale);
     if (turn === null) return { kind: "NotFound" };
     if (turn.state !== "Running" || this.snapshotAsked(turnId)) return { kind: "NotRunning", state: turn.state };
     return null;
@@ -5494,14 +5495,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const steerId = newId();
     if (this.keepsLine(running.host_id)) {
       const order = { type: "TurnSteer" as const, turnId, steerId, prompt };
-      const given = await this.line.give(steerId, running.host_id, order, now, () =>
-        this.storeSteer(turnId, steerId, prompt, now),
-      );
+      const store = () => this.storeSteer(turnId, steerId, prompt, now);
+      const ended = () => this.steerRefusal(tenantId, turnId, NONE_STALE);
+      const given = await this.line.give(steerId, running.host_id, order, now, store, () => {
+        if (ended() === null) store();
+      });
       if (given.kind === "Taken") return { kind: "Sent", steer: given.stored };
       if (given.answer.type === "OrderRefused" && given.answer.reason === "NotRunning")
         return { kind: "NotRunning", state: "Running" };
       if (given.answer.type === "OrderRefused") return { kind: "Unsupported", detail: given.answer.detail };
-      return { kind: "HostSilent", host: await this.hostName(tenantId, running.host_id) };
+      return ended() ?? { kind: "HostSilent", host: await this.hostName(tenantId, running.host_id), steerId };
     }
     if (!running.takes_steers)
       return {
