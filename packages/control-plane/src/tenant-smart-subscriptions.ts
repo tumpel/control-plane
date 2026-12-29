@@ -236,7 +236,6 @@ export abstract class TenantSmartSubscriptions extends TenantArbiters {
         {
           arbiterKey: () => this.arbiterKey(tenantId, arbiterId),
           recordRuling: (ruling) => this.isDue(turnId) && this.recordRuling(tenantId, ruling),
-          publishRuling: (rulingId) => this.isDue(turnId) && this.publishRuling(rulingId),
           recordPoints: (samples) => this.ctx.waitUntil(recordPoints(this.env, tenantId, samples)),
         },
         {

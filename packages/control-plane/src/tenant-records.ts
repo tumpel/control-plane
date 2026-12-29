@@ -491,11 +491,17 @@ class Unit {
 export class TenantRecords {
   private readonly storage: () => DurableStorage;
   private readonly settleRest: (sessionIds: string[]) => void;
+  private readonly sessionStored: (before: SessionRecord | null, session: SessionRecord) => void;
   private unit: Unit | null = null;
 
-  constructor(storage: () => DurableStorage, settleRest: (sessionIds: string[]) => void) {
+  constructor(
+    storage: () => DurableStorage,
+    settleRest: (sessionIds: string[]) => void,
+    sessionStored: (before: SessionRecord | null, session: SessionRecord) => void,
+  ) {
     this.storage = storage;
     this.settleRest = settleRest;
+    this.sessionStored = sessionStored;
   }
 
   private db() {
@@ -546,6 +552,7 @@ export class TenantRecords {
         db.update(sessionRecords).set(changed).where(eq(sessionRecords.sessionId, sessionId)).run();
     }
     held.stored = current;
+    this.sessionStored(stored, current);
     const before = liveName(stored);
     const name = liveName(current);
     if (before !== name) {

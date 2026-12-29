@@ -11,8 +11,10 @@ import type {
 import type { z } from "zod";
 
 export type Schedule = z.infer<typeof ScheduleSchema>;
-export type ScheduleInput = z.infer<typeof ScheduleInputSchema>;
+type Change = { change: string };
 export type ScheduleKey = z.infer<typeof ScheduleKeySchema>;
+export type ScheduleInput = z.infer<typeof ScheduleInputSchema> & Change & { dueAt: string };
+export type CancelInput = ScheduleKey & Change;
 export type ScheduleListInput = z.infer<typeof ScheduleListInputSchema>;
 export type SchedulePage = z.infer<typeof SchedulePageSchema>;
 export type ScheduleRefused = z.infer<typeof ScheduleRefusedSchema>;

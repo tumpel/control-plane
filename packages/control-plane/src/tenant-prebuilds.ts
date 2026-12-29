@@ -64,7 +64,7 @@ import { apiOriginOf, settingsOf, turnCredentialSeconds } from "./settings.ts";
 import { epochMillis, noBuildRuns } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { TenantPushSubscriptions } from "./tenant-push-subscriptions.ts";
-import { type PrebuildDetails, PrebuildDetailsSchema } from "./tenant-records.ts";
+import { type PrebuildDetails, PrebuildDetailsSchema, type SessionRecord } from "./tenant-records.ts";
 import type { SetupBuild } from "./tenant-sessions.ts";
 
 type PrebuildConfiguration = z.infer<typeof PrebuildConfigurationSchema>;
@@ -266,6 +266,25 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       .values({ prebuildConfigurationId, startedBy: value, dueAt: now })
       .onConflictDoUpdate({ target: keyReads.prebuildConfigurationId, set: { startedBy: value, dueAt: now } })
       .run();
+    this.noteKeyReads(eq(keyReads.prebuildConfigurationId, prebuildConfigurationId));
+  }
+
+  protected noteKeyReads(which?: SQL): void {
+    if (!this.clock.keepsHostless()) return;
+    const held = this.prebuildDb()
+      .select({ prebuildConfigurationId: keyReads.prebuildConfigurationId, dueAt: keyReads.dueAt })
+      .from(keyReads)
+      .leftJoin(builds, eq(builds.prebuildConfigurationId, keyReads.prebuildConfigurationId))
+      .where(which)
+      .all();
+    for (const { prebuildConfigurationId, dueAt } of held)
+      this.clock.scheduleAt({ type: "KeyReadDue", prebuildConfigurationId }, dueAt);
+  }
+
+  protected override sessionStored(before: SessionRecord | null, session: SessionRecord): void {
+    super.sessionStored(before, session);
+    if (session.state === "Stopped" && before?.state !== "Stopped")
+      this.noteKeyReads(eq(builds.sessionId, session.sessionId));
   }
 
   protected async createPrebuildConfiguration(
@@ -734,12 +753,18 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     return { kind: "PrebuildFailed", prebuildConfigurationId: id, detail: failure.detail, failedKey };
   }
 
-  protected async takeDueKeyReads(tenantId: string, now: number): Promise<void> {
+  protected async takeDueKeyReads(tenantId: string, now: number, only?: string): Promise<void> {
     const db = this.prebuildDb();
     const due = db
       .select()
       .from(keyReads)
-      .where(and(lte(keyReads.dueAt, now), noBuildRuns(db)))
+      .where(
+        and(
+          only === undefined ? undefined : eq(keyReads.prebuildConfigurationId, only),
+          lte(keyReads.dueAt, now),
+          noBuildRuns(db),
+        ),
+      )
       .orderBy(asc(keyReads.dueAt))
       .all();
     if (due.length === 0) return;
@@ -1032,6 +1057,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       .returning()
       .get();
     if (build === undefined) return false;
+    this.noteKeyReads(eq(builds.sessionId, sessionId));
     const snapshots = this.records
       .presentSession(sessionId)
       .details.snapshots.filter(({ storageKey }) => storageKey !== stored.storageKey);
@@ -1077,6 +1103,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       .set({ state: "Failed", updatedAt: now, details: JSON.stringify({ failure } satisfies PrebuildDetails) })
       .where(eq(builds.prebuildId, build.prebuildId))
       .run();
+    this.noteKeyReads(eq(builds.sessionId, sessionId));
     this.appendEvent({ event: "PrebuildFailed", prebuildId: build.prebuildId, repository: row.repository, phase }, now);
     return true;
   }

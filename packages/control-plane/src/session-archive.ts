@@ -25,19 +25,25 @@ export const queueSnapshotDeletions = async (
   queue: Queue<SnapshotDeletionMessage>,
   tenantId: string,
   now: number,
+  dueBy = now,
 ): Promise<void> => {
   const db = durableDb(storage, {});
   for (;;) {
-    const keys = db
-      .select({ storageKey: snapshotDeletions.storageKey })
+    const deletions = db
+      .select({ storageKey: snapshotDeletions.storageKey, retryAt: snapshotDeletions.retryAt })
       .from(snapshotDeletions)
-      .where(lte(snapshotDeletions.retryAt, now))
+      .where(lte(snapshotDeletions.retryAt, dueBy))
       .orderBy(snapshotDeletions.retryAt, snapshotDeletions.storageKey)
       .limit(QUEUE_BATCH_LIMIT)
-      .all()
-      .map(({ storageKey }) => storageKey);
-    if (keys.length === 0) return;
-    await queue.sendBatch(keys.map((storageKey) => ({ body: { tenantId, storageKey } })));
+      .all();
+    if (deletions.length === 0) return;
+    await queue.sendBatch(
+      deletions.map(({ storageKey, retryAt }) => ({
+        body: { tenantId, storageKey },
+        delaySeconds: Math.max(0, Math.ceil((retryAt - now) / 1000)),
+      })),
+    );
+    const keys = deletions.map(({ storageKey }) => storageKey);
     db.delete(snapshotDeletions).where(inArray(snapshotDeletions.storageKey, keys)).run();
   }
 };

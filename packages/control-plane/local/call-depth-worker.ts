@@ -1,5 +1,5 @@
 import live, { type Env, HostChannel as LiveHostChannel, Tenant as LiveTenant } from "../src/index.ts";
-import type { WorkMessage } from "../src/work.ts";
+import type { Clock, WorkMessage } from "../src/work.ts";
 
 export * from "../src/index.ts";
 
@@ -9,11 +9,13 @@ const HOST_LOOKUP = '"hosts"."host_id" = ?';
 const FLEET_LOOKUP = 'where "hosts"."tenant_id" = ?';
 const HOST_UPDATE = 'update "hosts" set';
 const TRANSCRIPTS = "turn_transcripts";
+const OVERLOADED = "D1_ERROR: D1 DB is overloaded. Requests queued for too long.";
 const DEPTH_REACHED = "Subrequest depth limit exceeded.";
 const READ_DEPTH_REACHED = "get: The request exceeded the maximum Workers subrequest depth. (10034)";
 
 const wallClock = Date.now;
 let passed = 0;
+let releaseId = "first";
 Date.now = () => wallClock() + passed;
 
 const listed: string[] = [];
@@ -33,11 +35,9 @@ export default {
   fetch: (request, env) => live.fetch(request, { ...env, STORE: listing(env.STORE) }),
 } satisfies ExportedHandler<Env>;
 
-const lost = () => Promise.reject(new Error("D1_ERROR: Network connection lost."));
-const lostStatement: object = { bind: () => lostStatement, run: lost, all: lost, raw: lost, first: lost };
-
-type Failure = "Depth" | "Read" | "Write" | "Lookup" | "Queue" | "Table" | "Next";
-type Step = "Lookup" | "Fleet" | "Wake" | "Revoked" | "Write";
+type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Clock" | "Table";
+type Told = { name: string; dueAt?: string; cron?: string; work?: WorkMessage["work"] };
+type Step = "Lookup" | "Fleet" | "Wake" | "Revoked";
 type Reset = { messageType: string; when: "Before" | "After" };
 
 type Request = { callDepth: number };
@@ -126,6 +126,9 @@ export class Tenant extends LiveTenant {
   private readonly requests = new OpenRequests();
   private readonly handling = new Set<Promise<unknown>>();
   private queued: WorkMessage[] = [];
+  private told: Told[] = [];
+  private ringsForReal = false;
+  private deletionDelays: (number | undefined)[] = [];
   private failure: Failure | null = null;
   private failures = 0;
   private resets: Reset | null = null;
@@ -139,7 +142,7 @@ export class Tenant extends LiveTenant {
       get: (db, name) => {
         if (name !== "prepare") return Reflect.get(db, name).bind(db);
         return (query: string) => {
-          if (query.includes(TRANSCRIPTS) && this.fails("Table")) return lostStatement;
+          if (query.includes(TRANSCRIPTS) && this.fails("Table")) throw new Error(OVERLOADED);
           return this.slowed(query, db.prepare(query));
         };
       },
@@ -147,13 +150,6 @@ export class Tenant extends LiveTenant {
     const STORE = new Proxy(listing(env.STORE), {
       get: (store, name) => {
         if (name === "get" && this.fails("Read")) return () => Promise.reject(new Error(READ_DEPTH_REACHED));
-        if (name === "put") {
-          if (this.fails("Write")) return () => Promise.reject(new Error("the store is away"));
-          return async (...input: Parameters<R2Bucket["put"]>) => {
-            await this.reach("Write");
-            return store.put(...input);
-          };
-        }
         return Reflect.get(store, name).bind(store);
       },
     });
@@ -166,7 +162,32 @@ export class Tenant extends LiveTenant {
         this.queued.push(...messages.map(({ body }) => body));
       },
     });
-    this.env = { ...env, DB, STORE, HOST, WORK: queue, CALLS: queue };
+    const tell = (told: Told): void => {
+      if (this.fails("Clock")) throw new Error("the clock is down");
+      this.told.push(told);
+    };
+    const SESSION_ARCHIVE = new Proxy(env.SESSION_ARCHIVE, {
+      get:
+        (queue, name) =>
+        async (messages: { delaySeconds?: number }[]): Promise<unknown> => {
+          this.deletionDelays.push(...messages.map(({ delaySeconds }) => delaySeconds));
+          return Reflect.get(queue, name).call(queue, messages);
+        },
+    });
+    const CLOCK: Clock = {
+      schedule: async (input) => {
+        const { tenantId, name, timing, work, dueAt } = input;
+        tell({ name, work, dueAt, ...(timing.kind === "At" ? {} : { cron: timing.expression }) });
+        if (this.ringsForReal) return env.CLOCK.schedule(input);
+        return { tenantId, name, timing, nextAt: dueAt };
+      },
+      cancel: async (key) => {
+        tell({ name: key.name });
+        if (this.ringsForReal) await env.CLOCK.cancel(key);
+      },
+    };
+    this.env = { ...env, DB, STORE, HOST, SESSION_ARCHIVE, WORK: queue, CALLS: queue, CLOCK };
+    this.env.CF_VERSION_METADATA = { ...env.CF_VERSION_METADATA, id: releaseId };
   }
 
   private slowed(query: string, statement: D1PreparedStatement): D1PreparedStatement {
@@ -235,6 +256,24 @@ export class Tenant extends LiveTenant {
     return listed.splice(0);
   }
 
+  takeTold(): Told[] {
+    const { told } = this;
+    this.told = [];
+    return told;
+  }
+
+  ringForReal(): void {
+    this.ringsForReal = true;
+  }
+
+  takeDeletionDelays(): (number | undefined)[] {
+    return this.deletionDelays.splice(0);
+  }
+
+  alarmAt(): Promise<number | null> {
+    return this.ctx.storage.getAlarm();
+  }
+
   resetOn(reset: Reset): void {
     this.resets = reset;
   }
@@ -257,21 +296,17 @@ export class Tenant extends LiveTenant {
     return Date.now();
   }
 
-  async ring(): Promise<void> {
+  async ring(retryCount = 0): Promise<void> {
     const alarm = await this.ctx.storage.getAlarm();
     if (alarm === null || alarm > Date.now()) return;
     await this.ctx.storage.deleteAlarm();
-    await this.alarm();
+    await this.alarm({ retryCount, isRetry: retryCount > 0, scheduledTime: alarm });
   }
 
-  reset(): never {
+  reset(release = releaseId): never {
+    releaseId = release;
     this.ctx.abort("Tenant API reset onto the deployed code");
     throw new Error("the tenant was reset");
-  }
-
-  protected override async startWaiting(...input: Parameters<LiveTenant["startWaiting"]>): Promise<void> {
-    if (this.fails("Next")) throw new Error(DEPTH_REACHED);
-    return super.startWaiting(...input);
   }
 
   override handle(...input: Parameters<LiveTenant["handle"]>): ReturnType<LiveTenant["handle"]> {

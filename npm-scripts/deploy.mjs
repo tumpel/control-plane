@@ -11,6 +11,7 @@ const CONTROL_PLANE = join(ROOT, "packages", "control-plane");
 const CLOCK = join(ROOT, "packages", "clock");
 const DASHBOARD = join(ROOT, "packages", "dashboard-site");
 const SUPERVISOR_API = join(ROOT, "packages", "supervisor-api");
+const WORK = join(ROOT, "packages", "work");
 const STAGE = process.env.TUMPEL_STAGE ?? "dev";
 const BUILDER_BUCKET = "tumpel-builder-secrets";
 const HANDOFF_OBJECT = `infra-outputs-${STAGE}.json`;
@@ -95,6 +96,14 @@ const writeDeployConfig = (cwd) => {
   writeFileSync(path, source.replaceAll(PLACEHOLDER_DATABASE_ID, databaseId), { flag: "wx" });
   return path;
 };
+const deployWorker = (cwd) => {
+  const config = writeDeployConfig(cwd);
+  try {
+    wrangler(cwd, ["deploy", "--config", config]);
+  } finally {
+    unlinkSync(config);
+  }
+};
 const config = writeDeployConfig(CONTROL_PLANE);
 try {
   wrangler(DASHBOARD, [
@@ -105,6 +114,8 @@ try {
     `API_ORIGIN:${apiOrigin}`,
   ]);
   wrangler(CONTROL_PLANE, ["d1", "migrations", "apply", "DB", "--remote", "--config", config]);
+  deployWorker(CLOCK);
+  wrangler(WORK, ["deploy"]);
   const dashboardRedirects = JSON.stringify([`${dashboardOrigin}/auth/callback`]);
   wrangler(CONTROL_PLANE, [
     "d1",
@@ -143,13 +154,5 @@ try {
 } finally {
   unlinkSync(config);
 }
-wrangler(join(ROOT, "packages", "work"), ["deploy"]);
-for (const worker of [SUPERVISOR_API, CLOCK]) {
-  const workerConfig = writeDeployConfig(worker);
-  try {
-    wrangler(worker, ["deploy", "--config", workerConfig]);
-  } finally {
-    unlinkSync(workerConfig);
-  }
-}
+deployWorker(SUPERVISOR_API);
 console.log(`Deployed ${apiOrigin} and ${dashboardOrigin}.`);
