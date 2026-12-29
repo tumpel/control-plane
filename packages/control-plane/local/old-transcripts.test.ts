@@ -2,9 +2,7 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { claimTurn } from "../../control-plane-test/test/turns.ts";
-import { copyOldTurn, type OldTurn } from "../src/old-transcripts.ts";
-import type { TranscriptStores } from "../src/turn-transcripts.ts";
-import { env, HOUR, harness, openTenant, personRequests, RESULT } from "./hosted-tenant.ts";
+import { env, harness, openTenant, personRequests, RESULT } from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
@@ -150,49 +148,44 @@ for (const [ending, step] of [
     assert.deepEqual([await filesOf(`${id}/lines/`), await rowOf(turn)], [[], undefined]);
   });
 
-test("a job whose message is lost goes on at a later start of the tenant's object, without a release", async (t) => {
-  const id = "old-lost";
-  const { tenant, channel, runTurn, goOn, release, sessionOf } = await openOld(id);
+test("a turn whose second file is refused ten times keeps nothing of its copy, and the next turn is copied", async (t) => {
+  const id = "old-refused";
+  const { tenant, channel, runTurn, goOn, read, release, sessionOf } = await openOld(id);
   t.after(channel.close);
-  const first = await runTurn("Old", said(1, 1));
-  await goOn(first);
-  const second = await runTurn("Old", said(3, 1));
+  const refused = await runTurn("Old", said(1, 200), said(201, 1));
+  await goOn(refused);
+  const next = await runTurn("Old", said(203, 1));
+  const before = await read(refused, "after=0");
+  const old = await filesOf(`${id}/transcripts/`);
   await release();
-  await tenant().failNext("Copy", 2);
-  await sessionOf(first.sessionId);
-  await setTimeout(500);
-  assert.equal(await rowOf(first), undefined);
-  await tenant().pass(7 * HOUR);
-  await tenant()
-    .reset()
-    .catch(() => undefined);
-  await sessionOf(first.sessionId);
-  await rowOnceCopied(first);
-  await rowOnceCopied(second);
+  await tenant().setCopyStep("RefuseSecondFile");
+  t.after(() => tenant().setCopyStep("Free"));
+  await sessionOf(refused.sessionId);
+  await once(async () => (await tenant().copiesEnded()) === 2);
+  assert.equal((await rowOf(next))?.file_count, 1);
+  assert.deepEqual([await rowOf(refused), await filesOf(`${id}/lines/${refused.turnId}/`)], [undefined, []]);
+  assert.deepEqual([await filesOf(`${id}/transcripts/`), await read(refused, "after=0")], [old, before]);
 });
 
-test("a turn that failed ten times loses its half copy, keeps its old files and lets the job go on", async (t) => {
-  const id = "old-failed";
-  const { channel, runTurn } = await openOld(id);
-  t.after(channel.close);
-  const ids = await runTurn("Old", said(1, 2));
-  const old = await filesOf(`${id}/transcripts/`);
-  const lines = { firstLineSeq: 1, lastLineSeq: 3 };
-  const turn: OldTurn = { tenantId: id, ...ids, hostId: id, harness: "ClaudeCode", ...lines, endedAt: 1 };
-  let told = 0;
-  const oldTurnCopied = async (): Promise<void> => {
-    told += 1;
-  };
-  const stores = { DB: env.DB, STORE: env.STORE } as unknown as TranscriptStores;
-  const deliver = (attempt: number): Promise<void> =>
-    copyOldTurn(
-      { ...stores, TENANT: { getByName: () => ({ oldTurnCopied }) } },
-      { tenantId: id, workId: "copy", work: { type: "CopyTurn", run: "run", turn } },
-      attempt,
-    );
-  await deliver(10);
-  assert.equal((await rowOf(ids))?.file_count, 1);
-  await deliver(11);
-  assert.deepEqual([await rowOf(ids), await filesOf(`${id}/lines/`)], [undefined, []]);
-  assert.deepEqual([await filesOf(`${id}/transcripts/`), told], [old, 2]);
-});
+for (const failure of ["Table", "Archive"] as const)
+  test(`a copied turn keeps its row and files when the way to the next turn fails ten times (${failure})`, async (t) => {
+    const id = `old-handoff-${failure.toLowerCase()}`;
+    const { tenant, channel, runTurn, goOn, release, sessionOf } = await openOld(id);
+    t.after(channel.close);
+    const first = await runTurn("Old", said(1, 1));
+    await goOn(first);
+    const second = await runTurn("Old", said(3, 1));
+    await release();
+    await tenant().setCopyStep("Hold");
+    await sessionOf(first.sessionId);
+    await once(() => tenant().copyIsHeld());
+    await tenant().failNext(failure, failure === "Table" ? 10 : 11);
+    await tenant().setCopyStep("Free");
+    await once(async () => (await tenant().copiesEnded()) >= 1);
+    if (failure === "Archive") await sessionOf(first.sessionId);
+    await once(async () => (await tenant().copiesEnded()) === 2);
+    for (const turn of [first, second]) {
+      assert.equal((await rowOf(turn))?.file_count, 1);
+      assert.equal((await filesOf(`${id}/lines/${turn.turnId}/`)).length, 1);
+    }
+  });

@@ -82,7 +82,6 @@ import {
 import { meteredState } from "./metered-state.ts";
 import { writeRateRefused } from "./metrics-sink.ts";
 import {
-  COPY_STALLED_MS,
   type CopyTurn,
   discardCopy,
   endedAfter,
@@ -302,7 +301,6 @@ type SecretSetRow = typeof tenantSchema.secretSets.$inferSelect;
 
 const USAGE_KEY = "usage";
 const COPYING_KEY = "copyingOldTurns";
-type Copying = { copy: CopyTurn; queuedAt: number };
 const RESET_INTERVAL_MS = 5_000;
 const FromHostSchema = z.object({ hostId: z.string() });
 
@@ -337,7 +335,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       reconnectFollowers(this.ctx.getWebSockets());
       this.savedUsage = (await this.ctx.storage.get<SavedCounter[]>(USAGE_KEY)) ?? [];
       if (boot.kind === "Finished" || !this.clock.handedOverBy(this.env.CF_VERSION_METADATA.id)) this.handOverAll();
-      else if ((this.copying()?.queuedAt ?? Infinity) < Date.now() - COPY_STALLED_MS) this.startCopy();
       await this.armAlarm();
       if (boot.kind !== "Finished") return;
       await ringTenantAlarm(this.ctx.storage, Date.now());
@@ -1096,41 +1093,50 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     });
   }
 
-  private copying(): Copying | undefined {
-    return this.ctx.storage.kv.get<Copying>(COPYING_KEY);
+  private copying(): CopyTurn | undefined {
+    return this.ctx.storage.kv.get<CopyTurn>(COPYING_KEY);
   }
 
   private startCopy(): void {
-    const copy = this.copying()?.copy;
+    const copy = this.copying();
     if (copy || endedAfter(this.ctx.storage, "", 1).length > 0) this.queueCopy(copy?.turn ?? null);
   }
 
   private queueCopy(turn: OldTurn | null): void {
     const copy: CopyTurn = { type: "CopyTurn", run: this.env.CF_VERSION_METADATA.id, turn };
-    this.ctx.storage.kv.put<Copying>(COPYING_KEY, { copy, queuedAt: Date.now() });
+    this.ctx.storage.kv.put<CopyTurn>(COPYING_KEY, copy);
     this.work.addCopy(`${copy.run}/${turn?.turnId ?? ""}`, copy);
   }
 
-  async oldTurnCopied({ run, turn }: CopyTurn): Promise<void> {
+  async oldTurnCopied(copy: CopyTurn, isLastTry: boolean): Promise<void> {
     await this.serveWork("oldTurnCopied", async () => {
       const tenantId = this.tenantName();
-      if (turn !== null) {
-        await this.deleting.get(turn.sessionId)?.catch(() => undefined);
-        if (this.records.session(turn.sessionId) === null) await discardCopy(this.env, turn);
-      }
-      const isNewest = (): boolean => {
-        const copy = this.copying()?.copy;
-        return copy?.run === run && copy.turn?.turnId === turn?.turnId;
+      const { turn } = copy;
+      const unlessLast = (error: unknown): void => {
+        if (!isLastTry) throw error;
+        console.error(`CopyGoesOn: tenant ${tenantId}, after turn ${turn?.turnId}: ${errorOf(error).message}`);
       };
-      if (isNewest()) {
+      if (turn !== null) await this.cleanCopy(turn, isLastTry).catch(unlessLast);
+      if (this.isNewest(copy)) {
         const after = (turnId: string): Promise<OldTurn | null> =>
-          oldTurnAfter(this.ctx.storage, this.records, this.env.DB, tenantId, turnId);
+          oldTurnAfter(this.ctx.storage, this.records, isLastTry ? null : this.env.DB, tenantId, turnId);
         const next = await after(turn?.turnId ?? "");
         const left = next ?? (await after(""));
-        if (isNewest()) this.goOnCopying(tenantId, next, left);
+        if (this.isNewest(copy)) this.goOnCopying(tenantId, next, left);
       }
-      await this.work.send(this.env, tenantId);
+      await this.work.sendCopy(this.env, tenantId).catch(unlessLast);
     });
+  }
+
+  private isNewest({ run, turn }: CopyTurn): boolean {
+    const copy = this.copying();
+    return copy?.run === run && copy.turn?.turnId === turn?.turnId;
+  }
+
+  private async cleanCopy(turn: OldTurn, isLastTry: boolean): Promise<void> {
+    await this.deleting.get(turn.sessionId)?.catch(() => undefined);
+    if (this.records.session(turn.sessionId) === null) return discardCopy(this.env, turn, "DropsRow");
+    if (isLastTry) await discardCopy(this.env, turn, "KeepsRow");
   }
 
   private goOnCopying(tenantId: string, next: OldTurn | null, left: OldTurn | null): void {
@@ -1142,7 +1148,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     console.log(
       left === null
         ? `TranscriptsCopied: every turn of tenant ${tenantId} that ended has its row`
-        : `TranscriptsLeft: turn ${left.turnId} of tenant ${tenantId}, and maybe later ones, has no row, and the next release tries again`,
+        : `TranscriptsLeft: tenant ${tenantId} may have turns without a row, from turn ${left.turnId} on, and the next release tries again`,
     );
   }
 
@@ -1173,6 +1179,11 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     this.wakeEvents();
     this.wakeWebhooks();
     if (pushDirty) this.ctx.waitUntil(this.deliverPushes(tenantId));
+    this.ctx.waitUntil(
+      this.work.sendCopy(this.env, tenantId).catch((error: unknown) => {
+        console.error(`CopyUnsent: tenant ${tenantId} sends it again at its next call: ${errorOf(error).message}`);
+      }),
+    );
     await Promise.all([
       this.clock.tell(this.env.CLOCK, tenantId).finally(() => this.work.send(this.env, tenantId)),
       this.clock.keepsHostless() ? this.sendDeletions(tenantId) : undefined,

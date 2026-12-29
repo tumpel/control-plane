@@ -15,7 +15,7 @@ type Sent = Unsent & { tenantId: string };
 
 export const SEND_TIMEOUT_MS = 10_000;
 const MESSAGES_PER_SEND = 100;
-const QUEUE_NAMES: readonly QueueName[] = ["WORK", "CALLS", "SESSION_ARCHIVE"];
+const QUEUE_NAMES = ["WORK", "CALLS"] as const;
 const { hostReports } = tenantSchema;
 
 export class WorkUnsent extends Error {}
@@ -100,8 +100,12 @@ export class CollectedWork {
     return [...this.storage().kv.list({ prefix, limit: 1 })].length > 0;
   }
 
-  async send(queues: WorkQueues, tenantId: string): Promise<void> {
+  async send(queues: Pick<WorkQueues, "WORK" | "CALLS">, tenantId: string): Promise<void> {
     await Promise.all(QUEUE_NAMES.map((name) => this.handOver(name, queues[name], tenantId)));
+  }
+
+  sendCopy({ SESSION_ARCHIVE }: Pick<WorkQueues, "SESSION_ARCHIVE">, tenantId: string): Promise<void> {
+    return this.handOver("SESSION_ARCHIVE", SESSION_ARCHIVE, tenantId);
   }
 
   private async handOver(name: QueueName, queue: Queue<Sent>, tenantId: string): Promise<void> {

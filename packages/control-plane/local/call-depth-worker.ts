@@ -31,7 +31,7 @@ const listing = (store: R2Bucket): R2Bucket =>
     },
   });
 
-type CopyStep = "Free" | "Hold" | "Held" | "Fail";
+type CopyStep = "Free" | "Hold" | "Held" | "Fail" | "RefuseSecondFile";
 let copyStep: CopyStep = "Free";
 
 const holding = (store: R2Bucket): R2Bucket =>
@@ -41,6 +41,7 @@ const holding = (store: R2Bucket): R2Bucket =>
       return async (key: string, value: Uint8Array, options?: R2PutOptions) => {
         if (copyStep === "Hold") copyStep = "Held";
         while (copyStep === "Held") await scheduler.wait(20);
+        if (copyStep === "RefuseSecondFile" && key.endsWith("/2.jsonl")) throw new Error("the store refuses");
         const stored = await target.put(key, value, options);
         if (copyStep !== "Fail") return stored;
         copyStep = "Free";
@@ -49,13 +50,31 @@ const holding = (store: R2Bucket): R2Bucket =>
     },
   });
 
+const retriedAtOnce = (batch: MessageBatch): MessageBatch => {
+  const messages = batch.messages.map((message) => ({
+    id: message.id,
+    timestamp: message.timestamp,
+    body: message.body,
+    attempts: message.attempts,
+    ack: () => message.ack(),
+    retry: () => message.retry(),
+  }));
+  return {
+    queue: batch.queue,
+    metadata: batch.metadata,
+    messages,
+    ackAll: () => batch.ackAll(),
+    retryAll: () => batch.retryAll(),
+  };
+};
+
 export default {
   ...live,
   fetch: (request, env) => live.fetch(request, { ...env, STORE: listing(env.STORE) }),
-  queue: (batch, env) => live.queue(batch, { ...env, STORE: holding(listing(env.STORE)) }),
+  queue: (batch, env) => live.queue(retriedAtOnce(batch), { ...env, STORE: holding(listing(env.STORE)) }),
 } satisfies ExportedHandler<Env>;
 
-type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Archive" | "Copy" | "Clock" | "Table" | "Judge";
+type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Archive" | "Clock" | "Table" | "Judge";
 type Told = { name: string; dueAt?: string; cron?: string; work?: WorkMessage["work"] };
 type Step = "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row";
 type Reset = { messageType: string; when: "Before" | "After" };
@@ -327,7 +346,7 @@ export class Tenant extends LiveTenant {
   }
 
   override async oldTurnCopied(...input: Parameters<LiveTenant["oldTurnCopied"]>): Promise<void> {
-    if (!this.fails("Copy")) await super.oldTurnCopied(...input);
+    await super.oldTurnCopied(...input);
     if (input[0].turn !== null) this.copies += 1;
   }
 

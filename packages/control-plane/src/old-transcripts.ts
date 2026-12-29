@@ -16,6 +16,7 @@ import {
   rowsOf,
   type TranscriptStores,
   type TurnOutcome,
+  transcriptOf,
 } from "./turn-transcripts.ts";
 import { within } from "./within.ts";
 
@@ -38,10 +39,9 @@ export const CopyMessageSchema = z.object({ tenantId: z.string(), workId: z.stri
 export type CopyMessage = z.infer<typeof CopyMessageSchema>;
 
 export interface OldTurns {
-  oldTurnCopied(copy: CopyTurn): Promise<void>;
+  oldTurnCopied(copy: CopyTurn, isLastTry: boolean): Promise<void>;
 }
 
-export const COPY_STALLED_MS = 6 * 3_600_000;
 const TURNS_PER_READ = 1000;
 const TENANT_MS = 30_000;
 const TRIES = 10;
@@ -79,7 +79,7 @@ const withRow = async (db: D1Database, tenantId: string, after: string, last: st
 export const oldTurnAfter = async (
   storage: DurableStorage,
   records: TenantRecords,
-  db: D1Database,
+  db: D1Database | null,
   tenantId: string,
   after: string,
 ): Promise<OldTurn | null> => {
@@ -87,7 +87,7 @@ export const oldTurnAfter = async (
     const ended = endedAfter(storage, at, TURNS_PER_READ);
     const last = ended.at(-1);
     if (last === undefined) return null;
-    const stored = await withRow(db, tenantId, at, last);
+    const stored = db === null ? new Set<string>() : await withRow(db, tenantId, at, last);
     for (const each of ended) {
       const turn = stored.has(each) ? null : records.turn(each);
       if (turn === null) continue;
@@ -155,6 +155,7 @@ const joined = (files: readonly OldFile[]): OldFile[][] => {
 };
 
 const copyTranscript = async ({ DB, STORE }: TranscriptStores, turn: OldTurn): Promise<void> => {
+  if ((await transcriptOf(DB, turn.turnId)) !== undefined) return;
   const found = await oldFiles(STORE, turn);
   if (found === null) return;
   const groups = joined(found);
@@ -183,7 +184,17 @@ const copyTranscript = async ({ DB, STORE }: TranscriptStores, turn: OldTurn): P
   );
 };
 
-export const discardCopy = async ({ DB, STORE }: TranscriptStores, turn: OldTurn): Promise<void> => {
+export const discardCopy = async (
+  { DB, STORE }: TranscriptStores,
+  turn: OldTurn,
+  rows: "KeepsRow" | "DropsRow",
+): Promise<void> => {
+  if (rows === "KeepsRow") {
+    if ((await transcriptOf(DB, turn.turnId)) !== undefined) return;
+    console.error(
+      `TranscriptNotCopied: turn ${turn.turnId} of tenant ${turn.tenantId} failed ${TRIES} times and stays with today's reader`,
+    );
+  }
   const { turnId, isCopied } = turnTranscripts;
   await rowsOf(
     centralDb(DB)
@@ -191,10 +202,11 @@ export const discardCopy = async ({ DB, STORE }: TranscriptStores, turn: OldTurn
       .where(and(eq(turnId, turn.turnId), eq(isCopied, 1)))
       .run(),
   );
-  const mostFiles = turn.lastLineSeq - turn.firstLineSeq + 1;
-  const keys = Array.from({ length: mostFiles }, (_, at) => linesKey(turn, at + 1));
-  for (let at = 0; at < keys.length; at += KEYS_PER_DELETE)
-    await fromStore(STORE.delete(keys.slice(at, at + KEYS_PER_DELETE)));
+  const written: string[] = [];
+  for (let file = 1; (await fromStore(STORE.head(linesKey(turn, file)))) !== null; file += 1)
+    written.unshift(linesKey(turn, file));
+  for (let at = 0; at < written.length; at += KEYS_PER_DELETE)
+    await fromStore(STORE.delete(written.slice(at, at + KEYS_PER_DELETE)));
 };
 
 export const copyOldTurn = async (
@@ -202,13 +214,7 @@ export const copyOldTurn = async (
   { tenantId, work }: CopyMessage,
   attempt: number,
 ): Promise<void> => {
-  const { turn } = work;
-  if (turn !== null && attempt <= TRIES) await copyTranscript(env, turn);
-  if (turn !== null && attempt > TRIES) {
-    console.error(
-      `TranscriptNotCopied: turn ${turn.turnId} of tenant ${tenantId} failed ${TRIES} times and stays with today's reader`,
-    );
-    await discardCopy(env, turn);
-  }
-  await within(TENANT_MS, "the tenant", env.TENANT.getByName(tenantId).oldTurnCopied(work));
+  const isLastTry = attempt > TRIES;
+  if (work.turn !== null && !isLastTry) await copyTranscript(env, work.turn);
+  await within(TENANT_MS, "the tenant", env.TENANT.getByName(tenantId).oldTurnCopied(work, isLastTry));
 };
