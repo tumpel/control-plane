@@ -1,23 +1,18 @@
 import assert from "node:assert/strict";
 import { after, type TestContext, test } from "node:test";
 import { setTimeout as pause } from "node:timers/promises";
-import { GuestProtocol } from "@tumpel/schemas";
 import { claimTurn, type TurnOffer } from "../../control-plane-test/test/turns.ts";
 import { openCrew } from "./foreman-crew.ts";
-import { env, harness, openRepositories, supervisorApi } from "./hosted-tenant.ts";
+import { env, harness, openRepositories } from "./hosted-tenant.ts";
 
 const DEPLOY_DRAIN_KEY = "deploy-drain.json";
-const GUEST_PROTOCOL = {
-  guestProtocolOldest: GuestProtocol.Oldest,
-  guestProtocolVersion: GuestProtocol.Version,
-};
 const SOON_MS = 2_000;
 const LONGEST_WAIT_MS = 40_000;
 
 after(() => harness.close());
 
 const openRinging = async (t: TestContext, tenantId: string) => {
-  const crew = await openCrew(t, tenantId, { origin: supervisorApi, guestProtocol: GUEST_PROTOCOL });
+  const crew = await openCrew(t, tenantId);
   await crew.tenant().ringForReal();
   return crew;
 };

@@ -101,7 +101,7 @@ export const openWorker = async (edgeLimit: number, vars: Record<string, unknown
           vars: { RECORDER_ORIGIN: await listenRecorder(points) },
         },
       },
-      supervisorApiAt(),
+      supervisorApiAt("localhost"),
     ],
   });
   const worker = harness.getWorker();
@@ -189,6 +189,7 @@ export const openWorker = async (edgeLimit: number, vars: Record<string, unknown
     worker,
     db: env.DB,
     origin,
+    supervisorApi: origin.replace(new URL(origin).hostname, "localhost"),
     points,
     webhookSecret: gitHub.webhookSecret,
     pass: (ms: number): Promise<number> => env.HOST.getByName("clock").pass(ms, "clock"),

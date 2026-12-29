@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { claimTurn, goTurn } from "../../control-plane-test/test/turns.ts";
+import { goTurn } from "../../control-plane-test/test/turns.ts";
 import { mergeOwnLimits } from "../src/limits.ts";
-import { env, harness, planFor, supervisorApi, turnRequests } from "./hosted-tenant.ts";
+import { env, harness, planFor, turnRequests } from "./hosted-tenant.ts";
 import { failure, openLine, PERSON } from "./open-line.ts";
 
 type Fired = { fired: { kind: string } };
@@ -15,11 +15,10 @@ test("a waiting turn keeps its place while its host is gone, and the same questi
   await disconnect();
   assert.deepEqual(await waitingTurns(), [0]);
   const back = await reconnect();
-  const received = back.received();
   const offer = await goTurn(back, sessionId);
   assert.equal((await turnOf(offer.turnId)).state, "Running");
   await disconnect();
-  const again = await reconnect([], received);
+  const again = await reconnect([]);
   assert.equal((await again.next("TurnGo")).offer.turnId, offer.turnId);
   assert.equal((await turnOf(offer.turnId)).state, "Running");
   assert.equal((await sessionOf(sessionId)).state, "Running");
@@ -89,10 +88,9 @@ test("an event that a silent host doesn't take waits in the control plane until 
   const crew = await startNow();
   const ran = await goTurn(channel(), crew.sessionId);
   await complete(ran);
-  const received = channel().received();
   await disconnect();
   await tenant().wakeSubscription({ type: "WakeSubscription", subscriptionId: subscription.subscriptionId });
-  const back = await reconnect([leading.turnId], received);
+  const back = await reconnect([leading.turnId]);
   await complete(leading);
   const offer = await back.next("TurnOffer");
   assert.equal(offer.sessionId, lead.sessionId);
@@ -100,14 +98,13 @@ test("an event that a silent host doesn't take waits in the control plane until 
 });
 
 test("a follow-up that is lost before its session starts still reads failed once the session runs", async (t) => {
-  const { channel, line, startNow, send, turnOf, turnsOf, disconnect, reconnect } = await openLine(t, "follow");
+  const { line, startNow, send, turnOf, turnsOf, disconnect, reconnect } = await openLine(t, "follow");
   const { sessionId } = await startNow();
   const { turn: lost } = await send(sessionId, "lost");
   const { turn: kept } = await send(sessionId, "kept");
-  const received = channel().received();
   await disconnect();
   line.turns.delete(lost.turnId);
-  const back = await reconnect([], received);
+  const back = await reconnect([]);
   const failed = await turnOf(lost.turnId);
   assert.deepEqual([failed.state, failed.reason], ["Failed", "HostDropped"]);
   assert.equal((await turnOf(kept.turnId)).prompt, "kept");
@@ -122,18 +119,16 @@ test("a host that doesn't say which turns wait in its line keeps its connection,
   const { sessionId } = await startNow();
   const leading = await goTurn(channel(), sessionId);
   const { turn } = await send(sessionId, "lost");
-  const received = channel().received();
   await disconnect();
   line.turns.clear();
   line.answers = false;
-  const mute = await reconnect([leading.turnId], received);
+  await reconnect([leading.turnId]);
   await complete(leading);
   assert.equal((await turnOf(leading.turnId)).state, "Completed");
   assert.equal((await turnOf(turn.turnId)).state, "Unknown");
   line.answers = true;
-  const heard = mute.received();
   await disconnect();
-  await reconnect([], heard);
+  await reconnect([]);
   assert.equal((await turnOf(turn.turnId)).reason, "HostDropped");
 });
 
@@ -181,7 +176,6 @@ test("a wake that Tumpel sends waits for a host that reconnects, and is refused 
   assert.equal((await request(`/v1/crews/${limited}`, { method: "DELETE" })).status, 429);
   await complete(writing);
 
-  const received = channel().received();
   await disconnect();
   assert.equal((await send(pushed, "from a person")).kind, "Unplaced");
   const { fired: waits } = (await call("triggerFired", { triggerId: "first", ...push, now: Date.now() })) as Fired;
@@ -194,7 +188,7 @@ test("a wake that Tumpel sends waits for a host that reconnects, and is refused 
   for (const { work, dueAt } of [...told, ...told]) if (work && dueAt) await tenant().due(work, dueAt, false);
   const wakes = `SELECT json_extract(details, '$.rateLimitWakes') AS due FROM session_records WHERE session_id = '${limited}'`;
   assert.deepEqual(await store(wakes), [{ due: "[]" }]);
-  const back = await reconnect([], received);
+  const back = await reconnect([]);
   const offers = [await back.next("TurnOffer"), await back.next("TurnOffer"), await back.next("TurnOffer")];
   const prompts = new Map(offers.map(({ sessionId, prompt }) => [sessionId, prompt]));
   assert.equal(prompts.get(pushed), "pushed");

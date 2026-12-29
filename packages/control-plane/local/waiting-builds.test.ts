@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { dial } from "../../control-plane-test/test/channel.ts";
+import { dialSigned } from "../../control-plane-test/test/signed-host.ts";
 import { claimTurn, finishTurn, type TurnOffer } from "../../control-plane-test/test/turns.ts";
 import { baseHoldKey } from "../src/release-prune.ts";
 import {
@@ -20,12 +20,12 @@ import {
   keys,
   merge,
   NOW,
-  origin,
   publish,
   push,
   SANDBOX,
   start,
   store,
+  supervisorApi,
   tenant,
   unfinished,
 } from "./prebuild-host.ts";
@@ -73,7 +73,7 @@ test("a build waits its turn for a host that builds prebuilds, and a newer merge
   const later = (await env.HOST.getByName("host").pass(1000, "host")) + 1;
   const elsewhere = await start(true, "ClaudeCode", later);
   await enrol("plain-host", "Amd64");
-  const plain = dial({ origin, hostId: "plain-host", key: keys.privateKey, boxCapacity: 1 });
+  const plain = dialSigned({ origin: supervisorApi, hostId: "plain-host", key: keys.privateKey, boxCapacity: 1 });
   const taken = await claimTurn(plain);
   assert.equal(taken.sessionId, elsewhere);
 

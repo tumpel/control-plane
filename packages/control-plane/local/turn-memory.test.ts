@@ -3,7 +3,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, test } from "node:test";
-import { dial } from "../../control-plane-test/test/channel.ts";
+import { dialSigned } from "../../control-plane-test/test/signed-host.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { openWorker } from "./signed-in.ts";
 
@@ -27,7 +27,7 @@ const metricsStore = createServer((_, outgoing) => {
 });
 await new Promise<void>((resolve) => metricsStore.listen(0, "127.0.0.1", resolve));
 
-const { harness, worker, db, origin, points, inTenant, signIn, request } = await openWorker(1_000_000, {
+const { harness, worker, db, supervisorApi, points, inTenant, signIn, request } = await openWorker(1_000_000, {
   ANALYTICS_API_ORIGIN: `http://127.0.0.1:${(metricsStore.address() as AddressInfo).port}`,
   METRICS_ACCOUNT_ID: "account",
   METRICS_READ_TOKEN: "token",
@@ -87,7 +87,7 @@ test("a turn shows what its box reserved from its claim and what it used from a 
   await inTenant("measured", `UPDATE turn_records SET state = 'Offered', phase = 'Offered', created_at = ${JANUARY}`);
   const boxMemory = async () =>
     (await read<{ boxMemory?: { reservedMib: number; usedMib?: number } }>(device, "/v1/turns/a")).body.boxMemory;
-  const channel = dial({ origin, hostId: "host", key: keys.privateKey });
+  const channel = dialSigned({ origin: supervisorApi, hostId: "host", key: keys.privateKey });
   t.after(channel.close);
   await channel.welcome;
   assert.equal(await boxMemory(), undefined);

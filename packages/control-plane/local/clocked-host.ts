@@ -1,34 +1,15 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { CloseCode } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import type { Channel, HostLine, HostMessage } from "../../control-plane-test/test/channel.ts";
 import { dialSigned } from "../../control-plane-test/test/signed-host.ts";
-import { turnSnapshotIdOf } from "../src/id.ts";
 import { tenantApi } from "../src/tenant-api.ts";
 import { emptySessionDetails, emptyTurnDetails, type SnapshotRequest } from "../src/tenant-records.ts";
 import { listenGitHubStub } from "./github-stub.ts";
 import { supervisorApiAt } from "./supervisor-api.ts";
 
-type HostStub = {
-  closeHandled(): Promise<void>;
-  pass(ms: number, hostId: string): Promise<number>;
-  raiseWake(): Promise<void>;
-  send(message: object): Promise<string>;
-  askSnapshot(order: object, request: SnapshotRequest): Promise<string>;
-  askedSnapshots(): Promise<SnapshotRequest[]>;
-  restart(): Promise<void>;
-  refuseAsk(): Promise<void>;
-  holdAsk(): Promise<void>;
-  askStarted(): Promise<void>;
-  finishAsk(): Promise<void>;
-  refuseCancel(): Promise<void>;
-  holdSteers(): Promise<void>;
-  steersStarted(): Promise<void>;
-  finishSteers(): Promise<void>;
-  cancelRefused(): Promise<void>;
-};
+type HostStub = { pass(ms: number, hostId: string): Promise<number> };
 
 type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown> } };
@@ -136,27 +117,7 @@ export const runTurn = async (turnId: string, hostId: string, details: object = 
   );
 };
 
-export const SNAPSHOT_DEADLINE_MS = 900_000;
 export const failedAt = "2100-01-01T00:00:00Z";
-
-export const askSnapshot = async (id: string, channel: Channel): Promise<SnapshotRequest> => {
-  const snapshotId = turnSnapshotIdOf(id);
-  const request = {
-    snapshotId,
-    sessionId: id,
-    turnId: id,
-    boxId: "box",
-    snapshotSeq: 1,
-    storageKey: `tenant/${id}/work/00000001-${snapshotId}`,
-    createdAt: await pass(id, 0),
-  };
-  const { createdAt, ...asked } = request;
-  const uploadExpiresAt = new Date(createdAt + SNAPSHOT_DEADLINE_MS).toISOString();
-  const order = { type: "SnapshotRequest", ...asked, uploadUrl: "http://store", uploadExpiresAt, capture: "Work" };
-  assert.equal(await env.HOST.getByName(id).askSnapshot(order, request), "Sent");
-  assert.equal((await channel.next("SnapshotRequest")).snapshotId, snapshotId);
-  return request;
-};
 
 export const complete = (turnId: string): Extract<HostMessage, { type: "TurnComplete" }> => ({
   type: "TurnComplete",
@@ -164,14 +125,6 @@ export const complete = (turnId: string): Extract<HostMessage, { type: "TurnComp
   lastLineSeq: 0,
   completedAt: new Date().toISOString(),
 });
-
-export const resent = async (id: string, first: Channel): Promise<Channel> => {
-  assert.equal((await first.closed).code, CloseCode.StoreFailed);
-  assert.equal((await turnRow(id)).state, "Running");
-  const second = await dial(id, first.received());
-  await Promise.all(first.unacked().map(second.send));
-  return second;
-};
 
 export const answerSnapshot = async (
   { snapshotId, storageKey }: Pick<SnapshotRequest, "snapshotId" | "storageKey">,
@@ -181,8 +134,7 @@ export const answerSnapshot = async (
   await channel.send({ type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
 };
 
-export const restart = (object: "HOST" | "TENANT", name: string): Promise<void> =>
-  assert.rejects(env[object].getByName(name).restart());
+export const restart = (): Promise<void> => assert.rejects(env.TENANT.getByName("tenant").restart());
 
 export const turnRow = (turnId: string): Promise<Record<string, unknown>> =>
   rowsIn("TENANT", "tenant", `SELECT * FROM turn_records WHERE turn_id = '${turnId}'`);

@@ -7,13 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { D1Database } from "@cloudflare/workers-types/index.ts";
 import { TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
-import {
-  type Channel,
-  dial,
-  type GuestRange,
-  type HostLine,
-  type HostMessage,
-} from "../../control-plane-test/test/channel.ts";
+import type { Channel, HostLine, HostMessage } from "../../control-plane-test/test/channel.ts";
 import { dialSigned } from "../../control-plane-test/test/signed-host.ts";
 import { sha256Hex } from "../src/crypto.ts";
 import { linkInstallation, storeApp } from "../src/github-store.ts";
@@ -58,7 +52,6 @@ type LocalEnv = {
   };
   WORK: { send(message: WorkMessage): Promise<unknown> };
   CALLS: { send(message: WorkMessage): Promise<unknown> };
-  HOST: { getByName(name: string): { untilClosed(): Promise<void> } };
   RELEASES: { put(key: string, value: Uint8Array): Promise<unknown>; delete(key: string): Promise<unknown> };
   STORE: {
     put(key: string, value: string): Promise<unknown>;
@@ -256,11 +249,7 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
     assert.deepEqual(await store("SELECT count(*) AS queued FROM queued_starts"), [{ queued: count }]);
   };
 
-  const connect = async (
-    hostId: string,
-    turnIds: string[],
-    line?: HostLine,
-  ): Promise<Channel> => {
+  const connect = async (hostId: string, turnIds: string[], line?: HostLine): Promise<Channel> => {
     const channel = dialSigned({ origin: supervisorApi, hostId, key: keys.privateKey, boxCapacity: QUEUED, line });
     await channel.welcome;
     await channel.beat({ sessionIds: turnIds, turnIds });
@@ -391,12 +380,6 @@ export const turnRequests = async (tenantId: string, id: string, now: number, tu
 };
 
 export const boxGone = (id: string): HostMessage => ({ type: "BoxGone", sessionId: id, boxId: id });
-
-export const claimOffer = async (channel: Channel): Promise<void> => {
-  const { turnId, boxId } = await channel.next("TurnOffer");
-  await channel.send({ type: "TurnClaim", turnId, boxId });
-  await channel.next("TurnClaimed");
-};
 
 export const line = (turnId: string, firstLineSeq: number): HostMessage => ({
   type: "TurnLines",

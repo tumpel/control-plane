@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { CloseCode } from "@tumpel/schemas";
 import { claimTurn } from "../../control-plane-test/test/turns.ts";
 import { chunkKey, filesAfter, readEnd } from "../src/transcript.ts";
 import {
@@ -181,19 +180,17 @@ const ENDS = [
 for (const { leaves, ...end } of ENDS)
   test(`a host sends ${end.type} again when the table of transcripts is overloaded`, async (t) => {
     const id = `overloaded-${end.type}`;
-    const { tenant, start, sendLines, connect, channel, turnOf } = await openTranscript(id);
+    const { tenant, start, sendLines, channel, turnOf } = await openTranscript(id);
+    t.after(channel.close);
     await start({}, Date.now());
     const turn = await claimTurn(channel);
     await sendLines(turn, 1, [RESULT]);
     await tenant().failNext("Table");
-    void channel.send({ ...end, turnId: turn.turnId });
-    assert.equal((await channel.closed).code, CloseCode.StoreFailed);
+    await assert.rejects(channel.send({ ...end, turnId: turn.turnId }));
     assert.equal((await turnOf(turn.turnId)).state, "Running");
 
-    const again = await connect(id, [turn.turnId], channel.received());
-    t.after(again.close);
-    await Promise.all(channel.unacked().map(again.send));
-    await again.next("SnapshotRequest");
+    await channel.send({ ...end, turnId: turn.turnId });
+    await channel.next("SnapshotRequest");
     assert.equal((await turnOf(turn.turnId)).state, leaves);
   });
 

@@ -1,16 +1,7 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import {
-  boxGone,
-  type Created,
-  claimOffer,
-  env,
-  HOUR,
-  harness,
-  openTenant,
-  planFor,
-  turnRequests,
-} from "./hosted-tenant.ts";
+import { claimTurn } from "../../control-plane-test/test/turns.ts";
+import { boxGone, type Created, env, HOUR, harness, openTenant, planFor, turnRequests } from "./hosted-tenant.ts";
 
 const SOFT_WRITES = 2;
 const MINUTE = 60_000;
@@ -226,7 +217,7 @@ const waitingWithPlan = async (tenantId: string, lifetimeMs: number) => {
     place: async () => {
       await channel.beat({ sessionIds: ["full"], turnIds: ["full"] });
       await stopSession("full");
-      await Promise.all([claimOffer(channel), channel.send(boxGone("full"))]);
+      await Promise.all([claimTurn(channel), channel.send(boxGone("full"))]);
     },
     read: async () =>
       ((await call("getSubscription", { subscriptionId })) as { subscription: Record<string, unknown> }).subscription,

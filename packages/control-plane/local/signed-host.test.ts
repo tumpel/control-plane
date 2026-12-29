@@ -13,12 +13,10 @@ import {
   RESULT,
   REVOKED_HOSTS,
   requestsWith,
-  supervisorApi,
 } from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
-const SIGNED = { origin: supervisorApi, signed: true };
 const PERSON = { kind: "Person", principalId: "principal" };
 const MINUTE_MS = 60_000;
 
@@ -27,7 +25,7 @@ const openSigned = async (id: string, hostIds = [id]) => {
   const { call, connect, sessionOf } = opened;
   return {
     ...opened,
-    dial: (hostId = id) => connect(hostId, [], 0, SIGNED),
+    dial: (hostId = id) => connect(hostId, []),
     startNow: () => opened.start({}, Date.now()),
     send: (sessionId: string, prompt: string) =>
       call("sendTurn", { sessionId, send: { prompt }, caller: PERSON, hosts: [], now: Date.now() }),
@@ -392,7 +390,7 @@ test("steers that a host misses without its orders socket go out again oldest fi
 test("a steer that its host answers while the snapshot is outstanding stays and counts as missed", async () => {
   const { connect, startNow, call } = await openSigned("snapping");
   const line = newLine();
-  const host = await connect("snapping", [], 0, { ...SIGNED, line });
+  const host = await connect("snapping", [], line);
   const turn = await goTurn(host, (await startNow()).sessionId);
   const { turnId } = turn;
   const [arrived, thawed] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];

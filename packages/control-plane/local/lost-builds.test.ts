@@ -149,7 +149,7 @@ test("a build whose host was away, whose box never answered, whose layer was not
   await merge("away");
   const lost = await claimTurn(host);
   host.close();
-  await reconnect("host", host.received());
+  await reconnect("host", host.line);
   await host.beat({ sessionIds: [], turnIds: [] });
   await waits(lost, /failed BoxLost/);
 

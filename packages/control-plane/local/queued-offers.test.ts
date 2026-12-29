@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { CloseCode } from "@tumpel/schemas";
 import type { Channel } from "../../control-plane-test/test/channel.ts";
-import { boxGone, claimOffer, env, harness, line, openTenant, planFor, QUEUED } from "./hosted-tenant.ts";
+import { claimTurn } from "../../control-plane-test/test/turns.ts";
+import { boxGone, harness, line, openTenant, planFor, QUEUED } from "./hosted-tenant.ts";
 
 const LINES = 20;
 
@@ -25,7 +25,7 @@ test("two hosts that free room at once start every queued session and keep every
   let claims = 0;
   const claimOffers = async (channel: Channel): Promise<void> => {
     for (;;) {
-      await claimOffer(channel);
+      await claimTurn(channel);
       claims += 1;
       if (claims === QUEUED) started.resolve();
     }
@@ -58,7 +58,7 @@ for (const failure of ["Read", "Lookup"] as const) {
     await tenant().failNext(failure);
     await channel.send(boxGone("full"));
     assert.deepEqual(await store("SELECT failed_tries FROM offer_tries"), [{ failed_tries: 1 }]);
-    await Promise.all([claimOffer(channel), channel.beat({ sessionIds: [], turnIds: [] })]);
+    await Promise.all([claimTurn(channel), channel.beat({ sessionIds: [], turnIds: [] })]);
     assert.deepEqual(await store("SELECT * FROM offer_tries"), []);
   });
 }
@@ -107,19 +107,18 @@ for (const { failure, reason, subscribed, refused } of [
 test("a queued turn starts after a release resets the tenant while the freed box's queue prepares it", async (t) => {
   const { tenant, runTurn, stopSession, queueSessions, connect } = await openTenant("released", ["released"]);
   await runTurn("full", "released", 16_000);
-  const broken = await connect("released", ["full"]);
+  const channel = await connect("released", ["full"]);
+  t.after(channel.close);
   await queueSessions(1);
   await stopSession("full");
   await tenant().hold("Lookup");
-  void broken.send({ type: "BoxSuspended", sessionId: "full", boxId: "full", diskBytes: 1 });
+  const suspended = { type: "BoxSuspended", sessionId: "full", boxId: "full", diskBytes: 1 } as const;
+  const refused = assert.rejects(channel.send(suspended));
   await tenant().reached();
   await assert.rejects(tenant().reset());
-  assert.equal((await broken.closed).code, CloseCode.StoreFailed);
-
-  const again = await connect("released", [], broken.received());
-  t.after(again.close);
-  await Promise.all(broken.unacked().map(again.send));
-  await Promise.all([claimOffer(again), again.beat({ sessionIds: [], turnIds: [] })]);
+  await refused;
+  await channel.send(suspended);
+  await Promise.all([claimTurn(channel), channel.beat({ sessionIds: [], turnIds: [] })]);
 });
 
 test("a queued turn waits when its host closes and its credential is refused while the offer is prepared", async (t) => {
@@ -136,12 +135,12 @@ test("a queued turn waits when its host closes and its credential is refused whi
   void leaves.send(boxGone("full-leaves"));
   await tenant().reached();
   leaves.close();
-  await env.HOST.getByName("leaves").untilClosed();
+  await leaves.closed;
   await store("DELETE FROM secret_set_github_users");
   await tenant().release();
 
   await store("INSERT INTO secret_set_github_users SELECT secret_set_id, 1, 'user', 1 FROM secret_sets");
-  await Promise.all([claimOffer(stays), stays.send(boxGone("full-stays"))]);
+  await Promise.all([claimTurn(stays), stays.send(boxGone("full-stays"))]);
 });
 
 test("a turn that its updating host hands over waits for a host when the next one is gone", async (t) => {
@@ -154,9 +153,9 @@ test("a turn that its updating host hands over waits for a host when the next on
   const { turnId } = await updates.next("TurnOffer");
   const gone = await connect("gone", []);
   gone.close();
-  await env.HOST.getByName("gone").untilClosed();
+  await gone.closed;
   const failedAt = new Date().toISOString();
   await updates.send({ type: "TurnFailed", turnId, reason: "HostUpdating", detail: "updating", failedAt });
   const { sessionId, boxId } = await updates.next("BoxDiscard");
-  await Promise.all([claimOffer(updates), updates.send({ type: "BoxGone", sessionId, boxId })]);
+  await Promise.all([claimTurn(updates), updates.send({ type: "BoxGone", sessionId, boxId })]);
 });

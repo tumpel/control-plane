@@ -11,11 +11,7 @@ export type TestHost = {
   dial(over?: Partial<Dialled>): Channel;
 };
 
-export const enrolTestHost = async (
-  run: Run,
-  placement: "Open" | "Paused",
-  name = "host",
-): Promise<TestHost> => {
+export const enrolTestHost = async (run: Run, placement: "Open" | "Paused", name = "host"): Promise<TestHost> => {
   const keys = generateKeyPairSync("ed25519");
   const publicKey = Buffer.from(keys.publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
   const { token, installCommand } = must(

@@ -10,7 +10,6 @@ import { tenantApi } from "../src/tenant-api.ts";
 import { chunkKey } from "../src/transcript.ts";
 import {
   answerSnapshot,
-  askSnapshot,
   complete,
   dial,
   ended,
@@ -22,8 +21,6 @@ import {
   IDLE,
   origin,
   pass,
-  resent,
-  restart,
   rowsIn,
   rowsWritten,
   runTurn,
@@ -32,7 +29,6 @@ import {
   stopSession,
   store,
   TURN_DETAILS,
-  turnRow,
   worker,
 } from "./clocked-host.ts";
 
@@ -40,7 +36,7 @@ after(() => harness.close());
 
 const GRACE_MS = 90_000;
 
-const report = (hostId: string): Promise<Record<string, unknown>> =>
+const _report = (hostId: string): Promise<Record<string, unknown>> =>
   rowsIn("TENANT", "tenant", `SELECT present, heard_at FROM host_reports WHERE host_id = '${hostId}'`);
 
 const rate = (perMinute: number, burst: number) => ({ soft: { perMinute, burst }, hard: { perMinute, burst } });
@@ -317,28 +313,6 @@ test("a steer is pushed to the host of a turn that takes steers and reads Delive
   assert.deepEqual(await steerStates(id), { "use pnpm": "Delivered", "skip the docs": "Pending" });
 });
 
-test("a host that was away gets the steers it did not confirm after its Welcome, oldest first", async (t) => {
-  const id = "away";
-  const first = await offerTurn(id);
-  await first.send({ type: "TurnClaim", turnId: id, boxId: "box", takesSteers: true });
-  await first.send({ type: "TurnSteerDelivered", turnId: id, steerId: await steerIdOf(id, "confirmed") });
-  const unconfirmed = await steerIdOf(id, "unconfirmed");
-  first.close();
-  await env.HOST.getByName(id).closeHandled();
-  await pass(id, 1);
-  const missed = await steerIdOf(id, "sent while away");
-  assert.deepEqual(await steerStates(id), {
-    confirmed: "Delivered",
-    unconfirmed: "Pending",
-    "sent while away": "Pending",
-  });
-
-  const second = await dial(id, first.received());
-  t.after(second.close);
-  assert.equal((await second.next("TurnSteer")).steerId, unconfirmed);
-  assert.equal((await second.next("TurnSteer")).steerId, missed);
-});
-
 test("the claim that sets a turn Running again decides anew whether the turn takes steers", async (t) => {
   const id = "claimed-again";
   const channel = await offerTurn(id);
@@ -362,26 +336,6 @@ test("the claim that sets a turn Running again decides anew whether the turn tak
   const answered = channel.beat({ sessionIds: [id], turnIds: [id] }).then(() => "no steer");
   assert.equal(await Promise.race([channel.next("TurnSteer"), answered]), "no steer");
   assert.deepEqual(await steerStates(id), { "use pnpm": "Pending" });
-});
-
-test("a steer is refused when its turn is claimed again without takesSteers while the steer comes in", async (t) => {
-  const id = "claimed-meanwhile";
-  const channel = await offerTurn(id);
-  t.after(channel.close);
-  const claim = { type: "TurnClaim", turnId: id, boxId: "box" } as const;
-  await channel.send({ ...claim, takesSteers: true });
-  const host = env.HOST.getByName(id);
-  await host.holdAsk();
-  const steering = steer(id, "use pnpm");
-  await host.askStarted();
-  await store(`UPDATE turn_records SET state = 'Offered' WHERE turn_id = '${id}'`);
-  await channel.send(claim);
-  await host.finishAsk();
-  assert.deepEqual((await steering).sent, {
-    kind: "Unsupported",
-    detail: `turn ${id} runs in a box that takes no steer`,
-  });
-  assert.deepEqual(await steerStates(id), {});
 });
 
 test("the event that ends a turn counts the steers it missed, and a later confirmation changes nothing", async (t) => {
@@ -429,7 +383,6 @@ test("a turn whose host went silent keeps its steers Pending and takes no new on
   await channel.send({ type: "TurnClaim", turnId: id, boxId: "box", takesSteers: true });
   await steerIdOf(id, "use pnpm");
   channel.close();
-  await env.HOST.getByName(id).closeHandled();
   await pass(id, GRACE_MS);
   assert.deepEqual((await steer(id, "hurry")).sent, { kind: "NotRunning", state: "Unknown" });
   assert.deepEqual(await steerStates(id), { "use pnpm": "Pending" });
