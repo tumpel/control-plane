@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, type TestContext, test } from "node:test";
 import { type HostMessage, newLine } from "../../control-plane-test/test/channel.ts";
 import { completeTurn, goTurn } from "../../control-plane-test/test/turns.ts";
-import { env, harness, openTenant, planFor, sendLast, until } from "./hosted-tenant.ts";
+import { env, harness, openTenant, planFor, refuseRevokes, sendLast, until } from "./hosted-tenant.ts";
 import { failure, openLine } from "./open-line.ts";
 
 after(() => harness.close());
@@ -62,6 +62,7 @@ for (const [when, step] of [
     await tenant().reached();
     await assert.rejects(tenant().reset());
     await lost;
+    if (when === "after") await refuseRevokes(id);
 
     await channel().beat({ sessionIds: [sessionId], turnIds: [running.turnId] });
     await until("the prompt", async () => (await turnOf(waiting.turnId)).prompt === "later");

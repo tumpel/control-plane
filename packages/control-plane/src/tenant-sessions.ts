@@ -3263,9 +3263,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (kv.get(key) === undefined) return Promise.resolve();
     const { hostDrains } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
+    const mark = async (): Promise<void> => {
+      const host = isNew ? null : await hostOf(this.env.DB, tenantId, hostId);
+      if (host?.state !== "Revoked") await markHostRevoked(this.env.DB, tenantId, hostId, now);
+    };
     const marking =
       this.marking.get(hostId) ??
-      markHostRevoked(this.env.DB, tenantId, hostId, now)
+      mark()
         .catch((error: unknown) => {
           if (isNew) {
             db.delete(hostDrains).where(eq(hostDrains.hostId, hostId)).run();
@@ -4863,10 +4867,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return true;
   }
 
-  protected endLine(turns: LineTurn[], reason: TurnFailureReason, detail: string, now: number): void {
+  protected endLine(turns: LineTurn[], reason: TurnFailureReason, detail: string, now: number, byHost = false): void {
     if (turns.length === 0) return;
     this.records.transaction(() => {
-      this.line.leave(turns, now);
+      if (byHost) this.line.take(turns.map(({ turnId }) => turnId));
+      else this.line.leave(turns, now);
       for (const { turnId, sessionId, hostId, sender, createdAt } of turns) {
         const session = this.records.session(sessionId);
         if (session === null) continue;
@@ -7140,7 +7145,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const waiting = await this.line.prompts(hostId, [lined.turnId]);
       if (waiting === null) return { unprocessed: `host ${hostId} did not give the prompt of turn ${lined.turnId}` };
       await this.storePrompts(waiting, () => {
-        if (this.line.turn(lined.turnId) !== null) this.endLine([lined], message.reason, message.detail, Date.now());
+        if (this.line.turn(lined.turnId) !== null)
+          this.endLine([lined], message.reason, message.detail, Date.now(), true);
       });
       return null;
     }

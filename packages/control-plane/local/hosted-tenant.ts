@@ -403,6 +403,11 @@ export const turnRequests = async (tenantId: string, id: string, now: number, tu
   return requestsWith(token);
 };
 
+export const refuseRevokes = (id: string): Promise<unknown> =>
+  env.DB.prepare(
+    `CREATE TRIGGER "refuses-${id}" BEFORE UPDATE OF state ON hosts WHEN NEW.host_id = '${id}' BEGIN SELECT RAISE(ABORT, 'refused'); END`,
+  ).run();
+
 export const sendLast = (host: Channel, message: HostMessage): Promise<void> =>
   host.send(message).catch((error: Error) => assert.match(error.message, /^messages got 403.*HostRevoked/));
 
