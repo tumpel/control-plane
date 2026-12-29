@@ -129,21 +129,25 @@ test("a subscription ends when its time rings, also when its session has not sta
     assert.deepEqual(await store(`SELECT state FROM ${table} WHERE session_id = '${id}'`), [{ state: "Ended" }]);
 });
 
-test("a change fails while the clock is down and a read still answers, and the clock hears of it once it is back", async (t) => {
-  const { tenant, call, told, wakeAt, foreman, turnsOf } = await openClocked(t, "person");
-  const paused = await wakeAt(foreman, "paused");
+test("a change is answered while the clock is down, and the next report of a host tells the clock", async (t) => {
+  const { tenant, call, told, schedule, passHeard, foreman } = await openClocked(t, "person");
+  const at = new Date((await tenant().pass(0)) + MINUTE).toISOString();
+  const paused = await schedule("paused", { kind: "At", at }, foreman);
   await told();
   await tenant().failNext("Clock", Number.POSITIVE_INFINITY);
-  await assert.rejects(wakeAt(foreman, "first"));
-  await assert.rejects(call("pauseTrigger", { triggerId: paused, now: await tenant().pass(0) }));
-  assert.equal(await turnsOf(foreman), 1);
+  const made = await schedule("made", { kind: "At", at }, foreman);
+  await call("pauseTrigger", { triggerId: paused, now: await tenant().pass(0) });
   assert.equal((await told()).size, 0);
 
   await tenant().failNext("Clock", 0);
-  assert.equal(await turnsOf(foreman), 1);
-  const heard = await told();
-  assert.equal(heard.size, 2);
-  assert.equal(heard.get(`trigger/${paused}`)?.dueAt, undefined);
+  await passHeard(0);
+  assert.deepEqual(
+    await told(),
+    new Map<string, Told>([
+      [`trigger/${made}`, { name: `trigger/${made}`, dueAt: at, work: { type: "TriggerDue", triggerId: made } }],
+      [`trigger/${paused}`, { name: `trigger/${paused}` }],
+    ]),
+  );
 });
 
 test("a trigger that finds its host offline goes with a later try, and only the last try refuses it", async (t) => {

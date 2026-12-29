@@ -143,19 +143,16 @@ test("the Worker wakes the session, and gives up a call that keeps failing after
   assert.equal(posts.filter((each) => each === webhook).length, QUEUE_TRIES + 1);
 });
 
-test("a person's call fails while the queue refuses its work, and a read hands that work over later", async (t) => {
+test("a person's call is answered while the queue refuses its work, and the next call hands that work over", async (t) => {
   const { tenant, call, turnOf, subscriptionId } = await openListeners(t, "person");
   await tenant().takeQueued();
-  await tenant().failNext("Queue", 2);
-  await assert.rejects(
-    call("pauseSubscription", {
-      subscriptionId,
-      message: "wait",
-      caller: { kind: "Person", principalId: "principal" },
-      now: Date.now(),
-    }),
-  );
-  await call("transcriptCursor", { sessionId: "lead", after: 0, turnId: null });
+  await tenant().failNext("Queue");
+  await call("pauseSubscription", {
+    subscriptionId,
+    message: "wait",
+    caller: { kind: "Person", principalId: "principal" },
+    now: Date.now(),
+  });
   assert.deepEqual(await tenant().takeQueued(), []);
   await turnOf("lead");
   assert.deepEqual(

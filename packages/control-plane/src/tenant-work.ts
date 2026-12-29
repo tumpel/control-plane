@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import type { DurableObjectStorage, Queue } from "@cloudflare/workers-types/index.ts";
 import { errorOf } from "./backoff.ts";
 import { within } from "./within.ts";
@@ -13,18 +12,6 @@ type Sent = Unsent & { tenantId: string };
 export const SEND_TIMEOUT_MS = 10_000;
 const MESSAGES_PER_SEND = 100;
 const QUEUE_NAMES = ["WORK", "CALLS"] as const;
-
-const calls = new AsyncLocalStorage<{ leavesWork: boolean }>();
-
-export const servingCall = <Answer>(serve: (leavesWork: () => boolean) => Promise<Answer>): Promise<Answer> => {
-  const call = { leavesWork: false };
-  return calls.run(call, () => serve(() => call.leavesWork));
-};
-
-export const leaveWork = (): void => {
-  const call = calls.getStore();
-  if (call !== undefined) call.leavesWork = true;
-};
 
 export class WorkUnsent extends Error {}
 
@@ -51,7 +38,6 @@ export class CollectedWork {
 
   private addTo(name: QueueName, workId: string, work: Work): void {
     this.storage().kv.put<Unsent>(`${unsentPrefix(name)}${workId}`, { workId, work });
-    leaveWork();
   }
 
   wakes(subscriptionId: string): boolean {

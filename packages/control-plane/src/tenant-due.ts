@@ -3,7 +3,7 @@ import { newOrderedId } from "./id.ts";
 import type { SessionRecord } from "./tenant-records.ts";
 import type { ScheduleWhen } from "./tenant-schedules.ts";
 import type { Sent } from "./tenant-sessions.ts";
-import { leaveWork, SEND_TIMEOUT_MS, workUnsent } from "./tenant-work.ts";
+import { SEND_TIMEOUT_MS, workUnsent } from "./tenant-work.ts";
 import { within } from "./within.ts";
 import type { Clock, DueWork } from "./work.ts";
 
@@ -97,10 +97,6 @@ export class ClockNotes {
     return this.notes().length > 0;
   }
 
-  untoldTimes(): number[] {
-    return this.notes().flatMap(({ change }) => (change.kind === "Schedule" ? [Date.parse(change.dueAt)] : []));
-  }
-
   async tell(clock: Clock, tenantId: string): Promise<void> {
     if (this.telling !== null) await this.telling;
     if (!this.owesClock()) return;
@@ -118,7 +114,6 @@ export class ClockNotes {
 
   private note(name: string, change: Change): void {
     this.storage().kv.put<Note>(`${NOTES}${name}`, { id: newOrderedId(), name, change });
-    leaveWork();
   }
 
   private settle({ id, name }: Note): void {

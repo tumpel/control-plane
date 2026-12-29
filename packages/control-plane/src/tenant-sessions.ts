@@ -300,7 +300,7 @@ import {
   UNKNOWN_SESSION_STATES,
   withBoot,
 } from "./tenant-records.ts";
-import { CollectedWork, leaveWork } from "./tenant-work.ts";
+import { CollectedWork } from "./tenant-work.ts";
 import type { TranscriptCursor } from "./transcript";
 import { cloneFailureOf, layerFault, advancesStreak as reasonAdvancesStreak, setupTurnFault } from "./turn-failures.ts";
 import { usedMibOf } from "./turn-memory.ts";
@@ -5652,7 +5652,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const db = durableDb(this.ctx.storage, tenantSchema);
     for (const storageKey of storageKeys) {
       db.insert(snapshotDeletions).values({ storageKey, attempts: 0, retryAt: now }).onConflictDoNothing().run();
-      leaveWork();
     }
   }
 
