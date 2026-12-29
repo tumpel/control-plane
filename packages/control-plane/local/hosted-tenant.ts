@@ -25,7 +25,7 @@ type LocalEnv = {
   TENANT: {
     getByName(name: string): TenantWork & {
       handle(request: object): Promise<object>;
-      failNext(failure: "Depth" | "Read" | "Lookup" | "Queue", failures?: number): Promise<void>;
+      failNext(failure: "Depth" | "Read" | "Write" | "Lookup" | "Queue", failures?: number): Promise<void>;
       takeQueued(): Promise<WorkMessage[]>;
       takeListed(): Promise<string[]>;
       resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;

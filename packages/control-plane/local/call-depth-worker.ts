@@ -32,7 +32,7 @@ export default {
   fetch: (request, env) => live.fetch(request, { ...env, STORE: listing(env.STORE) }),
 } satisfies ExportedHandler<Env>;
 
-type Failure = "Depth" | "Read" | "Lookup" | "Queue";
+type Failure = "Depth" | "Read" | "Write" | "Lookup" | "Queue";
 type Step = "Lookup" | "Fleet" | "Wake" | "Revoked";
 type Reset = { messageType: string; when: "Before" | "After" };
 
@@ -140,6 +140,7 @@ export class Tenant extends LiveTenant {
     const STORE = new Proxy(listing(env.STORE), {
       get: (store, name) => {
         if (name === "get" && this.fails("Read")) return () => Promise.reject(new Error(READ_DEPTH_REACHED));
+        if (name === "put" && this.fails("Write")) return () => Promise.reject(new Error("the store is away"));
         return Reflect.get(store, name).bind(store);
       },
     });

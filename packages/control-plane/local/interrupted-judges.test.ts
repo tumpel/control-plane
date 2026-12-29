@@ -114,3 +114,20 @@ test("a ruling that arrives after its job is deleted leaves nothing behind", asy
   assert.deepEqual(await rulingDocuments("judged-late"), [`judged-late/rulings/${rulingId}.json`]);
   assert.deepEqual(await store("SELECT ruling_id AS rulingId FROM rulings"), [{ rulingId }]);
 });
+
+test("a ruling whose document could not be written is on record, so deleting its job still finds the key", async (t) => {
+  const crew = await openJudged(t, "judged-unwritten");
+  const { tenant, store, goalMet, startOwn, complete, claimOffer } = crew;
+  const held = holdArbiter();
+  const job = await startOwn([goalMet]);
+  await complete(job, "done");
+  await held.asked;
+  await tenant().failNext("Write");
+  held.answer({ choice: "Yes", probability: 1 });
+  assert.match(eventsIn(await claimOffer())[0]?.verdicts[0]?.detail ?? "", /the store is away/);
+  const [{ documentKey }] = (await store("SELECT document_key AS documentKey FROM rulings")) as [
+    { documentKey: string },
+  ];
+  assert.match(documentKey, /^judged-unwritten\/judged-rulings\//);
+  assert.deepEqual(await rulingDocuments("judged-unwritten"), []);
+});
