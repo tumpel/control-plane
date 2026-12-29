@@ -5,7 +5,7 @@ import { problem } from "./problem.ts";
 import { type SignedHost, type SignInEnv, signIn } from "./sign-in.ts";
 
 export interface RequestsEnv extends SignInEnv, LinesEnv {
-  CONTROL_PLANE: Fetcher;
+  RELEASES: R2Bucket;
 }
 
 type Answered = Promise<object | string>;
@@ -23,10 +23,11 @@ const invalid = (detail: string): Response =>
   });
 
 const releaseVersion = async (env: RequestsEnv): Promise<string> => {
-  const signal = AbortSignal.timeout(RELEASE_MS);
-  const answer = await env.CONTROL_PLANE.fetch("https://control-plane/v1/releases/current", { signal });
-  if (!answer.ok) throw new Error(`reading the current release returned ${answer.status}`);
-  return (await answer.json<{ releaseVersion: string }>()).releaseVersion;
+  const reading = env.RELEASES.get("current.json").then((stored) => stored?.text());
+  const stored = await within(RELEASE_MS, "the release bucket", reading);
+  if (stored === undefined) throw new Error("the release bucket holds no current.json");
+  const release: { releaseVersion: string } = JSON.parse(stored);
+  return release.releaseVersion;
 };
 
 const report = async (env: RequestsEnv, { hostId, tenantId }: SignedHost, body: unknown): Answered => {

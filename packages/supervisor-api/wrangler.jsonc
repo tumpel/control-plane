@@ -14,8 +14,10 @@
       "migrations_dir": "../control-plane/migrations"
     }
   ],
-  "r2_buckets": [{ "binding": "STORE", "bucket_name": "tumpel-sessions" }],
-  "services": [{ "binding": "CONTROL_PLANE", "service": "tumpel-control-plane" }],
+  "r2_buckets": [
+    { "binding": "STORE", "bucket_name": "tumpel-sessions" },
+    { "binding": "RELEASES", "bucket_name": "tumpel-releases" }
+  ],
   "durable_objects": {
     "bindings": [
       { "name": "HOST", "class_name": "HostChannel", "script_name": "tumpel-control-plane" },
@@ -37,8 +39,10 @@
           "migrations_dir": "../control-plane/migrations"
         }
       ],
-      "r2_buckets": [{ "binding": "STORE", "bucket_name": "tumpel-sessions-dev" }],
-      "services": [{ "binding": "CONTROL_PLANE", "service": "tumpel-control-plane-dev" }],
+      "r2_buckets": [
+        { "binding": "STORE", "bucket_name": "tumpel-sessions-dev" },
+        { "binding": "RELEASES", "bucket_name": "tumpel-releases-dev" }
+      ],
       "durable_objects": {
         "bindings": [
           { "name": "HOST", "class_name": "HostChannel", "script_name": "tumpel-control-plane-dev" },

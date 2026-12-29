@@ -3,6 +3,7 @@ import { createHash, generateKeyPairSync, type KeyObject, randomBytes, sign } fr
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createTestHarness, type TestHarness } from "wrangler";
+import { localRelease } from "../../control-plane/local/release.ts";
 
 const SUPERVISOR_API = "tumpel-supervisor-api-dev";
 const CONTROL_PLANE = "tumpel-control-plane-dev";
@@ -16,6 +17,10 @@ interface Statement {
 
 interface Database {
   prepare(query: string): Statement;
+}
+
+interface Bucket {
+  put(key: string, value: string): Promise<unknown>;
 }
 
 const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -51,6 +56,12 @@ before(async () => {
   await harness.getWorker(SUPERVISOR_API).applyD1Migrations("DB");
   const { DB } = await harness.getWorker<{ DB: Database }>(SUPERVISOR_API).getEnv();
   await DB.prepare("INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('t', 't', 1, 1)").run();
+  await DB.prepare(
+    "INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES ('p', 'p', 1, 1)",
+  ).run();
+  await DB.prepare(
+    "INSERT INTO memberships (tenant_id, principal_id, role, created_at) VALUES ('t', 'p', 'Owner', 1)",
+  ).run();
   const key = Buffer.from(publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
   for (const [hostId, state] of [
     ["host", "Enrolled"],
@@ -67,19 +78,83 @@ before(async () => {
 
 after(() => harness?.close());
 
-test("the supervisor API gives the control plane's own answer, and only to a host's requests", async () => {
-  const answersAt = async (worker: string, path: string) => {
-    const response = await harness.getWorker(worker).fetch(path);
-    return { status: response.status, body: await response.text() };
+const answersAt = async (worker: string, path: string, body?: string) => {
+  const response = await harness
+    .getWorker(worker)
+    .fetch(path, body === undefined ? {} : { method: "POST", body, headers: { "content-type": "application/json" } });
+  const headers = ["content-type", "cache-control"].map((name) => response.headers.get(name));
+  return { status: response.status, headers, body: await response.text() };
+};
+
+test("the current release reads the same at both addresses, and nothing but a host's requests is served", async () => {
+  const { RELEASES } = await harness.getWorker<{ RELEASES: Bucket }>(SUPERVISOR_API).getEnv();
+  const releaseAtBoth = async () => {
+    const release = await answersAt(SUPERVISOR_API, "/v1/releases/current");
+    assert.deepEqual(release, await answersAt(CONTROL_PLANE, "/v1/releases/current"));
+    return release;
   };
-  const release = await answersAt(SUPERVISOR_API, "/v1/releases/current");
-  assert.deepEqual(release, await answersAt(CONTROL_PLANE, "/v1/releases/current"));
-  assert.equal(JSON.parse(release.body).code, "NoRelease");
+  assert.equal(JSON.parse((await releaseAtBoth()).body).code, "NoRelease");
+  await RELEASES.put("current.json", "{}");
+  assert.equal(JSON.parse((await releaseAtBoth()).body).code, "ReleaseUnreadable");
+  const published = JSON.stringify(localRelease(), null, 1);
+  await RELEASES.put("current.json", published);
+  assert.equal((await releaseAtBoth()).body, published);
 
   assert.equal((await answersAt(CONTROL_PLANE, "/healthz")).status, 200);
   const refused = await answersAt(SUPERVISOR_API, "/healthz");
   assert.equal(refused.status, 404);
   assert.equal(JSON.parse(refused.body).code, "NotFound");
+});
+
+test("enrolling gives the same host and the same refusals at both addresses", async () => {
+  const { DB } = await harness.getWorker<{ DB: Database }>(SUPERVISOR_API).getEnv();
+  const mint = async (expiresAt: number): Promise<string> => {
+    const token = randomBytes(32).toString("base64url");
+    await DB.prepare(
+      "INSERT INTO enrolment_tokens (enrolment_token_id, token_sha256, tenant_id, principal_id, state, expires_at, created_at, updated_at) VALUES (?1, ?2, 't', 'p', 'Unused', ?3, 1, 1)",
+    )
+      .bind(token, createHash("sha256").update(token).digest("hex"), expiresAt)
+      .run();
+    return token;
+  };
+  const enrolling = (enrolmentToken: string, key = "A".repeat(43)): string =>
+    JSON.stringify({
+      name: "new",
+      architecture: "Amd64",
+      cpuCount: 2,
+      memoryBytes: 1024,
+      publicKey: `${key}=`,
+      supervisorVersion: "v",
+      enrolmentToken,
+    });
+  const enrolAt = (worker: string, body: string) => answersAt(worker, "/v1/hosts/enrol", body);
+
+  const later = Date.now() + 10 * MINUTE_MS;
+  const [here, there] = [await mint(later), await mint(later)];
+  const hostAt = async (worker: string, token: string) => {
+    const { body, ...answer } = await enrolAt(worker, enrolling(token));
+    const { hostId, createdAt, updatedAt, ...host } = JSON.parse(body);
+    assert.ok(hostId && createdAt && updatedAt === createdAt);
+    return { ...answer, host };
+  };
+  const enrolled = await hostAt(SUPERVISOR_API, here);
+  assert.deepEqual(enrolled, await hostAt(CONTROL_PLANE, there));
+  assert.deepEqual([enrolled.status, enrolled.host.tenantId, enrolled.host.state], [200, "t", "Enrolled"]);
+
+  const refusals = [
+    ["{", 400, "InvalidRequest"],
+    [enrolling(await mint(later), "short"), 400, "InvalidRequest"],
+    [enrolling("unknown"), 404, "NotFound"],
+    [enrolling(randomBytes(32).toString("base64url")), 404, "NotFound"],
+    [enrolling(here), 410, "EnrolmentTokenSpent"],
+    [enrolling(await mint(1)), 410, "EnrolmentTokenExpired"],
+    ["x".repeat(4_000_001), 413, "BodyTooLarge"],
+  ] as const;
+  for (const [body, status, code] of refusals) {
+    const refused = await enrolAt(SUPERVISOR_API, body);
+    assert.deepEqual(refused, await enrolAt(CONTROL_PLANE, body));
+    assert.deepEqual([refused.status, JSON.parse(refused.body).code], [status, code]);
+  }
 });
 
 const signed = (method: string, path: string, key: KeyObject = privateKey, signedAt = Date.now(), body = "") => {

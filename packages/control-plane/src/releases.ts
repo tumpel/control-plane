@@ -6,7 +6,7 @@ import {
 } from "@tumpel/schemas";
 import { z } from "zod";
 import type { BootImage } from "./channel/protocol.ts";
-import { issues, type Problem } from "./http.ts";
+import { issues, type Problem, problem, storedJson } from "./http.ts";
 import type { Signer } from "./presign.ts";
 
 export type ReleaseManifest = z.infer<typeof ReleaseManifestSchema>;
@@ -107,6 +107,29 @@ export const readPublishedRelease = async (bucket: ReleaseBucket): Promise<Relea
   const parsed = parseRelease(stored);
   if (!parsed.ok) return { kind: "Unreadable", detail: parsed.detail };
   return { kind: "Published", manifest: parsed.manifest, stored };
+};
+
+export const noRelease = (): Response =>
+  problem(404, {
+    code: "NoRelease",
+    title: "No release published",
+    detail: "the release bucket of this stage holds no current.json",
+    fix: "Publish a release with the release workflow, then try again",
+  });
+
+export const unreadableRelease = (detail: string): Response =>
+  problem(503, {
+    code: "ReleaseUnreadable",
+    title: "The published release is unreadable",
+    detail: `the published release is unreadable: ${detail}`,
+    fix: "Publish a release with the release workflow, then try again",
+  });
+
+export const currentRelease = async (bucket: ReleaseBucket): Promise<Response> => {
+  const release = await readPublishedRelease(bucket);
+  if (release.kind === "Unpublished") return noRelease();
+  if (release.kind === "Unreadable") return unreadableRelease(release.detail);
+  return storedJson(release.stored);
 };
 
 export const readRelease = async (bucket: ReleaseBucket, now: number): Promise<ReleaseLookup> => {

@@ -55,11 +55,3 @@ export const repositoryTokenUser = async (
     }),
   };
 };
-
-export const noRelease = (): Response =>
-  problem(404, {
-    code: "NoRelease",
-    title: "No release published",
-    detail: "the release bucket of this stage holds no current.json",
-    fix: "Publish a release with the release workflow, then try again",
-  });
