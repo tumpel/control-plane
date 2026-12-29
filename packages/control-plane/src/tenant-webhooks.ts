@@ -13,7 +13,10 @@ import { CREATED_ORDER, keyset, orderedBy, PAGE_LIMIT, pageOf, searched } from "
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { type NewTenantEvent, tenantEvent } from "./tenant-events.ts";
 import { TenantSubscriptions } from "./tenant-subscriptions.ts";
+import { SEND_TIMEOUT_MS } from "./tenant-work.ts";
+import { webhookSenderName } from "./webhook-sender.ts";
 import { signWebhook } from "./webhook-signing.ts";
+import { within } from "./within.ts";
 import { type CallEnd, type CallWebhook, NOTHING_TO_DO, type NothingToDo, type OutsideCall, taken } from "./work.ts";
 
 export type WebhookEndpoint = z.infer<typeof WebhookEndpointSchema>;
@@ -144,6 +147,24 @@ export abstract class TenantWebhooks extends TenantSubscriptions {
         .values({ webhookEndpointId, detail: status.detail, failingSince: status.failingSince })
         .run();
     });
+  }
+
+  protected async takeOverWebhooks(tenantId: string): Promise<void> {
+    const endpoints = selectWebhookEndpoints(durableDb(this.ctx.storage, tenantSchema)).all();
+    await Promise.all(endpoints.map(({ webhookEndpointId }) => this.takeOverWebhook(tenantId, webhookEndpointId)));
+  }
+
+  private async takeOverWebhook(tenantId: string, webhookEndpointId: string): Promise<void> {
+    const sender = this.env.WEBHOOKS.getByName(webhookSenderName(tenantId, webhookEndpointId));
+    const sentUpTo = await within(SEND_TIMEOUT_MS, "the webhook sender", sender.sentUpTo());
+    const endpoint = this.getWebhookEndpoint(tenantId, webhookEndpointId);
+    if (sentUpTo === null || endpoint === null) return;
+    const lastEventId = this.records.lastEventId();
+    this.records.transaction(() => {
+      for (const { eventId } of this.records.eventsAfter(sentUpTo, endpoint.events))
+        this.work.add(`${webhookEndpointId}/${eventId}`, { type: "CallWebhook", webhookEndpointId, eventId });
+    });
+    await within(SEND_TIMEOUT_MS, "the webhook sender", sender.handOver(lastEventId));
   }
 
   protected override callListeners(eventId: number, { event }: NewTenantEvent): void {

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
+import { setTimeout as pause } from "node:timers/promises";
 import { claimTurn, goTurn } from "../../control-plane-test/test/turns.ts";
 import { harness, planFor } from "./hosted-tenant.ts";
 import { failure, openLine, PERSON } from "./open-line.ts";
@@ -41,7 +42,7 @@ test("a waiting turn is stopped while its host is gone, and the host's question 
 });
 
 test("a waiting turn that its host lost ends when the host connects, and the others keep their place", async (t) => {
-  const { channel, line, startNow, send, turnOf, disconnect, reconnect } = await openLine(t, "lossy");
+  const { channel, line, startNow, send, turnOf, ended: endOf, disconnect, reconnect } = await openLine(t, "lossy");
   const { sessionId } = await startNow();
   await goTurn(channel(), sessionId);
   const { turn: kept } = await send(sessionId, "kept");
@@ -49,7 +50,7 @@ test("a waiting turn that its host lost ends when the host connects, and the oth
   disconnect();
   line.turns.delete(lost.turnId);
   const back = await reconnect([sessionId]);
-  const ended = await turnOf(lost.turnId);
+  const ended = await endOf(lost.turnId);
   assert.deepEqual([ended.state, ended.reason], ["Failed", "HostDropped"]);
   assert.match(ended.detail ?? "", /came back without this turn/);
   assert.equal((await turnOf(kept.turnId)).prompt, "kept");
@@ -72,7 +73,8 @@ test("the events of a subscription whose waiting turn is lost come with its next
   line.turns.clear();
   await tenant().takeQueued();
   const back = await reconnect([lead.sessionId, crew.sessionId]);
-  assert.ok((await tenant().takeQueued()).some(({ work }) => work.type === "WakeSubscription"));
+  const wakes = async () => (await tenant().takeQueued()).some(({ work }) => work.type === "WakeSubscription");
+  while (!(await wakes())) await pause(50);
   await tenant().wakeSubscription(wake);
   assert.match((await goTurn(back, lead.sessionId)).prompt, new RegExp(ran.turnId));
 });
@@ -96,14 +98,14 @@ test("an event that a silent host doesn't take waits in the control plane until 
 });
 
 test("a follow-up that is lost before its session starts still reads failed once the session runs", async (t) => {
-  const { line, startNow, send, turnOf, turnsOf, disconnect, reconnect } = await openLine(t, "follow");
+  const { line, startNow, send, turnOf, ended: endOf, turnsOf, disconnect, reconnect } = await openLine(t, "follow");
   const { sessionId } = await startNow();
   const { turn: lost } = await send(sessionId, "lost");
   const { turn: kept } = await send(sessionId, "kept");
   disconnect();
   line.turns.delete(lost.turnId);
   const back = await reconnect([]);
-  const failed = await turnOf(lost.turnId);
+  const failed = await endOf(lost.turnId);
   assert.deepEqual([failed.state, failed.reason], ["Failed", "HostDropped"]);
   assert.equal((await turnOf(kept.turnId)).prompt, "kept");
   assert.match((await goTurn(back, sessionId)).prompt, /prompt[\s\S]*kept/);
@@ -113,7 +115,7 @@ test("a follow-up that is lost before its session starts still reads failed once
 });
 
 test("a host that doesn't say which turns wait in its line keeps its connection, and its next connect compares", async (t) => {
-  const { channel, line, startNow, send, complete, turnOf, disconnect, reconnect } = await openLine(t, "mute");
+  const { channel, line, startNow, send, complete, turnOf, ended, disconnect, reconnect } = await openLine(t, "mute");
   const { sessionId } = await startNow();
   const leading = await goTurn(channel(), sessionId);
   const { turn } = await send(sessionId, "lost");
@@ -127,7 +129,7 @@ test("a host that doesn't say which turns wait in its line keeps its connection,
   line.answers = true;
   disconnect();
   await reconnect([]);
-  assert.equal((await turnOf(turn.turnId)).reason, "HostDropped");
+  assert.equal((await ended(turn.turnId)).reason, "HostDropped");
 });
 
 test("a steer that a host took but never delivered goes out again when the host reconnects", async (t) => {

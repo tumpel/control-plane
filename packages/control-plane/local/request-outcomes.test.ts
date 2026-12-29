@@ -31,6 +31,14 @@ test("a request that a reset of the tenant ends gets 503 whatever the reset says
   assert.equal((await read()).status, 200);
 });
 
+test("only a signed-in person still reads the current release at the old address", async () => {
+  const { device } = await signIn("reader");
+  const path = "/v1/releases/current";
+  assert.equal((await request("GET", path, device)).status, 200);
+  assert.equal((await request("GET", path, "unknown")).status, 401);
+  assert.equal((await fetch(new URL(path, origin))).status, 410);
+});
+
 test("a tenant still on older code answers 503 until the deploy reaches it, and restarts once every five seconds", async () => {
   const { device } = await signIn("rollout");
   const read = async () => outcome(await request("GET", "/v1/crews", device));

@@ -72,6 +72,23 @@ const completed = async (channel: Channel): Promise<HostMessage> => {
   return { type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) };
 };
 
+test("the events that the old sender still held go to the queue once, at the first release that has no old sender", async (t) => {
+  const id = "taken-over";
+  const { tenant, channel, webhookEndpointId } = await openListeners(t, id);
+  const path = `/webhook/${id}`;
+  refusing.add(path);
+  await channel.send(await failed());
+  const oldSender = env.WEBHOOKS.getByName(`${id}/${webhookEndpointId}`);
+  await oldSender.wake({ tenantId: id, webhookEndpointId, cursorEventId: 0 });
+  await until(async () => posts.includes(path));
+  const taken = async (release: string) => {
+    await assert.rejects(tenant().reset(release));
+    await until(async () => (await tenant().alarmAt()) === null);
+    return (await tenant().takeQueued()).filter(({ work }) => work.type === "CallWebhook").length;
+  };
+  assert.deepEqual([await taken("takes-over"), await taken("after-that")], [1, 0]);
+});
+
 for (const [state, ended, kinds] of [
   ["Completed", completed, ["CallWebhook", "SendPush", "WakeSubscription"]],
   ["Failed", failed, ["CallWebhook", "WakeSubscription"]],

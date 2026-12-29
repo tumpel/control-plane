@@ -28,6 +28,11 @@ export type Told = { name: string; dueAt?: string; cron?: string; work?: DueWork
 
 type LocalEnv = {
   DB: D1Database;
+  WEBHOOKS: {
+    getByName(name: string): {
+      wake(from: { tenantId: string; webhookEndpointId: string; cursorEventId: number }): Promise<void>;
+    };
+  };
   TENANT: {
     getByName(name: string): TenantWork &
       Pick<TenantHosts, "hostListens"> &

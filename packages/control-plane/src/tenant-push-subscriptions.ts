@@ -362,8 +362,8 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
   protected handOverPushes(): void {
     const db = durableDb(this.ctx.storage, tenantSchema);
     this.records.transaction(() => {
-      for (const { eventId, pushSubscriptionId } of db.delete(pushEventDeliveries).returning().all())
-        this.addPush(pushSubscriptionId, eventId);
+      const waiting = [db.delete(pushDeliveries).returning().all(), db.delete(pushEventDeliveries).returning().all()];
+      for (const { eventId, pushSubscriptionId } of waiting.flat()) this.addPush(pushSubscriptionId, eventId);
     });
   }
 

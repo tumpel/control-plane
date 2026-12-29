@@ -1,4 +1,5 @@
 import type { TestContext } from "node:test";
+import { setTimeout as pause } from "node:timers/promises";
 import { type Channel, type HostLine, type HostMessage, newLine } from "../../control-plane-test/test/channel.ts";
 import type { TurnOffer } from "../../control-plane-test/test/turns.ts";
 import { env, openTenant, RESULT } from "./hosted-tenant.ts";
@@ -50,6 +51,14 @@ export const openLine = async (t: TestContext, id: string, line: HostLine = newL
     send,
     complete,
     channel: () => channel,
+    ended: async (turnId: string): Promise<Turn> => {
+      let turn = await turnOf(turnId);
+      while (turn.state !== "Failed") {
+        await pause(50);
+        turn = await turnOf(turnId);
+      }
+      return turn;
+    },
     waitingTurns: async () => {
       const { items } = (await call("listSessionStatuses", { limit: 50 })) as { items: { waitingTurns: number }[] };
       return items.map((status) => status.waitingTurns);
@@ -62,7 +71,6 @@ export const openLine = async (t: TestContext, id: string, line: HostLine = newL
     disconnect: (): void => channel.close(),
     reconnect: async (held: string[] = []): Promise<Channel> => {
       channel = await connect(id, held, line);
-      await opened.tenant().hostListens(id);
       return channel;
     },
   };

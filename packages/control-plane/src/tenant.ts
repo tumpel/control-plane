@@ -303,15 +303,10 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   async alarm(): Promise<void> {
     await this.opened;
     if (this.recoveryHeld) return;
-    await reportingRows(this.env, this.tenantName(), { operation: "alarm" }, () =>
-      this.finish().catch((error: unknown) => this.finishLater(error)),
-    );
-  }
-
-  private async finishLater(error: unknown): Promise<void> {
-    if (!(error instanceof WorkUnsent)) throw error;
-    console.error(`WorkUnsent: tenant ${this.tenantName()} sends it again: ${error.message}`);
-    await ringTenantAlarm(this.ctx.storage, Date.now() + SEND_TIMEOUT_MS);
+    await reportingRows(this.env, this.tenantName(), { operation: "alarm" }, async () => {
+      await this.takeOverWebhooks(this.tenantName());
+      await this.finish();
+    });
   }
 
   private checkTriggerStart(tenantId: string, trigger: Trigger, now: number): Outcome<HarnessCatalogEntry> {
@@ -646,9 +641,10 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     try {
       await this.finish();
     } catch (error: unknown) {
-      if (error instanceof WorkUnsent && request.operation === "hostMessage")
-        return { result: { unprocessed: error.message } };
-      await this.finishLater(error);
+      if (!(error instanceof WorkUnsent)) throw error;
+      if (request.operation === "hostMessage") return { result: { unprocessed: error.message } };
+      console.error(`WorkUnsent: tenant ${this.tenantName()} sends it again: ${error.message}`);
+      await ringTenantAlarm(this.ctx.storage, Date.now() + SEND_TIMEOUT_MS);
     }
     if ("result" in response) await readPrompts(this.env.STORE, request.operation, response.result);
     return response;
@@ -691,7 +687,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       case "LimitWakeDue":
         return this.wakeDue(tenantId, now, { only: work.sessionId, dueAt, lastTry });
       case "SubscriptionDue":
-        return this.expireSubscriptions(now);
+        return this.expireSubscription(work.subscriptionId, now);
       case "HostDrainDue":
         return this.revokeDue(tenantId, now, work.hostId);
       case "KeyReadDue":

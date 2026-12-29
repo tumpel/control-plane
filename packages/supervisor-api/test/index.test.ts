@@ -78,26 +78,21 @@ before(async () => {
 
 after(() => harness?.close());
 
-const answersAt = async (worker: string, path: string, init: { headers?: Record<string, string> } = {}) => {
-  const response = await harness.getWorker(worker).fetch(path, init);
+const answersAt = async (worker: string, path: string) => {
+  const response = await harness.getWorker(worker).fetch(path);
   const headers = ["content-type", "cache-control"].map((name) => response.headers.get(name));
   return { status: response.status, headers, body: await response.text() };
 };
 
-test("a signed-in person reads the current release a host reads, and nothing but a host's requests is served", async () => {
+test("a host reads the current release, and nothing but a host's requests is served", async () => {
   const { RELEASES } = await harness.getWorker<{ RELEASES: Bucket }>(SUPERVISOR_API).getEnv();
-  const signedIn = { headers: { authorization: "Bearer person" } };
-  const releaseAtBoth = async () => {
-    const release = await answersAt(SUPERVISOR_API, "/v1/releases/current");
-    assert.deepEqual(release, await answersAt(CONTROL_PLANE, "/v1/releases/current", signedIn));
-    return release;
-  };
-  assert.equal(JSON.parse((await releaseAtBoth()).body).code, "NoRelease");
+  const release = () => answersAt(SUPERVISOR_API, "/v1/releases/current");
+  assert.equal(JSON.parse((await release()).body).code, "NoRelease");
   await RELEASES.put("current.json", "{}");
-  assert.equal(JSON.parse((await releaseAtBoth()).body).code, "ReleaseUnreadable");
+  assert.equal(JSON.parse((await release()).body).code, "ReleaseUnreadable");
   const published = JSON.stringify(localRelease(), null, 1);
   await RELEASES.put("current.json", published);
-  assert.equal((await releaseAtBoth()).body, published);
+  assert.equal((await release()).body, published);
 
   assert.equal((await answersAt(CONTROL_PLANE, "/healthz")).status, 200);
   const refused = await answersAt(SUPERVISOR_API, "/healthz");

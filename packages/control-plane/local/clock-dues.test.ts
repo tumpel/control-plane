@@ -131,7 +131,7 @@ test("a subscription ends when its time rings, also when its session has not sta
     assert.deepEqual(await store(`SELECT state FROM ${table} WHERE session_id = '${id}'`), [{ state: "Ended" }]);
 });
 
-test("a person's change is answered while the clock is down, and the alarm only tells the clock again", async (t) => {
+test("a person's change is answered while the clock is down, and the clock hears of it once it is back", async (t) => {
   const { tenant, told, wakeAt, foreman, turnsOf } = await openClocked(t, "person");
   await told();
   assert.equal(await tenant().alarmAt(), null);
@@ -139,13 +139,11 @@ test("a person's change is answered while the clock is down, and the alarm only 
   const first = await wakeAt(foreman, "first");
   assert.notEqual(await tenant().alarmAt(), null);
   await tenant().pass(MINUTE);
-  await tenant().ring();
+  await assert.rejects(tenant().ring(), /the clock did not take the times/);
   assert.equal((await told()).size, 0);
 
-  await tenant().pass(MINUTE);
-  await tenant().ring();
-  assert.deepEqual([...(await told()).keys()], [`trigger/${first}`]);
   assert.equal(await turnsOf(foreman), 1);
+  assert.deepEqual([...(await told()).keys()], [`trigger/${first}`]);
 });
 
 test("a trigger that finds its host offline goes with a later try, and only the last try refuses it", async (t) => {

@@ -398,7 +398,13 @@ export abstract class TenantSubscriptions extends TenantSessions {
       .all();
     for (const { subscriptionId } of due)
       this.records.transaction(() => this.end(this.subscriptionRow(subscriptionId), "Expired", now));
-    this.records.transaction(() => this.endExpired(this.openQueued(), now));
+  }
+
+  protected expireSubscription(subscriptionId: string, now: number): void {
+    const placed = this.records.subscription(subscriptionId);
+    const open = placed === null ? this.openQueued() : [placed];
+    const due = open.filter((row) => row.subscriptionId === subscriptionId && row.state !== "Ended");
+    this.records.transaction(() => this.endExpired(due, now));
   }
 
   protected noteExpiries(): void {

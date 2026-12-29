@@ -13,6 +13,7 @@ type SenderState = {
   tenantId: string;
   webhookEndpointId: string;
   cursorEventId: number;
+  isHandedOver?: boolean;
 };
 
 type WebhookDeliveryStatus = z.infer<typeof WebhookDeliveryStatusSchema>;
@@ -37,6 +38,15 @@ export class WebhookSender extends DurableObject<Env> {
       } satisfies SenderState);
     });
     this.ctx.waitUntil(this.deliver());
+  }
+
+  async sentUpTo(): Promise<number | null> {
+    const state = await this.ctx.storage.get<SenderState>("state");
+    return state === undefined || state.isHandedOver ? null : state.cursorEventId;
+  }
+
+  async handOver(cursorEventId: number): Promise<void> {
+    await this.advanceCursor(cursorEventId, { isHandedOver: true });
   }
 
   async stop(): Promise<void> {
@@ -121,11 +131,11 @@ export class WebhookSender extends DurableObject<Env> {
     }
   }
 
-  private advanceCursor(cursorEventId: number): Promise<SenderState> {
+  private advanceCursor(cursorEventId: number, handed: { isHandedOver?: true } = {}): Promise<SenderState> {
     return this.ctx.storage.transaction(async (transaction) => {
       const state = await transaction.get<SenderState>("state");
       if (state === undefined) throw new Error("the webhook sender lost its state while advancing its cursor");
-      const advanced = { ...state, cursorEventId };
+      const advanced = { ...state, ...handed, cursorEventId };
       await transaction.put("state", advanced);
       return advanced;
     });
