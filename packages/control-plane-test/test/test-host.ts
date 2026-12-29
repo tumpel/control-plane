@@ -1,9 +1,14 @@
 import { generateKeyPairSync, type KeyObject } from "node:crypto";
 import { apiUrl, must } from "@tumpel/control-plane-seed/client";
 import type { Run } from "@tumpel/control-plane-seed/run";
-import { type Channel, dial, type GuestRange } from "./channel.ts";
+import { type Channel, dial, type GuestRange, type HostLine, newLine } from "./channel.ts";
 
-export type TestHost = { hostId: string; dial(key?: KeyObject, guest?: GuestRange, received?: number): Channel };
+export type TestHost = {
+  hostId: string;
+  installCommand: string;
+  line: HostLine;
+  dial(key?: KeyObject, guest?: GuestRange, received?: number, origin?: string): Channel;
+};
 
 export const enrolTestHost = async (
   run: Run,
@@ -13,7 +18,7 @@ export const enrolTestHost = async (
 ): Promise<TestHost> => {
   const keys = generateKeyPairSync("ed25519");
   const publicKey = Buffer.from(keys.publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
-  const { token } = must(
+  const { token, installCommand } = must(
     await run.api.POST("/v1/enrolment-tokens", { body: { expiresInSeconds: 600 } }),
     "POST /v1/enrolment-tokens",
   );
@@ -39,8 +44,12 @@ export const enrolTestHost = async (
       "PATCH /v1/hosts/{hostId}",
     );
   }
+  const line = newLine();
   return {
     hostId,
-    dial: (key = keys.privateKey, guestProtocol, received) => dial({ origin, hostId, key, guestProtocol, received }),
+    installCommand,
+    line,
+    dial: (key = keys.privateKey, guestProtocol, received, targetOrigin = origin) =>
+      dial({ origin: targetOrigin, hostId, key, guestProtocol, received, line }),
   };
 };

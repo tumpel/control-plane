@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import type { Channel } from "../../control-plane-test/test/channel.ts";
 import { RELEASE_CACHE_MS } from "../src/releases.ts";
-import { boxGone, harness, openTenant, publish, turnRequests } from "./hosted-tenant.ts";
+import { boxGone, harness, openTenant, publish, SETTINGS_DIGEST, turnRequests } from "./hosted-tenant.ts";
 import { localRelease } from "./release.ts";
 
 after(() => harness.close());
@@ -196,12 +196,12 @@ test("a memory changed while the release is unreadable is refused with what to d
 });
 
 const UNPLACEABLE = [
-  { id: "unreadable", cause: "the release is unreadable", release: "unreadable", settings: "settings" },
+  { id: "unreadable", cause: "the release is unreadable", release: "unreadable", settings: SETTINGS_DIGEST },
   {
     id: "imageless",
     cause: "the release carries no image",
     release: { ...localRelease(), images: [], harnessLayers: [] },
-    settings: "settings",
+    settings: SETTINGS_DIGEST,
   },
   {
     id: "settingless",
@@ -234,7 +234,7 @@ for (const { id, cause, release, settings } of UNPLACEABLE) {
     assert.deepEqual([state, boxMemoryMib], ["Queued", 2048]);
 
     await publish(localRelease());
-    await store("UPDATE persona_files SET digest = 'settings'");
+    await store(`UPDATE persona_files SET digest = '${SETTINGS_DIGEST}'`);
     await tenant().pass(RELEASE_CACHE_MS);
     await stopSession("full");
     await channel.send(boxGone("full"));
@@ -266,7 +266,7 @@ for (const { id, cause, release, settings } of UNPLACEABLE) {
     assert.equal((await sessionOf(sessionId)).boxMemoryMib, 2048);
 
     await publish(localRelease());
-    await store("UPDATE persona_files SET digest = 'settings'");
+    await store(`UPDATE persona_files SET digest = '${SETTINGS_DIGEST}'`);
     await tenant().pass(RELEASE_CACHE_MS);
     await stopSession("full");
     await channel.send(boxGone("full"));

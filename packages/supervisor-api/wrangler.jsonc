@@ -5,18 +5,53 @@
   "compatibility_date": "2026-10-01",
   "workers_dev": true,
   "observability": { "enabled": true },
-  "services": [{ "binding": "CONTROL_PLANE", "service": "tumpel-control-plane" }],
+  "vars": { "SIGNED_HOSTS": ["echo-proof", "prodesk", "tumpel-host"] },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tumpel",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "../control-plane/migrations"
+    }
+  ],
+  "r2_buckets": [
+    { "binding": "STORE", "bucket_name": "tumpel-sessions" },
+    { "binding": "RELEASES", "bucket_name": "tumpel-releases" }
+  ],
   "durable_objects": {
-    "bindings": [{ "name": "HOST", "class_name": "HostChannel", "script_name": "tumpel-control-plane" }]
+    "bindings": [
+      { "name": "HOST", "class_name": "HostChannel", "script_name": "tumpel-control-plane" },
+      { "name": "TENANT", "class_name": "Tenant", "script_name": "tumpel-control-plane" },
+      { "name": "EVENTS", "class_name": "EventChannel", "script_name": "tumpel-control-plane" },
+      { "name": "HOST_ORDERS", "class_name": "HostOrders" }
+    ]
   },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["HostOrders"] }],
   "ratelimits": [{ "name": "EDGE_GUARD", "namespace_id": "1005", "simple": { "limit": 30000, "period": 60 } }],
   "env": {
     "dev": {
-      "services": [{ "binding": "CONTROL_PLANE", "service": "tumpel-control-plane-dev" }],
+      "vars": { "SIGNED_HOSTS": ["echo-proof", "prodesk", "tumpel-host"] },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "tumpel",
+          "database_id": "00000000-0000-0000-0000-000000000000",
+          "migrations_dir": "../control-plane/migrations"
+        }
+      ],
+      "r2_buckets": [
+        { "binding": "STORE", "bucket_name": "tumpel-sessions-dev" },
+        { "binding": "RELEASES", "bucket_name": "tumpel-releases-dev" }
+      ],
       "durable_objects": {
-        "bindings": [{ "name": "HOST", "class_name": "HostChannel", "script_name": "tumpel-control-plane-dev" }]
+        "bindings": [
+          { "name": "HOST", "class_name": "HostChannel", "script_name": "tumpel-control-plane-dev" },
+          { "name": "TENANT", "class_name": "Tenant", "script_name": "tumpel-control-plane-dev" },
+          { "name": "EVENTS", "class_name": "EventChannel", "script_name": "tumpel-control-plane-dev" },
+          { "name": "HOST_ORDERS", "class_name": "HostOrders" }
+        ]
       },
-      "ratelimits": [{ "name": "EDGE_GUARD", "namespace_id": "1005", "simple": { "limit": 30000, "period": 60 } }]
+      "ratelimits": [{ "name": "EDGE_GUARD", "namespace_id": "2005", "simple": { "limit": 30000, "period": 60 } }]
     }
   }
 }

@@ -6,7 +6,7 @@ import {
   RulingSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
-import { recordPoints } from "./arbiters.ts";
+import { recordPoints } from "./ask-arbiter.ts";
 import type { Authenticate } from "./github-handlers.ts";
 import { json, parseBody, problem } from "./http.ts";
 import type { Caller } from "./identity.ts";

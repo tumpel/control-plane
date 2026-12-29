@@ -8,9 +8,14 @@ import {
   HostEnvelopeSchema,
   HostFrameSchema,
   HostHeartbeatSchema,
+  type HostOrderSchema,
   type HostReportedHealthSchema,
+  type HostReportSchema,
   type HostUsageSchema,
+  LineTurnsSchema,
   type MetricBatchSchema,
+  OrderRefusedSchema,
+  OrderTakenSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
 import type { SnapshotRequest } from "../tenant-records.ts";
@@ -31,11 +36,14 @@ export const PREBUILD_CHANNEL_PROTOCOL = 59;
 export const UNNAMED_MODEL_CHANNEL_PROTOCOL = 60;
 export const RETAINED_DISK_CHANNEL_PROTOCOL = 61;
 export const STEER_CHANNEL_PROTOCOL = 63;
+export const LINE_CHANNEL_PROTOCOL = 64;
+export const SIGNED_CHANNEL_PROTOCOL = 65;
 export const ANTIGRAVITY_GUEST_PROTOCOL = 17;
 export const PREBUILD_GUEST_PROTOCOL = 22;
 export const UNNAMED_MODEL_GUEST_PROTOCOL = 23;
 export const CHANNEL_PROTOCOL_OLDEST = WORK_SNAPSHOT_CHANNEL_PROTOCOL;
-export const CHANNEL_PROTOCOL_NEWEST = 63;
+export const CHANNEL_PROTOCOL_NEWEST = LINE_CHANNEL_PROTOCOL;
+export const OrderAnswerSchema = z.discriminatedUnion("type", [OrderTakenSchema, LineTurnsSchema, OrderRefusedSchema]);
 const DISK_FREE = { diskAvailableMib: true, diskFloorMib: true } as const;
 export const HostEnvelopeBeforeDiskFreeSchema = z.discriminatedUnion("type", [
   HelloSchema.omit(DISK_FREE),
@@ -46,6 +54,8 @@ export const HostEnvelopeBeforeDiskFreeSchema = z.discriminatedUnion("type", [
 export type HostEnvelope = z.infer<typeof HostEnvelopeSchema> | z.infer<typeof HostEnvelopeBeforeDiskFreeSchema>;
 type CurrentEnvelope = z.infer<typeof ControlEnvelopeSchema>;
 export type ControlEnvelope = Exclude<CurrentEnvelope, { type: "Frame" }> | Frame<SpokenMessage>;
+export type HostOrder = z.infer<typeof HostOrderSchema>;
+export type OrderAnswer = z.infer<typeof OrderAnswerSchema>;
 export type TurnSteer = Extract<ControlEnvelope, { type: "TurnSteer" }>;
 export type BoxHold = z.infer<typeof BoxHoldSchema>;
 export type BoxHoldTurn = z.infer<typeof BoxHoldTurnSchema>;
@@ -55,7 +65,7 @@ export type HostHeartbeat = Extract<HostEnvelope, { type: "Heartbeat" }>;
 export type ReportedUsage = z.infer<typeof HostUsageSchema>;
 export type HostDiskFree = z.infer<typeof HostDiskFreeSchema>;
 
-export const diskFreeOf = (report: Hello | HostHeartbeat): HostDiskFree =>
+export const diskFreeOf = (report: Hello | HostHeartbeat | SignedReport): HostDiskFree =>
   "diskAvailableMib" in report
     ? { state: "Reported", diskAvailableMib: report.diskAvailableMib, diskFloorMib: report.diskFloorMib }
     : { state: "NotReported" };
@@ -69,10 +79,16 @@ export type BoxOrder = Extract<
   ControlMessage,
   { type: "SnapshotRequest" | "TurnCancel" | "BoxTeardown" | "BoxSuspend" | "BoxDiscard" }
 >;
+export type SignedReport = z.infer<typeof HostReportSchema>;
+export type TurnReady = Extract<HostMessage, { type: "TurnReady" }>;
 export type TurnLines = Extract<HostMessage, { type: "TurnLines" }>;
 export type TurnOffer = Extract<ControlMessage, { type: "TurnOffer" }>;
 export type OfferBeforePersona = Omit<TurnOffer, "personaId" | "personaName">;
 export type OfferBeforeTools = Omit<OfferBeforePersona, "tools">;
+type TurnWithdrawn = Extract<ControlMessage, { type: "TurnWithdrawn" }>;
+type FromLine = { joinedTurnIds?: string[] };
+type OutOfLine = { notWantedTurnIds?: string[] };
+export type PreparedMessage = ControlMessage | (TurnOffer & FromLine) | (TurnWithdrawn & OutOfLine);
 export type SpokenMessage = ControlMessage | OfferBeforePersona | OfferBeforeTools;
 export type DispatchGrant = TurnOffer["credential"];
 export type SnapshotDownload = TurnOffer["snapshots"][number];
@@ -94,13 +110,19 @@ export type OfferParts = Pick<
 export type PersonaFileDownload = TurnOffer["personaFiles"][number];
 export type DispatchConnector = TurnOffer["credential"]["connectors"][number];
 export type BootImage = TurnOffer["image"];
-export type StoredOffer = Omit<TurnOffer, keyof OfferParts>;
+export type StoredOffer = Omit<TurnOffer, keyof OfferParts> & FromLine;
 export type ClaudeSetupBoxOffer = Extract<ControlMessage, { type: "ClaudeSetupBoxOffer" }>;
 export type ClaudeSetupBoxCode = Extract<ControlMessage, { type: "ClaudeSetupBoxCode" }>;
 export type StoredClaudeSetupOffer = Pick<ClaudeSetupBoxOffer, "type" | "claudeSetupId" | "boxId">;
 export type StoredClaudeSetupCode = Pick<ClaudeSetupBoxCode, "type" | "claudeSetupId" | "boxId">;
 export type StoredControlMessage =
-  | Exclude<ControlMessage, { type: "TurnOffer" | "ClaudeSetupBoxOffer" | "ClaudeSetupBoxCode" }>
+  | Exclude<
+      ControlMessage,
+      {
+        type: "TurnOffer" | "TurnWithdrawn" | "TurnGo" | "TurnNotWanted" | "ClaudeSetupBoxOffer" | "ClaudeSetupBoxCode";
+      }
+    >
+  | (TurnWithdrawn & OutOfLine)
   | StoredOffer
   | StoredClaudeSetupOffer
   | StoredClaudeSetupCode;

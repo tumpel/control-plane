@@ -1,0 +1,88 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "tumpel-work",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": false,
+  "observability": { "enabled": true },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tumpel",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "../control-plane/migrations"
+    }
+  ],
+  "r2_buckets": [{ "binding": "STORE", "bucket_name": "tumpel-sessions" }],
+  "durable_objects": {
+    "bindings": [
+      { "name": "TENANT", "class_name": "Tenant", "script_name": "tumpel-control-plane" },
+      { "name": "TENANT_METRICS", "class_name": "TenantMetrics", "script_name": "tumpel-control-plane" }
+    ]
+  },
+  "vars": {
+    "TRIES": 10,
+    "ARBITER_CALL_SECONDS": 30,
+    "SYSTEM_ONE_BASE": { "TypeSafe": "https://api.typesafe.ai", "OpenRouter": "https://openrouter.ai/api" }
+  },
+  "queues": {
+    "consumers": [
+      {
+        "queue": "tumpel-work-prod",
+        "max_batch_size": 1,
+        "max_batch_timeout": 0,
+        "max_retries": 9,
+        "dead_letter_queue": "tumpel-work-prod-dlq"
+      },
+      {
+        "queue": "tumpel-calls-prod",
+        "max_batch_size": 1,
+        "max_batch_timeout": 0,
+        "max_retries": 9,
+        "dead_letter_queue": "tumpel-calls-prod-dlq"
+      }
+    ]
+  },
+  "env": {
+    "dev": {
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "tumpel",
+          "database_id": "00000000-0000-0000-0000-000000000000",
+          "migrations_dir": "../control-plane/migrations"
+        }
+      ],
+      "r2_buckets": [{ "binding": "STORE", "bucket_name": "tumpel-sessions-dev" }],
+      "durable_objects": {
+        "bindings": [
+          { "name": "TENANT", "class_name": "Tenant", "script_name": "tumpel-control-plane-dev" },
+          { "name": "TENANT_METRICS", "class_name": "TenantMetrics", "script_name": "tumpel-control-plane-dev" }
+        ]
+      },
+      "vars": {
+        "TRIES": 10,
+        "ARBITER_CALL_SECONDS": 30,
+        "SYSTEM_ONE_BASE": { "TypeSafe": "https://api.typesafe.ai", "OpenRouter": "https://openrouter.ai/api" }
+      },
+      "queues": {
+        "consumers": [
+          {
+            "queue": "tumpel-work-dev",
+            "max_batch_size": 1,
+            "max_batch_timeout": 0,
+            "max_retries": 9,
+            "dead_letter_queue": "tumpel-work-dev-dlq"
+          },
+          {
+            "queue": "tumpel-calls-dev",
+            "max_batch_size": 1,
+            "max_batch_timeout": 0,
+            "max_retries": 9,
+            "dead_letter_queue": "tumpel-calls-dev-dlq"
+          }
+        ]
+      }
+    }
+  }
+}

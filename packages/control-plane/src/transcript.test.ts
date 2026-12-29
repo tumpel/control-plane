@@ -1,15 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Compactor, compactorOf, compactText } from "./compact.ts";
-import {
-  emptyPage,
-  endOf,
-  pageOf,
-  parsedJson,
-  partsOf,
-  type TranscriptLine,
-  transcriptBatchFrame,
-} from "./transcript.ts";
+import { type Compactor, compactorOf, compactText, parsedJson, partsOf } from "./compact.ts";
+import { emptyPage, endOf, pageOf, type TranscriptLine, transcriptBatchFrame } from "./transcript.ts";
 
 const line = (lineSeq: number, text: string): TranscriptLine => ({
   sessionId: "ses_1",
@@ -133,7 +125,7 @@ test("a line that is not JSON is a short report in a compact page and in a live 
   const frame = transcriptBatchFrame(
     lines.map((sent) => ({ line: sent, parts: partsOf(claudeCode(), sent.text, parsedJson(sent.text)) })),
     true,
-    { sessionId: "ses_1", turnId: "trn_1", after: 0, sessionState: "Running", lastLineSeq: 4 },
+    { sessionId: "ses_1", turnId: "trn_1", after: 0, lastLineSeq: 4 },
   );
   assert.ok(frame.page.form === "Compact");
   assert.deepEqual(

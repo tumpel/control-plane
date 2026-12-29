@@ -82,14 +82,9 @@ const answerOf = (condition: SmartCondition, turn: JudgedTurn, askArbiter: AskAr
 
 export const judge = async (
   condition: SmartCondition,
-  turn: Promise<JudgedTurn>,
+  turn: JudgedTurn,
   askArbiter: AskArbiter,
-): Promise<ConditionVerdict> => {
-  const answer = await turn
-    .then((read) => answerOf(condition, read, askArbiter))
-    .catch((error: unknown) => unsure(errorOf(error).message));
-  return { ...answer, condition };
-};
+): Promise<ConditionVerdict> => ({ ...(await answerOf(condition, turn, askArbiter)), condition });
 
 export const unjudged = (conditions: readonly SmartCondition[], detail: string): ConditionVerdict[] =>
   conditions.map((condition) => ({ ...unsure(detail), condition }));

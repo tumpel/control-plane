@@ -20,8 +20,14 @@
     { "binding": "RELEASES", "bucket_name": "tumpel-releases" }
   ],
   "analytics_engine_datasets": [{ "binding": "METRICS", "dataset": "tumpel_metrics" }],
+  "version_metadata": { "binding": "CF_VERSION_METADATA" },
+  "services": [{ "binding": "CLOCK", "service": "tumpel-clock", "entrypoint": "Clock" }],
   "queues": {
-    "producers": [{ "binding": "SESSION_ARCHIVE", "queue": "tumpel-session-archive-prod" }],
+    "producers": [
+      { "binding": "SESSION_ARCHIVE", "queue": "tumpel-session-archive-prod" },
+      { "binding": "WORK", "queue": "tumpel-work-prod" },
+      { "binding": "CALLS", "queue": "tumpel-calls-prod" }
+    ],
     "consumers": [
       {
         "queue": "tumpel-releases",
@@ -38,6 +44,7 @@
     ]
   },
   "vars": {
+    "SUPERVISOR_API_ORIGIN": "https://tumpel-supervisor-api.matthijs-f49.workers.dev",
     "R2_BUCKET_NAME": "tumpel-sessions",
     "RELEASES_BUCKET_NAME": "tumpel-releases",
     "SESSION_ARCHIVE_QUEUE": "tumpel-session-archive-prod",
@@ -73,6 +80,7 @@
     "bindings": [
       { "name": "TENANT", "class_name": "Tenant" },
       { "name": "HOST", "class_name": "HostChannel" },
+      { "name": "HOST_ORDERS", "class_name": "HostOrders", "script_name": "tumpel-supervisor-api" },
       { "name": "TENANT_METRICS", "class_name": "TenantMetrics" },
       { "name": "EVENTS", "class_name": "EventChannel" },
       { "name": "WEBHOOKS", "class_name": "WebhookSender" }
@@ -104,8 +112,14 @@
         { "binding": "RELEASES", "bucket_name": "tumpel-releases-dev" }
       ],
       "analytics_engine_datasets": [{ "binding": "METRICS", "dataset": "tumpel_metrics_dev" }],
+      "version_metadata": { "binding": "CF_VERSION_METADATA" },
+      "services": [{ "binding": "CLOCK", "service": "tumpel-clock-dev", "entrypoint": "Clock" }],
       "queues": {
-        "producers": [{ "binding": "SESSION_ARCHIVE", "queue": "tumpel-session-archive-dev" }],
+        "producers": [
+          { "binding": "SESSION_ARCHIVE", "queue": "tumpel-session-archive-dev" },
+          { "binding": "WORK", "queue": "tumpel-work-dev" },
+          { "binding": "CALLS", "queue": "tumpel-calls-dev" }
+        ],
         "consumers": [
           {
             "queue": "tumpel-releases-dev",
@@ -122,6 +136,7 @@
         ]
       },
       "vars": {
+        "SUPERVISOR_API_ORIGIN": "https://tumpel-supervisor-api-dev.matthijs-f49.workers.dev",
         "R2_BUCKET_NAME": "tumpel-sessions-dev",
         "RELEASES_BUCKET_NAME": "tumpel-releases-dev",
         "SESSION_ARCHIVE_QUEUE": "tumpel-session-archive-dev",
@@ -158,6 +173,7 @@
         "bindings": [
           { "name": "TENANT", "class_name": "Tenant" },
           { "name": "HOST", "class_name": "HostChannel" },
+          { "name": "HOST_ORDERS", "class_name": "HostOrders", "script_name": "tumpel-supervisor-api-dev" },
           { "name": "TENANT_METRICS", "class_name": "TenantMetrics" },
           { "name": "EVENTS", "class_name": "EventChannel" },
           { "name": "WEBHOOKS", "class_name": "WebhookSender" }

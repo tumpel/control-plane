@@ -11,7 +11,9 @@ export type Kind =
   | "Host"
   | "Session"
   | "Crew"
+  | "Trigger"
   | "WebhookEndpoint"
+  | "PushSubscription"
   | "GitHubInstallation"
   | "PrebuildConfiguration";
 
@@ -42,10 +44,19 @@ const REMOVE: Record<Kind, { asked: string; remove: (api: Api, id: string) => An
     asked: "DELETE /v1/crews/{crewId}",
     remove: (api, crewId) => api.DELETE("/v1/crews/{crewId}", { params: { path: { crewId } } }),
   },
+  Trigger: {
+    asked: "DELETE /v1/triggers/{triggerId}",
+    remove: (api, triggerId) => api.DELETE("/v1/triggers/{triggerId}", { params: { path: { triggerId } } }),
+  },
   WebhookEndpoint: {
     asked: "DELETE /v1/webhook-endpoints/{webhookEndpointId}",
     remove: (api, webhookEndpointId) =>
       api.DELETE("/v1/webhook-endpoints/{webhookEndpointId}", { params: { path: { webhookEndpointId } } }),
+  },
+  PushSubscription: {
+    asked: "DELETE /v1/push-subscriptions/{pushSubscriptionId}",
+    remove: (api, pushSubscriptionId) =>
+      api.DELETE("/v1/push-subscriptions/{pushSubscriptionId}", { params: { path: { pushSubscriptionId } } }),
   },
   GitHubInstallation: {
     asked: "DELETE /v1/github-connection/installations/{installationId}",
@@ -77,6 +88,10 @@ export class Ledger {
 
   async remove(api: Api, kind: Kind, id: string): Promise<void> {
     await remove(api, kind, id);
+    this.forget(kind, id);
+  }
+
+  forget(kind: Kind, id: string): void {
     const at = this.#created.findIndex((record) => record.kind === kind && record.id === id);
     if (at !== -1) this.#created.splice(at, 1);
   }
@@ -104,10 +119,10 @@ export const scopePrefix = (file: string): string =>
 
 export type Run = { prefix: string; api: Api; ledger: Ledger };
 
-export const startRun = async (file: string, approver?: Approver): Promise<Run> => {
+export const startRun = async (file: string, approver?: Approver, baseUrl?: string): Promise<Run> => {
   const prefix = scopePrefix(file);
   const deviceName = `${prefix}device`;
-  const api = await signIn(deviceName, approver);
+  const api = await signIn(deviceName, approver, baseUrl);
   const ledger = new Ledger();
   const devices = must(await api.GET("/v1/devices", { params: { query: { search: deviceName } } }), "GET /v1/devices");
   const device = devices.items.find(({ name }) => name === deviceName);

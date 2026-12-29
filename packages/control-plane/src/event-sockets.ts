@@ -3,11 +3,16 @@ import {
   EventsReadySchema,
   EventsResetSchema,
   TenantEventTypeSchema,
+  TranscriptFollowingSchema,
+  TranscriptFollowSchema,
   TranscriptFollowSetSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
+import { compactorOf } from "./compact.ts";
 import { json } from "./http.ts";
 import { type ListEventsInput, type Listed, type NewTenantEvent, PAGE_SIZE } from "./tenant-events.ts";
+import { transcriptBatchFrame } from "./transcript.ts";
+import { type LineBatch, readLines } from "./turn-transcripts.ts";
 
 export const SubscriptionSchema = z.object({
   tenantId: z.string(),
@@ -97,6 +102,64 @@ export function* acceptEventSocket(
   return { kind: "Accepted", client, server, reset };
 }
 
+const followOf = (message: string | ArrayBuffer): unknown => {
+  try {
+    return JSON.parse(String(message));
+  } catch {
+    return null;
+  }
+};
+
+export const followTranscripts = (socket: WebSocket, message: string | ArrayBuffer): void => {
+  const subscription = EventAttachmentSchema.parse(socket.deserializeAttachment());
+  if (!subscription.transcripts) {
+    socket.close(1003, "the event channel sends events and takes no messages");
+    return;
+  }
+  const follow = TranscriptFollowSchema.safeParse(followOf(message));
+  if (!follow.success) {
+    socket.close(1003, "send a valid TranscriptFollow message");
+    return;
+  }
+  const { sessions } = follow.data;
+  socket.serializeAttachment({ ...subscription, follows: sessions });
+  sendEvent(socket, JSON.stringify(TranscriptFollowingSchema.parse({ event: "TranscriptFollowing", sessions })));
+};
+
+export const reconnectFollowers = (sockets: readonly WebSocket[]): void => {
+  for (const socket of sockets)
+    if (EventAttachmentSchema.parse(socket.deserializeAttachment()).transcripts)
+      socket.close(1012, "connect again to follow transcripts");
+};
+
+export const sendLines = (
+  sockets: readonly WebSocket[],
+  { sessionId, turnId, harness, firstLineSeq, lines, storedAt }: LineBatch,
+): void => {
+  const followers = sockets.flatMap((socket) => {
+    if (socket.readyState !== WebSocket.READY_STATE_OPEN) return [];
+    const { tenantId, follows } = EventAttachmentSchema.parse(socket.deserializeAttachment());
+    return follows
+      .filter((follow) => follow.sessionId === sessionId)
+      .map(({ compact }) => ({ socket, tenantId, compact }));
+  });
+  const [first] = followers;
+  if (first === undefined) return;
+  const { tenantId } = first;
+  const createdAt = Date.parse(storedAt);
+  const { read } = readLines(
+    harness,
+    lines.map((text, at) => ({ sessionId, lineSeq: firstLineSeq + at, tenantId, turnId, text, createdAt })),
+  );
+  const batch = { sessionId, turnId, after: firstLineSeq - 1, lastLineSeq: firstLineSeq - 1 + lines.length };
+  for (const compact of compactorOf(harness) === null ? [false] : [false, true]) {
+    const following = new Set(followers.filter((each) => each.compact === compact).map(({ socket }) => socket));
+    if (following.size === 0) continue;
+    const data = JSON.stringify(transcriptBatchFrame(read, compact, batch));
+    for (const socket of following) sendEvent(socket, data);
+  }
+};
+
 export const sendReady = (socket: WebSocket): void => {
   if (socket.readyState !== WebSocket.READY_STATE_OPEN) return;
   const { transcripts, cursor } = EventAttachmentSchema.parse(socket.deserializeAttachment());
@@ -132,7 +195,8 @@ export function* pendingEvents(webSockets: readonly WebSocket[]): Generator<List
         if (!sendEvent(socket, JSON.stringify(event))) return;
       }
       subscription.cursor = Math.max(subscription.cursor, listed.page.lastEventId);
-      socket.serializeAttachment(subscription);
+      const { follows } = EventAttachmentSchema.parse(socket.deserializeAttachment());
+      socket.serializeAttachment({ ...subscription, follows });
     });
     cursor = listed.page.lastEventId;
     if (listed.page.events.length < PAGE_SIZE) return;

@@ -1,6 +1,8 @@
 import {
   BoxDiskLimit,
   BoxMemoryLimit,
+  HostMessageSchema,
+  HostReportSchema,
   type PersonaPatchChangeSchema,
   type RecordSendRefusalResultSchema,
   type RecordStartRefusalResultSchema,
@@ -8,8 +10,6 @@ import {
   type SecretSetPatchSchema,
   SecretSetSchema,
   type SecretSetUpdateSchema,
-  TranscriptFollowingSchema,
-  TranscriptFollowSchema,
   type TriggerLimitScopeSchema,
 } from "@tumpel/schemas";
 import {
@@ -29,9 +29,11 @@ import {
   type SQL,
   sql,
 } from "drizzle-orm";
-import type { z } from "zod";
+import { z } from "zod";
 import { backoff, errorOf } from "./backoff.ts";
 import { turnFailureDetail } from "./bounded-detail.ts";
+import { causeOf, refusal, resendable } from "./channel/failure.ts";
+import { diskFreeOf, SIGNED_CHANNEL_PROTOCOL, type TurnReady } from "./channel/protocol.ts";
 import {
   idOf,
   type LimitClient,
@@ -51,16 +53,16 @@ import { seal, unseal } from "./envelope.ts";
 import {
   acceptEventSocket,
   deliverEvents,
-  EventAttachmentSchema,
   eventCursorExpired,
   readEventPages,
   readEventSubscription,
-  sendEvent,
+  reconnectFollowers,
   sendReady,
 } from "./event-sockets.ts";
-import { type GitHubUser, parseJson, REPOSITORY_TOKEN } from "./github.ts";
+import { type GitHubUser, REPOSITORY_TOKEN } from "./github.ts";
 import type { HarnessCatalogEntry } from "./harness-catalog.ts";
-import type { Outcome } from "./hosts.ts";
+import { HostTelemetry } from "./host-telemetry.ts";
+import { type Outcome, storeHostVersions } from "./hosts.ts";
 import { problem } from "./http.ts";
 import { newId } from "./id.ts";
 import type { Env } from "./index";
@@ -137,7 +139,13 @@ import {
   type SupervisorUpdates,
   supervisorUpdatesByHost,
 } from "./supervisor-updates";
-import { armLaterTenantAlarm, epochMillis, PLATFORM_ALARM_RETRY_LIMIT, ringTenantAlarm } from "./tenant-alarm.ts";
+import {
+  armLaterTenantAlarm,
+  armTenantAlarm,
+  epochMillis,
+  PLATFORM_ALARM_RETRY_LIMIT,
+  ringTenantAlarm,
+} from "./tenant-alarm.ts";
 import {
   serveTenantRequest,
   type TenantHandlers,
@@ -146,8 +154,11 @@ import {
   type TenantRequest,
   type TenantResponse,
   type TenantResult,
+  tenantApi,
 } from "./tenant-api.ts";
+import { type Ring, tryAgainLater } from "./tenant-due.ts";
 import { eventCursor, type ListEventsInput, type Listed, latestSignals, listEvents } from "./tenant-events.ts";
+import { openOrdersOf, serveHost, storeHostMessage } from "./tenant-hosts.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import {
   memberRows,
@@ -159,11 +170,31 @@ import {
 } from "./tenant-sessions";
 import { TenantSmartSubscriptions } from "./tenant-smart-subscriptions.ts";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
+import { SEND_TIMEOUT_MS, WorkUnsent, workUnsent } from "./tenant-work.ts";
 import { groupTurnMemory, listTurnMemory, recordTurnMemory } from "./turn-memory.ts";
+import { splitTurnMemory } from "./turn-memory-metrics.ts";
 import { type DueResend, dueResends, pendingResend, retryResend, takeResend } from "./turn-resend.ts";
 import { uniquely } from "./unique-write.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
+import { within } from "./within.ts";
+import type {
+  DueWork,
+  HostDoor,
+  HostMessageResult,
+  HostReportResult,
+  Judgement,
+  JudgeTurn,
+  JudgingFailed,
+  NothingToDo,
+  OutsideCall,
+  OutsideCallEnd,
+  OutsideWork,
+  TenantHosts,
+  TenantWork,
+  Verdicts,
+  WakeSubscription,
+} from "./work.ts";
 
 export type PersonaWrite = TenantInput<"createPersona">["persona"];
 export type PersonaChange = TenantInput<"updatePersona">["persona"];
@@ -216,6 +247,7 @@ const DUE_SEND_RETRY_BASE_MS = 30_000;
 type DueSend = {
   sender: SentBy;
   attempts: number;
+  ring: Ring | undefined;
   take: () => boolean;
   retry: (at: string) => void;
   sendFailed?: (error: unknown) => void;
@@ -261,11 +293,12 @@ type SecretSetRow = typeof tenantSchema.secretSets.$inferSelect;
 
 const USAGE_KEY = "usage";
 const RESET_INTERVAL_MS = 5_000;
+const FromHostSchema = z.object({ hostId: z.string() });
 
 type ClientRate = { kind: RateLimitKind; client: LimitClient; use: RateUse };
 type RatedCall = Pick<TenantInput<"admit">, "call" | "kind" | "budgets" | "now">;
 
-export class Tenant extends TenantSmartSubscriptions {
+export class Tenant extends TenantSmartSubscriptions implements TenantWork, TenantHosts {
   private readonly cursors: { readonly rowsRead: number; readonly rowsWritten: number }[];
   private readonly tenantDb: DurableDb<typeof tenantSchema>;
   private savedUsage: SavedCounter[] = [];
@@ -274,6 +307,8 @@ export class Tenant extends TenantSmartSubscriptions {
   private staleRead: Promise<void> | null = null;
   private readonly clientRates = new Map<string, ClientRate>();
   private readonly startedAt = Date.now();
+  private readonly greetings = new Map<string, string>();
+  private readonly telemetry = new HostTelemetry(this.env, this.ctx.storage, { getByName: () => this });
   private readonly opened: Promise<void>;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -288,7 +323,9 @@ export class Tenant extends TenantSmartSubscriptions {
       await migrateDurableObject(this.ctx.storage, TENANT_MIGRATIONS);
       await this.holdDataKey();
       await this.sealPlaintext();
+      reconnectFollowers(this.ctx.getWebSockets());
       this.savedUsage = (await this.ctx.storage.get<SavedCounter[]>(USAGE_KEY)) ?? [];
+      if (boot.kind === "Finished" || !this.clock.handedOverBy(this.env.CF_VERSION_METADATA.id)) this.handOverAll();
       await this.armAlarm();
       if (boot.kind !== "Finished") return;
       await ringTenantAlarm(this.ctx.storage, Date.now());
@@ -306,16 +343,17 @@ export class Tenant extends TenantSmartSubscriptions {
     const tenantId = this.tenantName();
     const now = Date.now();
     if (alarmInfo?.retryCount === PLATFORM_ALARM_RETRY_LIMIT)
-      await armLaterTenantAlarm(this.ctx.storage, this.sessionDueTimes(), now);
+      await armLaterTenantAlarm(this.ctx.storage, [...this.sessionDueTimes(), ...this.clock.untoldTimes()], now);
     await this.takeDueSteps(tenantId, now);
     await this.revokeDue(tenantId, now);
     await this.resendDue(tenantId, now);
     await this.wakeDue(tenantId, now);
     this.expireSubscriptions(now);
     this.expireQueuedSubscriptions(now);
-    await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
-    await this.takeDueKeyReads(tenantId, now);
-    this.endLateJudgements(now);
+    if (!this.clock.keepsHostless()) {
+      await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
+      await this.takeDueKeyReads(tenantId, now);
+    }
     this.takeLifecycleAlarmDirty();
     this.takePushDirty();
     this.ctx.waitUntil(this.deliverPushes(tenantId));
@@ -334,18 +372,21 @@ export class Tenant extends TenantSmartSubscriptions {
     });
   }
 
-  private async resendDue(tenantId: string, now: number): Promise<void> {
-    const due = dueResends(this.records, new Date(now).toISOString());
+  private async resendDue(tenantId: string, now: number, ring?: Ring): Promise<void> {
+    const due = dueResends(this.records, this.sessionsOfRing(ring?.only), new Date(now).toISOString());
     if (due.length === 0) return;
     let hosts: Promise<TenantInput<"sendTurn">["hosts"]> | undefined;
     for (const resend of due) {
       if (!pendingResend(this.records, resend.turn) || this.deliverAgain(resend.turn, now)) continue;
       await this.armAlarm(resend.turn.turnId);
       hosts ??= this.hostRecords(tenantId);
+      const sendFailed = (error: unknown): void => {
+        if (ring === undefined || ring.lastTry) this.resendFailed(resend, error);
+      };
       await hosts.then(
-        (records) => this.resend(tenantId, resend, records, now, (error) => this.resendFailed(resend, error)),
+        (records) => this.resend(tenantId, resend, records, now, sendFailed, ring),
         (error: unknown) => {
-          this.resendFailed(resend, error);
+          sendFailed(error);
           throw error;
         },
       );
@@ -368,6 +409,7 @@ export class Tenant extends TenantSmartSubscriptions {
     hosts: TenantInput<"sendTurn">["hosts"],
     now: number,
     sendFailed: (error: unknown) => void,
+    ring: Ring | undefined,
   ): Promise<void> {
     const { turn, attempts } = resend;
     const { goal } = turn.details;
@@ -376,14 +418,15 @@ export class Tenant extends TenantSmartSubscriptions {
     await this.sendDue(tenantId, turn.sessionId, send, caller, hosts, now, {
       sender,
       attempts,
+      ring,
       take: () => takeResend(this.records, turn),
       retry: (at) => retryResend(this.records, resend, at),
       sendFailed,
     });
   }
 
-  private async wakeDue(tenantId: string, now: number): Promise<void> {
-    const due = dueWakes(this.records, new Date(now).toISOString());
+  private async wakeDue(tenantId: string, now: number, ring?: Ring): Promise<void> {
+    const due = dueWakes(this.sessionsOfRing(ring?.only), new Date(now).toISOString());
     if (due.length === 0) return;
     const hosts = await this.hostRecords(tenantId);
     for (const wake of due) {
@@ -392,6 +435,7 @@ export class Tenant extends TenantSmartSubscriptions {
       await this.sendDue(tenantId, wake.sessionId, send, caller, hosts, now, {
         sender: { kind: "ControlPlane" },
         attempts: wake.attempts,
+        ring,
         take: () => takeWake(this.records, wake),
         retry: (at) => retryWake(this.records, wake, at),
       });
@@ -419,6 +463,7 @@ export class Tenant extends TenantSmartSubscriptions {
       now,
       () => (due.take() ? null : { kind: "NotFound" }),
       (launch, session, refusal) => {
+        tryAgainLater(due.ring, refusal);
         recording = true;
         record(launch, session, refusal);
       },
@@ -431,7 +476,8 @@ export class Tenant extends TenantSmartSubscriptions {
             throw error;
           });
     if (sent.kind === "Sent" || sent.kind === "Stranded" || sent.kind === "Unplaced") return;
-    if (sent.kind === "Draining" && due.attempts < DUE_SEND_RETRIES) {
+    tryAgainLater(due.ring, sent);
+    if (sent.kind === "Draining" && due.ring === undefined && due.attempts < DUE_SEND_RETRIES) {
       due.retry(new Date(now + backoff(DUE_SEND_RETRY_BASE_MS, due.attempts)).toISOString());
       await this.armAlarm();
       return;
@@ -602,7 +648,8 @@ export class Tenant extends TenantSmartSubscriptions {
           take,
         );
       };
-      if (refused.kind === "Unplaced") return record(unplaced(refused.hosts, "send the turn again").problem);
+      if (refused.kind === "Unplaced")
+        return record(unplaced(refused.hosts, "send the turn again", refused.refusal).problem);
       if (!("hostId" in launch))
         throw new Error(`stranded send of session ${session.session_id} came without its host`);
       record(stranded({ sessionId: session.session_id, hostId: launch.hostId }, hosts, refused.missingTurnIds).problem);
@@ -797,23 +844,8 @@ export class Tenant extends TenantSmartSubscriptions {
     return new Response(null, { status: 101, webSocket: accepted.client });
   }
 
-  override webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): void {
-    const subscription = EventAttachmentSchema.parse(socket.deserializeAttachment());
-    if (!subscription.transcripts) {
-      socket.close(1003, "the event channel sends events and takes no messages");
-      return;
-    }
-    const follow = TranscriptFollowSchema.safeParse(typeof message === "string" ? parseJson(message) : null);
-    if (!follow.success) {
-      socket.close(1003, "send a valid TranscriptFollow message");
-      return;
-    }
-    subscription.follows = follow.data.sessions;
-    socket.serializeAttachment(subscription);
-    sendEvent(
-      socket,
-      JSON.stringify(TranscriptFollowingSchema.parse({ event: "TranscriptFollowing", sessions: subscription.follows })),
-    );
+  override webSocketMessage(socket: WebSocket): void {
+    socket.close(1003, "this connection sends events and takes no messages");
   }
 
   override webSocketClose(socket: WebSocket, code: number, reason: string): void {
@@ -834,8 +866,233 @@ export class Tenant extends TenantSmartSubscriptions {
     if (!admits) this.expireSubscriptions(Date.now());
     const response = await serveTenantRequest(request, this.operations, () => this.resetOntoDeployedCode());
     await this.meterUsage(null);
-    if (!admits || this.eventsAppended) await this.finish();
+    try {
+      if (!admits || this.eventsAppended || this.clock.owesClock()) await this.finish();
+    } catch (error: unknown) {
+      if (!(error instanceof WorkUnsent)) throw error;
+      if (this.sentByQueueHost(request)) return { result: { unprocessed: error.message } };
+      console.error(`WorkUnsent: tenant ${this.tenantName()} sends it again at its next call: ${error.message}`);
+      await armTenantAlarm(this.ctx.storage, [Date.now() + SEND_TIMEOUT_MS]);
+    }
     return response;
+  }
+
+  private sentByQueueHost({ operation, input }: TenantRequest): boolean {
+    return operation === "hostMessage" && this.work.takesFrom(FromHostSchema.parse(input).hostId);
+  }
+
+  async hostDoor(hostId: string, door?: HostDoor): Promise<void> {
+    await this.serveWork("hostDoor", async () => {
+      this.enterBy(hostId, door);
+      await this.clock.tell(this.env.CLOCK, this.tenantName());
+      await this.armAlarm();
+    });
+  }
+
+  private enterBy(hostId: string, door?: HostDoor): void {
+    const wasBehind = this.work.takesFrom(hostId);
+    this.work.setDoor(hostId, door);
+    if (door !== undefined && !wasBehind) this.handOverHost(hostId);
+  }
+
+  private handOverAll(): void {
+    for (const hostId of this.work.movedHosts()) this.handOverHost(hostId);
+    if (this.clock.keepsHostless()) this.handOverHostless(this.tenantName());
+    this.judgeAllDue();
+    this.clock.handOverBy(this.env.CF_VERSION_METADATA.id);
+  }
+
+  private handOverHost(hostId: string): void {
+    for (const session of this.records.openSessions(hostId)) this.sessionStored(null, session);
+    this.noteDrain(hostId);
+  }
+
+  private handOverHostless(tenantId: string): void {
+    this.noteSchedules(tenantId);
+    this.noteKeyReads();
+  }
+
+  async due(work: DueWork, dueAt: string, lastTry: boolean): Promise<void> {
+    await this.serveWork("due", async () => {
+      await this.takeDue(this.tenantName(), work, dueAt, lastTry);
+      await this.finish();
+    });
+  }
+
+  private async takeDue(tenantId: string, work: DueWork, dueAt: string, lastTry: boolean): Promise<void> {
+    const now = Math.max(Date.now(), Date.parse(dueAt));
+    if ((work.type === "TriggerDue" || work.type === "KeyReadDue") && !this.clock.keepsHostless())
+      return this.clock.cancel(work);
+    switch (work.type) {
+      case "TriggerDue":
+        if (!this.scheduleArmed(work.triggerId)) return this.clock.cancel(work);
+        return this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now), {
+          only: work.triggerId,
+          dueAt,
+          lastTry,
+        });
+      case "SessionStepDue":
+        return this.takeDueSteps(tenantId, now, work.sessionId);
+      case "ResendDue":
+        return this.resendDue(tenantId, now, { only: work.sessionId, dueAt, lastTry });
+      case "LimitWakeDue":
+        return this.wakeDue(tenantId, now, { only: work.sessionId, dueAt, lastTry });
+      case "SubscriptionDue":
+        return this.expireSubscriptions(now, work.subscriptionId);
+      case "HostDrainDue":
+        return this.revokeDue(tenantId, now, work.hostId);
+      case "KeyReadDue":
+        return this.takeDueKeyReads(tenantId, now, work.prebuildConfigurationId);
+    }
+  }
+
+  async turnReady(hostId: string, ready: TurnReady): Promise<void> {
+    await this.serveWork("turnReady", async () => {
+      await this.turnReadyOn(this.tenantName(), hostId, ready);
+      await this.finish();
+    });
+  }
+
+  async hostFinishes(hostId: string): Promise<boolean> {
+    await this.opened;
+    await this.revoking.get(hostId);
+    return this.finishesUntil(hostId) > Date.now();
+  }
+
+  async hostListens(hostId: string): Promise<void> {
+    await this.opened;
+    await this.pushSteersOn(hostId);
+  }
+
+  async hostReported(hostId: string, sent: unknown): Promise<HostReportResult> {
+    const read = HostReportSchema.safeParse(sent);
+    if (!read.success) return { kind: "Refused", detail: z.prettifyError(read.error) };
+    const report = read.data;
+    const { boxCapacity, usage, heldTurnIds, heldSessionIds, heldClaudeSetupIds } = report;
+    const tenantId = this.tenantName();
+    const now = Date.now();
+    const heard = {
+      tenantId,
+      hostId,
+      boxCapacity,
+      usage,
+      heldTurnIds,
+      now,
+      diskFree: diskFreeOf(report),
+      channelProtocol: SIGNED_CHANNEL_PROTOCOL,
+    };
+    await this.opened;
+    const itself = tenantApi({ getByName: () => this }, tenantId);
+    const { next } = await serveHost(hostId, report.sentAt, async () => {
+      this.enterBy(hostId, "SupervisorApi");
+      const { supervisorVersion, protocolVersion, channelProtocolOldest, guestProtocol } = report;
+      const versions = { supervisorVersion, protocolVersion, channelProtocolOldest, guestProtocol };
+      const greeting = JSON.stringify([boxCapacity, versions]);
+      const greeted = this.signsRequests(hostId) && this.hostPresent(hostId);
+      if (!greeted || this.greetings.get(hostId) !== greeting) {
+        await storeHostVersions(this.env.DB, hostId, versions, now);
+        await itself.call("hostHello", heard);
+        this.greetings.set(hostId, greeting);
+      }
+      await itself.call("hostHeartbeat", {
+        ...heard,
+        heldSessionIds,
+        heldClaudeSetupIds,
+        reportedHealth: report.health ?? "Healthy",
+        reportedHealthDetail: report.healthDetail,
+      });
+    });
+    const { stored, memory } = splitTurnMemory(report.telemetry);
+    if (memory.length > 0) recordTurnMemory(this.tenantDb, hostId, memory);
+    this.ctx.waitUntil(this.telemetry.record(tenantId, hostId, stored));
+    const { holds, orders } = await this.standingOf(hostId);
+    const { memoryOversubscriptionPercent } = await this.hostEntry(tenantId, hostId);
+    const openOrders = openOrdersOf([...next, ...orders, ...(await this.openSetupOrders(tenantId, hostId, now))]);
+    return { kind: "Taken", standing: { holds, openOrders, memoryOversubscriptionPercent } };
+  }
+
+  async hostSent(hostId: string, signedAt: string, sent: unknown): Promise<HostMessageResult> {
+    const read = HostMessageSchema.safeParse(sent);
+    if (!read.success) return { kind: "Refused", detail: z.prettifyError(read.error) };
+    const message = read.data;
+    await this.opened;
+    if (message.type === "TurnReady") {
+      const { ofOthers, elsewhere } = await this.misaskedTurns(hostId, message);
+      if (ofOthers.length > 0)
+        return { kind: "Refused", detail: `turns ${ofOthers} are not of session ${message.sessionId}` };
+      if (elsewhere.length > 0) return { kind: "TakenWithReply", reply: { type: "TurnNotWanted", turnIds: elsewhere } };
+    }
+    const { answer, next } = await serveHost(hostId, signedAt, async () => {
+      const stored = await storeHostMessage({ getByName: () => this }, this.tenantName(), hostId, message).catch(
+        (failure: unknown) => {
+          const error = causeOf(failure);
+          if (message.type === "TurnReady" || resendable(error, message.type)) throw error;
+          return { reply: refusal(message.type, error) };
+        },
+      );
+      const freed = this.freedReady(hostId);
+      if (freed !== undefined) await this.turnReady(hostId, freed);
+      return stored;
+    });
+    if ("unprocessed" in answer) throw new Error(answer.unprocessed);
+    const { reply } = answer;
+    if (reply?.type === "Refused") {
+      console.error(`MessageRefused: host ${hostId} (${message.type}): ${reply.reason}`);
+      return { kind: "Refused", detail: reply.reason };
+    }
+    const go = next.findIndex(({ type }) => type === "TurnGo" || type === "TurnNotWanted");
+    const at = go === -1 && message.type !== "TurnReady" ? 0 : go;
+    const [follows] = at === -1 ? [] : next.splice(at, 1);
+    for (const order of openOrdersOf(next)) this.ctx.waitUntil(this.line.order(hostId, order, Date.now()));
+    const ends = message.type === "TurnComplete" || message.type === "TurnFailed";
+    const does = reply ?? follows ?? (ends ? await this.snapshotAskedOf(message.turnId) : undefined);
+    return does === undefined ? { kind: "Taken" } : { kind: "TakenWithReply", reply: does };
+  }
+
+  async wakeSubscription({ subscriptionId }: WakeSubscription): Promise<void> {
+    await this.serveWork("wakeSubscription", async () => {
+      await this.wakeQueued(this.tenantName(), subscriptionId, Date.now());
+      await this.finish();
+    });
+  }
+
+  outsideCall(work: OutsideWork): Promise<OutsideCall | NothingToDo> {
+    const tenantId = this.tenantName();
+    return this.serveWork("outsideCall", () =>
+      work.type === "CallWebhook" ? this.webhookCall(tenantId, work) : this.pushCall(tenantId, work),
+    );
+  }
+
+  async outsideCallEnded({ work, end, lastTry }: OutsideCallEnd): Promise<void> {
+    await this.serveWork("outsideCallEnded", async () => {
+      if (work.type === "CallWebhook") this.webhookCallEnded(this.tenantName(), work, end);
+      else this.pushCallEnded(work, end, lastTry);
+    });
+  }
+
+  judgement({ turnId }: JudgeTurn): Promise<Judgement | NothingToDo> {
+    return this.serveWork("judgement", async () => this.judgementOf(turnId));
+  }
+
+  async judged(judged: Verdicts): Promise<void> {
+    await this.serveWork("judged", async () => {
+      this.storeVerdicts(judged);
+      await this.finish();
+    });
+  }
+
+  async judgingFailed(failed: JudgingFailed): Promise<void> {
+    await this.serveWork("judgingFailed", async () => {
+      this.endJudging(failed);
+      await this.finish();
+    });
+  }
+
+  private async serveWork<Answer>(operation: string, serve: () => Promise<Answer>): Promise<Answer> {
+    await this.opened;
+    const held = this.heldRefusal();
+    if (held !== null) throw held;
+    return reportingRows(this.env, this.tenantName(), { operation }, serve);
   }
 
   async deleteSnapshot({ storageKey }: SnapshotDeletionMessage): Promise<void> {
@@ -845,8 +1102,10 @@ export class Tenant extends TenantSmartSubscriptions {
     await this.deleteSnapshotObjects(storageKey);
   }
 
-  protected override async finish(): Promise<void> {
+  private async finish(): Promise<void> {
     const tenantId = this.tenantName();
+    await this.tellHosts();
+    await this.answerReadies(tenantId);
     await this.advanceDrains(tenantId, Date.now());
     await this.offerDue(tenantId);
     const subscriptionDirty = this.takeSubscriptionAlarmDirty();
@@ -856,14 +1115,31 @@ export class Tenant extends TenantSmartSubscriptions {
     this.wakeEvents();
     this.wakeWebhooks();
     if (pushDirty) this.ctx.waitUntil(this.deliverPushes(tenantId));
-    const judged = this.takeTurnsToJudge();
-    if (judged.length > 0) this.ctx.waitUntil(this.judgeTurns(tenantId, judged));
+    await Promise.all([
+      this.clock.tell(this.env.CLOCK, tenantId).finally(() => this.work.send(this.env, tenantId)),
+      this.clock.keepsHostless() ? this.sendDeletions(tenantId) : undefined,
+    ]);
   }
 
-  private tenantName(): string {
-    const tenantId = this.ctx.id.name;
-    if (tenantId === undefined) throw new Error("the tenant Durable Object has no name");
-    return tenantId;
+  private async settleHostless(tenantId: string): Promise<void> {
+    const moved = this.work.tenantMoved();
+    if (moved === this.clock.keepsHostless()) return;
+    this.clock.keepHostless(moved);
+    if (!moved) return this.armAlarm();
+    this.handOverHostless(tenantId);
+  }
+
+  private sendDeletions(tenantId: string): Promise<void> {
+    const queued = queueSnapshotDeletions(
+      this.ctx.storage,
+      this.env.SESSION_ARCHIVE,
+      tenantId,
+      Date.now(),
+      Number.MAX_SAFE_INTEGER,
+    );
+    return within(SEND_TIMEOUT_MS, "the deletion queue", queued).catch(
+      workUnsent("the queue did not take the snapshot deletions of this change"),
+    );
   }
 
   private wakeEvents(): void {
@@ -1077,8 +1353,8 @@ export class Tenant extends TenantSmartSubscriptions {
       sent: await this.steerTurn(tenantId, turnId, steer.prompt, now),
     }),
     listSteers: (input) => this.listSteers(input),
-    cancelTurn: ({ tenantId, turnId, cancelledBy, now }) => ({
-      cancelled: this.cancelTurn(tenantId, turnId, cancelledBy, now),
+    cancelTurn: async ({ tenantId, turnId, cancelledBy, now }) => ({
+      cancelled: await this.cancelTurn(tenantId, turnId, cancelledBy, now),
     }),
     archiveSession: async ({ tenantId, sessionId, now }) => ({
       archived: await this.archiveSession(tenantId, sessionId, now),
@@ -1210,6 +1486,8 @@ export class Tenant extends TenantSmartSubscriptions {
     }),
     hostHello: async ({ tenantId, hostId, boxCapacity, usage, diskFree, now, channelProtocol, heldTurnIds }) => {
       await this.hostHello(tenantId, hostId, { boxCapacity, channelProtocol, usage, diskFree, now }, heldTurnIds);
+      this.work.storeDoor(hostId);
+      await this.settleHostless(tenantId);
       await this.failUncarriedSetups(hostId, channelProtocol, now);
       return { wakeDiskAvailableMib: this.wakeDisk(tenantId, hostId) };
     },
@@ -1222,6 +1500,7 @@ export class Tenant extends TenantSmartSubscriptions {
     },
     hostGone: async ({ tenantId, hostId, heardAt }) => {
       await this.hostGone(tenantId, hostId, Date.parse(heardAt));
+      await this.settleHostless(tenantId);
       return {};
     },
     hostAdmissionRaised: async ({ tenantId, hostId }) => {

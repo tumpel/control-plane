@@ -168,6 +168,7 @@ import {
   OpenRouterCallbackResultSchema,
   OpenRouterSecretSetsInputSchema,
   OpenRouterSecretSetsResultSchema,
+  OrderRefusedSchema,
   PatchPersonaFilesInputSchema,
   PatchPersonaFilesResultSchema,
   PatchPersonaInputSchema,
@@ -266,6 +267,7 @@ import {
   StartSessionFromIssueResultSchema,
   StartSessionInputSchema,
   StartSessionResultSchema,
+  StartUnplacedSchema,
   SteerTurnInputSchema,
   SteerTurnResultSchema,
   StopSessionInputSchema,
@@ -312,6 +314,8 @@ import { ListSecretSetsInput } from "./secret-set-list.ts";
 const UnprocessedSchema = z.object({ unprocessed: z.string() });
 export type Unprocessed = z.infer<typeof UnprocessedSchema>;
 const PrepareOfferInputSchema = PrepareTurnOfferInputSchema.extend({ boxId: StoredTurnOfferSchema.shape.boxId });
+const HostSilentSchema = z.object({ kind: z.literal("HostSilent"), host: z.string(), steerId: z.string() });
+const SteerSentSchema = z.object({ sent: z.union([SteerTurnResultSchema.shape.sent, HostSilentSchema]) });
 export const PrepareOfferResultSchema = z.object({
   prepared: z.union([
     OfferReadySchema.extend({
@@ -339,6 +343,15 @@ export const PagedPrebuildConfigurationListQuerySchema = PrebuildConfigurationLi
 );
 const ListPrebuildsInput = ListPrebuildsInputSchema.extend({ after: listAfter });
 export const PagedSessionStatusQuerySchema = SessionStatusQuerySchema.extend({ after: listAfter });
+const UnplacedSchema = StartUnplacedSchema.extend({ refusal: OrderRefusedSchema.shape.detail.optional() });
+const [startedSession, startDraining, , ...startRefusals] = StartSessionResultSchema.shape.started.options;
+const StartSessionPlacedSchema = z.object({
+  started: z.union([startedSession, startDraining, UnplacedSchema, ...startRefusals]),
+});
+const [startedFromIssue] = StartSessionFromIssueResultSchema.shape.started.options;
+const StartSessionFromIssuePlacedSchema = z.object({
+  started: z.union([startedFromIssue, startDraining, UnplacedSchema, ...startRefusals]),
+});
 const StartSessionInput = StartSessionInputSchema;
 const StartSessionFromIssueInput = StartSessionFromIssueInputSchema;
 const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
@@ -368,7 +381,7 @@ const [
   turnSent,
   turnDraining,
   turnStranded,
-  turnUnplaced,
+  ,
   turnDisconnected,
   turnReleaseUnreadable,
   turnSessionNotFound,
@@ -383,7 +396,7 @@ const SendTurnSentSchema = z.object({
     turnSent,
     turnDraining,
     turnStranded,
-    turnUnplaced,
+    UnplacedSchema,
     turnDisconnected,
     turnReleaseUnreadable,
     turnSessionNotFound,
@@ -710,12 +723,12 @@ export const TENANT_OPERATIONS = {
   prebuildPushed: { input: PrebuildPushedInputSchema, result: PrebuildPushedResultSchema },
   baseImageReleased: { input: BaseImageReleasedInputSchema, result: BaseImageReleasedResultSchema },
   repositoryReadToken: { input: RepositoryReadTokenInputSchema, result: RepositoryReadTokenResultSchema },
-  startSession: { input: StartSessionInput, result: StartSessionResultSchema },
-  startSessionFromIssue: { input: StartSessionFromIssueInput, result: StartSessionFromIssueResultSchema },
+  startSession: { input: StartSessionInput, result: StartSessionPlacedSchema },
+  startSessionFromIssue: { input: StartSessionFromIssueInput, result: StartSessionFromIssuePlacedSchema },
   sendTurn: { input: SendTurnInputSchema, result: SendTurnSentSchema },
   stopSession: { input: StopSessionInputSchema, result: StopSessionResultSchema },
   cancelTurn: { input: CancelTurnInputSchema, result: CancelTurnResultSchema },
-  steerTurn: { input: SteerTurnInputSchema, result: SteerTurnResultSchema },
+  steerTurn: { input: SteerTurnInputSchema, result: SteerSentSchema },
   listSteers: { input: ListSteersInputSchema, result: ListSteersResultSchema },
   archiveSession: { input: ArchiveSessionInputSchema, result: ArchiveSessionResultSchema },
   archiveBulkSessions: { input: ArchiveBulkSessionsInputSchema, result: ArchiveBulkSessionsResultSchema },
@@ -911,7 +924,7 @@ export const serveTenantRequest = async (
   return run(handlers, operation, input, tenantApiVersion);
 };
 
-type TenantStub = { handle(request: TenantRequest): Promise<TenantResponse> };
+export type TenantStub = { handle(request: TenantRequest): Promise<TenantResponse> };
 export type TenantNamespace = { getByName(name: string): TenantStub };
 
 const refused = (tenantId: string, operation: string, refusal: TenantRefusal): Error => {

@@ -1,7 +1,9 @@
-import { v4, v5 } from "uuid";
+import { v4, v5, v7 } from "uuid";
 import { sha256Hex } from "./crypto.ts";
 
 export const newId = (): string => crypto.randomUUID();
+
+export const newOrderedId = (): string => v7();
 
 export const seededId = (random: Uint8Array): string => v4({ random });
 

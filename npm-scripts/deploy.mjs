@@ -8,8 +8,10 @@ import { deployedProtocolBreaks } from "./dashboard-protocol.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const CONTROL_PLANE = join(ROOT, "packages", "control-plane");
+const CLOCK = join(ROOT, "packages", "clock");
 const DASHBOARD = join(ROOT, "packages", "dashboard-site");
 const SUPERVISOR_API = join(ROOT, "packages", "supervisor-api");
+const WORK = join(ROOT, "packages", "work");
 const STAGE = process.env.TUMPEL_STAGE ?? "dev";
 const BUILDER_BUCKET = "tumpel-builder-secrets";
 const HANDOFF_OBJECT = `infra-outputs-${STAGE}.json`;
@@ -88,12 +90,21 @@ if (breaks.length > 0)
 console.log(`Dashboard ${dashboardCommit} reads the control plane's protocol ${served}.`);
 run("npm", ["run", "build"], dashboardSource);
 
-const config = join(CONTROL_PLANE, `wrangler.deploy-${randomUUID()}.jsonc`);
-writeFileSync(
-  config,
-  readFileSync(join(CONTROL_PLANE, "wrangler.jsonc"), "utf8").replaceAll(PLACEHOLDER_DATABASE_ID, databaseId),
-  { flag: "wx" },
-);
+const writeDeployConfig = (cwd) => {
+  const path = join(cwd, `wrangler.deploy-${randomUUID()}.jsonc`);
+  const source = readFileSync(join(cwd, "wrangler.jsonc"), "utf8");
+  writeFileSync(path, source.replaceAll(PLACEHOLDER_DATABASE_ID, databaseId), { flag: "wx" });
+  return path;
+};
+const deployWorker = (cwd) => {
+  const config = writeDeployConfig(cwd);
+  try {
+    wrangler(cwd, ["deploy", "--config", config]);
+  } finally {
+    unlinkSync(config);
+  }
+};
+const config = writeDeployConfig(CONTROL_PLANE);
 try {
   wrangler(DASHBOARD, [
     "deploy",
@@ -103,6 +114,8 @@ try {
     `API_ORIGIN:${apiOrigin}`,
   ]);
   wrangler(CONTROL_PLANE, ["d1", "migrations", "apply", "DB", "--remote", "--config", config]);
+  deployWorker(CLOCK);
+  deployWorker(WORK);
   const dashboardRedirects = JSON.stringify([`${dashboardOrigin}/auth/callback`]);
   wrangler(CONTROL_PLANE, [
     "d1",
@@ -141,5 +154,5 @@ try {
 } finally {
   unlinkSync(config);
 }
-wrangler(SUPERVISOR_API, ["deploy"]);
+deployWorker(SUPERVISOR_API);
 console.log(`Deployed ${apiOrigin} and ${dashboardOrigin}.`);

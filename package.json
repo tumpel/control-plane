@@ -12,6 +12,7 @@
     "deploy": "node npm-scripts/deploy.mjs",
     "proof": "node npm-scripts/proof-env.mjs",
     "proof:e2e": "node npm-scripts/proof-env.mjs node npm-scripts/e2e-proof.mjs",
+    "proof:echo": "node npm-scripts/echo-proof.mjs",
     "churn": "sh npm-scripts/churn.sh",
     "lint": "biome check . && node npm-scripts/queue-check.mjs && node npm-scripts/migration-check.mjs && node npm-scripts/db-schema.mjs --check",
     "fix": "biome check --write .",
@@ -39,8 +40,8 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.0",
-    "@tumpel/openapi": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.99/tumpel-openapi-2.0.0-rc.99.tgz",
-    "@tumpel/schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.99/tumpel-schemas-2.0.0-rc.99.tgz",
+    "@tumpel/openapi": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.108/tumpel-openapi-2.0.0-rc.108.tgz",
+    "@tumpel/schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.108/tumpel-schemas-2.0.0-rc.108.tgz",
     "esbuild": "^0.28.2",
     "typescript": "^5.9.0"
   },

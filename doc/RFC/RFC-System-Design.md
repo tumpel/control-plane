@@ -147,7 +147,7 @@ A queue hands out work in any order, so two webhooks can arrive in another order
 
 The tenant object builds and signs each call to the outside, so its keys stay in one place. The worker sends the call.
 
-A judge is asked once. When it fails, the verdict is unsure ([ADR 012](../adr/012-conditions-judged-after-a-turn.md)).
+A judge that gives no answer makes the verdict unsure at once. When the judging itself breaks off, the queue asks again ([ADR 012](../adr/012-conditions-judged-after-a-turn.md)).
 
 ### The clock
 

@@ -11,6 +11,22 @@ import {
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
 
+export const clockSchedules = sqliteTable(
+  "clock_schedules",
+  {
+    tenantId: text("tenant_id")
+      .notNull()
+      .references((): AnySQLiteColumn => tenants.tenantId),
+    name: text("name").notNull(),
+    timing: text("timing").notNull(),
+    work: text("work").notNull(),
+    ringId: text("ring_id").notNull(),
+    nextAt: text("next_at").notNull(),
+    change: text("change").notNull().default(sql`''`),
+  },
+  (table) => [primaryKey({ columns: [table.tenantId, table.name] })],
+);
+
 export const deploymentLimits = sqliteTable("deployment_limits", {
   singleton: integer("singleton").primaryKey(),
   limits: text("limits").notNull(),
@@ -368,4 +384,22 @@ export const triggerRoutes = sqliteTable(
     updatedAt: integer("updated_at").notNull(),
   },
   (table) => [index("trigger_routes_tenant_event").on(table.tenantId, table.source, table.event)],
+);
+
+export const turnTranscripts = sqliteTable(
+  "turn_transcripts",
+  {
+    turnId: text("turn_id").primaryKey(),
+    tenantId: text("tenant_id").notNull(),
+    hostId: text("host_id").notNull(),
+    sessionId: text("session_id").notNull(),
+    harness: text("harness").notNull(),
+    isOpen: integer("is_open").notNull(),
+    firstLineSeq: integer("first_line_seq").notNull(),
+    lastLineSeq: integer("last_line_seq").notNull(),
+    fileCount: integer("file_count").notNull(),
+    outcome: text("outcome").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [index("turn_transcripts_session").on(table.tenantId, table.sessionId, table.firstLineSeq)],
 );

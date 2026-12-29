@@ -86,19 +86,12 @@ import {
 } from "./tenant-sessions.ts";
 import { ticketBranch, ticketPrompt } from "./ticket-prompt.ts";
 import {
-  chunksFrom,
-  chunksWithin,
   DEFAULT_PAGE_BYTES,
-  decodeLines,
   emptyPage,
+  filesAfter,
   pageOf,
-  type Range,
-  type StoredChunk,
-  type TranscriptCursor,
-  type TranscriptLine,
   type TranscriptPage,
   transcriptPage,
-  transcriptPrefix,
 } from "./transcript.ts";
 import { dropRoute } from "./trigger-routes.ts";
 
@@ -285,6 +278,7 @@ export const startRefusal = (
 export const unplaced = (
   tenantRefusals: Parameters<typeof placementRefusals>[0],
   retry: string,
+  refusal?: string,
 ): Refused<PlacementRefusalCode> => {
   const hosts = placementRefusals(tenantRefusals);
   if (hosts.length === 0) return neverPlaceableProblem({ reason: "NoHost" }, retry);
@@ -297,6 +291,22 @@ export const unplaced = (
     return neverPlaceableProblem({ reason: "NotReleased", image: first.image }, retry);
   }
   const detail = hosts.map(why).join(", ");
+  if (first !== undefined && refusal !== undefined) {
+    return refuse(409, {
+      code: "HostDegraded",
+      title: "Host refused the prompt",
+      detail: `host ${first.host.name} did not take the prompt, so it does not run: ${refusal}`,
+      fix: `Fix what the host reports, then ${retry}`,
+    });
+  }
+  if (hosts.length === 1 && first?.reason === "NotOnline" && first.host.state === "Online") {
+    return refuse(409, {
+      code: "HostDegraded",
+      title: "Host gave no answer",
+      detail: `host ${first.host.name} did not take the prompt within 3 seconds, so it does not run`,
+      fix: `Check that tumpel-supervisor runs on that host and reaches the control plane, then ${retry}`,
+    });
+  }
   if (degradedOnly(hosts)) {
     return refuse(409, {
       code: "HostDegraded",
@@ -515,7 +525,7 @@ export const placed = <T>(
   started:
     | SessionStarted<T>
     | SecretSetUnionRefused
-    | { kind: "Unplaced"; hosts: Parameters<typeof placementRefusals>[0] }
+    | { kind: "Unplaced"; hosts: Parameters<typeof placementRefusals>[0]; refusal?: string }
     | z.infer<typeof TurnCredentialRefusedSchema>,
   harness: string,
 ): StartReply<T> => {
@@ -533,7 +543,8 @@ export const placed = <T>(
       ...credentialRefused(ExpiredCredentialRefusalSchema.parse(started.refusal), owner, harness, "start again"),
     };
   }
-  if (started.kind === "Unplaced") return { kind: started.kind, ...unplaced(started.hosts, "start again") };
+  if (started.kind === "Unplaced")
+    return { kind: started.kind, ...unplaced(started.hosts, "start again", started.refusal) };
   if (started.kind === "NeverPlaceable")
     return { kind: started.kind, ...neverPlaceableProblem(started.cause, "start again") };
   if (started.kind === "ConnectorDisconnected") {
@@ -891,7 +902,8 @@ export const sendFailure = (
       throw new Error(`session ${sessionId} is queued on no host, and its send was stranded`);
     return { kind: sent.kind, ...stranded(session, hosts, sent.missingTurnIds) };
   }
-  if (sent.kind === "Unplaced") return { kind: sent.kind, ...unplaced(sent.hosts, "send the turn again") };
+  if (sent.kind === "Unplaced")
+    return { kind: sent.kind, ...unplaced(sent.hosts, "send the turn again", sent.refusal) };
   if (sent.kind === "Draining") return { kind: sent.kind, ...refuse(503, deployInProgress("send the turn again")) };
   if (sent.kind === "ReleaseUnreadable") {
     return { kind: sent.kind, ...refuse(422, releaseUnreadable(sent.detail, "send the turn again")) };
@@ -925,6 +937,14 @@ export const sendFailure = (
   };
 };
 
+const hostSilent = (host: string, outcome: string, retry: string): Refused =>
+  refuse(409, {
+    code: "HostOffline",
+    title: "Host gave no answer",
+    detail: `host ${host} gave no answer within 3 seconds, so ${outcome}`,
+    fix: `Check that tumpel-supervisor runs on that host and reaches the control plane, then ${retry}`,
+  });
+
 export const stopSession = async (
   env: Env,
   caller: Caller,
@@ -945,6 +965,8 @@ export const stopSession = async (
   if (stopped.kind === "Stopping") return ok(stopped.session);
   if (stopped.kind === "NotFound") return sessionNotFound(sessionId);
   if (stopped.kind === "Archived") return sessionArchived(sessionId, "stop");
+  if (stopped.kind === "CancelUnspoken")
+    return hostSilent(stopped.host, `turn ${stopped.turnId} may still run`, "stop the session again");
   return refuse(409, {
     code: "TurnInFlight",
     title: "A turn is running",
@@ -1200,6 +1222,13 @@ export const steerTurn = async (
       fix: "Send the prompt as the session's next turn instead",
     });
   }
+  if (sent.kind === "HostSilent") {
+    return hostSilent(
+      sent.host,
+      `steer ${sent.steerId} may still reach turn ${turnId}`,
+      `look for steer ${sent.steerId} in the turn's list of steers before you send it again: Pending means it may still arrive, Delivered means the harness read it, and TurnEnded means the turn ended first`,
+    );
+  }
   return refuse(409, {
     code: "SteerUnsupported",
     title: "Turn takes no steer",
@@ -1236,29 +1265,7 @@ export const getTurnFailure = async (env: Env, caller: Caller, turnId: string): 
   });
 };
 
-const readChunk = async (env: Env, storageKey: string, range: Range): Promise<TranscriptLine[]> => {
-  const object = await env.STORE.get(storageKey, { range });
-  if (object === null) throw new Error(`transcript chunk ${storageKey} is indexed but missing from the store`);
-  return decodeLines(await object.text());
-};
-
-const linesOf = async (env: Env, cursor: TranscriptCursor): Promise<TranscriptLine[]> =>
-  cursor.kind === "Lines" ? [] : readChunk(env, cursor.storageKey, cursor.range);
-
 const COMPACT_READ_RAW_BYTES_PER_PAGE_BYTE = 8;
-
-const compactChunks = async (
-  env: Env,
-  prefix: string,
-  cursor: TranscriptCursor,
-  turnId: string | null,
-  maxBytes: number,
-): Promise<StoredChunk[]> => {
-  if (cursor.kind === "Lines") return [];
-  const listed = await chunksFrom(env.STORE, prefix, cursor.storageKey, cursor.range.length);
-  const other = turnId === null ? -1 : listed.findIndex((chunk) => chunk.turnId !== turnId);
-  return chunksWithin(other === -1 ? listed : listed.slice(0, other), maxBytes * COMPACT_READ_RAW_BYTES_PER_PAGE_BYTE);
-};
 
 const COMPACT_HARNESSES = [
   ...new Set(HARNESS_CATALOG.filter((entry) => entry.compactTranscript).map((entry) => entry.harness)),
@@ -1275,16 +1282,11 @@ export const readTranscript = async (
   const maxBytes = query.maxBytes ?? DEFAULT_PAGE_BYTES;
   const chunkLines = settingsOf(env).transcriptChunkLines;
   const limit = query.limit ?? (compact ? null : chunkLines);
-  const readAfter = (after: number): Promise<TenantResult<"transcriptCursor">> =>
-    tenantOf(env, caller).call("transcriptCursor", {
-      tenantId: caller.tenantId,
-      sessionId,
-      after,
-      turnId: query.turnId ?? null,
-    });
-  const { cursor } = await readAfter(query.after ?? 0);
+  const { tenantId } = caller;
+  const turnId = query.turnId ?? null;
+  const asked = { tenantId, sessionId, after: query.after ?? 0, turnId };
+  const { cursor } = await tenantOf(env, caller).call("transcriptCursor", asked);
   if (cursor === null) return sessionNotFound(sessionId);
-  let page = emptyPage(cursor.start);
   const compactor = compact ? compactorOf(cursor.harness) : null;
   if (compact && compactor === null) {
     return refuse(422, {
@@ -1294,33 +1296,15 @@ export const readTranscript = async (
       fix: "Read the transcript without compact",
     });
   }
-  if (compactor !== null) {
-    const prefix = transcriptPrefix(caller.tenantId, sessionId);
-    for (const chunk of await compactChunks(env, prefix, cursor, query.turnId ?? null, maxBytes)) {
-      const read = await readChunk(env, chunk.storageKey, { offset: 0, length: chunk.size });
-      page = pageOf(
-        page,
-        read.filter((line) => line.lineSeq > page.cursor),
-        compactor,
-        limit,
-        maxBytes,
-        withParts,
-      );
-      if (page.full) break;
-    }
-    return ok(transcriptPage(page, true, cursor, sessionId));
+  const { start, lastLineSeq } = cursor;
+  let page = emptyPage(start);
+  let left = compact ? maxBytes * COMPACT_READ_RAW_BYTES_PER_PAGE_BYTE : Number.POSITIVE_INFINITY;
+  for await (const { lines, size } of filesAfter(env, { tenantId, sessionId }, turnId, start, lastLineSeq)) {
+    page = pageOf(page, lines, compactor, limit, maxBytes, withParts);
+    left -= size;
+    if (page.full || left <= 0) break;
   }
-  let read = cursor;
-  for (;;) {
-    const fetched = (await linesOf(env, read)).filter((line) => line.lineSeq > page.cursor);
-    page = pageOf(page, fetched, null, limit, maxBytes);
-    if (page.full || fetched.length === 0 || page.cursor >= read.lastLineSeq) {
-      return ok(transcriptPage(page, false, read, sessionId));
-    }
-    const { cursor: next } = await readAfter(page.cursor);
-    if (next === null) return sessionNotFound(sessionId);
-    read = next;
-  }
+  return ok(transcriptPage(page, compact, cursor, sessionId));
 };
 
 export const listStopFailures = async (

@@ -8,6 +8,7 @@ import { turnSnapshotIdOf } from "../src/id.ts";
 import { tenantApi } from "../src/tenant-api.ts";
 import { emptySessionDetails, emptyTurnDetails, type SnapshotRequest } from "../src/tenant-records.ts";
 import { listenGitHubStub } from "./github-stub.ts";
+import { supervisorApiAt } from "./supervisor-api.ts";
 
 type HostStub = {
   closeHandled(): Promise<void>;
@@ -55,6 +56,7 @@ export const harness = createTestHarness({
       config: {
         ...unstable_readConfig({ config: `${root}/wrangler.jsonc` }),
         main: "local/clocked-worker.ts",
+        services: [],
         triggers: { crons: [] },
       },
       vars: { DASHBOARD_ORIGIN: "http://dashboard.localhost", GITHUB_API_ORIGIN: gitHub.origin },
@@ -65,6 +67,7 @@ export const harness = createTestHarness({
         SECRETS_KEK,
       },
     },
+    supervisorApiAt(),
   ],
 });
 

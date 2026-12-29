@@ -17,8 +17,12 @@
     "src",
     "local/call-depth-worker.ts",
     "local/clocked-worker.ts",
+    "local/dead-letters.ts",
     "local/migrated-object.ts",
-    "local/refusing-store-worker.ts"
+    "local/refusing-store-worker.ts",
+    "local/serve-supervisor-api.ts",
+    "local/serve-worker.ts",
+    "local/unlisting-work.ts"
   ],
   "exclude": ["src/**/*.test.ts"]
 }

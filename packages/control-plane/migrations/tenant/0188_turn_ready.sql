@@ -1,0 +1,1 @@
+ALTER TABLE turn_records ADD COLUMN ready_at INTEGER NOT NULL DEFAULT 0;

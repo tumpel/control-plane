@@ -1,10 +1,22 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
-import { and, type Column, eq, gt, inArray, ne, notExists, type SQL, type SQLWrapper, sql } from "drizzle-orm";
+import {
+  and,
+  type Column,
+  eq,
+  gt,
+  inArray,
+  ne,
+  notExists,
+  notInArray,
+  type SQL,
+  type SQLWrapper,
+  sql,
+} from "drizzle-orm";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import {
   hostDrains,
-  judgementsDue,
+  hostReports,
   prebuildKeyReads,
   prebuildRecords,
   pushDeliveries,
@@ -15,6 +27,7 @@ import {
   wakeSchedules,
 } from "./db/tenant-schema.ts";
 import { RUNNING_BUILD_STATES } from "./prebuild-rules.ts";
+import { keepsHostless } from "./tenant-due.ts";
 import { everySubscription } from "./tenant-records.ts";
 
 export const PLATFORM_ALARM_RETRY_LIMIT = 6;
@@ -37,7 +50,10 @@ export const noBuildRuns = (db: DurableDb<typeof tenantSchema>): SQL =>
       ),
   );
 
-type AlarmStorage = Pick<DurableObjectStorage, "sql" | "transactionSync" | "getAlarm" | "setAlarm" | "deleteAlarm">;
+type AlarmStorage = Pick<
+  DurableObjectStorage,
+  "sql" | "kv" | "transactionSync" | "getAlarm" | "setAlarm" | "deleteAlarm"
+>;
 
 type DueBounds = { sessionDueTimes: readonly number[]; pushRecoveryAt?: number | undefined; after?: number };
 
@@ -46,24 +62,33 @@ const earliestDueAt = (storage: AlarmStorage, { sessionDueTimes, pushRecoveryAt,
   const isLater = (dueAt: SQLWrapper): SQL | undefined => (after === undefined ? undefined : gt(dueAt, after));
   const isLaterText = (dueAt: SQLWrapper): SQL | undefined =>
     after === undefined ? undefined : gt(dueAt, new Date(after).toISOString());
+  const hostlessHere = keepsHostless(storage) ? sql`0` : undefined;
+  const clockHosts = db
+    .select({ hostId: hostReports.hostId })
+    .from(hostReports)
+    .where(eq(hostReports.behindSupervisorApi, 1));
+  const clockSessions = db
+    .select({ sessionId: sessionRecords.sessionId })
+    .from(sessionRecords)
+    .where(inArray(sessionRecords.hostId, clockHosts));
   const due = db
     .select({ dueAt: triggerScheduleDues.dueAt })
     .from(triggerScheduleDues)
-    .where(isLaterText(triggerScheduleDues.dueAt))
+    .where(and(hostlessHere, isLaterText(triggerScheduleDues.dueAt)))
     .orderBy(triggerScheduleDues.dueAt)
     .limit(1)
     .get();
   const wake = db
     .select({ dueAt: wakeSchedules.dueAt })
     .from(wakeSchedules)
-    .where(and(eq(wakeSchedules.state, "Armed"), isLaterText(wakeSchedules.dueAt)))
+    .where(and(hostlessHere, eq(wakeSchedules.state, "Armed"), isLaterText(wakeSchedules.dueAt)))
     .orderBy(wakeSchedules.dueAt)
     .limit(1)
     .get();
   const deletion = db
     .select({ retryAt: snapshotDeletions.retryAt })
     .from(snapshotDeletions)
-    .where(gt(snapshotDeletions.retryAt, after ?? Date.now()))
+    .where(and(hostlessHere, gt(snapshotDeletions.retryAt, after ?? Date.now())))
     .orderBy(snapshotDeletions.retryAt)
     .limit(1)
     .get();
@@ -88,33 +113,25 @@ const earliestDueAt = (storage: AlarmStorage, { sessionDueTimes, pushRecoveryAt,
   const expiry = db
     .select({ expiryAt })
     .from(every)
-    .where(and(sql`${every.state} != 'Ended'`, isLater(expiryAt)))
+    .where(and(sql`${every.state} != 'Ended'`, notInArray(every.sessionId, clockSessions), isLater(expiryAt)))
     .orderBy(expiryAt)
     .limit(1)
     .get();
   const drain = db
     .select({ revokeAt: hostDrains.revokeAt })
     .from(hostDrains)
-    .where(isLater(hostDrains.revokeAt))
+    .where(and(notInArray(hostDrains.hostId, clockHosts), isLater(hostDrains.revokeAt)))
     .orderBy(hostDrains.revokeAt)
     .limit(1)
     .get();
   const keyRead = db
     .select({ dueAt: prebuildKeyReads.dueAt })
     .from(prebuildKeyReads)
-    .where(and(noBuildRuns(db), isLater(prebuildKeyReads.dueAt)))
+    .where(and(hostlessHere, noBuildRuns(db), isLater(prebuildKeyReads.dueAt)))
     .orderBy(prebuildKeyReads.dueAt)
     .limit(1)
     .get();
-  const judgement = db
-    .select({ dueAt: judgementsDue.dueAt })
-    .from(judgementsDue)
-    .where(isLater(judgementsDue.dueAt))
-    .orderBy(judgementsDue.dueAt)
-    .limit(1)
-    .get();
   const at = Math.min(
-    judgement === undefined ? Number.POSITIVE_INFINITY : judgement.dueAt,
     keyRead === undefined ? Number.POSITIVE_INFINITY : keyRead.dueAt,
     ...sessionDueTimes.filter((dueAt) => after === undefined || dueAt > after),
     drain === undefined ? Number.POSITIVE_INFINITY : drain.revokeAt,
@@ -138,7 +155,9 @@ export const armTenantAlarm = async (
   await storage.setAlarm(target);
 };
 
-export const ringTenantAlarm = (storage: AlarmStorage, now: number): Promise<void> => storage.setAlarm(now);
+export const ringTenantAlarm = async (storage: AlarmStorage, now: number): Promise<void> => {
+  if (!keepsHostless(storage)) await storage.setAlarm(now);
+};
 
 export const armLaterTenantAlarm = async (
   storage: AlarmStorage,
