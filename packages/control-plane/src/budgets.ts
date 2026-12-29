@@ -36,6 +36,13 @@ export const addressOf = (request: Request): BudgetClient => ({
   clientId: String(request.headers.get("cf-connecting-ip")),
 });
 
+export const webhookOf = (source: string, tenantId?: string): BudgetClient => ({
+  endpoint: "Webhooks",
+  tenantId,
+  clientKind: "Webhook",
+  clientId: source,
+});
+
 export const hasRoom = async (
   budget: Budget,
   { endpoint, tenantId, clientKind, clientId }: BudgetClient,

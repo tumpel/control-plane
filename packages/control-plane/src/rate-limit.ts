@@ -8,6 +8,7 @@ import {
   type BudgetClient,
   hasRoom,
   passedBudget,
+  webhookOf,
 } from "./budgets.ts";
 import { idOf, passedHard, type SignedInClient } from "./client-rate.ts";
 import { BodyRefused } from "./http.ts";
@@ -102,20 +103,23 @@ export const senderOf = (env: object): Sender & { call: string; refused: BudgetC
   return { call, refused: guard.refused, ...sender };
 };
 
-type TenantOf = () => Promise<string | null>;
-
-const spend = async (env: object, budget: Budget, client: BudgetClient, tenantOf?: TenantOf): Promise<void> => {
-  if (await hasRoom(budget, client)) return;
-  const refused = tenantOf === undefined ? client : { ...client, tenantId: (await tenantOf()) ?? undefined };
-  trackedOf(env).guard.refused = refused;
-  throw new RateLimited(passedBudget(refused), BUDGET_SECONDS, BUDGET_FIX);
+export const markCounted = (env: object): void => {
+  trackedOf(env).guard.counted = true;
 };
 
-const guardClient = async (env: object, budget: Budget, client: BudgetClient, tenantOf?: TenantOf): Promise<void> => {
-  const { guard } = trackedOf(env);
-  if (guard.counted) return;
-  guard.counted = true;
-  await spend(env, budget, client, tenantOf);
+export const refuse = (env: object, client: BudgetClient): never => {
+  trackedOf(env).guard.refused = client;
+  throw new RateLimited(passedBudget(client), BUDGET_SECONDS, BUDGET_FIX);
+};
+
+const spend = async (env: object, budget: Budget, client: BudgetClient): Promise<void> => {
+  if (!(await hasRoom(budget, client))) refuse(env, client);
+};
+
+const guardClient = async (env: object, budget: Budget, client: BudgetClient): Promise<void> => {
+  if (trackedOf(env).guard.counted) return;
+  markCounted(env);
+  await spend(env, budget, client);
 };
 
 export const guardIngress = (env: BudgetEnv, request: Request): Promise<void> =>
@@ -124,8 +128,15 @@ export const guardIngress = (env: BudgetEnv, request: Request): Promise<void> =>
 export const guardAddress = (env: BudgetEnv, request: Request): Promise<void> =>
   guardClient(env, env.ADDRESS_BUDGET, addressOf(request));
 
-export const guardWebhook = (env: BudgetEnv, source: string, tenantOf: TenantOf): Promise<void> =>
-  guardClient(env, env.WEBHOOK_BUDGET, { endpoint: "Webhooks", clientKind: "Webhook", clientId: source }, tenantOf);
+export const guardInstallation = async (
+  env: BudgetEnv,
+  source: string,
+  tenantOf: () => Promise<string | null>,
+): Promise<void> => {
+  markCounted(env);
+  if (!(await hasRoom(env.WEBHOOK_BUDGET, webhookOf(source))))
+    refuse(env, webhookOf(source, (await tenantOf()) ?? undefined));
+};
 
 const API_BUDGETS = {
   SignIn: "SIGN_IN_BUDGET",

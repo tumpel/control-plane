@@ -313,6 +313,7 @@ import { ListSecretSetsInput } from "./secret-set-list.ts";
 
 const UnprocessedSchema = z.object({ unprocessed: z.string() });
 export type Unprocessed = z.infer<typeof UnprocessedSchema>;
+const PastBudgetSchema = z.object({ pastBudget: z.literal(true) });
 const PrepareOfferInputSchema = PrepareTurnOfferInputSchema.extend({ boxId: StoredTurnOfferSchema.shape.boxId });
 const HostSilentSchema = z.object({ kind: z.literal("HostSilent"), host: z.string(), steerId: z.string() });
 const SteerSentSchema = z.object({ sent: z.union([SteerTurnResultSchema.shape.sent, HostSilentSchema]) });
@@ -760,7 +761,10 @@ export const TENANT_OPERATIONS = {
   updateTrigger: { input: UpdateTriggerInputSchema, result: UpdateTriggerResultSchema },
   deleteTrigger: { input: DeleteTriggerInputSchema, result: DeleteTriggerResultSchema },
   triggerFired: { input: TriggerFiredInputSchema, result: TriggerFiredResultSchema },
-  connectorDelivered: { input: ConnectorDeliveredInputSchema, result: ConnectorDeliveredResultSchema },
+  connectorDelivered: {
+    input: ConnectorDeliveredInputSchema,
+    result: z.union([ConnectorDeliveredResultSchema, PastBudgetSchema]),
+  },
   changeMerged: {
     input: ChangeMergedEventSchema.pick({ tenantId: true, repository: true, commitRange: true }).extend({
       pullNumber: z.int().min(1),

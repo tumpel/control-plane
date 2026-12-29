@@ -229,13 +229,18 @@ test("a host past its budget at the supervisor API is refused, and another host 
   assert.deepEqual([await send("prodesk", false), await send("tumpel-host")], [429, 422]);
 });
 
-test("an address past the ceiling is refused at both Workers before its sign-in is read", async () => {
+test("an address past the ceiling is refused at both Workers before its device or host is looked up", async (t) => {
   const { device } = await signIn("flooding");
   const readAs = (address: string) => postFrom(address, "/v1/whoami", { authorization: `Bearer ${device}` }, "GET");
   await Promise.all(Array.from({ length: CEILING }, () => postFrom("127.0.0.5", "/nowhere")));
   harness.clearLogs();
+  for (const table of ["devices", "hosts"]) await db.prepare(`ALTER TABLE ${table} RENAME TO away_${table}`).run();
+  t.after(async () => {
+    for (const table of ["devices", "hosts"]) await db.prepare(`ALTER TABLE away_${table} RENAME TO ${table}`).run();
+  });
+  assert.equal(await readAs("127.0.0.6"), 500);
+  await assert.rejects(messageFrom("tumpel-host", "127.0.0.6"), /from "hosts"/);
   assert.deepEqual([await readAs("127.0.0.5"), await messageFrom("tumpel-host", "127.0.0.5")], [429, 429]);
   const line = { endpoint: "NoClient", clientKind: "Address", clientId: "127.0.0.5" };
   assert.deepEqual(linesOf("RequestRefused"), [line, line]);
-  assert.equal(await readAs("127.0.0.6"), 200);
 });
