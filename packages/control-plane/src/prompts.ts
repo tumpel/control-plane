@@ -6,10 +6,9 @@ const PromptTextSchema = z.object({ prompt: z.string(), goal: z.string().optiona
 
 export type PromptText = z.infer<typeof PromptTextSchema>;
 export type Texts = ReadonlyMap<string, PromptText>;
+export type Shown = PromptText & { promptFile?: string };
 
 const CALL_MS = 10_000;
-
-export const PROMPT_IN_FILE = "This prompt is in its file";
 
 export const turnPromptKey = (tenantId: string, turnId: string): string => `${tenantId}/prompts/${turnId}.json`;
 
@@ -24,17 +23,12 @@ export const promptText = async (store: R2Bucket, storageKey: string, column: Pr
   return PromptTextSchema.parse(JSON.parse(text));
 };
 
-export type Unread = {
-  prompt: string;
-  turnId?: string;
-  triggerId?: string;
-  subscriptionId?: string;
-  promptId?: string;
-};
+export const shownText = (prompt: string, promptFile: string): Shown =>
+  prompt === "" ? { prompt: promptFile, promptFile } : { prompt };
 
-export const unreadIn = (answer: unknown): Unread[] => {
-  if (typeof answer !== "object" || answer === null) return [];
-  const { prompt } = answer as Unread;
-  const unread = prompt === "" || prompt === PROMPT_IN_FILE ? [answer as Unread] : [];
-  return [...unread, ...Object.values(answer).flatMap(unreadIn)];
+export const readPrompt = async (store: R2Bucket, shown: Shown): Promise<void> => {
+  const { promptFile } = shown;
+  if (promptFile === undefined) return;
+  Object.assign(shown, await promptText(store, promptFile, { prompt: "" }));
+  delete shown.promptFile;
 };

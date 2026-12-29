@@ -3,6 +3,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { DurableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
+import { promptKey, shownText } from "./prompts.ts";
 import { conditionsOf } from "./trigger-match.ts";
 
 type TenantDb = DurableDb<typeof tenantSchema>;
@@ -42,7 +43,7 @@ export type WakeTrigger = Omit<typeof wakeTriggers.$inferSelect, "details"> & {
 export type WakeSchedule = Omit<typeof wakeSchedules.$inferSelect, "details"> & {
   details: z.infer<typeof WakeScheduleDetailsSchema>;
 };
-export const StoredTriggerSchema = TriggerSchema.extend({ prompt: z.string(), promptId: z.string() });
+export const StoredTriggerSchema = TriggerSchema.extend({ promptFile: z.string().optional() });
 export type StoredTrigger = z.infer<typeof StoredTriggerSchema>;
 
 export const wakeTrigger = (db: TenantDb, triggerId: string): WakeTrigger | null => {
@@ -95,16 +96,17 @@ export const wakingSessions = (db: TenantDb): Set<string> => {
   return new Set([...triggered, ...scheduled].map(({ sessionId }) => sessionId));
 };
 
-const sharedFields = ({ triggerId, name, createdAt, updatedAt, details }: WakeTrigger | WakeSchedule) => {
+const sharedFields = (tenantId: string, wake: WakeTrigger | WakeSchedule) => {
+  const { triggerId, name, createdAt, updatedAt, details } = wake;
   const { personaId, model, prompt, promptId = "", principalId } = details;
-  return { triggerId, name, personaId, model, prompt, promptId, principalId, createdAt, updatedAt };
+  const text = shownText(prompt, promptKey(tenantId, triggerId, promptId));
+  return { triggerId, tenantId, name, personaId, model, ...text, principalId, createdAt, updatedAt };
 };
 
 export const triggerOfWake = (tenantId: string, wake: WakeTrigger): StoredTrigger => {
   const { connectorId, repository, conditions } = wake.details;
   return StoredTriggerSchema.parse({
-    ...sharedFields(wake),
-    tenantId,
+    ...sharedFields(tenantId, wake),
     sessionId: wake.sessionId,
     source: {
       kind: wake.source,
@@ -119,8 +121,7 @@ export const triggerOfSchedule = (tenantId: string, wake: WakeSchedule): StoredT
   const { sessionId, details } = wake;
   const { wakes, when, repository, pausedAt, lastRun } = details;
   return StoredTriggerSchema.parse({
-    ...sharedFields(wake),
-    tenantId,
+    ...sharedFields(tenantId, wake),
     ...(wakes === "Session" ? { sessionId } : { handover: { sessionId } }),
     source: {
       kind: "Schedule",

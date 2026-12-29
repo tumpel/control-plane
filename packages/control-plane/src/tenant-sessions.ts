@@ -206,15 +206,7 @@ import {
   SETUP_MODEL,
 } from "./prebuild-rules.ts";
 import { signerOf } from "./presign";
-import {
-  PROMPT_IN_FILE,
-  type PromptText,
-  promptKey,
-  promptText,
-  type Texts,
-  turnPromptKey,
-  type Unread,
-} from "./prompts.ts";
+import { type PromptText, promptKey, promptText, type Shown, shownText, type Texts, turnPromptKey } from "./prompts.ts";
 import {
   keepRefusedWake,
   noticeCompleted,
@@ -341,7 +333,7 @@ import {
 } from "./turn-transcripts.ts";
 
 export type Session = z.infer<typeof SessionSchema>;
-export type Turn = z.infer<typeof TurnSchema>;
+export type Turn = z.infer<typeof TurnSchema> & Pick<Shown, "promptFile">;
 export type TurnSend = z.infer<typeof TurnSendSchema>;
 export type TurnFailure = z.infer<typeof TurnFailureSchema>;
 type TurnImage = z.infer<typeof TurnImageSchema>;
@@ -828,7 +820,7 @@ const toSession = (
   const { details, state } = session;
   const lastTurn = toTurn(tenantId, last, session, stale, usedMib);
   const heardAt = UNKNOWN_SESSION_STATES.includes(state) ? stale.get(session.hostId) : undefined;
-  return SessionSchema.parse({
+  const shown = SessionSchema.parse({
     sessionId: session.sessionId,
     name: details.name,
     tenantId,
@@ -856,6 +848,7 @@ const toSession = (
     createdAt: session.createdAt,
     updatedAt,
   });
+  return { ...shown, lastTurn };
 };
 
 const prebuildLayerOf = ({
@@ -924,14 +917,15 @@ const toTurn = (
   session: SessionRecord,
   stale: StaleHosts,
   usedMib: number | undefined,
-): Turn =>
-  TurnSchema.parse({
+): Turn => {
+  const text = shownText(row.prompt, turnPromptKey(tenantId, row.turn_id));
+  const turn = TurnSchema.parse({
     turnId: row.turn_id,
     tenantId,
     sessionId: row.session_id,
     boxId: row.box_id,
     sender: senderOf(row.details, session),
-    prompt: row.prompt || PROMPT_IN_FILE,
+    ...text,
     ...(row.goal === null ? {} : { goal: row.goal }),
     ...turnState(row, stale),
     lineCount: row.line_count,
@@ -942,6 +936,8 @@ const toTurn = (
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
+  return { ...turn, ...text };
+};
 
 type FleetHost = HostRecord & { antigravityGuest: boolean; prebuildGuest: boolean; unnamedModelGuest: boolean };
 
@@ -4705,20 +4701,23 @@ export abstract class TenantSessions extends DurableObject<Env> {
       sender: SentBy,
       { prompt, goal, failure = startFailure }: Omit<LostSend, "failure"> & { failure?: typeof startFailure },
       createdAt: number,
-    ): Turn =>
-      TurnSchema.parse({
+    ): Turn => {
+      const text = shownText(prompt, turnPromptKey(tenantId, turnId));
+      const turn = TurnSchema.parse({
         turnId,
         tenantId,
         sessionId,
         boxId,
         sender: shownSender(sender),
-        prompt: prompt || PROMPT_IN_FILE,
+        ...text,
         ...(goal === undefined ? {} : { goal }),
         lineCount: 0,
         createdAt,
         updatedAt: createdAt,
         ...(failure === undefined ? { state: "Offered" } : { state: "Failed", ...failure }),
       });
+      return { ...turn, ...text };
+    };
     const first = queuedTurn(row.turn_id, input.startedBy, { prompt: input.start.prompt }, row.created_at);
     const queuedSends = this.queuedSends(sessionId);
     const sends = queuedSends.map((send) =>
@@ -4751,7 +4750,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       createdAt: row.created_at,
       updatedAt: lastTurn.createdAt,
     });
-    return { session, turns };
+    return { session: { ...session, lastTurn }, turns };
   }
 
   private insertSession(session: SessionRow): SessionRecord {
@@ -5709,7 +5708,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .run();
     }
     const cancelled = { ...turn, state: "Failed", reason: "Cancelled", detail, failedAt: iso(now), updatedAt: now };
-    return { kind: "Cancelled", turn: TurnSchema.parse(cancelled) };
+    return { kind: "Cancelled", turn: { ...TurnSchema.parse(cancelled), promptFile: turn.promptFile } };
   }
 
   protected async stopSession(
@@ -6691,27 +6690,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const row = this.turnRow(turnId);
     if (row === null) return this.readWaiting(tenantId, turnId);
     const session = this.records.presentSession(row.session_id);
-    const [{ prompt, goal = null }, lineCount] = await Promise.all([
-      this.textOf(this.records.presentTurn(turnId)),
-      this.lineCount(tenantId, row),
-    ]);
-    return this.shownTurn(tenantId, { ...row, prompt, goal, line_count: lineCount }, session, this.staleHosts());
-  }
-
-  protected async unreadPrompt({ turnId, promptId, triggerId, subscriptionId }: Unread): Promise<Partial<PromptText>> {
-    const tenantId = this.tenantName();
-    const ownerId = triggerId ?? subscriptionId;
-    if (ownerId !== undefined && promptId)
-      return promptText(this.env.STORE, promptKey(tenantId, ownerId, promptId), { prompt: "" });
-    if (turnId === undefined || this.storedPrompt(turnId) !== "") return {};
-    return promptText(this.env.STORE, turnPromptKey(tenantId, turnId), { prompt: "" });
-  }
-
-  private storedPrompt(turnId: string): string | undefined {
-    const owner = this.queuedOwner(turnId);
-    const send = owner === null ? undefined : this.queuedSends(owner).find((each) => each.turn_id === turnId);
-    const start = this.queuedStartRow("turn_id", turnId);
-    return this.records.turn(turnId)?.prompt ?? (send && lostSend(send).prompt) ?? start?.start.input.start.prompt;
+    const shown = { ...row, line_count: await this.lineCount(tenantId, row) };
+    return this.shownTurn(tenantId, shown, session, this.staleHosts());
   }
 
   private async readWaiting(tenantId: string, turnId: string): Promise<Turn | null> {

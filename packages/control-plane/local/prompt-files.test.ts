@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { after, test } from "node:test";
-import { PROMPT_IN_FILE, promptKey, turnPromptKey } from "../src/prompts.ts";
-import { MINUTE, openJudged, PERSON } from "./foreman-crew.ts";
-import { arbiter, env, harness } from "./hosted-tenant.ts";
+import { after, type TestContext, test } from "node:test";
+import { promptKey, turnPromptKey } from "../src/prompts.ts";
+import { holdArbiter, MINUTE, openJudged, PERSON } from "./foreman-crew.ts";
+import { arbiter, env, harness, openTenant } from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
@@ -35,6 +35,14 @@ const TEXTS = [
   },
   inDetails("wake_schedules"),
   inDetails("wake_triggers"),
+  {
+    read: "SELECT turn_id AS owner, '' AS id, json_extract(input, '$.input.start.prompt') AS prompt, NULL AS goal FROM queued_starts",
+    empty: "UPDATE queued_starts SET input = json_set(input, '$.input.start.prompt', '')",
+  },
+  {
+    read: "SELECT turn_id AS owner, '' AS id, json_extract(send, '$.prompt') AS prompt, NULL AS goal FROM queued_start_sends",
+    empty: "UPDATE queued_start_sends SET send = json_set(send, '$.prompt', '')",
+  },
 ];
 
 const moveToFiles = async (tenantId: string, store: Store): Promise<void> => {
@@ -46,6 +54,11 @@ const moveToFiles = async (tenantId: string, store: Store): Promise<void> => {
     }
     await store(empty);
   }
+};
+
+const wakeSubscriptions = async (tenant: Awaited<ReturnType<typeof openJudged>>["tenant"]): Promise<void> => {
+  for (const message of await tenant().takeQueued())
+    if (message.work.type === "WakeSubscription") await env.WORK.send(message);
 };
 
 const filesOf = async (tenantId: string): Promise<string[]> =>
@@ -105,7 +118,9 @@ test("a prompt that is in a file runs, folds, is judged, is sent again and goes 
     answers.map(({ lastTurn }) => lastTurn.prompt),
     ["one", "one", "one", "one"],
   );
+  await tenant().takeQueued();
   await fail(both, new Date((await tenant().pass(0)) + MINUTE).toISOString());
+  await wakeSubscriptions(tenant);
   await crew.passMinute([foreman, job.sessionId]);
   const offers = [await claimOffer(), await claimOffer()];
   const again = offers.find(({ sessionId }) => sessionId === job.sessionId) ?? assert.fail("not sent again");
@@ -113,8 +128,10 @@ test("a prompt that is in a file runs, folds, is judged, is sent again and goes 
   assert.match(heard.prompt, /The plan[\s\S]*TurnFailed/);
   assert.match(again.prompt, /one/);
   await complete(heard);
+  const { asked, answer } = holdArbiter();
   await complete(again, "all");
-  assert.equal((await claimOffer()).sessionId, foreman);
+  await asked;
+  answer({ choice: "No", probability: 1 });
   const { state } = arbiter.asked.at(-1) ?? assert.fail("the arbiter was not asked");
   assert.match(state, /left for later:\nprompt\n[\s\S]*only its last turn was asked to do:\none/);
 
@@ -175,12 +192,79 @@ test("the prompt of a trigger in a file fires and reads back, and a new text dro
   );
 });
 
-test("a prompt that says it is in its file is a prompt like any other", async (t) => {
-  const { start, call, claimOffer, complete } = await openJudged(t, "quoted");
-  const { sessionId } = await start({ prompt: PROMPT_IN_FILE });
+const PLACEHOLDER = "This prompt is in its file";
+
+test("a prompt with the words of a placeholder reads back from its row and from its file", async (t) => {
+  const id = "quoted";
+  const { start, call, store, claimOffer, complete } = await openJudged(t, id);
+  const { sessionId } = await start({ prompt: PLACEHOLDER });
   await complete(await claimOffer());
-  const { session } = (await call("getSession", { sessionId })) as Answer;
-  assert.equal(session.lastTurn.prompt, PROMPT_IN_FILE);
+  const shown = async () => ((await call("getSession", { sessionId })) as Answer).session.lastTurn.prompt;
+  assert.equal(await shown(), PLACEHOLDER);
+  await moveToFiles(id, store);
+  assert.equal(await shown(), PLACEHOLDER);
+});
+
+const queuedInFiles = async (t: TestContext, id: string) => {
+  const { call, store, start, runTurn, connect } = await openTenant(id, [id]);
+  await runTurn("full", id, 16_000);
+  t.after((await connect(id, ["full"])).close);
+  const { sessionId } = await start({ prompt: "first" }, 10);
+  const [{ turnId } = assert.fail("nothing is queued")] = (await store(
+    "SELECT turn_id AS turnId FROM queued_starts",
+  )) as { turnId: string }[];
+  const send = { prompt: "second" };
+  const { sent } = (await call("sendTurn", { sessionId, send, caller: PERSON, hosts: [], now: 20 })) as {
+    sent: { turn: { turnId: string } };
+  };
+  await moveToFiles(id, store);
+  return { call, sessionId, turnId, sentId: sent.turn.turnId };
+};
+
+const ENDINGS = {
+  stopSession: (answer: { stopped: Answer }) => answer.stopped.session.lastTurn,
+  archiveSession: (answer: { archived: Answer }) => answer.archived.session.lastTurn,
+  archiveBulkSessions: ({ results }: { results: { archived: Answer }[] }) => results[0]?.archived.session.lastTurn,
+};
+
+for (const [ending, lastTurnOf] of Object.entries(ENDINGS)) {
+  test(`${ending} on a queued start whose prompts are in files answers with the prompt`, async (t) => {
+    const { call, sessionId } = await queuedInFiles(t, `ends-${ending}`);
+    const which = ending === "archiveBulkSessions" ? { sessionIds: [sessionId] } : { sessionId };
+    const answer = await call(ending, { ...which, cancelledBy: "a person", now: 30 });
+    assert.equal(lastTurnOf(answer as never)?.prompt, "second");
+    assert.deepEqual(await call("getSession", { sessionId }), { session: null });
+  });
+}
+
+test("a cancelled turn of a queued start answers with the prompt in its file", async (t) => {
+  const { call, turnId, sentId } = await queuedInFiles(t, "cancels");
+  const cancel = async (each: string) => {
+    const answer = await call("cancelTurn", { turnId: each, cancelledBy: "a person", now: 30 });
+    return (answer as { cancelled: { turn: { prompt: string } } }).cancelled.turn.prompt;
+  };
+  assert.deepEqual([await cancel(sentId), await cancel(turnId)], ["second", "first"]);
+});
+
+test("a waiting delivery holds the plan that its subscription has in a file, also after it is cancelled", async (t) => {
+  const id = "planned";
+  const { tenant, call, store, foreman, startJob, fail, wakeAt, passMinute, claimOffer } = await openJudged(t, id);
+  await wakeAt(foreman, "busy");
+  await passMinute([foreman]);
+  assert.equal((await claimOffer()).sessionId, foreman);
+  const job = await startJob();
+  await moveToFiles(id, store);
+  await tenant().takeQueued();
+  await fail(job, new Date(await tenant().pass(0)).toISOString());
+  await wakeSubscriptions(tenant);
+  const waiting = "SELECT turn_id AS turnId, prompt FROM turn_records WHERE prompt = 'The plan'";
+  const [{ turnId } = assert.fail("no delivery waits")] = (await store(waiting)) as { turnId: string }[];
+  const { cancelled } = (await call("cancelTurn", {
+    turnId,
+    cancelledBy: "a person",
+    now: await tenant().pass(0),
+  })) as { cancelled: { turn: { prompt: string } } };
+  assert.equal(cancelled.turn.prompt, "The plan");
 });
 
 test("a stop whose answer cannot be read has told the host", async (t) => {

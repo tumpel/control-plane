@@ -84,7 +84,8 @@ import { writeRateRefused } from "./metrics-sink.ts";
 import { labelRows, reportingRows } from "./operation-rows.ts";
 import { absentKey, keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
-import { type PromptText, unreadIn } from "./prompts.ts";
+import { readPrompts } from "./prompt-answers.ts";
+import type { PromptText } from "./prompts.ts";
 import type { AdmissionRefused } from "./rate-limit.ts";
 import { dueWakes, retryWake, storeWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
 import {
@@ -874,10 +875,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       console.error(`WorkUnsent: tenant ${this.tenantName()} sends it again at its next call: ${error.message}`);
       await armTenantAlarm(this.ctx.storage, [Date.now() + SEND_TIMEOUT_MS]);
     }
-    if ("result" in response)
-      await Promise.all(
-        unreadIn(response.result).map(async (each) => Object.assign(each, await this.unreadPrompt(each))),
-      );
+    if ("result" in response) await readPrompts(this.env.STORE, request.operation, response.result);
     return response;
   }
 
