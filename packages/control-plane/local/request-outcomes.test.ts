@@ -53,10 +53,10 @@ test("a tenant still on older code answers 503 until the deploy reaches it, and 
 
 test("a Worker of the release before still gets each request and frame admitted", async () => {
   await signIn("before");
-  const answerTo = (operation: string) =>
-    tenant("before").handle({ tenantApiVersion: TenantApiProtocol.Version, operation, input: { tenantId: "before" } });
-  assert.deepEqual(await answerTo("admit"), { result: { kind: "Admitted" } });
-  assert.deepEqual(await answerTo("recordSoftLimitPass"), { result: {} });
+  const asked = { tenantApiVersion: TenantApiProtocol.Version, input: { tenantId: "before" } };
+  const answerTo = async (operation: string) => JSON.stringify(await tenant("before").handle({ ...asked, operation }));
+  assert.equal(await answerTo("admit"), '{"result":{"kind":"Admitted"}}');
+  assert.equal(await answerTo("recordSoftLimitPass"), '{"result":{}}');
 });
 
 test("the request log gives the call, the status and the signed-in client of each request, also inside an MCP call", async () => {
