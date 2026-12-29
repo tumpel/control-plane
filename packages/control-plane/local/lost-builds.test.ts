@@ -62,7 +62,7 @@ const failBuild = async ({ turnId }: TurnOffer, reason: "HarnessExited" | "NoFir
 const evict = async (offer: TurnOffer): Promise<void> => {
   const { sessionId, boxId, turnId } = offer;
   await host.beat({ sessionIds: [sessionId], turnIds: [turnId] }, LOW_MEMORY_MIB);
-  assert.equal((await host.next("TurnCancel")).turnId, turnId);
+  assert.deepEqual((await host.next("TurnStop")).turnIds, [turnId]);
   const failedAt = new Date(NOW).toISOString();
   await host.send({ type: "TurnFailed", turnId, reason: "Cancelled", detail: "cancelled", failedAt });
   await storeSnapshot(host, "half a layer");

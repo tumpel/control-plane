@@ -116,11 +116,13 @@ export const publish = async (releaseVersion: string, imageDigest: string): Prom
   return bases[0];
 };
 
+export const pass = (ms: number): Promise<number> => env.HOST.getByName("host").pass(ms);
+
 export const call = async (operation: string, input: object): Promise<unknown> => {
   const request = {
     tenantApiVersion: TenantApiProtocol.Version,
     operation,
-    input: { tenantId: "tenant", now: NOW, ...input },
+    input: { tenantId: "tenant", now: await pass(0), ...input },
   };
   const answer = await env.TENANT.getByName("tenant").handle(request);
   assert.ok("result" in answer, JSON.stringify(answer));
@@ -129,7 +131,7 @@ export const call = async (operation: string, input: object): Promise<unknown> =
 
 export const release = async (releaseVersion: string, imageDigest: string): Promise<ReleaseBaseImage> => {
   const baseImage = await publish(releaseVersion, imageDigest);
-  await env.HOST.getByName("host").pass(RELEASE_CACHE_MS);
+  await pass(RELEASE_CACHE_MS);
   await host.beat({ sessionIds: [], turnIds: [] });
   await call("baseImageReleased", { releaseVersion, baseImage });
   await env.TENANT.getByName("tenant").ring();
@@ -150,10 +152,10 @@ export const caller = { kind: "Person", principalId: "principal" };
 export const askStart = async (
   noPrebuild: boolean,
   harness: "ClaudeCode" | "Antigravity" = "ClaudeCode",
-  now = NOW,
+  now?: number,
 ): Promise<{ kind: string; started: { session: { sessionId: string } } }> => {
   const { started } = (await call("startSession", {
-    now,
+    ...(now === undefined ? {} : { now }),
     input: {
       principalId: "principal",
       startedBy: caller,
@@ -187,7 +189,6 @@ export const addConfiguration = (repository: string, automaticBuilds: boolean): 
   });
 
 export const buildEach = async (repositories: string[], automaticBuilds: boolean): Promise<void> => {
-  await publish("0.0.1", "b".repeat(64));
   for (const repository of repositories) await addConfiguration(repository, automaticBuilds);
   await tenant().ring();
   for (const _ of repositories) await finishBuild();
@@ -230,6 +231,7 @@ await enrol("host", "Amd64");
 const app = await (await fetch(`${gitHub}/app-manifests/code/conversions`, { method: "POST" })).json();
 await storeApp(env.DB, keyStoreOf({ SECRETS_KEK }), app, null, 1);
 await linkInstallation(env.DB, "tenant", { id: 2001, account: { id: 1001, login: "local-user", type: "User" } }, 1);
+await publish("0.0.1", "b".repeat(64));
 export let host = connect("host");
 await host.welcome;
 

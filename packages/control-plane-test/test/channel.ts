@@ -32,7 +32,7 @@ export type HostLine = {
   answers: boolean;
   refusal?: string;
   refusesStops?: boolean;
-  beforeRead?: () => Promise<void>;
+  beforeRead?: (() => Promise<void>) | undefined;
   turns: Map<string, WaitingTurn & { sessionId: string }>;
   boxes: Map<string, string>;
 };

@@ -37,7 +37,7 @@ test("prompts for a busy session wait on its host and run as one", async (t) => 
   assert.deepEqual(await store("SELECT count(*) AS lined FROM line_turns"), [{ lined: 0 }]);
 });
 
-test("a session that asks with turns of another session gets only its own", async (t) => {
+test("a session that asks with turns of another session is refused, and gets its own when it asks for that", async (t) => {
   const { channel, line, startNow, send, turnOf } = await openLine(t, "foreign");
   const other = await startNow();
   const running = await goTurn(channel(), other.sessionId);
@@ -45,9 +45,8 @@ test("a session that asks with turns of another session gets only its own", asyn
   const { sessionId } = await startNow();
   const waiting = [running, ...line.turns.values()].map(({ turnId, prompt }) => ({ turnId, prompt }));
 
-  await channel().send({ type: "TurnReady", sessionId, waiting });
-  const { offer, joinedTurnIds } = await channel().next("TurnGo");
-  assert.deepEqual([offer.sessionId, offer.prompt, joinedTurnIds], [sessionId, "prompt", [offer.turnId]]);
+  await assert.rejects(channel().send({ type: "TurnReady", sessionId, waiting }), /are not of session/);
+  await goTurn(channel(), sessionId);
   assert.equal((await turnOf(lined.turnId)).state, "Offered");
 });
 
@@ -162,6 +161,7 @@ test("a steer whose host reconnects before it answers goes out again with the sa
   const steering = call("steerTurn", { turnId, steer: { prompt: "left" }, now: Date.now() });
   await arrived.promise;
   disconnect();
+  line.beforeRead = undefined;
   const { steerId } = await (await reconnect([turnId])).next("TurnSteer");
   await channel().send({ type: "TurnSteerDelivered", turnId, steerId });
   assert.partialDeepStrictEqual(await steering, { sent: { kind: "Sent", steer: { steerId, state: "Delivered" } } });
@@ -278,17 +278,14 @@ test("a waiting turn that its host reports failed ends with the host's reason", 
   assert.deepEqual(await store("SELECT count(*) AS lined FROM line_turns"), [{ lined: 0 }]);
 });
 
-test("a box above the plain memory budget of a host stays out of its line and is offered as before", async (t) => {
-  const { channel, line, start } = await openLine(t, "large");
+test("a box above the plain memory budget of a host is offered once the host has room for it", async (t) => {
+  const { channel, store, start } = await openLine(t, "large");
   await env.DB.prepare("UPDATE hosts SET memory_oversubscription_percent = 25 WHERE host_id = 'large'").run();
   const within = await start({ boxMemoryMib: 16_384 }, Date.now());
-  assert.deepEqual(
-    [...line.turns.values()].map(({ sessionId }) => sessionId),
-    [within.sessionId],
-  );
+  assert.equal((await channel().next("TurnStart")).sessionId, within.sessionId);
   const above = await start({ boxMemoryMib: 18_000 }, Date.now());
-  assert.equal((await channel().next("TurnOffer")).sessionId, above.sessionId);
-  assert.equal(line.turns.size, 1);
+  assert.equal((await channel().next("TurnStart")).sessionId, above.sessionId);
+  assert.deepEqual(await store("SELECT session_id AS sessionId FROM line_turns"), [{ sessionId: within.sessionId }]);
 });
 
 test("a prompt that its host refuses comes back with the reason of the host", async (t) => {
@@ -338,13 +335,13 @@ test("a stop out of time doesn't take the time of another stop on its host", asy
   assert.equal((await turnOf(timely.turnId)).prompt, "timely");
 });
 
-test("a stop that the host refuses still sends the host the cancel of the turn", async (t) => {
+test("a stop that the host refuses still ends the turn", async (t) => {
   const { call, channel, line, startNow, turnOf } = await openLine(t, "refusing");
   const { sessionId } = await startNow();
   const { turnId } = await goTurn(channel(), sessionId);
   line.refusesStops = true;
   await call("stopSession", { sessionId, cancelledBy: "a person", now: Date.now() });
-  assert.equal((await channel().next("TurnCancel")).turnId, turnId);
+  assert.deepEqual((await channel().next("TurnStop")).turnIds, [turnId]);
   assert.equal((await turnOf(turnId)).reason, "Cancelled");
 });
 
