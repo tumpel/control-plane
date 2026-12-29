@@ -60,12 +60,14 @@ GitHub Actions runs the image build on `ubuntu-latest` and publishes it to the R
 
 ## Host setup
 
-`tumpel-supervisor install --endpoint <url> --token-file <path|->` turns the host into an enrolled, running Tumpel host in one run. Run it as the login user, never as root. It asks for admin rights only for its one-time setup. A second run on a set-up host repeats the setup steps and leaves their results as they are. A run that stopped part way finishes when run again. The running supervisor never escalates.
+`tumpel-supervisor install --endpoint <supervisor API url> --token-file <path|->` turns the host into an enrolled, running Tumpel host in one run. Run it as the login user, never as root. It asks for admin rights only for its one-time setup. A second run on a set-up host repeats the setup steps and leaves their results as they are. A run that stopped part way finishes when run again. The running supervisor never escalates.
 
 ```sh
-ssh "$TUMPEL_PROOF_HOST" 'curl -fL -o tumpel-supervisor <url>/v1/releases/supervisor/Amd64 && chmod +x tumpel-supervisor'
-tumpel host mint-token --expires-in 600 | ssh "$TUMPEL_PROOF_HOST" ./tumpel-supervisor install --endpoint <url> --token-file -
+ssh "$TUMPEL_PROOF_HOST" 'curl -fL -o tumpel-supervisor <API url>/v1/releases/supervisor/Amd64 && chmod +x tumpel-supervisor'
+tumpel host mint-token --expires-in 600 | ssh "$TUMPEL_PROOF_HOST" ./tumpel-supervisor install --endpoint <supervisor API url> --token-file -
 ```
+
+`tumpel host mint-token` prints the whole command with both addresses filled in.
 
 The installer:
 
