@@ -9,6 +9,8 @@ after(() => harness.close());
 type Store = Awaited<ReturnType<typeof openJudged>>["store"];
 type Stored = { owner: string; id: string; prompt: string; goal: string | null };
 
+type Answer = { session: { lastTurn: { prompt: string } } };
+
 const PROMPT_ID = "text";
 const inDetails = (table: string) => ({
   read: `SELECT trigger_id AS owner, '${PROMPT_ID}' AS id, json_extract(details, '$.prompt') AS prompt, NULL AS goal FROM ${table}`,
@@ -86,6 +88,20 @@ test("a prompt that is in a file runs, folds, is judged, is sent again and goes 
   ]);
 
   await moveToFiles(id, store);
+  const sessionId = job.sessionId;
+  const now = await tenant().pass(0);
+  const { session } = (await call("getSession", { sessionId })) as Answer;
+  const { sessions } = (await call("getBulkSessions", { sessionIds: [sessionId] })) as {
+    sessions: Answer["session"][];
+  };
+  const { tagged } = (await call("patchSessionTags", { sessionId, patch: { add: ["a"], remove: [] }, now })) as {
+    tagged: Answer;
+  };
+  const answers = [session, ...sessions, tagged.session];
+  assert.deepEqual(
+    answers.map(({ lastTurn }) => lastTurn.prompt),
+    ["one", "one", "one"],
+  );
   await fail(both, new Date((await tenant().pass(0)) + MINUTE).toISOString());
   await crew.passMinute([foreman, job.sessionId]);
   const offers = [await claimOffer(), await claimOffer()];

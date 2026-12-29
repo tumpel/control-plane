@@ -6284,7 +6284,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.getSession(tenantId, sessionId, this.staleHosts());
   }
 
-  protected readBulkSessions(tenantId: string, sessionIds: string[]): Session[] {
+  protected async withPrompt(session: Session): Promise<Session> {
+    const { lastTurn } = session;
+    if (lastTurn.prompt !== PROMPT_IN_FILE) return session;
+    const storageKey = turnPromptKey(this.tenantName(), lastTurn.turnId);
+    return { ...session, lastTurn: { ...lastTurn, ...(await promptText(this.env.STORE, storageKey, { prompt: "" })) } };
+  }
+
+  protected async readBulkSessions(tenantId: string, sessionIds: string[]): Promise<Session[]> {
     const stale = this.staleHosts();
     const placed = new Map(this.records.sessions(sessionIds).map((session) => [session.sessionId, session]));
     const found: Session[] = [];
@@ -6296,7 +6303,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
           : toSession(tenantId, this.sessionView(held), stale);
       if (session !== undefined) found.push(session);
     }
-    return found;
+    return Promise.all(found.map((session) => this.withPrompt(session)));
   }
 
   private sessionView(session: SessionRecord, running = this.records.runningTurn(session)): SessionView {

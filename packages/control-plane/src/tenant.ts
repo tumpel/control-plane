@@ -166,6 +166,7 @@ import {
   SESSION_TAG_LIMIT,
   type SendRefusedBy,
   type SentBy,
+  type Session,
   sealContext,
   type TurnSend,
 } from "./tenant-sessions";
@@ -1097,6 +1098,10 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     await this.deleteSnapshotObjects(storageKey);
   }
 
+  private async shown<Answer extends { kind: string }>(answer: Answer | (Answer & { session: Session })) {
+    return "session" in answer ? { ...answer, session: await this.withPrompt(answer.session) } : answer;
+  }
+
   private async finish(): Promise<void> {
     const tenantId = this.tenantName();
     await this.tellHosts();
@@ -1342,7 +1347,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       ),
     }),
     stopSession: async ({ tenantId, sessionId, cancelledBy, now }) => ({
-      stopped: await this.stopSession(tenantId, sessionId, cancelledBy, now),
+      stopped: await this.shown(await this.stopSession(tenantId, sessionId, cancelledBy, now)),
     }),
     steerTurn: async ({ tenantId, turnId, steer, now }) => ({
       sent: await this.steerTurn(tenantId, turnId, steer.prompt, now),
@@ -1352,7 +1357,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       cancelled: await this.cancelTurn(tenantId, turnId, cancelledBy, now),
     }),
     archiveSession: async ({ tenantId, sessionId, now }) => ({
-      archived: await this.archiveSession(tenantId, sessionId, now),
+      archived: await this.shown(await this.archiveSession(tenantId, sessionId, now)),
     }),
     archiveBulkSessions: async ({ tenantId, sessionIds, now }) => {
       const results: TenantResult<"archiveBulkSessions">["results"] = [];
@@ -1423,16 +1428,25 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       writeSubscriptionSettings(this.tenantDb, settings);
       return { settings: subscriptionSettingsOf(this.tenantDb) };
     },
-    setBulkSessionTags: (input) => this.setBulkSessionTags(input),
-    patchSession: async (input) => ({ patched: await this.patchSession(input) }),
-    patchSessionTags: ({ tenantId, sessionId, patch, now }) => ({
-      tagged: this.patchSessionTags(tenantId, sessionId, patch, now),
+    setBulkSessionTags: async (input) => {
+      const { results } = this.setBulkSessionTags(input);
+      const shown = results.map(async (result) => ({ ...result, tagged: await this.shown(result.tagged) }));
+      return { results: await Promise.all(shown) };
+    },
+    patchSession: async (input) => ({ patched: await this.shown(await this.patchSession(input)) }),
+    patchSessionTags: async ({ tenantId, sessionId, patch, now }) => ({
+      tagged: await this.shown(this.patchSessionTags(tenantId, sessionId, patch, now)),
     }),
     deleteSession: async ({ tenantId, sessionId }) => ({
       deleted: await this.deleteSession(tenantId, sessionId, Date.now()),
     }),
-    getSession: async ({ tenantId, sessionId }) => ({ session: await this.readSession(tenantId, sessionId) }),
-    getBulkSessions: ({ tenantId, sessionIds }) => ({ sessions: this.readBulkSessions(tenantId, sessionIds) }),
+    getSession: async ({ tenantId, sessionId }) => {
+      const session = await this.readSession(tenantId, sessionId);
+      return { session: session && (await this.withPrompt(session)) };
+    },
+    getBulkSessions: async ({ tenantId, sessionIds }) => ({
+      sessions: await this.readBulkSessions(tenantId, sessionIds),
+    }),
     readSessionView: async (input) => ({ view: await this.readSessionView(input) }),
     listSessions: ({ tenantId, filter }) => this.listSessions(tenantId, filter),
     listSessionStatuses: (input) => this.listSessionStatuses(input),
