@@ -1209,8 +1209,8 @@ export abstract class TenantTriggers extends TenantWebhooks {
   ): void {
     const { source, prompt } = trigger;
     const db = this.db();
-    const replaced = and(eq(triggers.triggerId, triggerId), sql`${prompt !== undefined}`);
-    this.dropPrompts(this.filesOf(db.select().from(triggers).where(replaced).all()));
+    if (prompt !== undefined)
+      this.dropPrompts(this.filesOf(db.select().from(triggers).where(eq(triggers.triggerId, triggerId)).all()));
     db.update(triggers)
       .set({
         name: trigger.name,
