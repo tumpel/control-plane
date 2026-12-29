@@ -12,9 +12,11 @@ import { convertManifest } from "../src/github.ts";
 import { storeApp } from "../src/github-store.ts";
 import { keyStoreOf } from "../src/key-store.ts";
 import type { TenantRequest, TenantResponse } from "../src/tenant-api.ts";
+import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { mintTurnToken, TURN_TOKEN_SIGNING_PURPOSE } from "../src/turn-token.ts";
 import { listenGitHubStub } from "./github-stub.ts";
+import { localRelease } from "./release.ts";
 import { supervisorApiAt } from "./supervisor-api.ts";
 
 type LocalTenant = {
@@ -29,6 +31,7 @@ type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown> } };
   HOST: { getByName(name: string): { pass(ms: number): Promise<number> } };
   TENANT: { getByName(name: string): LocalTenant };
+  RELEASES: { put(key: string, value: string): Promise<unknown> };
 };
 export type SignedIn = { device: string; session: string; access: string };
 export type Point = { metric: string; dimensions: Record<string, string>; index: string };
@@ -108,6 +111,7 @@ export const openWorker = async (edgeLimit: number, vars: Record<string, unknown
   const origin = (await harness.listen()).url.href;
   await worker.applyD1Migrations("DB");
   const env = (await worker.getEnv()) as LocalEnv;
+  await env.RELEASES.put(CURRENT_RELEASE_KEY, JSON.stringify(localRelease()));
 
   const inTenant = async (tenantId: string, statement: string): Promise<Record<string, unknown>[]> =>
     (await (await worker.getDurableObjectStorage("TENANT", { name: tenantId })).exec(statement)) as Record<

@@ -154,7 +154,8 @@ test("a turn with a row fails on lines that are left out, and what comes after i
   await start({}, Date.now());
   const gap = await claimTurn(channel);
   await sendLines(gap, 1, said(1, 2));
-  await sendLines(gap, 4, said(4, 1));
+  await assert.rejects(sendLines(gap, 4, said(4, 1)), /do not follow/);
+  await complete(gap, 4);
   const failed = await turnOf(gap.turnId);
   assert.deepEqual([failed.state, failed.reason, failed.lineCount], ["Failed", "TranscriptGap", 2]);
   await snapshot();
@@ -164,7 +165,7 @@ test("a turn with a row fails on lines that are left out, and what comes after i
   await sendLines(short, 3, [RESULT]);
   await complete(short, 5);
   assert.equal((await turnOf(short.turnId)).reason, "TranscriptGap");
-  await sendLines(short, 4, said(4, 1));
+  await assert.rejects(sendLines(short, 4, said(4, 1)), /not offered to it/);
   assert.deepEqual(await rowOf(short.turnId), { is_open: 0, first_line_seq: 3, last_line_seq: 3, file_count: 1 });
   assert.deepEqual(
     seqs((await pageOf(await request(`/v1/sessions/${gap.sessionId}/transcript`, {}))).lines),
