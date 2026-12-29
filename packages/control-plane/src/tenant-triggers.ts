@@ -1084,7 +1084,6 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (remove || when.kind === "At") return this.deleteTrigger(triggerId);
     const dueAt = nextScheduleDue(when, now);
     const lastRun = { dueAt: deliveryId, firedAt: now };
-    if (this.clock.untold({ type: "TriggerDue", triggerId })) this.noteSchedule(triggerId, { when, dueAt });
     if (wake !== null) {
       updateWakeSchedule(db, wake, { dueAt, details: ran ? { lastRun } : {} });
       return true;
@@ -1255,7 +1254,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     }
   }
 
-  private scheduleArmed(triggerId: string): boolean {
+  protected scheduleArmed(triggerId: string): boolean {
     const db = this.db();
     const wake = wakeSchedule(db, triggerId);
     if (wake !== null) return wake.state === "Armed";

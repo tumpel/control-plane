@@ -17,6 +17,7 @@ type Due = { work: DueWork; at: number };
 const NOTES_AT_ONCE = 25;
 const NOTES = "unsentWork/CLOCK/";
 const KEEPS_HOSTLESS = "clockKeepsHostless";
+const HANDED_OVER_BY = "clockHandedOverBy";
 
 export const tryAgainLater = (ring: Ring | undefined, sent: Sent): void => {
   if (ring === undefined || ring.lastTry) return;
@@ -86,6 +87,14 @@ export class ClockNotes {
     this.storage().kv.put(KEEPS_HOSTLESS, keeps);
   }
 
+  handedOverBy(versionId: string): boolean {
+    return this.storage().kv.get<string>(HANDED_OVER_BY) === versionId;
+  }
+
+  handOverBy(versionId: string): void {
+    this.storage().kv.put(HANDED_OVER_BY, versionId);
+  }
+
   schedule(work: DueWork, timing: ScheduleWhen, dueAt: string): void {
     this.note(nameOf(work), { kind: "Schedule", timing, dueAt, work });
   }
@@ -103,28 +112,8 @@ export class ClockNotes {
     return this.notes().length > 0;
   }
 
-  untoldMoments(): number[] {
-    const clockAnswersBy = Date.now() + SEND_TIMEOUT_MS;
-    return this.notes().flatMap(({ change }) =>
-      change.kind === "Schedule" ? [Math.max(Date.parse(change.dueAt), clockAnswersBy)] : [],
-    );
-  }
-
-  untold(work: DueWork): boolean {
-    return this.storage().kv.get(`${NOTES}${nameOf(work)}`) !== undefined;
-  }
-
-  async takeUntold(now: number, take: (work: DueWork, dueAt: string) => Promise<void>): Promise<void> {
-    const failures: unknown[] = [];
-    for (const note of this.notes()) {
-      const { change } = note;
-      if (change.kind === "Cancel" || Date.parse(change.dueAt) > now) continue;
-      await take(change.work, change.dueAt).then(
-        () => this.settle(note),
-        (error: unknown) => failures.push(error),
-      );
-    }
-    if (failures.length > 0) throw failures[0];
+  untoldTimes(): number[] {
+    return this.notes().flatMap(({ change }) => (change.kind === "Schedule" ? [Date.parse(change.dueAt)] : []));
   }
 
   async tell(clock: Clock, tenantId: string): Promise<void> {

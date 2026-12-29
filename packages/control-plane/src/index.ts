@@ -337,6 +337,7 @@ export interface Env extends SignerEnv, MetricSinkEnv {
   WORK: Queue<WorkMessage>;
   CALLS: Queue<WorkMessage>;
   CLOCK: Clock;
+  CF_VERSION_METADATA: WorkerVersionMetadata;
   TUMPEL_SETTINGS: unknown;
   OPERATOR_TENANT_ID?: string;
   TUMPEL_RECOVERY?: unknown;

@@ -14,6 +14,7 @@ import {
   turnRequests,
 } from "./hosted-tenant.ts";
 
+const LAST_ALARM_RETRY = 6;
 const ONE = { perMinute: 1, burst: 1 };
 const MOVED: Address = { origin: supervisorApi };
 const NIGHTLY = { kind: "Cron", expression: "0 3 * * *", timeZone: "UTC" };
@@ -149,7 +150,7 @@ test("the clock hears the stored moment of a cron trigger, also when it has pass
   const { dueAt } = (await told()).get(`trigger/${minutely}`) ?? {};
   assert.ok(dueAt);
   await tenant().pass(3 * MINUTE);
-  await assert.rejects(tenant().reset());
+  await assert.rejects(tenant().reset("passed"));
   await sessionOf(foreman);
   const passed = (await told()).get(`trigger/${minutely}`);
   assert.equal(passed?.dueAt, dueAt);
@@ -171,49 +172,47 @@ test("the end of one subscription leaves another that is over too to its own rin
   ]);
 });
 
-test("a person's change is answered while the clock is down, and the alarm does it on time and once", async (t) => {
-  const { tenant, told, wakeAt, foreman, claimOffer, turnsOf } = await openClocked(t, "person");
+test("a person's change is answered while the clock is down, and the alarm only tells the clock again", async (t) => {
+  const { tenant, told, wakeAt, foreman, turnsOf } = await openClocked(t, "person");
   await told();
-  await tenant().failNext("Clock", Number.MAX_SAFE_INTEGER);
-  const triggerId = await wakeAt(foreman, "later");
-  await tenant().pass(MINUTE / 2);
-  await tenant().ring();
-  assert.equal(await turnsOf(foreman), 1);
-  await tenant().pass(MINUTE / 2);
-  await assert.rejects(tenant().ring());
-  await tenant().failNext("Clock", 0);
-  assert.match((await claimOffer()).prompt, /look again/);
-  await tenant().pass(MINUTE);
-  await tenant().ring();
-  assert.equal((await told()).get(`trigger/${triggerId}`)?.work, undefined);
-  assert.equal(await turnsOf(foreman), 2);
-});
-
-test("a time that the clock did not take is told by the next call, and no alarm is left for it", async (t) => {
-  const { tenant, told, wakeAt, foreman, sessionOf } = await openClocked(t, "next-call");
-  await told();
-  await tenant().failNext("Clock", 1);
-  const triggerId = await wakeAt(foreman, "later");
-  assert.notEqual(await tenant().alarmAt(), null);
-  assert.equal((await told()).size, 0);
-  await sessionOf(foreman);
-  assert.ok((await told()).get(`trigger/${triggerId}`)?.work);
-  await tenant().pass(MINUTE);
-  await tenant().ring();
   assert.equal(await tenant().alarmAt(), null);
-});
-
-test("a tenant that starts while the clock is down does by alarm what it had told the clock", async (t) => {
-  const { tenant, wakeAt, foreman, claimOffer, turnsOf } = await openClocked(t, "started");
-  await wakeAt(foreman, "later");
-  await assert.rejects(tenant().reset());
+  await tenant().failNext("Clock", 2);
+  const first = await wakeAt(foreman, "first");
   assert.notEqual(await tenant().alarmAt(), null);
-  await tenant().failNext("Clock", Number.MAX_SAFE_INTEGER);
   await tenant().pass(MINUTE);
   await assert.rejects(tenant().ring());
-  await tenant().failNext("Clock", 0);
-  assert.match((await claimOffer()).prompt, /look again/);
-  assert.equal(await turnsOf(foreman), 2);
+  assert.equal(await tenant().alarmAt(), null);
+
+  await tenant().failNext("Clock", 2);
+  const second = await wakeAt(foreman, "second");
+  await tenant().pass(MINUTE);
+  await tenant().ring();
+  const names = [...(await told()).keys()];
+  for (const triggerId of [first, second]) assert.ok(names.includes(`trigger/${triggerId}`));
+  assert.equal(await turnsOf(foreman), 1);
+});
+
+test("the alarm's last try leaves an alarm for a time that comes later and that the clock did not take", async (t) => {
+  const { tenant, store, told, wakeAt, foreman } = await openClocked(t, "last-try");
+  await told();
+  await tenant().failNext("Clock", 2);
+  await wakeAt(foreman, "later");
+  await tenant().pass(MINUTE / 2);
+  await assert.rejects(tenant().ring(LAST_ALARM_RETRY));
+  const [wake] = await store("SELECT due_at AS dueAt FROM wake_schedules");
+  assert.equal(await tenant().alarmAt(), Date.parse((wake as { dueAt: string }).dueAt));
+});
+
+test("a ring for a trigger that was paused at the old address cancels its schedule", async (t) => {
+  const { tenant, call, told, ring, reconnect, schedule, foreman } = await openClocked(t, "paused");
+  const name = `trigger/${await schedule("nightly", NIGHTLY)}`;
+  const nightly = (await told()).get(name);
+  await reconnect([foreman], {});
+  await call("pauseTrigger", { triggerId: name.replace("trigger/", ""), now: await tenant().pass(0) });
+  await reconnect([foreman], MOVED);
+  assert.ok(!(await told()).has(name));
+  await ring(nightly);
+  assert.deepEqual((await told()).get(name), { name });
 });
 
 test("a turn over its write limit asks the clock for its session's wake, and is woken once", async (t) => {
@@ -273,7 +272,7 @@ test("a snapshot that has to go later waits on the deletion queue, and no alarm 
   assert.equal(await tenant().alarmAt(), null);
 });
 
-test("with a host on each address a restart hands over what waits on the new one, and the alarm leaves what it told", async (t) => {
+test("with a host on each address a restart tells the clock nothing, and a new release tells it everything", async (t) => {
   const { tenant, call, store, runTurn, connect } = await openTenant("mixed", ["new", "old"]);
   const channels = {
     new: await connect("new", [], 0, MOVED),
@@ -297,12 +296,15 @@ test("with a host on each address a restart hands over what waits on the new one
 
   await assert.rejects(tenant().reset());
   await call("listHostUsage", {});
+  assert.deepEqual(await tenant().takeTold(), []);
+
+  await assert.rejects(tenant().reset("mixed"));
+  await call("listHostUsage", {});
   const told = await tenant().takeTold();
   const names = ["session-step/new", `subscription/${subscription.subscriptionId}`];
   assert.deepEqual(told.map(({ name }) => name).toSorted(), names);
   const [due] = await store("SELECT details ->> '$.due.dueAt' AS at FROM session_records WHERE session_id = 'old'");
-  const alarmAt = await tenant().alarmAt();
-  assert.ok(alarmAt !== null && alarmAt <= (due as { at: number }).at);
+  assert.equal(await tenant().alarmAt(), (due as { at: number }).at);
 
   await tenant().pass(6 * MINUTE);
   await tenant().ring();

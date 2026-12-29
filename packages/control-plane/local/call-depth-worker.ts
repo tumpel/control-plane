@@ -14,6 +14,7 @@ const READ_DEPTH_REACHED = "get: The request exceeded the maximum Workers subreq
 
 const wallClock = Date.now;
 let passed = 0;
+let releaseId = "first";
 Date.now = () => wallClock() + passed;
 
 type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Clock";
@@ -165,6 +166,7 @@ export class Tenant extends LiveTenant {
       },
     };
     this.env = { ...env, DB, STORE, HOST, SESSION_ARCHIVE, WORK: queue, CALLS: queue, CLOCK };
+    this.env.CF_VERSION_METADATA = { ...env.CF_VERSION_METADATA, id: releaseId };
   }
 
   private slowed(query: string, statement: D1PreparedStatement): D1PreparedStatement {
@@ -269,14 +271,15 @@ export class Tenant extends LiveTenant {
     return Date.now();
   }
 
-  async ring(): Promise<void> {
+  async ring(retryCount = 0): Promise<void> {
     const alarm = await this.ctx.storage.getAlarm();
     if (alarm === null || alarm > Date.now()) return;
     await this.ctx.storage.deleteAlarm();
-    await this.alarm();
+    await this.alarm({ retryCount, isRetry: retryCount > 0, scheduledTime: alarm });
   }
 
-  reset(): never {
+  reset(release = releaseId): never {
+    releaseId = release;
     this.ctx.abort("Tenant API reset onto the deployed code");
     throw new Error("the tenant was reset");
   }

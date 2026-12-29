@@ -46,9 +46,9 @@ type LocalEnv = {
       hold(step: "Lookup" | "Fleet" | "Wake" | "Revoked"): Promise<void>;
       reached(): Promise<void>;
       release(): Promise<void>;
-      reset(): Promise<void>;
+      reset(release?: string): Promise<void>;
       pass(ms: number): Promise<number>;
-      ring(): Promise<void>;
+      ring(retryCount?: number): Promise<void>;
     };
   };
   WORK: { send(message: WorkMessage): Promise<unknown> };

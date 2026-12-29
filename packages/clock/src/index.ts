@@ -1,5 +1,5 @@
 import { WorkerEntrypoint, WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
-import { and, asc, eq, gt, lte, ne } from "drizzle-orm";
+import { and, asc, eq, gt, lte } from "drizzle-orm";
 import { backoff } from "../../control-plane/src/backoff.ts";
 import { nextCronMoment } from "../../control-plane/src/cron.ts";
 import { clockSchedules } from "../../control-plane/src/db/central-schema.ts";
@@ -18,7 +18,6 @@ import type {
 } from "./contract.ts";
 
 type RingParams = ScheduleKey & { ringId: string; nextAt: string };
-type Stored = CancelInput & { timing: ScheduleWhen; work: string; nextAt: string };
 
 interface Env {
   DB: D1Database;
@@ -31,7 +30,6 @@ const ALREADY_STARTED = 10405;
 const USUAL_STORE_MS = 1_000;
 const LONGEST_STORE_MS = 60_000;
 const ACCEPT_TIMEOUT_MS = 10_000;
-const CANCELLED = "null";
 const TEN_TRIES = {
   retries: {
     limit: 9,
@@ -61,18 +59,8 @@ export class Clock extends WorkerEntrypoint<Env> {
       return { kind: "ScheduleRefused", detail: `${name} has no next moment: ${String(error)}` };
     }
     const nextAt = new Date(dueAt).toISOString();
-    await this.store({ tenantId, name, change, timing, work: JSON.stringify(work), nextAt });
-    return { tenantId, name, timing, nextAt };
-  }
-
-  async cancel(cancelled: CancelInput): Promise<void> {
-    const at = new Date(Date.now() + LONGEST_STORE_MS).toISOString();
-    await this.store({ ...cancelled, timing: { kind: "At", at }, work: CANCELLED, nextAt: at });
-  }
-
-  private async store({ tenantId, name, change, timing, work, nextAt }: Stored): Promise<void> {
     const ring = { ringId: newId(), nextAt };
-    const stored = { timing: JSON.stringify(timing), work, change, ...ring };
+    const stored = { timing: JSON.stringify(timing), work: JSON.stringify(work), change, ...ring };
     const accepted = startRing(this.env, { tenantId, name, ...ring }).then(async () => {
       const written = await centralDb(this.env.DB)
         .insert(clockSchedules)
@@ -89,6 +77,13 @@ export class Clock extends WorkerEntrypoint<Env> {
       throw new Error(`${name} was not stored within ${ACCEPT_TIMEOUT_MS} ms. Schedule it again.`);
     });
     await Promise.race([accepted, tooLate]);
+    return { tenantId, name, timing, nextAt };
+  }
+
+  async cancel({ change, ...key }: CancelInput): Promise<void> {
+    await centralDb(this.env.DB)
+      .delete(clockSchedules)
+      .where(and(isSchedule(key), lte(clockSchedules.change, change)));
   }
 
   async list({ tenantId, after, limit = PAGE_LIMIT }: ScheduleListInput): Promise<SchedulePage> {
@@ -96,11 +91,7 @@ export class Clock extends WorkerEntrypoint<Env> {
       .select()
       .from(clockSchedules)
       .where(
-        and(
-          eq(clockSchedules.tenantId, tenantId),
-          ne(clockSchedules.work, CANCELLED),
-          after === undefined ? undefined : gt(clockSchedules.name, after),
-        ),
+        and(eq(clockSchedules.tenantId, tenantId), after === undefined ? undefined : gt(clockSchedules.name, after)),
       )
       .orderBy(asc(clockSchedules.name))
       .limit(limit + 1);
@@ -139,7 +130,7 @@ export class Ring extends WorkflowEntrypoint<Env, RingParams> {
         await this.env.WORK.send({ workId: `${name}/${nextAt}`, tenantId, work: JSON.parse(work) });
       });
     if (following === null) {
-      if (work !== CANCELLED) await callBack();
+      await callBack();
       await step.do("forget the schedule", TEN_TRIES, async () => {
         await db.delete(clockSchedules).where(isRingOf(ring));
       });
