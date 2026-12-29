@@ -400,6 +400,7 @@ export const turnTranscripts = sqliteTable(
     fileCount: integer("file_count").notNull(),
     outcome: text("outcome").notNull(),
     updatedAt: integer("updated_at").notNull(),
+    isCopied: integer("is_copied").notNull().default(sql`0`),
   },
   (table) => [index("turn_transcripts_session").on(table.tenantId, table.sessionId, table.firstLineSeq)],
 );
