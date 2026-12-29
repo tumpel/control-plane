@@ -13,7 +13,7 @@ import { sha256Hex } from "../src/crypto.ts";
 import { linkInstallation, storeApp } from "../src/github-store.ts";
 import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
 import { keyStoreOf } from "../src/key-store.ts";
-import type { OldTurns } from "../src/old-transcripts.ts";
+import type { CopyTurn, OldTurns } from "../src/old-transcripts.ts";
 import { personaFileKey } from "../src/persona-files.ts";
 import { baseManifestKey, CURRENT_RELEASE_KEY, kernelKey, rootfsKey } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
@@ -40,6 +40,7 @@ type LocalEnv = {
         setCopyStep(step: "Free" | "Hold" | "Fail" | "RefuseSecondFile"): Promise<void>;
         refuseDeletes(times: number): Promise<void>;
         copyIsHeld(): Promise<boolean>;
+        keepCopyPlace(key: string, place: CopyTurn): Promise<void>;
         copiesEnded(): Promise<number>;
         takeQueued(): Promise<WorkMessage[]>;
         takeListed(): Promise<string[]>;
@@ -234,7 +235,7 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
   };
 
   const start = async (
-    own: { boxMemoryMib?: number; tags?: string[] } = {},
+    own: { boxMemoryMib?: number; tags?: string[]; prompt?: string } = {},
     now?: number,
     startedBy: object = { kind: "Person", principalId: "principal" },
   ): Promise<Session> => {

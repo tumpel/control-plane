@@ -40,9 +40,8 @@ test("two hosts that work at once run every session of their lines and keep ever
     ]),
   ]);
 
-  assert.deepEqual(
-    await store("SELECT state, count(*) AS turns FROM turn_records GROUP BY state"),
-    [{ state: "Running", turns: QUEUED + hostIds.length }],
-  );
+  assert.deepEqual(await store("SELECT state, count(*) AS turns FROM turn_records GROUP BY state"), [
+    { state: "Running", turns: QUEUED + hostIds.length },
+  ]);
   for (const hostId of hostIds) assert.equal(await linesOf(`talking-${hostId}`), LINES);
 });

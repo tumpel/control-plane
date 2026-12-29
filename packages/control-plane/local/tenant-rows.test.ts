@@ -450,7 +450,7 @@ test("an operation reads the open subscriptions, not the ended ones, and expires
   await store(`
     INSERT INTO subscription_records
     SELECT 'subscription-' || session_id, session_id, NULL, iif(state = 'Archived', 'Ended', 'Paused'), 0, '2026-01-01T00:00:00Z', 1, 1,
-      'prompt', 'goal', '${JSON.stringify(details)}', 0
+      'prompt', 'goal', '${JSON.stringify(details)}', 0, ''
     FROM session_records WHERE session_id = 'running-1' OR (session_id LIKE 'archived-%' AND created_at <= 200)`);
 
   const { subscription } = await call("getSubscription", { subscriptionId: "subscription-running-1" });

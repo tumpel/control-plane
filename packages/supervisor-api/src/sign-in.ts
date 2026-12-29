@@ -1,10 +1,12 @@
 import { eq } from "drizzle-orm";
+import { addressOf } from "../../control-plane/src/budgets.ts";
 import { sha256Hex } from "../../control-plane/src/crypto.ts";
 import { hosts } from "../../control-plane/src/db/central-schema.ts";
 import { centralDb } from "../../control-plane/src/db/client.ts";
 import { fromBase64 } from "../../control-plane/src/envelope.ts";
 import { within } from "../../control-plane/src/within.ts";
 import type { TenantHosts } from "../../control-plane/src/work.ts";
+import { type BudgetEnv, overBudget } from "./budget.ts";
 import { problem } from "./problem.ts";
 
 export interface SignedHost {
@@ -13,12 +15,12 @@ export interface SignedHost {
   signedAt: string;
 }
 
-export interface SignInEnv {
+export interface SignInEnv extends BudgetEnv {
   DB: D1Database;
   TENANT: { getByName(tenantId: string): TenantHosts };
 }
 
-type SignedIn = { ok: true; host: SignedHost } | { ok: false; refusal: Response };
+type SignedIn = { ok: true; host: SignedHost; isRevoked: boolean } | { ok: false; refusal: Response };
 
 const CONTEXT = "tumpel-host-request-v1";
 const CLOCK_SKEW_MS = 5 * 60 * 1000;
@@ -33,7 +35,7 @@ const verifies = async (publicKey: string, signature: string, signed: string): P
   return crypto.subtle.verify({ name: "Ed25519" }, key, fromBase64(signature), new TextEncoder().encode(signed));
 };
 
-export const signIn = async (env: SignInEnv, request: Request, hostId: string, body: string): Promise<SignedIn> => {
+const signerOf = async (env: SignInEnv, request: Request, hostId: string, body: string): Promise<SignedIn> => {
   const { pathname } = new URL(request.url);
   const [host, digest] = await Promise.all([
     within(
@@ -78,8 +80,23 @@ export const signIn = async (env: SignInEnv, request: Request, hostId: string, b
       fix: "Enrol the host again with tumpel-supervisor enrol",
     });
   }
-  const finishes = () => within(READ_MS, "the tenant", env.TENANT.getByName(host.tenantId).hostFinishes(hostId));
-  if (host.state === "Revoked" && !(await finishes())) {
+  return { ok: true, host: { hostId, tenantId: host.tenantId, signedAt }, isRevoked: host.state === "Revoked" };
+};
+
+export const signIn = async (env: SignInEnv, request: Request, hostId: string, body: string): Promise<SignedIn> => {
+  const signed = await signerOf(env, request, hostId, body);
+  const refusal = await (signed.ok
+    ? overBudget(env.HOST_BUDGET, {
+        endpoint: "SupervisorApi",
+        tenantId: signed.host.tenantId,
+        clientKind: "Host",
+        clientId: hostId,
+      })
+    : overBudget(env.ADDRESS_BUDGET, addressOf(request)));
+  if (refusal !== null) return { ok: false, refusal };
+  if (!signed.ok) return signed;
+  const finishes = () => within(READ_MS, "the tenant", env.TENANT.getByName(signed.host.tenantId).hostFinishes(hostId));
+  if (signed.isRevoked && !(await finishes())) {
     return refuse(403, {
       code: "HostRevoked",
       title: "Host revoked",
@@ -87,5 +104,5 @@ export const signIn = async (env: SignInEnv, request: Request, hostId: string, b
       fix: "Enrol the machine again as a new host",
     });
   }
-  return { ok: true, host: { hostId, tenantId: host.tenantId, signedAt } };
+  return signed;
 };

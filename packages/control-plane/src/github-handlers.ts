@@ -129,7 +129,7 @@ import {
   pagedQuery,
   textMatches,
 } from "./paging.ts";
-import { admitDelivery, guardAddress, guardEdge, nameCall, nameOpenCall, nameSender } from "./rate-limit.ts";
+import { admitDelivery, guardAddress, guardInstallation, nameCall, nameOpenCall, nameSender } from "./rate-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
 import { fireTriggers } from "./triggers.ts";
 
@@ -1114,9 +1114,12 @@ export const handleGitHubWebhook = async (request: Request, url: URL, env: Env):
   }
   const payload = parseJson(new TextDecoder().decode(body));
   const delivered = InstallationDeliverySchema.safeParse(payload);
-  await (delivered.success
-    ? guardEdge(env, `installation ${delivered.data.installation.id}`)
-    : guardAddress(env, request));
+  const installationId = delivered.success ? delivered.data.installation.id : null;
+  await (installationId === null
+    ? guardAddress(env, request)
+    : guardInstallation(env, `GitHub installation ${installationId}`, () =>
+        tenantOfInstallation(env.DB, installationId),
+      ));
   const noContent = new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
   const event = request.headers.get("x-github-event");
   const triggered = GitHubTriggerEventSchema.safeParse(event);

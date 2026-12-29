@@ -1,4 +1,5 @@
 import live, { type Env, HostChannel as LiveHostChannel, Tenant as LiveTenant } from "../src/index.ts";
+import type { CopyTurn } from "../src/old-transcripts.ts";
 import type { Clock, WorkMessage } from "../src/work.ts";
 import { heldClock } from "./held-clock.ts";
 
@@ -369,6 +370,10 @@ export class Tenant extends LiveTenant {
   override async oldTurnCopied(...input: Parameters<LiveTenant["oldTurnCopied"]>): Promise<void> {
     await super.oldTurnCopied(...input);
     if (input[0].turn !== null) this.copies += 1;
+  }
+
+  keepCopyPlace(key: string, place: CopyTurn): void {
+    this.ctx.storage.kv.put(key, place);
   }
 
   copiesEnded(): number {

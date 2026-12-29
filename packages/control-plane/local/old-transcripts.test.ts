@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { claimTurn } from "../../control-plane-test/test/turns.ts";
+import { rangeOf } from "../src/old-transcripts.ts";
 import { env, harness, openTenant, personRequests, RESULT } from "./hosted-tenant.ts";
 
 after(() => harness.close());
@@ -172,6 +173,36 @@ test("a turn whose second file is always refused keeps its old files, the next t
   await once(async () => (await filesOf(`${id}/lines/`)).length === 0);
   assert.deepEqual(await filesOf(`${id}/transcripts/`), []);
 });
+
+for (const kept of ["the one place of the release before", "the place of one range"] as const)
+  test(`a release goes on from ${kept} and starts every range that has none`, async (t) => {
+    const id = kept.replaceAll(" ", "-");
+    const { tenant, channel, runTurn, goOn, release, sessionOf } = await openOld(id);
+    t.after(channel.close);
+    const saved = await runTurn("Old", said(1, 1));
+    const others: Turn[] = [];
+    for (const firstLineSeq of [3, 5, 7, 9, 11]) {
+      await goOn(saved);
+      others.push(await runTurn("Old", said(firstLineSeq, 1)));
+    }
+    const range = rangeOf(saved.turnId);
+    const place = { ...saved, tenantId: id, hostId: id, harness: "ClaudeCode" as const, endedAt: 1 };
+    await tenant().keepCopyPlace(kept === "the place of one range" ? `copyingOldTurns/${range}` : "copyingOldTurns", {
+      type: "CopyTurn",
+      run: "before",
+      turn: { ...place, firstLineSeq: 1, lastLineSeq: 2 },
+    });
+    await release();
+    await sessionOf(saved.sessionId);
+    await rowOnceCopied(saved);
+    const stored = env.DB.prepare(`SELECT updated_at FROM turn_transcripts WHERE turn_id = '${saved.turnId}'`);
+    assert.deepEqual((await stored.run()).results, [{ updated_at: 1 }]);
+    for (const [index, turn] of others.entries()) {
+      if (rangeOf(turn.turnId) === range && turn.turnId < saved.turnId) continue;
+      const { first_line_seq, last_line_seq } = await rowOnceCopied(turn);
+      assert.deepEqual([first_line_seq, last_line_seq], [2 * index + 3, 2 * index + 4]);
+    }
+  });
 
 for (const failure of ["Table", "Archive"] as const)
   test(`a copied turn keeps its row and files when the way to the next turn fails again and again (${failure})`, async (t) => {

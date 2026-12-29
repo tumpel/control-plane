@@ -218,7 +218,7 @@ test("a cancelled turn is followed by no turn, and the refused names go with the
 });
 
 test("a session keeps its last ten refused names, and hears of them after its next turn when the turn that lists them never starts", async (t) => {
-  const { channel, first, send, claimOffer, set, fail, turns, kept } = await openFull(t, "unstarted");
+  const { first, send, claimOffer, set, fail, turns, kept } = await openFull(t, "unstarted");
   const names = Array.from({ length: 12 }, (_, at) => `pr-${at}`);
   const lastTen = [...names.slice(3), "pr-2"];
   for (const wakeName of [...names, "pr-2"]) assert.equal(await set(wakeName, 1), "LimitReached");

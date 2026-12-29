@@ -11,7 +11,7 @@ export const heldClock = (
   held.set(tenantId, waiting);
   return {
     schedule: async ({ name, timing, work, dueAt }) => {
-      waiting.set(name, { work, dueAt });
+      waiting.set(name, { work: work as DueWork, dueAt });
       return { tenantId, name, timing, nextAt: dueAt };
     },
     cancel: async ({ name }) => {

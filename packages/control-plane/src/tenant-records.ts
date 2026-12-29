@@ -424,11 +424,12 @@ const isFull = ({ firstEventId, lastEventId, events }: EventPage, entry: string)
   lastEventId - firstEventId + 1 >= EVENTS_PER_PAGE || events.length + entry.length > EVENT_PAGE_BYTES;
 
 const turnsBack = (db: DurableDb<typeof tenantSchema>, sessionId: string, from: string | undefined) =>
-  db.$with("back", getTableColumns(turnRecords)).as(sql`
-    SELECT * FROM ${turnRecords} WHERE turn_id = ${from ?? null} AND session_id = ${sessionId}
+  db.$with("back", { turnId: turnRecords.turnId, lineCount: turnRecords.lineCount }).as(sql`
+    SELECT turn_id, line_count, json_extract(details, '$.previousTurnId') AS earlier_turn_id
+    FROM ${turnRecords} WHERE turn_id = ${from ?? null} AND session_id = ${sessionId}
     UNION ALL
-    SELECT earlier.* FROM back
-    JOIN ${turnRecords} AS earlier ON earlier.turn_id = json_extract(back.details, '$.previousTurnId')`);
+    SELECT earlier.turn_id, earlier.line_count, json_extract(earlier.details, '$.previousTurnId')
+    FROM back JOIN ${turnRecords} AS earlier ON earlier.turn_id = back.earlier_turn_id`);
 
 const handoversBack = (
   db: DurableDb<typeof tenantSchema>,
@@ -469,8 +470,8 @@ export type HandoverQuery = {
 
 export type TurnQuery = {
   from: string | undefined;
-  where?: (turn: ReturnType<typeof turnsBack>) => SQL | undefined;
-  orderBy?: (turn: ReturnType<typeof turnsBack>) => SQL[];
+  where?: (turn: typeof turnRecords) => SQL | undefined;
+  orderBy?: (turn: typeof turnRecords) => SQL[];
   limit: number;
 };
 
@@ -949,15 +950,27 @@ export class TenantRecords {
     return turn?.sessionId === sessionId ? turn : null;
   }
 
+  turnIds(sessionId: string): string[] {
+    const db = this.db();
+    const turns = turnsBack(db, sessionId, this.session(sessionId)?.details.newestTurnId);
+    return db
+      .with(turns)
+      .select({ turnId: turns.turnId })
+      .from(turns)
+      .all()
+      .map(({ turnId }) => turnId);
+  }
+
   turnHistory(sessionId: string, { from, where, orderBy, limit }: TurnQuery): TurnRecord[] {
     const db = this.db();
     const turns = turnsBack(db, sessionId, from);
     return db
       .with(turns)
-      .select()
+      .select(getTableColumns(turnRecords))
       .from(turns)
-      .where(where?.(turns))
-      .orderBy(...(orderBy?.(turns) ?? []))
+      .crossJoin(turnRecords)
+      .where(and(eq(turnRecords.turnId, turns.turnId), where?.(turnRecords)))
+      .orderBy(...(orderBy?.(turnRecords) ?? []))
       .limit(limit)
       .all()
       .map(toTurnRecord);
