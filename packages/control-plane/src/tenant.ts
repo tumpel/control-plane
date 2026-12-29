@@ -148,7 +148,7 @@ import {
   type TenantResponse,
   type TenantResult,
 } from "./tenant-api.ts";
-import { clockUntold } from "./tenant-due.ts";
+import { clockUntold, type Ring, tryAgainLater } from "./tenant-due.ts";
 import { eventCursor, type ListEventsInput, type Listed, latestSignals, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import {
@@ -226,8 +226,6 @@ const DEFAULT_PERSONA = { name: "Default", harness: "ClaudeCode" } as const;
 const DEFAULT_SECRET_SET = "Default";
 const DUE_SEND_RETRIES = 10;
 const DUE_SEND_RETRY_BASE_MS = 30_000;
-
-type Ring = { only: string; lastTry: boolean };
 
 type DueSend = {
   sender: SentBy;
@@ -447,6 +445,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
       now,
       () => (due.take() ? null : { kind: "NotFound" }),
       (launch, session, refusal) => {
+        tryAgainLater(due.ring, refusal);
         recording = true;
         record(launch, session, refusal);
       },
@@ -459,8 +458,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
             throw error;
           });
     if (sent.kind === "Sent" || sent.kind === "Stranded" || sent.kind === "Unplaced") return;
-    if (sent.kind === "Draining" && due.ring?.lastTry === false)
-      throw new Error(`a deploy is in progress, so session ${sessionId} takes no turn yet`);
+    tryAgainLater(due.ring, sent);
     if (sent.kind === "Draining" && due.ring === undefined && due.attempts < DUE_SEND_RETRIES) {
       due.retry(new Date(now + backoff(DUE_SEND_RETRY_BASE_MS, due.attempts)).toISOString());
       await this.armAlarm();
@@ -914,12 +912,10 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
     switch (work.type) {
       case "TriggerDue":
         if (this.getTrigger(tenantId, work.triggerId) === null) return this.clock.cancel(work);
-        return this.fireDueSchedules(
-          tenantId,
-          now,
-          (trigger) => this.checkTriggerStart(tenantId, trigger, now),
-          work.triggerId,
-        );
+        return this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now), {
+          only: work.triggerId,
+          lastTry,
+        });
       case "SessionStepDue":
         return this.takeDueSteps(tenantId, now, work.sessionId);
       case "ResendDue":

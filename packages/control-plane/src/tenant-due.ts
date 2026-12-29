@@ -1,9 +1,12 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
 import type { SessionRecord } from "./tenant-records.ts";
 import type { ScheduleWhen } from "./tenant-schedules.ts";
+import type { Sent } from "./tenant-sessions.ts";
 import { SEND_TIMEOUT_MS, workUnsent } from "./tenant-work.ts";
 import { within } from "./within.ts";
 import type { Clock, DueWork } from "./work.ts";
+
+export type Ring = { only: string; lastTry: boolean };
 
 type NoteStorage = Pick<DurableObjectStorage, "kv">;
 type Change = { kind: "Schedule"; timing: ScheduleWhen; dueAt: string; work: DueWork } | { kind: "Cancel" };
@@ -17,6 +20,14 @@ const UNTOLD = "the clock did not take the times of this change";
 
 export const clockUntold = (error: unknown): error is Error =>
   error instanceof Error && error.message.startsWith(UNTOLD);
+
+export const tryAgainLater = (ring: Ring | undefined, sent: Sent): void => {
+  if (ring === undefined || ring.lastTry) return;
+  const hostAway =
+    sent.kind === "Unplaced" && sent.refusal === undefined && sent.hosts.every(({ reason }) => reason === "NotOnline");
+  if (hostAway) throw new Error("no host answers now");
+  if (sent.kind === "Draining") throw new Error("a deploy is in progress");
+};
 
 const nameOf = (work: DueWork): string => {
   switch (work.type) {

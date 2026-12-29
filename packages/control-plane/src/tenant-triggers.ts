@@ -31,6 +31,7 @@ import { placed, sendFailure, sessionNotFound } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
 import { epochMillis } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
+import { type Ring, tryAgainLater } from "./tenant-due.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";
 import type { SessionRecord } from "./tenant-records.ts";
 import { nextScheduleDue, type ScheduleWhen } from "./tenant-schedules.ts";
@@ -848,9 +849,9 @@ export abstract class TenantTriggers extends TenantWebhooks {
     tenantId: string,
     now: number,
     check: (trigger: Trigger) => Outcome<HarnessCatalogEntry>,
-    only?: string,
+    ring?: Ring,
   ): Promise<void> {
-    const due = this.armedSchedules({ dueBy: new Date(now).toISOString(), only }).sort((a, b) =>
+    const due = this.armedSchedules({ dueBy: new Date(now).toISOString(), only: ring?.only }).sort((a, b) =>
       a.dueAt === b.dueAt ? a.triggerId.localeCompare(b.triggerId) : a.dueAt.localeCompare(b.dueAt),
     );
     for (const row of due) {
@@ -858,7 +859,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       if (trigger === null || trigger.source.kind !== "Schedule") continue;
       const { source } = trigger;
       if (source.state.kind !== "Armed" || source.state.nextRunAt !== row.dueAt) continue;
-      await this.fireSchedule(trigger, row.dueAt, now, check);
+      await this.fireSchedule(trigger, row.dueAt, now, check, ring);
     }
   }
 
@@ -900,6 +901,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     deliveryId: string,
     now: number,
     check: (trigger: Trigger) => Outcome<HarnessCatalogEntry>,
+    ring?: Ring,
   ): Promise<Fired> {
     const { source } = trigger;
     if (source.kind !== "Schedule") throw new Error(`trigger ${trigger.triggerId} is not a schedule`);
@@ -908,7 +910,8 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (trigger.sessionId === undefined && source.repository === undefined) {
       throw new Error(`schedule trigger ${trigger.triggerId} starts a session without a repository`);
     }
-    return this.dispatch(trigger, deliveryId, trigger.prompt, source.repository, now, check).catch((error: unknown) => {
+    const fired = this.dispatch(trigger, deliveryId, trigger.prompt, source.repository, now, check, ring);
+    return fired.catch((error: unknown) => {
       if (!(error instanceof SettingsUnreadError)) throw error;
       const origin = { kind: "Trigger" as const, triggerId: trigger.triggerId, deliveryId };
       return this.refuseFire(trigger, origin, refusalOf(settingsUnread(trigger.personaId, error)), now);
@@ -937,11 +940,12 @@ export abstract class TenantTriggers extends TenantWebhooks {
     repository: string | undefined,
     now: number,
     check: (trigger: Trigger) => Outcome<HarnessCatalogEntry>,
+    ring?: Ring,
   ): Promise<Fired> {
     const origin = { kind: "Trigger" as const, triggerId: trigger.triggerId, deliveryId };
     const tenantId = trigger.tenantId;
     if (trigger.sessionId !== undefined) {
-      return this.sendTargeted(tenantId, trigger, trigger.sessionId, origin, basePrompt, now);
+      return this.sendTargeted(tenantId, trigger, trigger.sessionId, origin, basePrompt, now, ring);
     }
     const checked = check(trigger);
     if (!checked.ok) return this.refuseFire(trigger, origin, refusalOf(checked), now);
@@ -975,6 +979,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       const sessionId = this.startedFor({ triggerId: trigger.triggerId, deliveryId });
       return sessionId === null ? { kind: "NotFound" } : { kind: "Repeated", sessionId };
     }
+    if (begun.kind === "Unplaced") tryAgainLater(ring, begun);
     const started = placed(begun, entry.harness);
     if (started.ok) return { kind: "Started", started: started.value };
     return this.refuseFire(trigger, origin, refusalOf(started), now);
@@ -987,6 +992,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     origin: Origin,
     prompt: string,
     now: number,
+    ring: Ring | undefined,
   ): Promise<Fired> {
     let taken = false;
     const scheduleClaim =
@@ -1005,6 +1011,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const sent = await this.sendTurn(tenantId, sessionId, { prompt }, origin, hosts, now, claim);
     if (sent.kind === "Sent") return { kind: "Sent", sessionId, turnId: sent.turn.turnId };
     if (taken || this.getTrigger(tenantId, trigger.triggerId) === null) return { kind: "NotFound" };
+    tryAgainLater(ring, sent);
     const session = await this.readSession(tenantId, sessionId);
     const refusal = refusalOf(
       session === null ? sessionNotFound(sessionId) : sendFailure(sent, sessionId, session, hosts),

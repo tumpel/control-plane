@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import type { TestContext } from "node:test";
+import { newLine } from "../../control-plane-test/test/channel.ts";
 import { claimTurn, goTurn } from "../../control-plane-test/test/turns.ts";
 import type { TurnFailureReason } from "../src/turn-failures.ts";
 import { type Address, arbiter, env, openTenant, planFor, RESULT, type Ruling } from "./hosted-tenant.ts";
@@ -13,7 +14,8 @@ type Turn = { sessionId: string; turnId: string; prompt: string };
 export const openCrew = async (t: TestContext, tenantId: string, address: Address = {}) => {
   const { tenant, call, store, start, connect, sessionOf } = await openTenant(tenantId, [tenantId]);
   await store("UPDATE personas SET tumpel_mcp = 1");
-  let channel = await connect(tenantId, [], 0, address);
+  const line = newLine();
+  let channel = await connect(tenantId, [], 0, { line, ...address });
   t.after(() => channel.close());
   let keepsLine = address.origin !== undefined;
   const boxes = new Map<string, string>();
@@ -87,7 +89,7 @@ export const openCrew = async (t: TestContext, tenantId: string, address: Addres
   };
   const reconnect = async (sessionIds: string[], through: Address): Promise<void> => {
     channel.close();
-    channel = await connect(tenantId, sessionIds, channel.received(), through);
+    channel = await connect(tenantId, sessionIds, channel.received(), { line, ...through });
     keepsLine = through.origin !== undefined;
   };
   const passMinute = async (sessionIds: string[]): Promise<void> => {
@@ -107,6 +109,7 @@ export const openCrew = async (t: TestContext, tenantId: string, address: Addres
     start,
     sessionOf,
     channel: () => channel,
+    line,
     reconnect,
     foreman,
     subscriptionId,

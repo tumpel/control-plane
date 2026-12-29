@@ -174,7 +174,7 @@ test("a person's change fails while the clock is down, a read does not, and the 
 });
 
 test("a turn over its write limit asks the clock for its session's wake, and is woken once", async (t) => {
-  const { tenant, told, ring, startJob, complete, claimOffer, turnsOf } = await openClocked(t, "limit");
+  const { tenant, told, ring, startJob, complete, claimOffer, turnsOf, line } = await openClocked(t, "limit");
   const { sessionId, turnId } = await startJob({});
   await told();
   const write = await turnRequests("limit", sessionId, await tenant().pass(0), turnId);
@@ -191,10 +191,34 @@ test("a turn over its write limit asks the clock for its session's wake, and is 
   assert.ok(at);
   await complete({ sessionId, turnId, prompt: "" });
   await tenant().pass(Date.parse(at) - (await tenant().pass(0)));
+  line.answers = false;
+  await assert.rejects(ring(work));
+  line.answers = true;
   await ring(work);
   await ring(work);
   assert.match((await claimOffer()).prompt, /hard limit for writes/);
   assert.equal(await turnsOf(sessionId), 2);
+});
+
+test("a trigger that finds its host silent goes with a later try, and only the last try refuses it", async (t) => {
+  const { tenant, told, ring, wakeAt, claimOffer, turnsOf, eventsOf, line, foreman } = await openClocked(t, "silent");
+  await told();
+  const wakes = [];
+  for (const name of ["later", "never"]) {
+    const triggerId = await wakeAt(foreman, name);
+    wakes.push((await told()).get(`trigger/${triggerId}`)?.work);
+  }
+  const [later, never] = wakes;
+  await tenant().pass(MINUTE);
+  line.answers = false;
+  await assert.rejects(ring(later));
+  assert.equal(await turnsOf(foreman), 1);
+  line.answers = true;
+  await ring(later);
+  assert.match((await claimOffer()).prompt, /look again/);
+  line.answers = false;
+  await ring(never, true);
+  assert.equal((await eventsOf(foreman)).filter((event) => event === "TriggerStartRefused").length, 1);
 });
 
 test("a snapshot that has to go later waits on the deletion queue, and no alarm is set for it", async (t) => {
