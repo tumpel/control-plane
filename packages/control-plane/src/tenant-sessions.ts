@@ -7675,7 +7675,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     request: SnapshotRequest,
     detail: string,
     sessionState: "Idle" | "Stopped" = "Idle",
-    onSettled?: () => void,
   ): Promise<void> {
     await this.failTurn(
       tenantId,
@@ -7684,10 +7683,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       `${detail}; send the turn again`,
       iso(Date.now()),
       sessionState,
-      undefined,
-      undefined,
-      false,
-      onSettled,
     );
   }
 
@@ -8074,13 +8069,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
     }
     if (message.type === "SnapshotFailed") {
-      const record = () => this.recordSnapshotFailure(request, message.reason, message.detail, message.failedAt);
-      this.adopt(request);
+      this.recordSnapshotFailure(request, message.reason, message.detail, message.failedAt);
       const detail = `snapshot ${request.snapshotId} failed ${message.reason}: ${message.detail}`;
       await this.failBuild(session.session_id, detail, layerFault(message.reason, message.detail));
       const boxless = session.state === "Stopping" && message.reason === "BoxNotFound";
-      await this.snapshotNotStored(tenantId, request, detail, boxless ? "Stopped" : "Idle", record);
-      record();
+      await this.snapshotNotStored(tenantId, request, detail, boxless ? "Stopped" : "Idle");
       if (boxless) {
         if (this.sessionRow(session.session_id)?.state === "Stopping")
           this.setSessionState(session.session_id, "Stopped", Date.now());
