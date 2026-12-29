@@ -6,6 +6,7 @@ import { dialSigned } from "./signed-host.ts";
 
 export type TestHost = {
   hostId: string;
+  origin: string;
   installCommand: string;
   line: HostLine;
   dial(over?: Partial<Dialled>): Channel;
@@ -45,6 +46,7 @@ export const enrolTestHost = async (run: Run, placement: "Open" | "Paused", name
   const line = newLine();
   return {
     hostId,
+    origin,
     installCommand,
     line,
     dial: (over) => dialSigned({ origin, hostId, key: keys.privateKey, line, ...over }),

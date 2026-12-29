@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { setTimeout } from "node:timers/promises";
 import { must } from "@tumpel/control-plane-seed/client";
 import { profile, seed } from "@tumpel/control-plane-seed/seed";
 import type { Channel } from "./channel.ts";
@@ -63,9 +62,10 @@ test("a session finds its newest work on a host that refused its wake and lost t
     await on.send({ type: "BoxSuspended", sessionId, boxId, diskBytes: 1 });
   };
   const refuse = async (on: Channel, reason: "PoolExhausted" | "HostUpdating") => {
-    const { turnId } = await on.next("TurnOffer");
+    const { turnId } = await claimTurn(on);
     const failedAt = new Date().toISOString();
-    await on.send({ type: "TurnFailed", turnId, reason, detail: "this host took no turn", failedAt });
+    const refusal = { type: "TurnFailed", turnId, reason, detail: "this host took no turn", failedAt } as const;
+    await assert.rejects(on.send(refusal), /not offered to it/);
     return turnId;
   };
 
@@ -76,19 +76,18 @@ test("a session finds its newest work on a host that refused its wake and lost t
   await place(second.hostId, "Open");
   const refused = await refuse(before, "PoolExhausted");
   await other.beat({ sessionIds: [], turnIds: [] });
-  const newer = await other.next("TurnOffer");
+  const newer = await claimTurn(other);
   assert.equal(newer.turnId, refused);
   const lost = await before.next("BoxDiscard");
   assert.equal(lost.boxId, kept.boxId);
 
   before.close();
-  const again = first.dial(undefined, undefined, before.received());
+  const again = first.dial();
   after(() => again.close());
   const resent = await again.next("BoxDiscard");
   assert.equal(resent.boxId, kept.boxId);
   await again.send({ type: "BoxGone", sessionId, boxId: kept.boxId });
 
-  await other.send({ type: "TurnClaim", turnId: newer.turnId, boxId: newer.boxId });
   await finishTurn(newer, other);
   await suspend(other, newer.boxId);
   const [stored] = must(
@@ -141,7 +140,8 @@ test("a turn that lost transcript lines is cancelled on its host, so its session
   const { turnId, boxId, lastLineSeq } = await claimTurn(channel);
   const lines = [JSON.stringify({ type: "assistant", text: "Working" })];
   await channel.send({ type: "TurnLines", turnId, firstLineSeq: lastLineSeq + 1, lines });
-  await channel.send({ type: "TurnLines", turnId, firstLineSeq: lastLineSeq + 3, lines });
+  const gap = channel.send({ type: "TurnLines", turnId, firstLineSeq: lastLineSeq + 3, lines });
+  await assert.rejects(gap, /do not follow/);
 
   const stopping = must(await api.POST("/v1/sessions/{sessionId}/stop", path), "POST /v1/sessions/{sessionId}/stop");
   assert.equal(stopping.state, "Stopping");
@@ -151,8 +151,7 @@ test("a turn that lost transcript lines is cancelled on its host, so its session
   );
   assert.equal(waiting.state, "Offered");
 
-  const cancel = await Promise.race([channel.next("TurnCancel"), setTimeout(5_000, null, { ref: false })]);
-  assert.equal(cancel?.turnId, turnId, "the host was never told to end the failed turn, so its harness keeps the box");
+  assert.deepEqual((await channel.next("TurnStop")).turnIds, [turnId]);
   await channel.send({
     type: "TurnFailed",
     turnId,

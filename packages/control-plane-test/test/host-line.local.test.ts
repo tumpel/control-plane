@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { fromEnv, must } from "@tumpel/control-plane-seed/client";
+import { must } from "@tumpel/control-plane-seed/client";
 import { profile, seed } from "@tumpel/control-plane-seed/seed";
 import { startOwnTenantRun } from "./own-tenant.ts";
 import { enrolTestHost } from "./test-host.ts";
@@ -17,7 +17,7 @@ const turnPath = (turnId: string) => ({ params: { path: { turnId } } });
 test("the prompts for a busy session wait on its host, survive its restart, and are read, stopped and steered there", async () => {
   const { personas } = await seed(run, profile("session"));
   const personaId = personas.agent?.personaId ?? "";
-  const host = await enrolTestHost(run, "Open", "host", fromEnv("TUMPEL_SUPERVISOR_API_URL"));
+  const host = await enrolTestHost(run, "Open");
   const before = host.dial();
   after(() => before.close());
   await before.welcome;
@@ -51,7 +51,7 @@ test("the prompts for a busy session wait on its host, survive its restart, and 
   await finishTurn(first, before);
   before.close();
 
-  const channel = host.dial(undefined, undefined, before.received());
+  const channel = host.dial();
   after(() => channel.close());
   await channel.welcome;
   const both = await goTurn(channel, sessionId, first.boxId);
