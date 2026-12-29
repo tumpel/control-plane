@@ -71,7 +71,7 @@ const storeTurns = async (
     await inTenant(tenantId, statement);
 };
 
-test("a turn shows what its box reserved from its claim and what it used from a heartbeat, which stays out of the metrics store", async (t) => {
+test("a turn shows what its box reserved and what it used from a heartbeat, which stays out of the metrics store", async (t) => {
   const { device } = await signIn("measured");
   const keys = generateKeyPairSync("ed25519");
   const publicKey = Buffer.from(keys.publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
@@ -81,16 +81,12 @@ test("a turn shows what its box reserved from its claim and what it used from a 
        VALUES ('host', 'measured', 'host', 'Enrolled', 'Amd64', 8, 68719476736, '${publicKey}', '1', 1, 1)`,
     )
     .run();
-  await inTenant("measured", "UPDATE session_records SET box_memory_mib = 3072");
-  await inTenant("measured", `UPDATE turn_records SET state = 'Offered', phase = 'Offered', created_at = ${JANUARY}`);
+  await inTenant("measured", `UPDATE turn_records SET box_memory = '{"reservedMib":3072}', created_at = ${JANUARY}`);
   const boxMemory = async () =>
     (await read<{ boxMemory?: { reservedMib: number; usedMib?: number } }>(device, "/v1/turns/a")).body.boxMemory;
   const channel = dialSigned({ origin: supervisorApi, hostId: "host", key: keys.privateKey });
   t.after(channel.close);
   await channel.welcome;
-  assert.equal(await boxMemory(), undefined);
-
-  await channel.send({ type: "TurnClaim", turnId: "a", boxId: "box" });
   assert.deepEqual(await boxMemory(), { reservedMib: 3072 });
 
   const point = { turnId: "a", sessionId: "a", at: "2100-01-01T00:00:00Z", dimensions: { harness: "ClaudeCode" } };

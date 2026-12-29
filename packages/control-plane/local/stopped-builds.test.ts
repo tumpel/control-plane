@@ -209,7 +209,7 @@ test("a layer that an older stop recorded as a failed snapshot outlives the snap
      WHERE session_id = '${id}'`,
   );
   await env.DB.prepare(
-    `INSERT INTO turn_transcripts SELECT 'later', tenant_id, host_id, session_id, harness, 1, 1, 0, 0, outcome, updated_at FROM turn_transcripts WHERE turn_id = '${id}'`,
+    `INSERT INTO turn_transcripts SELECT 'later', tenant_id, host_id, session_id, harness, 1, 1, 0, 0, outcome, updated_at, 0 FROM turn_transcripts WHERE turn_id = '${id}'`,
   ).run();
   await restart();
 

@@ -24,8 +24,8 @@ const HOST: Host = {
   publicKey: "key",
   supervisorVersion: "0.1.0",
   labels: [],
-  memoryOversubscriptionPercent: 25,
-  diskOversubscriptionPercent: 100,
+  memoryOversubscriptionPercent: 0,
+  diskOversubscriptionPercent: 0,
   createdAt: 0,
   updatedAt: 0,
 };

@@ -4587,7 +4587,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .from(hostDrains)
       .where(eq(hostDrains.hostId, hostId))
       .get();
-    return draining === undefined;
+    return this.hostHeadroom(hostId) !== undefined && draining === undefined;
   }
 
   protected async endLostTurns(tenantId: string, hostId: string): Promise<void> {

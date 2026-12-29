@@ -17,7 +17,6 @@ import { personaFileKey } from "../src/persona-files.ts";
 import { baseManifestKey, CURRENT_RELEASE_KEY, kernelKey, rootfsKey } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { mintTurnToken, TURN_TOKEN_SIGNING_PURPOSE } from "../src/turn-token.ts";
-import { openTranscript } from "../src/turn-transcripts.ts";
 import type { DueWork, TenantHosts, TenantWork, WorkMessage } from "../src/work.ts";
 import { listenGitHubStub } from "./github-stub.ts";
 import { localBaseManifest, localRelease } from "./release.ts";
@@ -221,8 +220,10 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
       `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
        VALUES ('${id}', '${id}', 1, 'Running', 'Working', 1, '${hostId}', '${id}', 1, 1, 'prompt', '${JSON.stringify(TURN_DETAILS)}')`,
     );
-    const turn = { turnId: id, tenantId, hostId, sessionId: id, harness: "ClaudeCode" as const, lastLineSeq: 0 };
-    await openTranscript(env.DB, turn, 1);
+    await env.DB.prepare(
+      `INSERT OR REPLACE INTO turn_transcripts (turn_id, tenant_id, host_id, session_id, harness, is_open, first_line_seq, last_line_seq, file_count, outcome, updated_at)
+       VALUES ('${id}', '${tenantId}', '${hostId}', '${id}', 'ClaudeCode', 1, 1, 0, 0, '{"cost":"None"}', 1)`,
+    ).run();
   };
 
   const stopSession = async (id: string): Promise<void> => {

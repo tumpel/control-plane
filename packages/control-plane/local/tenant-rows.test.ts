@@ -4,7 +4,7 @@ import { EventEmitter, once } from "node:events";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { text } from "node:stream/consumers";
-import { after, before, test } from "node:test";
+import { after, before, type TestContext, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { D1Database, D1PreparedStatement, D1Result } from "@cloudflare/workers-types/index.ts";
 import { TenantApiProtocol } from "@tumpel/schemas";
@@ -190,6 +190,11 @@ const storeSessions = async (
     SELECT last_turn_id, session_id, ${isOpen}, '${turnState}', '${phase}', created_at, 0, host_id, box_id, 0, created_at, updated_at,
       'prompt', '${TURN_DETAILS}'
     FROM session_records WHERE session_id LIKE '${prefix}-%'`);
+  if (turnState === "Running")
+    await env.DB.prepare(`
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${count})
+      INSERT INTO turn_transcripts (turn_id, tenant_id, host_id, session_id, harness, is_open, first_line_seq, last_line_seq, file_count, outcome, updated_at)
+      SELECT 'turn-${prefix}-' || i, 'tenant', '${hostId}', '${prefix}-' || i, 'ClaudeCode', 1, 1, 0, 0, '{"cost":"None"}', 1 FROM n`).run();
 };
 
 const subscribe = async (sessionId: string, event: string, crewTags: string[]): Promise<string> => {
@@ -214,7 +219,7 @@ before(async () => {
   ).run();
   await store(
     `INSERT INTO host_reports (host_id, box_capacity, channel_protocol, memory_budget_mib, memory_held_mib, memory_available_mib, disk_budget_mib, disk_held_mib, load_average, heard_at, created_at, present)
-     SELECT value, 50, 60, 65536, 65536, 60000, 2000000, 0, 1, 1, 1, 1 FROM json_each('["host", "other-host"]')`,
+     SELECT value, 50, 65, 65536, 65536, 60000, 2000000, 0, 1, ${Date.now() + 3_600_000}, 1, 1 FROM json_each('["host", "other-host"]')`,
   );
   await store(`
     INSERT INTO personas (persona_id, tenant_id, name, harness, tumpel_mcp, created_at, updated_at)
@@ -703,6 +708,11 @@ test("a stopped session is archived at the due time it holds, however long ago i
   ]);
 });
 
+const drainHost = async (t: TestContext): Promise<void> => {
+  await store("INSERT INTO host_drains VALUES ('host', 'host', 9999999999999, 'Stopped')");
+  t.after(() => store("DELETE FROM host_drains WHERE host_id = 'host'"));
+};
+
 const failTurn = async (sessionId: string): Promise<number> => {
   const failure = { reason: "HarnessExited", detail: "the harness exited", failedAt: new Date().toISOString() };
   await call("hostMessage", {
@@ -712,7 +722,8 @@ const failTurn = async (sessionId: string): Promise<number> => {
   return (await rowsOf("hostMessage")).written;
 };
 
-test("a crew event writes one row for the wake it hands to the queue, and the wake two for its delivery", async () => {
+test("a crew event writes one row for the wake it hands to the queue, and the wake two for its delivery to a draining host", async (t) => {
+  await drainHost(t);
   await storeSessions("foreman", 1, "Running", "Running");
   await storeSessions("alone", 1, "Running", "Running");
   await storeSessions("crew", 1, "Running", "Running");
@@ -1246,7 +1257,8 @@ test("a page of a long session's turns or handovers reads about its own rows, an
   assert.ok(Math.max(...reads) <= 100, `pages of a session of 401 turns read ${reads.join(", ")} rows`);
 });
 
-test("a turn names the newest earlier turn that carries credentials or still can, past any that ended without", async () => {
+test("a turn names the newest earlier turn that carries credentials or still can, past any that ended without", async (t) => {
+  await drainHost(t);
   await storeSessions("handing", 1, "Running", "Running");
   const caller = { kind: "Turn", sessionId: "running-1", turnId: "turn-running-1" };
   const send = async (): Promise<string> => {

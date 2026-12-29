@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
+import type { D1Database } from "@cloudflare/workers-types/index.ts";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { sha256Hex } from "../src/crypto.ts";
 import { convertManifest } from "../src/github.ts";
@@ -12,6 +13,7 @@ import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import type { TenantRequest, TenantResponse } from "../src/tenant-api.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { mintTurnToken, TURN_TOKEN_SIGNING_PURPOSE } from "../src/turn-token.ts";
+import { openTranscript } from "../src/turn-transcripts.ts";
 import { listenGitHubStub } from "./github-stub.ts";
 import { localRelease } from "./release.ts";
 import { supervisorApiAt } from "./supervisor-api.ts";
@@ -25,7 +27,7 @@ type LocalTenant = {
   handle(request: TenantRequest): Promise<TenantResponse>;
 };
 type LocalEnv = {
-  DB: { prepare(query: string): { run(): Promise<unknown>; first(): Promise<Record<string, unknown> | null> } };
+  DB: D1Database;
   TENANT_METRICS: { getByName(name: string): { pass(ms: number): Promise<number> } };
   TENANT: { getByName(name: string): LocalTenant };
   RELEASES: { put(key: string, value: string): Promise<unknown> };
@@ -137,6 +139,15 @@ export const openWorker = async (budget: number, vars: Record<string, unknown> =
        VALUES ('${id}', '${id}', 1, 'Running', 'Working', 1, 'host', 'box', 1, 1, 'prompt',
          '${JSON.stringify({ ...emptyTurnDetails, model: "model", modelSource: "Call" })}')`,
     );
+    const turn = {
+      turnId: id,
+      tenantId,
+      hostId: "host",
+      sessionId: id,
+      harness: "ClaudeCode" as const,
+      lastLineSeq: 0,
+    };
+    await openTranscript(env.DB, turn, 1);
     const key = await keyStoreOf({ SECRETS_KEK }).signingKey(TURN_TOKEN_SIGNING_PURPOSE);
     const claims = { tenantId, principalId: `person-${tenantId}`, sessionId: id, turnId: id, expiresAt: NEVER };
     return mintTurnToken(key, claims);
