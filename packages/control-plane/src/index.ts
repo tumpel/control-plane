@@ -233,7 +233,7 @@ import {
   TOKEN_PATH,
   usableRedirect,
 } from "./oauth";
-import type { CopyTurn } from "./old-transcripts.ts";
+import type { CopyMessage } from "./old-transcripts.ts";
 import { handleOpenRouterAuthorizations, handleOpenRouterCallback } from "./openrouter-authorizations.ts";
 import {
   CONSENT_CSRF_COOKIE,
@@ -333,7 +333,7 @@ export interface Env extends SignerEnv, MetricSinkEnv {
   METRICS_READ_TOKEN?: string;
   STORE: R2Bucket;
   RELEASES: R2Bucket;
-  SESSION_ARCHIVE: Queue<SnapshotDeletionMessage | CopyTurn>;
+  SESSION_ARCHIVE: Queue<SnapshotDeletionMessage | CopyMessage>;
   SESSION_ARCHIVE_QUEUE: string;
   WORK: Queue<WorkMessage>;
   CALLS: Queue<WorkMessage>;

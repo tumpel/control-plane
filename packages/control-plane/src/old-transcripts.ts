@@ -2,8 +2,6 @@ import type { D1Database, R2Bucket } from "@cloudflare/workers-types/index.ts";
 import { HarnessSchema } from "@tumpel/schemas";
 import { and, asc, eq, gt, inArray, lte } from "drizzle-orm";
 import { z } from "zod";
-import { errorOf } from "./backoff.ts";
-import type { Harness } from "./compact.ts";
 import { turnTranscripts } from "./db/central-schema.ts";
 import { centralDb, type DurableStorage, durableDb } from "./db/client.ts";
 import { turnRecords } from "./db/tenant-schema.ts";
@@ -21,31 +19,36 @@ import {
 } from "./turn-transcripts.ts";
 import { within } from "./within.ts";
 
-export const CopyTurnSchema = z.object({ tenantId: z.string(), run: z.string(), after: z.string() });
+const OldTurnSchema = z.object({
+  tenantId: z.string(),
+  sessionId: z.string(),
+  turnId: z.string(),
+  hostId: z.string(),
+  harness: HarnessSchema,
+  firstLineSeq: z.int(),
+  lastLineSeq: z.int(),
+  endedAt: z.int(),
+});
+export type OldTurn = z.infer<typeof OldTurnSchema>;
+
+const CopyTurnSchema = z.object({ type: z.literal("CopyTurn"), run: z.string(), turn: OldTurnSchema.nullable() });
 export type CopyTurn = z.infer<typeof CopyTurnSchema>;
 
-export type OldTurn = {
-  tenantId: string;
-  sessionId: string;
-  turnId: string;
-  hostId: string;
-  harness: Harness;
-  firstLineSeq: number;
-  lastLineSeq: number;
-  endedAt: number;
-};
+export const CopyMessageSchema = z.object({ tenantId: z.string(), workId: z.string(), work: CopyTurnSchema });
+export type CopyMessage = z.infer<typeof CopyMessageSchema>;
 
 export interface OldTurns {
-  nextOldTurn(copy: CopyTurn): Promise<OldTurn | null>;
-  oldTurnCopied(copy: CopyTurn, turn: OldTurn): Promise<void>;
+  oldTurnCopied(copy: CopyTurn): Promise<void>;
 }
 
+export const COPY_STALLED_MS = 6 * 3_600_000;
 const TURNS_PER_READ = 1000;
 const TENANT_MS = 30_000;
 const TRIES = 10;
 const LINES_PER_FILE = 200;
 const BYTES_PER_FILE = 262_144;
 const LOOKS_AT_ONCE = 6;
+const KEYS_PER_DELETE = 1000;
 
 export const endedAfter = (storage: DurableStorage, after: string, limit: number): string[] =>
   durableDb(storage, { turnRecords })
@@ -85,11 +88,9 @@ export const oldTurnAfter = async (
     const last = ended.at(-1);
     if (last === undefined) return null;
     const stored = await withRow(db, tenantId, at, last);
-    const turn = ended
-      .filter((turnId) => !stored.has(turnId))
-      .map((turnId) => records.turn(turnId))
-      .find((found) => found !== null);
-    if (turn) {
+    for (const each of ended) {
+      const turn = stored.has(each) ? null : records.turn(each);
+      if (turn === null) continue;
       const { sessionId, turnId, hostId, lineCount, updatedAt: endedAt } = turn;
       const harness = HarnessSchema.parse(records.presentSession(sessionId).harness);
       const before = records.linesBefore(turn);
@@ -120,11 +121,16 @@ const fileEndingAt = async (store: R2Bucket, turn: OldTurn, lastLineSeq: number)
   return null;
 };
 
-const oldFiles = async (store: R2Bucket, turn: OldTurn): Promise<OldFile[]> => {
+const oldFiles = async (store: R2Bucket, turn: OldTurn): Promise<OldFile[] | null> => {
   const newestFirst: OldFile[] = [];
   for (let last = turn.lastLineSeq; last >= turn.firstLineSeq; ) {
     const file = await fileEndingAt(store, turn, last);
-    if (file === null) return [];
+    if (file === null) {
+      console.error(
+        `TranscriptNotCopied: turn ${turn.turnId} of tenant ${turn.tenantId} has no old file that ends at line ${last}, and stays with today's reader`,
+      );
+      return null;
+    }
     newestFirst.push(file);
     last = file.firstLineSeq - 1;
   }
@@ -148,8 +154,10 @@ const joined = (files: readonly OldFile[]): OldFile[][] => {
   return groups;
 };
 
-export const copyTranscript = async ({ DB, STORE }: TranscriptStores, turn: OldTurn): Promise<void> => {
-  const groups = joined(await oldFiles(STORE, turn));
+const copyTranscript = async ({ DB, STORE }: TranscriptStores, turn: OldTurn): Promise<void> => {
+  const found = await oldFiles(STORE, turn);
+  if (found === null) return;
+  const groups = joined(found);
   let outcome: TurnOutcome = { cost: "None" };
   for (const [at, group] of groups.entries()) {
     const files = await readFiles(
@@ -164,31 +172,43 @@ export const copyTranscript = async ({ DB, STORE }: TranscriptStores, turn: OldT
     };
     await fromStore(STORE.put(linesKey(turn, at + 1), encodeLines(lines), { customMetadata }));
   }
-  const { tenantId, sessionId, turnId, hostId, harness, firstLineSeq, endedAt } = turn;
-  const lastLineSeq = groups.length === 0 ? firstLineSeq - 1 : turn.lastLineSeq;
-  const held = { firstLineSeq, lastLineSeq, fileCount: groups.length, outcome: JSON.stringify(outcome) };
+  const { endedAt: updatedAt, ...copied } = turn;
+  const held = { fileCount: groups.length, outcome: JSON.stringify(outcome), isOpen: 0, isCopied: 1, updatedAt };
   await rowsOf(
     centralDb(DB)
       .insert(turnTranscripts)
-      .values({ tenantId, sessionId, turnId, hostId, harness, ...held, isOpen: 0, isCopied: 1, updatedAt: endedAt })
+      .values({ ...copied, ...held })
       .onConflictDoNothing()
       .run(),
   );
 };
 
-export const copyNextTurn = async (
+export const discardCopy = async ({ DB, STORE }: TranscriptStores, turn: OldTurn): Promise<void> => {
+  const { turnId, isCopied } = turnTranscripts;
+  await rowsOf(
+    centralDb(DB)
+      .delete(turnTranscripts)
+      .where(and(eq(turnId, turn.turnId), eq(isCopied, 1)))
+      .run(),
+  );
+  const mostFiles = turn.lastLineSeq - turn.firstLineSeq + 1;
+  const keys = Array.from({ length: mostFiles }, (_, at) => linesKey(turn, at + 1));
+  for (let at = 0; at < keys.length; at += KEYS_PER_DELETE)
+    await fromStore(STORE.delete(keys.slice(at, at + KEYS_PER_DELETE)));
+};
+
+export const copyOldTurn = async (
   env: TranscriptStores & { TENANT: { getByName(tenantId: string): OldTurns } },
-  copy: CopyTurn,
-  attempts: number,
+  { tenantId, work }: CopyMessage,
+  attempt: number,
 ): Promise<void> => {
-  const tenant = env.TENANT.getByName(copy.tenantId);
-  const turn = await within(TENANT_MS, "the tenant", tenant.nextOldTurn(copy));
-  if (turn === null) return;
-  await copyTranscript(env, turn).catch((error: unknown) => {
-    if (attempts < TRIES) throw error;
+  const { turn } = work;
+  if (turn !== null && attempt <= TRIES) await copyTranscript(env, turn);
+  if (turn !== null && attempt > TRIES) {
     console.error(
-      `TranscriptNotCopied: turn ${turn.turnId} of tenant ${turn.tenantId} still reads from its old files, and the next release tries again: ${errorOf(error).message}`,
+      `TranscriptNotCopied: turn ${turn.turnId} of tenant ${tenantId} failed ${TRIES} times and stays with today's reader`,
     );
-  });
-  await within(TENANT_MS, "the tenant", tenant.oldTurnCopied(copy, turn));
+    await discardCopy(env, turn);
+  }
+  await within(TENANT_MS, "the tenant", env.TENANT.getByName(tenantId).oldTurnCopied(work));
 };

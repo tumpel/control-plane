@@ -39,9 +39,12 @@ type LocalEnv = {
       OldTurns & {
         handle(request: object): Promise<object>;
         failNext(
-          failure: "Depth" | "Read" | "Lookup" | "Queue" | "Clock" | "Table" | "Judge",
+          failure: "Depth" | "Read" | "Lookup" | "Queue" | "Archive" | "Copy" | "Clock" | "Table" | "Judge",
           failures?: number,
         ): Promise<void>;
+        setCopyStep(step: "Free" | "Hold" | "Fail"): Promise<void>;
+        copyIsHeld(): Promise<boolean>;
+        copiesEnded(): Promise<number>;
         takeQueued(): Promise<WorkMessage[]>;
         takeListed(): Promise<string[]>;
         takeHeard(): Promise<string[]>;

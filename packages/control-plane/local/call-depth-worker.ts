@@ -31,13 +31,31 @@ const listing = (store: R2Bucket): R2Bucket =>
     },
   });
 
+type CopyStep = "Free" | "Hold" | "Held" | "Fail";
+let copyStep: CopyStep = "Free";
+
+const holding = (store: R2Bucket): R2Bucket =>
+  new Proxy(store, {
+    get: (target, name) => {
+      if (name !== "put") return Reflect.get(target, name);
+      return async (key: string, value: Uint8Array, options?: R2PutOptions) => {
+        if (copyStep === "Hold") copyStep = "Held";
+        while (copyStep === "Held") await scheduler.wait(20);
+        const stored = await target.put(key, value, options);
+        if (copyStep !== "Fail") return stored;
+        copyStep = "Free";
+        throw new Error("the consumer stopped");
+      };
+    },
+  });
+
 export default {
   ...live,
   fetch: (request, env) => live.fetch(request, { ...env, STORE: listing(env.STORE) }),
-  queue: (batch, env) => live.queue(batch, { ...env, STORE: listing(env.STORE) }),
+  queue: (batch, env) => live.queue(batch, { ...env, STORE: holding(listing(env.STORE)) }),
 } satisfies ExportedHandler<Env>;
 
-type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Clock" | "Table" | "Judge";
+type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Archive" | "Copy" | "Clock" | "Table" | "Judge";
 type Told = { name: string; dueAt?: string; cron?: string; work?: WorkMessage["work"] };
 type Step = "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row";
 type Reset = { messageType: string; when: "Before" | "After" };
@@ -136,6 +154,7 @@ export class Tenant extends LiveTenant {
   private failures = 0;
   private resets: Reset | null = null;
   private held: Step | null = null;
+  private copies = 0;
   private readonly arrival = Promise.withResolvers<void>();
   private readonly departure = Promise.withResolvers<void>();
 
@@ -175,6 +194,7 @@ export class Tenant extends LiveTenant {
       get:
         (queue, name) =>
         async (messages: { delaySeconds?: number }[]): Promise<unknown> => {
+          if (this.fails("Archive")) throw new Error("the queue is full");
           this.deletionDelays.push(...messages.map(({ delaySeconds }) => delaySeconds));
           return Reflect.get(queue, name).call(queue, messages);
         },
@@ -304,6 +324,23 @@ export class Tenant extends LiveTenant {
   async release(): Promise<void> {
     this.departure.resolve();
     await Promise.allSettled(this.handling);
+  }
+
+  override async oldTurnCopied(...input: Parameters<LiveTenant["oldTurnCopied"]>): Promise<void> {
+    if (!this.fails("Copy")) await super.oldTurnCopied(...input);
+    if (input[0].turn !== null) this.copies += 1;
+  }
+
+  copiesEnded(): number {
+    return this.copies;
+  }
+
+  setCopyStep(step: CopyStep): void {
+    copyStep = step;
+  }
+
+  copyIsHeld(): boolean {
+    return copyStep === "Held";
   }
 
   override async judgement(...input: Parameters<LiveTenant["judgement"]>): ReturnType<LiveTenant["judgement"]> {

@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { claimTurn } from "../../control-plane-test/test/turns.ts";
-import { copyTranscript, type OldTurn } from "../src/old-transcripts.ts";
+import { copyOldTurn, type OldTurn } from "../src/old-transcripts.ts";
 import type { TranscriptStores } from "../src/turn-transcripts.ts";
-import { env, harness, openTenant, personRequests, RESULT } from "./hosted-tenant.ts";
+import { env, HOUR, harness, openTenant, personRequests, RESULT } from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
@@ -26,13 +26,15 @@ const rowOf = async ({ turnId }: Turn): Promise<Row | undefined> =>
     ).run()
   ).results[0] as Row | undefined;
 
-const rowOnceCopied = async (turn: Turn): Promise<Row> => {
+const once = async <Found>(look: () => Promise<Found | undefined | false>): Promise<Found> => {
   for (;;) {
-    const row = await rowOf(turn);
-    if (row !== undefined) return row;
+    const found = await look();
+    if (found !== undefined && found !== false) return found;
     await setTimeout(50);
   }
 };
+
+const rowOnceCopied = (turn: Turn): Promise<Row> => once(() => rowOf(turn));
 
 const openOld = async (id: string) => {
   const opened = await openTenant(id, [id]);
@@ -104,7 +106,7 @@ test("a release gives every old turn its row and its numbered files, which read 
   assert.deepEqual([await filesOf(`${id}/lines/`), await filesOf(`${id}/transcripts/`)], [[], []]);
 });
 
-test("a turn whose old files are gone gets a row without files, and the job goes on after an overloaded table", async (t) => {
+test("a turn that misses an old file gets no row and reads as before, and the job goes on after refusals", async (t) => {
   const id = "old-gone";
   const { tenant, channel, runTurn, goOn, read, release, sessionOf } = await openOld(id);
   t.after(channel.close);
@@ -114,38 +116,83 @@ test("a turn whose old files are gone gets a row without files, and the job goes
   const kept = await runTurn("Old", said(6, 1));
   await env.STORE.delete(oldest);
   await release();
+  await tenant().failNext("Archive");
+  await sessionOf(gone.sessionId);
   await tenant().failNext("Table");
   await sessionOf(gone.sessionId);
-  const { file_count, last_line_seq, is_copied } = await rowOnceCopied(gone);
-  assert.deepEqual({ file_count, last_line_seq, is_copied }, { file_count: 0, last_line_seq: 0, is_copied: 1 });
   assert.equal((await rowOnceCopied(kept)).file_count, 1);
+  await once(async () => (await tenant().copiesEnded()) === 2);
+  assert.equal(await rowOf(gone), undefined);
+  assert.deepEqual(await filesOf(`${id}/lines/${gone.turnId}/`), []);
   assert.deepEqual(
     (await read(gone, "after=0")).lines.map(({ text }) => text),
     [...said(3, 2), RESULT, ...said(6, 1), RESULT],
   );
 });
 
-test("a session that is deleted while its turn is copied leaves nothing, and an older run of the job stops", async (t) => {
-  const id = "old-deleted";
-  const { tenant, call, channel, runTurn } = await openOld(id);
+for (const [ending, step] of [
+  ["goes on", "Free"],
+  ["stops after it and is delivered again", "Fail"],
+] as const)
+  test(`a session deleted while a copy writes a file leaves nothing when the copy ${ending}`, async (t) => {
+    const id = `old-deleted-${step.toLowerCase()}`;
+    const { tenant, call, channel, runTurn, release, sessionOf } = await openOld(id);
+    t.after(channel.close);
+    const turn = await runTurn("Old", said(1, 2));
+    await release();
+    await tenant().setCopyStep("Hold");
+    await sessionOf(turn.sessionId);
+    await once(() => tenant().copyIsHeld());
+    await call("deleteSession", { sessionId: turn.sessionId });
+    assert.deepEqual(await filesOf(`${id}/`).then((keys) => keys.filter((key) => key.includes(turn.turnId))), []);
+    await tenant().setCopyStep(step);
+    await once(async () => (await tenant().copiesEnded()) === 1);
+    assert.deepEqual([await filesOf(`${id}/lines/`), await rowOf(turn)], [[], undefined]);
+  });
+
+test("a job whose message is lost goes on at a later start of the tenant's object, without a release", async (t) => {
+  const id = "old-lost";
+  const { tenant, channel, runTurn, goOn, release, sessionOf } = await openOld(id);
   t.after(channel.close);
-  const { sessionId, turnId } = await runTurn("Old", said(1, 2));
-  const turn: OldTurn = {
-    tenantId: id,
-    sessionId,
-    turnId,
-    hostId: id,
-    harness: "ClaudeCode",
-    firstLineSeq: 1,
-    lastLineSeq: 3,
-    endedAt: 1,
+  const first = await runTurn("Old", said(1, 1));
+  await goOn(first);
+  const second = await runTurn("Old", said(3, 1));
+  await release();
+  await tenant().failNext("Copy", 2);
+  await sessionOf(first.sessionId);
+  await setTimeout(500);
+  assert.equal(await rowOf(first), undefined);
+  await tenant().pass(7 * HOUR);
+  await tenant()
+    .reset()
+    .catch(() => undefined);
+  await sessionOf(first.sessionId);
+  await rowOnceCopied(first);
+  await rowOnceCopied(second);
+});
+
+test("a turn that failed ten times loses its half copy, keeps its old files and lets the job go on", async (t) => {
+  const id = "old-failed";
+  const { channel, runTurn } = await openOld(id);
+  t.after(channel.close);
+  const ids = await runTurn("Old", said(1, 2));
+  const old = await filesOf(`${id}/transcripts/`);
+  const lines = { firstLineSeq: 1, lastLineSeq: 3 };
+  const turn: OldTurn = { tenantId: id, ...ids, hostId: id, harness: "ClaudeCode", ...lines, endedAt: 1 };
+  let told = 0;
+  const oldTurnCopied = async (): Promise<void> => {
+    told += 1;
   };
-  await copyTranscript(env as unknown as TranscriptStores, turn);
-  assert.equal((await rowOf(turn))?.file_count, 1);
-  await call("deleteSession", { sessionId });
-  await copyTranscript(env as unknown as TranscriptStores, turn);
-  const older = { tenantId: id, run: "older", after: "" };
-  assert.equal(await tenant().nextOldTurn(older), null);
-  await tenant().oldTurnCopied(older, turn);
-  assert.deepEqual([await filesOf(`${id}/lines/`), await rowOf(turn)], [[], undefined]);
+  const stores = { DB: env.DB, STORE: env.STORE } as unknown as TranscriptStores;
+  const deliver = (attempt: number): Promise<void> =>
+    copyOldTurn(
+      { ...stores, TENANT: { getByName: () => ({ oldTurnCopied }) } },
+      { tenantId: id, workId: "copy", work: { type: "CopyTurn", run: "run", turn } },
+      attempt,
+    );
+  await deliver(10);
+  assert.equal((await rowOf(ids))?.file_count, 1);
+  await deliver(11);
+  assert.deepEqual([await rowOf(ids), await filesOf(`${id}/lines/`)], [undefined, []]);
+  assert.deepEqual([await filesOf(`${id}/transcripts/`), told], [old, 2]);
 });
