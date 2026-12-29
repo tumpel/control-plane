@@ -20,6 +20,7 @@ import {
   deliveryPrompt,
   subscriptionPrompt,
 } from "./delivery-prompt.ts";
+import { type FoldCandidate, foldPrompts, type PromptFragment, withGoal } from "./fold-prompt.ts";
 import type { HostRecord } from "./hosts";
 import { newId } from "./id.ts";
 import { keyset, orderedBy, PAGE_LIMIT, pageOf, searched, TIMESTAMP_ORDER } from "./paging.ts";
@@ -773,6 +774,22 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   protected sentTogether(turn: TurnRecord): TurnRecord[] {
     return this.withFolded(turn).filter(({ details }) => details.subscription === undefined);
+  }
+
+  protected async textTogether(turn: TurnRecord): Promise<PromptText> {
+    const read = this.sentTogether(turn).map(async (each): Promise<PromptFragment> => {
+      const { prompt, goal = null } = await this.textOf(each);
+      return { turnId: each.turnId, source: this.promptSource(each.turnId), prompt, goal };
+    });
+    const [first, ...rest] = await Promise.all(read);
+    if (first === undefined) throw new Error(`turn ${turn.turnId} is sent again without a prompt`);
+    const [head, goal] =
+      first.turnId === turn.turnId ? [first, first.goal ?? undefined] : [{ ...first, prompt: withGoal(first) }];
+    const next = (): FoldCandidate | null => {
+      const fragment = rest.shift();
+      return fragment === undefined ? null : { fragment, accept: () => undefined };
+    };
+    return { prompt: foldPrompts(head, next, (prompt) => prompt, Infinity), goal };
   }
 
   protected deliverAgain(turn: TurnRecord, now: number): boolean {

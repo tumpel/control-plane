@@ -399,7 +399,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       const sendFailed = (error: unknown): void => {
         if (ring === undefined || ring.lastTry) this.resendFailed(resend, error);
       };
-      await Promise.all([hosts, this.textTogether(this.sentTogether(resend.turn))]).then(
+      await Promise.all([hosts, this.textTogether(resend.turn)]).then(
         ([records, send]) => this.resend(tenantId, resend, send, records, now, sendFailed, ring),
         (error: unknown) => {
           sendFailed(error);

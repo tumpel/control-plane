@@ -39,7 +39,7 @@ type LocalEnv = {
       OldTurns & {
         handle(request: object): Promise<object>;
         failNext(
-          failure: "Depth" | "Read" | "Lookup" | "Queue" | "Archive" | "Clock" | "Table" | "Judge" | "Write",
+          failure: "Depth" | "Read" | "Lookup" | "Queue" | "Archive" | "Clock" | "Table" | "Judge",
           failures?: number,
         ): Promise<void>;
         setCopyStep(step: "Free" | "Hold" | "Fail" | "RefuseSecondFile"): Promise<void>;
@@ -49,7 +49,7 @@ type LocalEnv = {
         copiesEnded(): Promise<number>;
         takeQueued(): Promise<WorkMessage[]>;
         takeListed(): Promise<string[]>;
-        takeWritten(): Promise<string[]>;
+        refuseWrites(owner: string): Promise<void>;
         takeHeard(): Promise<string[]>;
         takeTold(): Promise<Told[]>;
         ringForReal(): Promise<void>;

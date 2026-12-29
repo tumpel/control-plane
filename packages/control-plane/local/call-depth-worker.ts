@@ -82,7 +82,7 @@ export default {
   queue: (batch, env) => live.queue(retriedAtOnce(batch), { ...env, STORE: holding(listing(env.STORE)) }),
 } satisfies ExportedHandler<Env>;
 
-type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Archive" | "Clock" | "Table" | "Judge" | "Write";
+type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Archive" | "Clock" | "Table" | "Judge";
 type Told = { name: string; dueAt?: string; cron?: string; work?: WorkMessage["work"] };
 type Step = "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row" | "Write";
 type Reset = { messageType: string; when: "Before" | "After" };
@@ -175,7 +175,7 @@ export class Tenant extends LiveTenant {
   private queued: WorkMessage[] = [];
   private heard: string[] = [];
   private told: Told[] = [];
-  private putKeys: string[] = [];
+  private refusedWrite: string | null = null;
   private ringsForReal = false;
   private deletionDelays: (number | undefined)[] = [];
   private failure: Failure | null = null;
@@ -202,9 +202,8 @@ export class Tenant extends LiveTenant {
         if (name === "get" && this.fails("Read")) return () => Promise.reject(new Error(READ_DEPTH_REACHED));
         if (name === "put")
           return async (key: string, value: string, options?: R2PutOptions) => {
-            this.putKeys.push(key);
             await this.reach("Write");
-            if (this.fails("Write")) throw new Error("the store refuses");
+            if (this.refusedWrite !== null && key.includes(this.refusedWrite)) throw new Error("the store refuses");
             return store.put(key, value, options);
           };
         return Reflect.get(store, name).bind(store);
@@ -322,8 +321,8 @@ export class Tenant extends LiveTenant {
     return this.heard.splice(0);
   }
 
-  takeWritten(): string[] {
-    return this.putKeys.splice(0);
+  refuseWrites(owner: string): void {
+    this.refusedWrite = owner;
   }
 
   takeListed(): string[] {

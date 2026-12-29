@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { after, type TestContext, test } from "node:test";
 import { newId } from "../src/id.ts";
-import { turnPromptKey } from "../src/prompts.ts";
 import { MINUTE, openCrew, PERSON, promptFilesOf, removeSession, wakeSubscriptions } from "./foreman-crew.ts";
 import { harness, supervisorApi } from "./hosted-tenant.ts";
 
@@ -110,7 +109,7 @@ test("prompts that ran together all run again after the plan limit, and the deli
   await fail(job);
   await wakeSubscriptions(tenant);
   const prompts = ["first prompt", "second prompt"];
-  const turnIds = [await send(foreman, "first prompt"), await send(foreman, "second prompt")];
+  const turnIds = [await send(foreman, "first prompt", { goal: "all green" }), await send(foreman, "second prompt")];
   await complete({ sessionId: foreman, turnId: busy, prompt: "" });
   const together = await claimOffer();
   assert.match(together.prompt, /The plan[\s\S]*first prompt[\s\S]*second prompt/);
@@ -121,7 +120,7 @@ test("prompts that ran together all run again after the plan limit, and the deli
   assert.ok(resend?.work && resend.dueAt);
   await tenant().due(resend.work, resend.dueAt, false);
   const again = await claimOffer();
-  assert.match(again.prompt, /first prompt[\s\S]*second prompt/);
+  assert.match(again.prompt, /^Prompt from [\s\S]*first prompt\nGoal of this prompt: all green[\s\S]*second prompt/);
   assert.ok(!again.prompt.includes("The plan"));
   for (const prompt of prompts) assert.equal(again.prompt.split(prompt).length, 2);
   assert.deepEqual(await Promise.all(turnIds.map(async (turnId) => (await readTurn(turnId)).prompt)), prompts);
@@ -133,61 +132,55 @@ test("prompts that ran together all run again after the plan limit, and the deli
   assert.ok(!delivered.prompt.includes("second prompt"));
 });
 
-test("only the prompts that run now are written, and a stop outlives a refused write", async (t) => {
+test("a refused write holds up no other prompt and loses no stop, also after a restart", async (t) => {
   const { tenant, call, claimOffer, complete, startJob, at, readTurn, send, channel } = await openSigned(t, "taken");
   const job = await startJob();
-  const next = await send(job.sessionId, "next");
-  const other = await send(job.sessionId, "other model", { model: "opus" });
-  await tenant().takeWritten();
+  const next = await send(job.sessionId, "a".repeat(50_000));
+  const other = await send(job.sessionId, "b".repeat(49_950));
+  await tenant().refuseWrites(other);
   await complete(job);
   const ran = await claimOffer();
-  assert.equal(ran.turnId, next);
-  const written = await tenant().takeWritten();
-  assert.deepEqual(
-    written.filter((key) => key.includes("/prompts/")),
-    [turnPromptKey("taken", next)],
-  );
-
+  assert.deepEqual([ran.turnId, ran.prompt], [next, "a".repeat(50_000)]);
   assert.equal((await channel().next("TurnStart")).turnId, other);
-  await tenant().failNext("Write");
+
   await assert.rejects(call("cancelTurn", { turnId: other, cancelledBy: "a person", now: await at() }));
-  await call("getSession", { sessionId: job.sessionId });
-  assert.equal((await readTurn(other)).prompt, "other model");
-  assert.deepEqual((await channel().next("TurnStop")).turnIds, [other]);
+  await assert.rejects(tenant().reset());
+  const waiting = [{ turnId: other, prompt: "b".repeat(49_950) }];
+  await channel().send({ type: "TurnReady", sessionId: job.sessionId, waiting });
+  assert.deepEqual((await channel().next("TurnNotWanted")).turnIds, [other]);
+  const { state, prompt } = await readTurn(other);
+  assert.deepEqual([state, prompt], ["Failed", "b".repeat(49_950)]);
 });
 
-test("a wake trigger that goes while its set is written gets a file, and a refused write leaves none", async (t) => {
+test("a wake set whose last write is refused, after a wake went meanwhile, leaves no file behind", async (t) => {
   const id = "raced";
   const { tenant, call, store, foreman, at } = await openSigned(t, id);
   const source = { kind: "GitHub", event: "status", conditions: [] };
-  const by = { principalId: "principal", caller: PERSON, now: await at() };
-  const wakes = (...prompts: string[]) =>
+  const setWakes = async (triggers: { triggerId: string; prompt: string }[]) =>
     call("setWakeTriggers", {
       sessionId: foreman,
       wakeName: "pr-1",
-      triggers: prompts.map((prompt) => ({ triggerId: newId(), source, prompt })),
-      ...by,
+      triggers: triggers.map((trigger) => ({ ...trigger, source })),
+      principalId: "principal",
+      caller: PERSON,
+      now: await at(),
     });
-  await wakes("kept");
-  const [{ triggerId } = assert.fail("no wake")] = (await store(
-    "SELECT trigger_id AS triggerId FROM wake_triggers",
-  )) as {
-    triggerId: string;
-  }[];
+  const [held, repeated, added] = [newId(), newId(), newId()];
+  await setWakes([{ triggerId: held, prompt: "kept" }]);
+  await tenant().refuseWrites(repeated);
   await tenant().hold("Write");
-  const set = wakes("kept", "new");
+  const set = assert.rejects(
+    setWakes([
+      { triggerId: repeated, prompt: "kept" },
+      { triggerId: added, prompt: "new" },
+    ]),
+  );
   await tenant().reached();
-  await call("deleteTrigger", { triggerId, now: await at() });
+  await call("deleteTrigger", { triggerId: held, now: await at() });
+  await tenant().takeDeletionDelays();
   await tenant().release();
   await set;
-  const rows = "SELECT json_extract(details, '$.prompt') AS prompt FROM wake_triggers";
-  assert.deepEqual(await store(rows), [{ prompt: "" }, { prompt: "" }]);
-
-  const before = await promptFilesOf(id);
-  await tenant().takeDeletionDelays();
-  await tenant().failNext("Write");
-  await assert.rejects(wakes("one", "two"));
+  assert.deepEqual(await store("SELECT * FROM wake_triggers"), []);
   await call("getSession", { sessionId: foreman });
   assert.equal((await tenant().takeDeletionDelays()).length, 2);
-  assert.equal((await promptFilesOf(id)).length, before.length + 1);
 });
