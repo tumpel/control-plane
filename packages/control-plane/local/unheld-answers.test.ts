@@ -119,11 +119,8 @@ test("a turn that ends in the request of another host gets its prompt from its o
   await tenant().pass(LIFETIME_MS);
   await atOnce(host.beat(NOTHING_HELD));
   assert.equal((await turnOf(waiting.turnId)).state, "Failed");
-  const held = { sessionIds: [lead.sessionId], turnIds: [lead.turnId] };
-  await atOnce(keeper.beat(held));
   await assert.rejects(tenant().reset());
-  line.answers = true;
-  await keeper.beat(held);
-  await atOnce(keeper.next("TurnStop"));
+  await keeper.ready(lead.sessionId, lead.boxId);
+  assert.deepEqual((await keeper.next("TurnNotWanted")).turnIds, [waiting.turnId]);
   assert.equal((await turnOf(waiting.turnId)).prompt, waiting.prompt);
 });

@@ -1,4 +1,3 @@
-import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
 import { and, asc, count, eq, ne } from "drizzle-orm";
 import { errorOf } from "./backoff.ts";
 import type { HostOrder, OrderAnswer, TurnReady } from "./channel/protocol.ts";
@@ -24,24 +23,19 @@ export type Given<Stored> =
   | { kind: "Unanswered"; answer: Exclude<OrderAnswer, { type: "OrderTaken" }> | OrderUnanswered };
 
 const NOT_ASKED = "{}";
-const LEFT = "leftTurns/";
 
 const toLineTurn = ({ asked: _, ...row }: typeof lineTurns.$inferSelect): LineTurn => ({
   ...row,
   sender: JSON.parse(row.sender),
 });
 
-type LeftTurn = { turnId: string; hostId: string; since: number };
-type StorePrompts = (waiting: Extract<OrderAnswer, { type: "LineTurns" }>["waiting"]) => Promise<void>;
-type LineStorage = DurableStorage & Pick<DurableObjectStorage, "kv">;
-
 export class HostLine {
-  private readonly storage: () => LineStorage;
+  private readonly storage: () => DurableStorage;
   private readonly host: (hostId: string) => HostOrders;
   private readonly storing = new Map<string, Promise<unknown>>();
-  private left: LeftTurn[] = [];
+  private left: { turnId: string; hostId: string; since: number }[] = [];
 
-  constructor(storage: () => LineStorage, host: (hostId: string) => HostOrders) {
+  constructor(storage: () => DurableStorage, host: (hostId: string) => HostOrders) {
     this.storage = storage;
     this.host = host;
   }
@@ -121,7 +115,6 @@ export class HostLine {
   leave(turns: LineTurn[], since: number): void {
     this.take(turns.map(({ turnId }) => turnId));
     this.left.push(...turns.map(({ turnId, hostId }) => ({ turnId, hostId, since })));
-    for (const { turnId, hostId } of turns) this.storage().kv.put(`${LEFT}${hostId}/${turnId}`, turnId);
   }
 
   async order(hostId: string, order: HostOrder, since: number): Promise<OrderAnswer | OrderUnanswered> {
@@ -162,22 +155,12 @@ export class HostLine {
     return kept;
   }
 
-  tellHosts(storePrompts: StorePrompts, only: string | undefined): Promise<void> {
-    const told = this.left.filter(({ hostId }) => only === undefined || hostId === only);
-    this.left = this.left.filter((turn) => !told.includes(turn));
-    return this.readLeft(storePrompts, told);
-  }
-
-  readKept(storePrompts: StorePrompts, hostId: string): Promise<void> {
-    const since = Date.now();
-    const kept = [...this.storage().kv.list<string>({ prefix: `${LEFT}${hostId}/` })];
-    return this.readLeft(
-      storePrompts,
-      kept.map(([, turnId]) => ({ turnId, hostId, since })),
-    );
-  }
-
-  private async readLeft(storePrompts: StorePrompts, left: LeftTurn[]): Promise<void> {
+  async tellHosts(
+    storePrompts: (waiting: Extract<OrderAnswer, { type: "LineTurns" }>["waiting"]) => Promise<void>,
+    only: string | undefined,
+  ): Promise<void> {
+    const left = this.left.filter(({ hostId }) => only === undefined || hostId === only);
+    this.left = this.left.filter((turn) => !left.includes(turn));
     const calls = new Map(left.map(({ hostId, since }) => [`${hostId}/${since}`, { hostId, since }]));
     await Promise.all(
       [...calls.values()].map(async ({ hostId, since }) => {
@@ -187,7 +170,6 @@ export class HostLine {
           const read = await this.order(hostId, { type: "LineRead", turnIds }, since);
           if (read.type !== "LineTurns") return;
           await storePrompts(read.waiting);
-          for (const turnId of turnIds) this.storage().kv.delete(`${LEFT}${hostId}/${turnId}`);
           await this.order(hostId, { type: "TurnStop", turnIds }, Date.now());
         }
       }),

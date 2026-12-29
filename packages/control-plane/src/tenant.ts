@@ -639,7 +639,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
         });
       case "SessionStepDue":
         await this.takeDueStep(tenantId, now, work.sessionId);
-        return this.offerNext(tenantId, work.sessionId);
+        return this.offerHeld(tenantId, [work.sessionId]);
       case "ResendDue":
         return this.resendDue(tenantId, now, { only: work.sessionId, dueAt, lastTry });
       case "LimitWakeDue":
@@ -711,7 +711,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
         reportedHealthDetail: report.healthDetail,
       });
     });
-    this.ctx.waitUntil(this.readKeptTurns(hostId));
     const { stored, memory } = splitTurnMemory(report.telemetry);
     if (memory.length > 0) recordTurnMemory(this.tenantDb, hostId, memory);
     await this.telemetry.keep(this.env.WORK, tenantId, hostId, report.sentAt, stored);
@@ -919,7 +918,9 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   private async finish(): Promise<void> {
     const tenantId = this.tenantName();
     const sender = requestHost();
-    await this.tellHosts(sender);
+    const told = this.tellHosts(sender);
+    this.ctx.waitUntil(this.tellHosts());
+    await told;
     await this.advanceDrains(tenantId, Date.now());
     await (sender === undefined ? this.offerDue(tenantId) : this.releaseRooms(tenantId));
     this.wakeEvents();

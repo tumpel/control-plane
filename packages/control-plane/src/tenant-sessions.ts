@@ -2801,10 +2801,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return heard === undefined || heard.present === 0;
   }
 
-  private waitingTurn(hostId: string, only?: string): TurnRow | undefined {
+  private waitingTurn(hostId: string): TurnRow | undefined {
     return this.records
       .openSessions(hostId)
-      .filter(({ sessionId }) => only === undefined || sessionId === only)
       .filter((session) => session.state === "Starting" || session.state === "Running")
       .flatMap((session) => {
         const [head] = this.inFlightOf(session);
@@ -2818,22 +2817,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .sort((a, b) => a.created_at - b.created_at)[0];
   }
 
-  protected async offerNext(tenantId: string, sessionId: string): Promise<void> {
-    const session = this.records.session(sessionId);
-    if (session !== null) await this.offerRoomed(tenantId, session.hostId, "Wait", sessionId);
-    await this.offerHeld(tenantId, [sessionId]);
-  }
-
-  private async offerRoomed(
-    tenantId: string,
-    hostId: string,
-    onShort: "Wait" | "Release",
-    only?: string,
-  ): Promise<void> {
+  private async offerRoomed(tenantId: string, hostId: string, onShort: "Wait" | "Release"): Promise<void> {
     for (;;) {
-      if (this.waitingTurn(hostId, only) === undefined) return;
+      if (this.waitingTurn(hostId) === undefined) return;
       const host = await this.hostEntry(tenantId, hostId);
-      const turn = this.waitingTurn(hostId, only);
+      const turn = this.waitingTurn(hostId);
       if (turn === undefined) return;
       const session = toSessionRow(this.records.presentSession(turn.session_id));
       const [usage] = this.hostUsageWithout(tenantId, session.session_id, hostId);
@@ -2842,7 +2830,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const short = shortOf(usage, host, box);
       if (short === null) {
         await this.offer(tenantId, session, turn);
-        if (this.waitingTurn(hostId, only)?.turn_id === turn.turn_id) return;
+        if (this.waitingTurn(hostId)?.turn_id === turn.turn_id) return;
         continue;
       }
       if (onShort === "Wait" || this.stoppingOn(hostId) || keepsPausedWait(host, usage, box)) return;
@@ -5313,14 +5301,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.line.tellHosts((waiting) => this.storePrompts(waiting), only);
   }
 
-  protected async readKeptTurns(hostId: string): Promise<void> {
-    await this.line
-      .readKept((waiting) => this.storePrompts(waiting), hostId)
-      .catch((error: unknown) => {
-        console.error(`PromptUnread: host ${hostId} is asked again at its next report: ${errorOf(error).message}`);
-      });
-  }
-
   private async offerElsewhere(tenantId: string, session: SessionRow, turn: TurnRow): Promise<void> {
     const now = Date.now();
     const movable = this.unsnapshottedTurns(session.session_id).length === 0;
@@ -5369,7 +5349,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.discardLeftDisk(session.session_id, hostId);
     await this.discardBox(session.session_id, session.host_id, session.box_id);
     if (placement.evict.length > 0) return this.offerAfter(tenantId, moved, turn, placement.evict);
-    this.queueNext(session.session_id);
+    this.queueRoom(hostId);
   }
 
   private keptDisk(sessionId: string): { hostId: string; boxId: string } | undefined {
