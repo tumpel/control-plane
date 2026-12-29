@@ -1,6 +1,6 @@
 import type { D1Database, R2Bucket } from "@cloudflare/workers-types/index.ts";
 import { HarnessSchema } from "@tumpel/schemas";
-import { and, asc, eq, gt, inArray, lte } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, lt, lte } from "drizzle-orm";
 import { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { turnTranscripts } from "./db/central-schema.ts";
@@ -33,15 +33,8 @@ const OldTurnSchema = z.object({
 });
 export type OldTurn = z.infer<typeof OldTurnSchema>;
 
-const CopyTurnSchema = z.object({
-  type: z.literal("CopyTurn"),
-  run: z.string(),
-  turn: OldTurnSchema.nullable(),
-  others: z.array(OldTurnSchema).optional(),
-});
+const CopyTurnSchema = z.object({ type: z.literal("CopyTurn"), run: z.string(), turn: OldTurnSchema.nullable() });
 export type CopyTurn = z.infer<typeof CopyTurnSchema>;
-
-export const turnsOf = ({ turn, others = [] }: CopyTurn): OldTurn[] => (turn === null ? [] : [turn, ...others]);
 
 const DiscardCopySchema = z.object({ type: z.literal("DiscardCopy"), turn: OldTurnSchema });
 export type CopyWork = CopyTurn | z.infer<typeof DiscardCopySchema>;
@@ -57,14 +50,6 @@ export interface OldTurns {
   oldTurnCopied(copy: CopyTurn, givesUp: boolean): Promise<void>;
 }
 
-export interface CopyLane {
-  copy(turns: OldTurn[], attempt: number): Promise<void>;
-}
-
-export const TURNS_PER_COPY = 150;
-const LANES = 12;
-const LANE_MS = 600_000;
-const LINES_A_TURN_COSTS = 15;
 const TURNS_PER_READ = 1000;
 const TENANT_MS = 30_000;
 const TRIES = 8;
@@ -73,13 +58,19 @@ const BYTES_PER_FILE = 262_144;
 const LOOKS_AT_ONCE = 6;
 const KEYS_PER_DELETE = 1000;
 
-export const endedAfter = (storage: DurableStorage, after: string, limit: number): string[] =>
-  durableDb(storage, { turnRecords })
+export const RANGES = ["", ..."123456789abcdef"];
+
+export const rangeOf = (turnId: string): string => RANGES.findLast((start) => turnId >= start) ?? "";
+
+export const endedAfter = (storage: DurableStorage, after: string, limit: number): string[] => {
+  const end = RANGES.find((start) => start > after);
+  return durableDb(storage, { turnRecords })
     .select({ turnId: turnRecords.turnId })
     .from(turnRecords)
     .where(
       and(
         gt(turnRecords.turnId, after),
+        end === undefined ? undefined : lt(turnRecords.turnId, end),
         inArray(turnRecords.state, ["Completed", "Failed"]),
         gt(turnRecords.lineCount, 0),
       ),
@@ -88,6 +79,7 @@ export const endedAfter = (storage: DurableStorage, after: string, limit: number
     .limit(limit)
     .all()
     .map(({ turnId }) => turnId);
+};
 
 const withRow = async (db: D1Database, tenantId: string, after: string, last: string): Promise<Set<string>> => {
   const { turnId } = turnTranscripts;
@@ -99,19 +91,17 @@ const withRow = async (db: D1Database, tenantId: string, after: string, last: st
   return new Set((await rowsOf(rows)).map((row) => row.turnId));
 };
 
-export const oldTurnsAfter = async (
+export const oldTurnAfter = async (
   storage: DurableStorage,
   records: TenantRecords,
   db: D1Database | null,
   tenantId: string,
   after: string,
-  limit: number,
-): Promise<OldTurn[]> => {
-  const turns: OldTurn[] = [];
+): Promise<OldTurn | null> => {
   for (let at = after; ; ) {
     const ended = endedAfter(storage, at, TURNS_PER_READ);
     const last = ended.at(-1);
-    if (last === undefined) return turns;
+    if (last === undefined) return null;
     const stored = db === null ? new Set<string>() : await withRow(db, tenantId, at, last);
     for (const each of ended) {
       const turn = stored.has(each) ? null : records.turn(each);
@@ -120,8 +110,7 @@ export const oldTurnsAfter = async (
       const harness = HarnessSchema.parse(records.presentSession(sessionId).harness);
       const before = records.linesBefore(turn);
       const lines = { firstLineSeq: before + 1, lastLineSeq: before + lineCount };
-      turns.push({ tenantId, sessionId, turnId, hostId, harness, ...lines, endedAt });
-      if (turns.length === limit) return turns;
+      return { tenantId, sessionId, turnId, hostId, harness, ...lines, endedAt };
     }
     at = last;
   }
@@ -129,36 +118,49 @@ export const oldTurnsAfter = async (
 
 type OldFile = { storageKey: string; firstLineSeq: number; lastLineSeq: number; size: number };
 
-const fileEndingAt = async (store: R2Bucket, turn: OldTurn, lastLineSeq: number): Promise<OldFile | null> => {
-  const { tenantId, sessionId, turnId } = turn;
-  const look = async (firstLineSeq: number): Promise<OldFile | null> => {
-    const storageKey = chunkKey(tenantId, sessionId, turnId, firstLineSeq, lastLineSeq);
-    const head = await fromStore(store.head(storageKey));
-    return head && { storageKey, firstLineSeq, lastLineSeq, size: head.size };
-  };
-  const earliest = Math.max(turn.firstLineSeq, lastLineSeq - LINES_PER_FILE + 1);
-  for (let first = lastLineSeq; first >= earliest; first -= LOOKS_AT_ONCE) {
-    const looks = Array.from({ length: Math.min(LOOKS_AT_ONCE, first - earliest + 1) }, (_, back) =>
-      look(first - back),
-    );
-    const found = (await Promise.all(looks)).find((file) => file !== null);
-    if (found) return found;
-  }
-  return null;
-};
+const likelyFiles = (last: number): [number, number][] => [
+  [last, 1],
+  [last, 2],
+  [last - 1, 1],
+  [last - 2, 1],
+  [last - 3, 1],
+  [last - 4, 1],
+];
+
+const filesEndingAt = (last: number): [number, number][] =>
+  Array.from({ length: LINES_PER_FILE }, (_, more) => [last, more + 1]);
 
 const oldFiles = async (store: R2Bucket, turn: OldTurn): Promise<OldFile[] | null> => {
+  const { tenantId, sessionId, turnId } = turn;
   const newestFirst: OldFile[] = [];
+  const found = new Map<number, OldFile>();
+  const looked = new Set<string>();
+  const look = async (storageKey: string, firstLineSeq: number, lastLineSeq: number): Promise<void> => {
+    looked.add(storageKey);
+    const head = await fromStore(store.head(storageKey));
+    if (head) found.set(lastLineSeq, { storageKey, firstLineSeq, lastLineSeq, size: head.size });
+  };
   for (let last = turn.lastLineSeq; last >= turn.firstLineSeq; ) {
-    const file = await fileEndingAt(store, turn, last);
-    if (file === null) {
+    const file = found.get(last);
+    if (file) {
+      newestFirst.push(file);
+      last = file.firstLineSeq - 1;
+      continue;
+    }
+    const looks = new Map<string, [number, number]>();
+    for (const [end, lines] of [...likelyFiles(last), ...filesEndingAt(last)]) {
+      const first = end - lines + 1;
+      const storageKey = chunkKey(tenantId, sessionId, turnId, first, end);
+      if (first >= turn.firstLineSeq && !looked.has(storageKey)) looks.set(storageKey, [first, end]);
+      if (looks.size === LOOKS_AT_ONCE) break;
+    }
+    if (looks.size === 0) {
       console.error(
-        `TranscriptNotCopied: turn ${turn.turnId} of tenant ${turn.tenantId} has no old file that ends at line ${last}, and stays with today's reader`,
+        `TranscriptNotCopied: turn ${turnId} of tenant ${tenantId} has no old file that ends at line ${last}, and stays with today's reader`,
       );
       return null;
     }
-    newestFirst.push(file);
-    last = file.firstLineSeq - 1;
+    await Promise.all([...looks].map(([storageKey, [first, end]]) => look(storageKey, first, end)));
   }
   return newestFirst.toReversed();
 };
@@ -225,41 +227,20 @@ const discardCopy = async ({ DB, STORE }: TranscriptStores, turn: OldTurn): Prom
     await fromStore(STORE.delete(written.slice(at, at + KEYS_PER_DELETE)));
 };
 
-export const copyTranscripts = async (
-  stores: TranscriptStores,
-  turns: readonly OldTurn[],
-  attempt: number,
-): Promise<void> => {
-  for (const turn of turns)
-    await copyTranscript(stores, turn).catch((error: unknown) => {
-      if (attempt <= TRIES) throw error;
-      console.error(
-        `TranscriptNotCopied: turn ${turn.turnId} of tenant ${turn.tenantId} failed ${attempt} times and stays with today's reader: ${errorOf(error).message}`,
-      );
-    });
-};
-
-const linesOf = ({ firstLineSeq, lastLineSeq }: OldTurn): number => lastLineSeq - firstLineSeq + 1;
-
-export const inLanes = (turns: readonly OldTurn[]): OldTurn[][] => {
-  const lanes = Array.from({ length: Math.min(LANES, turns.length) }, () => ({ cost: 0, turns: [] as OldTurn[] }));
-  for (const turn of turns.toSorted((one, other) => linesOf(other) - linesOf(one))) {
-    const lane = lanes.reduce((least, each) => (each.cost < least.cost ? each : least));
-    lane.turns.push(turn);
-    lane.cost += LINES_A_TURN_COSTS + linesOf(turn);
-  }
-  return lanes.map((lane) => lane.turns);
-};
-
 export const takeCopyWork = async (
   env: TranscriptStores & { TENANT: { getByName(tenantId: string): OldTurns } },
-  copier: CopyLane,
   { tenantId, work }: CopyMessage,
   attempt: number,
 ): Promise<void> => {
+  const { turn } = work;
   if (work.type === "DiscardCopy") return discardCopy(env, work.turn);
-  const lanes = inLanes(turnsOf(work)).map((turns) => within(LANE_MS, "a copy lane", copier.copy(turns, attempt)));
-  const failed = (await Promise.allSettled(lanes)).find((lane) => lane.status === "rejected");
-  if (failed) throw failed.reason;
-  await within(TENANT_MS, "the tenant", env.TENANT.getByName(tenantId).oldTurnCopied(work, attempt > TRIES));
+  const givesUp = attempt > TRIES;
+  if (turn !== null)
+    await copyTranscript(env, turn).catch((error: unknown) => {
+      if (!givesUp) throw error;
+      console.error(
+        `TranscriptNotCopied: turn ${turn.turnId} of tenant ${tenantId} failed ${attempt} times and stays with today's reader: ${errorOf(error).message}`,
+      );
+    });
+  await within(TENANT_MS, "the tenant", env.TENANT.getByName(tenantId).oldTurnCopied(work, givesUp));
 };

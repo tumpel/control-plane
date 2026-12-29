@@ -1001,7 +1001,16 @@ export class TenantRecords {
 
   linesBefore({ sessionId, details }: TurnRecord): number {
     const db = this.db();
-    const turns = turnsBack(db, sessionId, details.previousTurnId);
+    const columns = {
+      lineCount: sql<number>`line_count`.as("line_count"),
+      earlierTurnId: sql<string | null>`earlier_turn_id`.as("earlier_turn_id"),
+    };
+    const turns = db.$with("back", columns).as(sql`
+      SELECT line_count, json_extract(details, '$.previousTurnId') AS earlier_turn_id
+      FROM ${turnRecords} WHERE turn_id = ${details.previousTurnId ?? null} AND session_id = ${sessionId}
+      UNION ALL
+      SELECT earlier.line_count, json_extract(earlier.details, '$.previousTurnId')
+      FROM back JOIN ${turnRecords} AS earlier ON earlier.turn_id = back.earlier_turn_id`);
     const lines = sql<number>`coalesce(sum(${turns.lineCount}), 0)`;
     return db.with(turns).select({ lines }).from(turns).get()?.lines ?? 0;
   }

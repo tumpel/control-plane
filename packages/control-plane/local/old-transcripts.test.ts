@@ -60,10 +60,10 @@ const openOld = async (id: string) => {
     const answer = await request(`/v1/sessions/${sessionId}/transcript?limit=1000&maxBytes=1048576&${query}`, {});
     return (await answer.json()) as { lines: { text: string }[] };
   };
-  const release = (name = "next"): Promise<void> =>
+  const release = (): Promise<void> =>
     opened
       .tenant()
-      .reset(`${name}-${id}`)
+      .reset(`next-${id}`)
       .catch(() => undefined);
   return { ...opened, channel, runTurn, goOn, read, release };
 };
@@ -173,40 +173,26 @@ test("a turn whose second file is always refused keeps its old files, the next t
   assert.deepEqual(await filesOf(`${id}/transcripts/`), []);
 });
 
-test("the release before copies only the first turn of a message, and the next message starts at the second", async (t) => {
-  const id = "old-read-before";
+test("a release takes over the one place that the release before kept, and copies every range", async (t) => {
+  const id = "old-one-place";
   const { tenant, channel, runTurn, goOn, release, sessionOf } = await openOld(id);
   t.after(channel.close);
-  const first = await runTurn("Old", said(1, 1));
-  await goOn(first);
-  const second = await runTurn("Old", said(3, 1));
-  await goOn(first);
-  const third = await runTurn("Old", said(5, 1));
+  const turns = [await runTurn("Old", said(1, 1))];
+  for (const at of [2, 3, 4, 5, 6]) {
+    await goOn(turns[0] as Turn);
+    turns.push(await runTurn("Old", said(2 * at - 1, 1)));
+  }
+  const [firstId] = turns.map(({ turnId }) => turnId).toSorted();
+  const at = turns.findIndex(({ turnId }) => turnId === firstId);
+  const place = { ...(turns[at] as Turn), tenantId: id, hostId: id, harness: "ClaudeCode" as const, endedAt: 1 };
+  const lines = { firstLineSeq: 2 * at + 1, lastLineSeq: 2 * at + 2 };
+  await tenant().keepCopyPlace({ type: "CopyTurn", run: "before", turn: { ...place, ...lines } });
   await release();
-  await tenant().setCopyStep("ReadAsBefore");
-  t.after(() => tenant().setCopyStep("Free"));
-  await sessionOf(first.sessionId);
-  await once(async () => (await tenant().copiesEnded()) === 3);
-  for (const turn of [first, second, third]) assert.equal((await rowOf(turn))?.file_count, 1);
-});
-
-test("a release while one turn of a message is done and another fails copies the other one", async (t) => {
-  const id = "old-released";
-  const { tenant, channel, runTurn, goOn, release, sessionOf } = await openOld(id);
-  t.after(channel.close);
-  const failing = await runTurn("Old", said(1, 200), said(201, 1));
-  await goOn(failing);
-  const done = await runTurn("Old", said(203, 1));
-  await release();
-  await tenant().setCopyStep("RefuseSecondFile");
-  t.after(() => tenant().setCopyStep("Free"));
-  await sessionOf(failing.sessionId);
-  await rowOnceCopied(done);
-  assert.equal(await rowOf(failing), undefined);
-  await release("newer");
-  await tenant().setCopyStep("Free");
-  await sessionOf(failing.sessionId);
-  assert.equal((await rowOnceCopied(failing)).file_count, 2);
+  await sessionOf(place.sessionId);
+  for (const [index, turn] of turns.entries()) {
+    const { first_line_seq, last_line_seq } = await rowOnceCopied(turn);
+    assert.deepEqual([first_line_seq, last_line_seq], [2 * index + 1, 2 * index + 2]);
+  }
 });
 
 for (const failure of ["Table", "Archive"] as const)

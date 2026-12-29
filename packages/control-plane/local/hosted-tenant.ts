@@ -19,7 +19,7 @@ import { sha256Hex } from "../src/crypto.ts";
 import { linkInstallation, storeApp } from "../src/github-store.ts";
 import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
 import { keyStoreOf } from "../src/key-store.ts";
-import type { OldTurns } from "../src/old-transcripts.ts";
+import type { CopyTurn, OldTurns } from "../src/old-transcripts.ts";
 import { personaFileKey } from "../src/persona-files.ts";
 import { baseManifestKey, CURRENT_RELEASE_KEY, kernelKey, rootfsKey } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
@@ -42,9 +42,10 @@ type LocalEnv = {
           failure: "Depth" | "Read" | "Lookup" | "Queue" | "Archive" | "Clock" | "Table" | "Judge",
           failures?: number,
         ): Promise<void>;
-        setCopyStep(step: "Free" | "Hold" | "Fail" | "RefuseSecondFile" | "ReadAsBefore"): Promise<void>;
+        setCopyStep(step: "Free" | "Hold" | "Fail" | "RefuseSecondFile"): Promise<void>;
         refuseDeletes(times: number): Promise<void>;
         copyIsHeld(): Promise<boolean>;
+        keepCopyPlace(place: CopyTurn): Promise<void>;
         copiesEnded(): Promise<number>;
         takeQueued(): Promise<WorkMessage[]>;
         takeListed(): Promise<string[]>;

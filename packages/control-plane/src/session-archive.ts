@@ -4,7 +4,7 @@ import { backoff, errorOf } from "./backoff.ts";
 import { durableDb } from "./db/client.ts";
 import { snapshotDeletions } from "./db/tenant-schema.ts";
 import type { Env } from "./index";
-import { type CopyLane, CopyMessageSchema, takeCopyWork } from "./old-transcripts.ts";
+import { CopyMessageSchema, takeCopyWork } from "./old-transcripts.ts";
 
 const QUEUE_BATCH_LIMIT = 100;
 
@@ -53,21 +53,18 @@ export const queueSnapshotDeletions = async (
   }
 };
 
-export const deleteSnapshots = async (batch: MessageBatch, env: Env, copier: CopyLane): Promise<void> => {
-  const copies: Promise<void>[] = [];
+export const deleteSnapshots = async (batch: MessageBatch, env: Env): Promise<void> => {
   for (const message of batch.messages) {
     const body = DeletionQueueMessageSchema.parse(message.body);
     if ("work" in body) {
-      copies.push(
-        takeCopyWork(env, copier, body, message.attempts).then(
-          () => message.ack(),
-          (error: unknown) => {
-            console.error(
-              `CopyFailed: try ${message.attempts} of ${body.work.type} for turn ${body.work.turn?.turnId ?? "to start with"} of tenant ${body.tenantId}: ${errorOf(error).message}`,
-            );
-            message.retry({ delaySeconds: backoff(5, message.attempts - 1) });
-          },
-        ),
+      await takeCopyWork(env, body, message.attempts).then(
+        () => message.ack(),
+        (error: unknown) => {
+          console.error(
+            `CopyFailed: try ${message.attempts} of ${body.work.type} for turn ${body.work.turn?.turnId ?? "to start with"} of tenant ${body.tenantId}: ${errorOf(error).message}`,
+          );
+          message.retry({ delaySeconds: backoff(5, message.attempts - 1) });
+        },
       );
       continue;
     }
@@ -87,5 +84,4 @@ export const deleteSnapshots = async (batch: MessageBatch, env: Env, copier: Cop
         },
       );
   }
-  await Promise.all(copies);
 };

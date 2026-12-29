@@ -308,7 +308,6 @@ export { EventChannel } from "./event-channel.ts";
 export { HostChannel } from "./host-channel";
 export { Tenant } from "./tenant";
 export { TenantMetrics } from "./tenant-metrics";
-export { TurnCopier } from "./turn-copier.ts";
 export { WebhookSender } from "./webhook-sender.ts";
 
 export interface Env extends SignerEnv, MetricSinkEnv {
@@ -2542,8 +2541,8 @@ export default {
       });
     }
   },
-  async queue(batch, env, ctx): Promise<void> {
-    if (batch.queue === env.SESSION_ARCHIVE_QUEUE) return deleteSnapshots(batch, env, ctx.exports.TurnCopier);
+  async queue(batch, env): Promise<void> {
+    if (batch.queue === env.SESSION_ARCHIVE_QUEUE) return deleteSnapshots(batch, env);
     await noticeRelease(
       env,
       batch.messages.map((message) => message.body),
