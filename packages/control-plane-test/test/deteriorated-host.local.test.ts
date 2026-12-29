@@ -80,8 +80,7 @@ test("a Deteriorated host gives up its idle boxes, and the next turn starts on a
 });
 
 test("a box that cannot store its snapshot stays on its Deteriorated host, which gives up the next idle box", async () => {
-  const { first, second, start, stateOf, deteriorate, suspend } =
-    await startOnDeterioratingHost("unstored-snapshot");
+  const { first, second, start, stateOf, deteriorate, suspend } = await startOnDeterioratingHost("unstored-snapshot");
   const unstored = await start("Lose the harness");
   const next = await start("Next");
   await deteriorate([unstored, next], [unstored.turnId, next.turnId]);

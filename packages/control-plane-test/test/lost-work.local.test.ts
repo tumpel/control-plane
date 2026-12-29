@@ -101,7 +101,8 @@ test("a session finds its newest work on a host that handed its turn over and lo
   await place(first.hostId, "Open");
   await send("Returned");
   const { boxId: leftId } = await handOver(other);
-  assert.equal((await other.next("BoxDiscard")).boxId, leftId);
+  const left = [await other.next("BoxDiscard"), await other.next("BoxDiscard")];
+  assert.deepEqual(new Set(left.map(({ boxId }) => boxId)), new Set([newer.boxId, leftId]));
   const returned = await claimTurn(again);
   assert.equal(returned.snapshots.at(-1)?.snapshotId, stored?.snapshotId ?? "no snapshot of the newer turn");
 

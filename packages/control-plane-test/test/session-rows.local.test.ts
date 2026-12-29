@@ -8,7 +8,7 @@ import { SessionPrebuildLayerSchema } from "@tumpel/schemas";
 import createClient from "openapi-fetch";
 import { accessCookie, startOwnTenantRun } from "./own-tenant.ts";
 import { enrolTestHost } from "./test-host.ts";
-import { claimTurn, completeTurn, finishTurn, runTurn, storeSnapshot, type TurnOffer } from "./turns.ts";
+import { claimTurn, finishTurn, runTurn, storeSnapshot, type TurnOffer } from "./turns.ts";
 
 const run = await startOwnTenantRun(import.meta.filename);
 after(() => run.ledger.clear(run.api));
