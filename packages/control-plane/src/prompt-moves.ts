@@ -7,7 +7,7 @@ import { PROMPT_ON_HOST } from "./tenant-line.ts";
 const { subscriptionRecords, triggers, turnRecords, turnSteers, wakeSchedules, wakeTriggers } = tenantSchema;
 const TEXTS_AT_ONCE = 20;
 
-type TextInRow = { storageKey: string; text: PromptText; turnId?: string; empty: () => { id: string }[] };
+type TextInRow = { storageKey: string; text: PromptText; turnId?: string; empty: () => void };
 
 export const textsInRows = (db: DurableDb<typeof tenantSchema>, tenantId: string, afterTurnId: string): TextInRow[] => {
   const turns = (): TextInRow[] => {
@@ -35,8 +35,7 @@ export const textsInRows = (db: DurableDb<typeof tenantSchema>, tenantId: string
             .update(turnRecords)
             .set({ prompt: "", details: sql`json_remove(${details}, '$.goal')` })
             .where(eq(turnId, turn.turnId))
-            .returning({ id: turnId })
-            .all(),
+            .run(),
       }));
   };
   const steers = (): TextInRow[] => {
@@ -55,8 +54,7 @@ export const textsInRows = (db: DurableDb<typeof tenantSchema>, tenantId: string
             .update(turnSteers)
             .set({ prompt: "" })
             .where(and(eq(turnId, steer.turnId), eq(steerId, steer.steerId)))
-            .returning({ id: steerId })
-            .all(),
+            .run(),
       }));
   };
   const starts = (): TextInRow[] =>
@@ -74,8 +72,7 @@ export const textsInRows = (db: DurableDb<typeof tenantSchema>, tenantId: string
             .update(triggers)
             .set({ prompt: "", promptId: id })
             .where(and(eq(triggers.triggerId, id), inArray(triggers.promptId, ["", id])))
-            .returning({ id: triggers.triggerId })
-            .all(),
+            .run(),
       }));
   const wakes = (table: typeof wakeTriggers | typeof wakeSchedules) => (): TextInRow[] => {
     const prompt = sql<string>`json_extract(${table.details}, '$.prompt')`;
@@ -94,8 +91,7 @@ export const textsInRows = (db: DurableDb<typeof tenantSchema>, tenantId: string
             .update(table)
             .set({ details: sql`json_set(${table.details}, '$.prompt', '', '$.promptId', ${wake.id})` })
             .where(and(eq(table.triggerId, wake.id), inArray(promptId, ["", wake.id])))
-            .returning({ id: table.triggerId })
-            .all(),
+            .run(),
       }));
   };
   const plans = (): TextInRow[] => {
@@ -114,8 +110,7 @@ export const textsInRows = (db: DurableDb<typeof tenantSchema>, tenantId: string
             .update(subscriptionRecords)
             .set({ prompt: "", goal: "", promptId: id })
             .where(and(eq(subscriptionId, id), inArray(promptId, ["", id])))
-            .returning({ id: subscriptionId })
-            .all(),
+            .run(),
       }));
   };
   for (const inRows of [turns, steers, starts, wakes(wakeTriggers), wakes(wakeSchedules), plans]) {

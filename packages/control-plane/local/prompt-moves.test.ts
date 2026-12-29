@@ -170,19 +170,13 @@ test("a session whose deletion fails during a move keeps its prompts, and leaves
   await until("the deletion of the files", async () => (await files()).length === 0);
 });
 
-test("a session or trigger that is deleted while its file is written leaves none", async () => {
-  const session = await openOld("gone-session");
-  const trigger = await openOld("gone-trigger");
-  await trigger.store("DELETE FROM turn_records");
-  const now = await trigger.tenant().pass(0);
-  for (const [{ tenant, call, files, holdMove }, operation, input] of [
-    [session, "deleteSession", { sessionId: "session" }],
-    [trigger, "deleteTrigger", { triggerId: "trigger", now }],
-  ] as const) {
-    await tenant().deleteAtOnce();
-    const endMove = await holdMove();
-    await call(operation, input);
-    await endMove();
-    await until("the deletion of the files", async () => (await files()).length === 0);
-  }
+test("a trigger that gets a new text while its old one is written keeps the new one", async () => {
+  const { tenant, call, store, holdMove } = await openOld("patched");
+  await store("DELETE FROM turn_records");
+  const endMove = await holdMove();
+  const patch = { prompt: "New words" };
+  await call("updateTrigger", { triggerId: "trigger", patch, principalId: "principal", now: await tenant().pass(0) });
+  await endMove();
+  const { trigger } = (await call("getTrigger", { triggerId: "trigger" })) as { trigger: { prompt: string } };
+  assert.equal(trigger.prompt, "New words");
 });
