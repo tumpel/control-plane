@@ -744,8 +744,10 @@ const ON_HOST = ["Starting", "Running", "Idle", "Stopping", "Suspended"];
 const RECALL_TOKEN_VARIABLE = "CDE_CONNECTOR_RECALL";
 const RECALL_ENDPOINT_VARIABLE = "RECALL_ENDPOINT";
 const IN_FLIGHT = ["Offered", "Running"];
+const UNANSWERED_READIES = "unansweredReady/";
 const MIB = 1024 ** 2;
 
+type UnansweredReady = { hostId: string; ready: TurnReady };
 export type TenantHostMessage = Exclude<HostMessage, SupervisorUpdateMessage | TurnReady>;
 export type SessionHostMessage = Exclude<TenantHostMessage, { type: "ClaudeSetupBoxUrl" | "ClaudeSetupBoxFailed" }>;
 type RestoreChunks = Extract<SessionHostMessage, { type: "RestoreChunks" }>;
@@ -1109,7 +1111,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private readonly offeringTurns = new Set<string>();
   protected readonly work = new CollectedWork(() => this.ctx.storage);
   protected readonly revoking = new Map<string, Promise<void>>();
-  private readonly unansweredReadies = new Map<string, { hostId: string; ready: TurnReady }>();
   protected readonly line = new HostLine(
     () => this.ctx.storage,
     (hostId) => this.host(hostId),
@@ -5111,7 +5112,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected async turnReadyOn(tenantId: string, hostId: string, ready: TurnReady): Promise<void> {
     const { sessionId } = ready;
-    this.unansweredReadies.delete(sessionId);
+    this.ctx.storage.kv.delete(`${UNANSWERED_READIES}${sessionId}`);
     const { ofOthers } = await this.misaskedTurns(hostId, ready);
     const waiting = ready.waiting.filter(({ turnId }) => !ofOthers.includes(turnId));
     const turnIds = waiting.map(({ turnId }) => turnId);
@@ -5122,7 +5123,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (turnId === undefined) throw new Error(`host ${hostId} asked for no turn of session ${sessionId}`);
     const own = { ...ready, waiting };
     if (this.line.turn(turnId)?.hostId === hostId && !(await this.takeFromLine(tenantId, hostId, turnId, own))) {
-      if (this.sessionBusy(sessionId)) this.unansweredReadies.set(sessionId, { hostId, ready });
+      if (this.sessionBusy(sessionId))
+        this.ctx.storage.kv.put<UnansweredReady>(`${UNANSWERED_READIES}${sessionId}`, { hostId, ready });
       return;
     }
     const turn = this.turnRow(turnId);
@@ -5136,13 +5138,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return ["Running", "Stopping"].includes(this.sessionOrStart(sessionId)?.state ?? "");
   }
 
+  private unansweredReadies(): UnansweredReady[] {
+    return [...this.ctx.storage.kv.list<UnansweredReady>({ prefix: UNANSWERED_READIES })].map(([, asked]) => asked);
+  }
+
   protected async answerReadies(tenantId: string): Promise<void> {
-    for (const [sessionId, { hostId, ready }] of this.unansweredReadies)
-      if (!this.signsRequests(hostId) && !this.sessionBusy(sessionId)) await this.turnReadyOn(tenantId, hostId, ready);
+    for (const { hostId, ready } of this.unansweredReadies())
+      if (!this.signsRequests(hostId) && !this.sessionBusy(ready.sessionId))
+        await this.turnReadyOn(tenantId, hostId, ready);
   }
 
   protected freedReady(hostId: string): TurnReady | undefined {
-    const waiting = [...this.unansweredReadies.values()].filter((each) => each.hostId === hostId);
+    const waiting = this.unansweredReadies().filter((each) => each.hostId === hostId);
     return waiting.find(({ ready }) => !this.sessionBusy(ready.sessionId))?.ready;
   }
 

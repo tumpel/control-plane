@@ -17,6 +17,7 @@ export interface MetricsLimits {
   dimensionLength: number;
   retentionMs: number;
   pointsPerRecord: number;
+  bytesPerRecord: number;
   rowsPerQuery: number;
   instrumentsPerTenant: number;
 }
@@ -28,6 +29,7 @@ export const METRICS_LIMITS: MetricsLimits = {
   dimensionLength: 128,
   retentionMs: 90 * DAY_MS,
   pointsPerRecord: 250,
+  bytesPerRecord: 120_000,
   rowsPerQuery: 10_000,
   instrumentsPerTenant: 1_000,
 };
@@ -81,17 +83,24 @@ export const changeMergedPointOf = (tenantId: string, point: Point): MetricPoint
 
 export const pointCount = (batch: MetricBatch): number => batch.samples.length + batch.turns.length;
 
+const fitsRecord = (batch: MetricBatch, limits: MetricsLimits): boolean =>
+  pointCount(batch) <= limits.pointsPerRecord &&
+  new TextEncoder().encode(JSON.stringify(batch)).byteLength <= limits.bytesPerRecord;
+
 export const metricBatches = (batch: MetricBatch, limits: MetricsLimits): MetricBatch[] => {
-  const size = limits.pointsPerRecord;
-  if (pointCount(batch) <= size) return [batch];
-  const chunks: MetricBatch[] = [];
-  for (let start = 0; start < batch.samples.length; start += size) {
-    chunks.push({ instruments: batch.instruments, samples: batch.samples.slice(start, start + size), turns: [] });
-  }
-  for (let start = 0; start < batch.turns.length; start += size) {
-    chunks.push({ instruments: batch.instruments, samples: [], turns: batch.turns.slice(start, start + size) });
-  }
-  return chunks;
+  const points = pointCount(batch);
+  if (points <= 1 || fitsRecord(batch, limits)) return [batch];
+  const middle = Math.ceil(points / 2);
+  const turnsFrom = Math.max(0, middle - batch.samples.length);
+  const halves = [
+    { samples: batch.samples.slice(0, middle), turns: batch.turns.slice(0, turnsFrom) },
+    { samples: batch.samples.slice(middle), turns: batch.turns.slice(turnsFrom) },
+  ];
+  return halves.flatMap((half) => {
+    const metrics = new Set([...half.samples, ...half.turns].map(({ metric }) => metric));
+    const instruments = batch.instruments.filter(({ metric }) => metrics.has(metric));
+    return metricBatches({ instruments, ...half }, limits);
+  });
 };
 
 const BUILT_IN_PREFIX = "arbiter.";

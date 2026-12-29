@@ -3,6 +3,7 @@ import {
   BoxMemoryLimit,
   HostMessageSchema,
   HostReportSchema,
+  MetricBatchSchema,
   type PersonaPatchChangeSchema,
   type RecordSendRefusalResultSchema,
   type RecordStartRefusalResultSchema,
@@ -61,7 +62,7 @@ import {
 } from "./event-sockets.ts";
 import { type GitHubUser, REPOSITORY_TOKEN } from "./github.ts";
 import type { HarnessCatalogEntry } from "./harness-catalog.ts";
-import { HostTelemetry } from "./host-telemetry.ts";
+import { HostTelemetry, queueMetrics } from "./host-telemetry.ts";
 import { type Outcome, storeHostVersions } from "./hosts.ts";
 import { problem } from "./http.ts";
 import { newId } from "./id.ts";
@@ -192,6 +193,7 @@ import type {
   OutsideCall,
   OutsideCallEnd,
   OutsideWork,
+  RecordMetrics,
   TenantHosts,
   TenantWork,
   Verdicts,
@@ -1009,7 +1011,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     });
     const { stored, memory } = splitTurnMemory(report.telemetry);
     if (memory.length > 0) recordTurnMemory(this.tenantDb, hostId, memory);
-    this.ctx.waitUntil(this.telemetry.record(tenantId, hostId, stored));
+    await queueMetrics(this.env.WORK, tenantId, hostId, report.sentAt, stored);
     const { holds, orders } = await this.standingOf(hostId);
     const { memoryOversubscriptionPercent } = await this.hostEntry(tenantId, hostId);
     const openOrders = openOrdersOf([...next, ...orders, ...(await this.openSetupOrders(tenantId, hostId, now))]);
@@ -1073,6 +1075,12 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       if (work.type === "CallWebhook") this.webhookCallEnded(this.tenantName(), work, end);
       else this.pushCallEnded(work, end, lastTry);
     });
+  }
+
+  async recordMetrics({ hostId, metrics }: RecordMetrics): Promise<void> {
+    await this.serveWork("recordMetrics", () =>
+      this.telemetry.record(this.tenantName(), hostId, MetricBatchSchema.parse(metrics)),
+    );
   }
 
   judgement({ turnId }: JudgeTurn): Promise<Judgement | NothingToDo> {
