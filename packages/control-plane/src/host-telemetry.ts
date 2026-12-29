@@ -3,6 +3,7 @@ import type { Env } from "./index";
 import { metricSink } from "./metrics-sink.ts";
 import {
   builtInRefusal,
+  fitsRecord,
   kindRefusal,
   METRICS_LIMITS,
   metricBatches,
@@ -19,21 +20,6 @@ import type { WorkMessage } from "./work.ts";
 const METRIC_KIND_PREFIX = "metricKind:";
 const STORAGE_KEYS_PER_CALL = 128;
 
-export const queueMetrics = async (
-  queue: Queue<WorkMessage>,
-  tenantId: string,
-  hostId: string,
-  sentAt: string,
-  batch: MetricBatch,
-): Promise<void> => {
-  if (metricsOf(batch).length === 0) return;
-  const sent = metricBatches(batch, METRICS_LIMITS).map((metrics, part) => {
-    const work = { type: "RecordMetrics" as const, hostId, metrics };
-    return queue.sendBatch([{ body: { workId: `metrics/${hostId}/${sentAt}/${part}`, tenantId, work } }]);
-  });
-  await within(SEND_TIMEOUT_MS, "the work queue", Promise.all(sent));
-};
-
 const chunksOf = <T>(items: T[]): T[][] =>
   Array.from({ length: Math.ceil(items.length / STORAGE_KEYS_PER_CALL) }, (_, index) =>
     items.slice(index * STORAGE_KEYS_PER_CALL, (index + 1) * STORAGE_KEYS_PER_CALL),
@@ -49,6 +35,22 @@ export class HostTelemetry {
     this.env = env;
     this.storage = storage;
     this.tenants = tenants;
+  }
+
+  async keep(
+    queue: Queue<WorkMessage>,
+    tenantId: string,
+    hostId: string,
+    sentAt: string,
+    batch: MetricBatch,
+  ): Promise<void> {
+    if (metricsOf(batch).length === 0) return;
+    const kept = metricBatches(batch, METRICS_LIMITS).map((metrics, part) => {
+      if (!fitsRecord(metrics, METRICS_LIMITS)) return this.record(tenantId, hostId, metrics);
+      const work = { type: "RecordMetrics" as const, hostId, metrics };
+      return queue.sendBatch([{ body: { workId: `metrics/${hostId}/${sentAt}/${part}`, tenantId, work } }]);
+    });
+    await within(SEND_TIMEOUT_MS, "the work queue", Promise.all<unknown>(kept));
   }
 
   record(tenantId: string, hostId: string, batch: MetricBatch): Promise<void> {

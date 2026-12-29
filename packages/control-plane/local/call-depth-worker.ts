@@ -85,7 +85,8 @@ export default {
 type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Archive" | "Clock" | "Table" | "Judge";
 type Told = { name: string; dueAt?: string; cron?: string; work?: WorkMessage["work"] };
 type Step = "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row";
-type Reset = { messageType: string; when: "Before" | "After" };
+type Delivery = { metrics: unknown; stored: boolean };
+type Reset = { messageType: string; when: "Before" | "After" | "Answered" };
 
 type Request = { callDepth: number };
 type Stub = Record<string, (...input: unknown[]) => Promise<unknown>>;
@@ -174,6 +175,8 @@ export class Tenant extends LiveTenant {
   private readonly handling = new Set<Promise<unknown>>();
   private queued: WorkMessage[] = [];
   private heard: string[] = [];
+  private deliveries: Delivery[] = [];
+  private noticed: () => void = () => undefined;
   private told: Told[] = [];
   private ringsForReal = false;
   private deletionDelays: (number | undefined)[] = [];
@@ -307,13 +310,31 @@ export class Tenant extends LiveTenant {
     return queued;
   }
 
-  override hostSent(...input: Parameters<LiveTenant["hostSent"]>): ReturnType<LiveTenant["hostSent"]> {
-    this.heard.push((input[2] as { type: string }).type);
-    return super.hostSent(...input);
+  override async hostSent(...input: Parameters<LiveTenant["hostSent"]>): ReturnType<LiveTenant["hostSent"]> {
+    const { type } = input[2] as { type: string };
+    this.heard.push(type);
+    const answer = await super.hostSent(...input);
+    if (this.resets?.when !== "Answered" || this.resets.messageType !== type) return answer;
+    await this.ctx.storage.sync();
+    return this.reset();
   }
 
   override recordMetrics(...input: Parameters<LiveTenant["recordMetrics"]>): Promise<void> {
-    return super.recordMetrics(...input).finally(() => this.heard.push(input[0].type));
+    const recorded = super.recordMetrics(...input);
+    const note = (stored: boolean) => (): void => {
+      this.deliveries.push({ metrics: input[0].metrics, stored });
+      this.noticed();
+    };
+    recorded.then(note(true), note(false));
+    return recorded;
+  }
+
+  async takeDeliveries(count: number): Promise<Delivery[]> {
+    while (this.deliveries.length < count)
+      await new Promise<void>((resolve) => {
+        this.noticed = resolve;
+      });
+    return this.deliveries.splice(0);
   }
 
   takeHeard(): string[] {
@@ -417,7 +438,8 @@ export class Tenant extends LiveTenant {
       const request = JSON.stringify(own);
       if (request.includes('"TurnLines"') && this.fails("Depth")) throw new Error(DEPTH_REACHED);
       const { resets } = this;
-      if (resets === null || !request.includes(`"${resets.messageType}"`)) return super.handle(...own);
+      if (resets === null || resets.when === "Answered" || !request.includes(`"${resets.messageType}"`))
+        return super.handle(...own);
       this.resets = null;
       if (resets.when === "After") {
         await super.handle(...own);

@@ -85,46 +85,41 @@ export const changeMergedPointOf = (tenantId: string, point: Point): MetricPoint
 
 export const pointCount = (batch: MetricBatch): number => batch.samples.length + batch.turns.length;
 
-const fitsRecord = (batch: MetricBatch, limits: MetricsLimits): boolean =>
+export const fitsRecord = (batch: MetricBatch, limits: MetricsLimits): boolean =>
   pointCount(batch) <= limits.pointsPerRecord &&
   new TextEncoder().encode(JSON.stringify(batch)).byteLength <= limits.bytesPerRecord;
-
-const halvesOf = <Item>(items: Item[], middle: number): [Item[], Item[]] => [
-  items.slice(0, Math.max(0, middle)),
-  items.slice(Math.max(0, middle)),
-];
 
 export const metricBatches = (batch: MetricBatch, limits: MetricsLimits): MetricBatch[] => {
   const { instruments, samples, turns } = batch;
   const points = pointCount(batch);
-  if (points + instruments.length <= 1 || fitsRecord(batch, limits)) return [batch];
+  if (fitsRecord(batch, limits)) return [batch];
   const partsOf = (halves: MetricBatch[]): MetricBatch[] => halves.flatMap((half) => metricBatches(half, limits));
   const declaredFor = (half: Pick<MetricBatch, "samples" | "turns">): MetricBatch["instruments"] => {
     const metrics = new Set([...half.samples, ...half.turns].map(({ metric }) => metric));
     return instruments.filter(({ metric }) => metrics.has(metric));
   };
-  if (points === 0)
-    return partsOf(
-      halvesOf(instruments, Math.ceil(instruments.length / 2)).map((half) => ({ ...batch, instruments: half })),
-    );
   const used = declaredFor(batch);
   const pointless = instruments.filter((instrument) => !used.includes(instrument));
-  if (pointless.length > 0 || points === 1) {
-    const [apart, kept] = pointless.length > 0 ? [pointless, used] : [used, []];
+  if (points > 0 && pointless.length > 0)
     return partsOf([
-      { instruments: apart, samples: [], turns: [] },
-      { ...batch, instruments: kept },
+      { instruments: pointless, samples: [], turns: [] },
+      { instruments: used, samples, turns },
     ]);
+  if (points > 1) {
+    const middle = Math.ceil(points / 2);
+    const turnsFrom = Math.max(0, middle - samples.length);
+    const halves = [
+      { samples: samples.slice(0, middle), turns: turns.slice(0, turnsFrom) },
+      { samples: samples.slice(middle), turns: turns.slice(turnsFrom) },
+    ];
+    return partsOf(halves.map((half) => ({ ...half, instruments: declaredFor(half) })));
   }
-  const middle = Math.ceil(points / 2);
-  const [firstSamples, lastSamples] = halvesOf(samples, middle);
-  const [firstTurns, lastTurns] = halvesOf(turns, middle - samples.length);
-  return partsOf(
-    [
-      { samples: firstSamples, turns: firstTurns },
-      { samples: lastSamples, turns: lastTurns },
-    ].map((half) => ({ ...half, instruments: declaredFor(half) })),
-  );
+  if (points === 1 || instruments.length <= 1) return [batch];
+  const middle = Math.ceil(instruments.length / 2);
+  return partsOf([
+    { ...batch, instruments: instruments.slice(0, middle) },
+    { ...batch, instruments: instruments.slice(middle) },
+  ]);
 };
 
 const BUILT_IN_PREFIX = "arbiter.";

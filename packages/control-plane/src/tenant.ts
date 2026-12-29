@@ -62,7 +62,7 @@ import {
 } from "./event-sockets.ts";
 import { type GitHubUser, REPOSITORY_TOKEN } from "./github.ts";
 import type { HarnessCatalogEntry } from "./harness-catalog.ts";
-import { HostTelemetry, queueMetrics } from "./host-telemetry.ts";
+import { HostTelemetry } from "./host-telemetry.ts";
 import { type Outcome, storeHostVersions } from "./hosts.ts";
 import { problem } from "./http.ts";
 import { newId } from "./id.ts";
@@ -982,6 +982,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   async hostListens(hostId: string): Promise<void> {
     await this.opened;
     await this.pushSteersOn(hostId);
+    for (const question of this.questionsOn(hostId)) await this.turnReady(hostId, question);
   }
 
   async hostReported(hostId: string, sent: unknown): Promise<HostReportResult> {
@@ -1024,7 +1025,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     });
     const { stored, memory } = splitTurnMemory(report.telemetry);
     if (memory.length > 0) recordTurnMemory(this.tenantDb, hostId, memory);
-    await queueMetrics(this.env.WORK, tenantId, hostId, report.sentAt, stored);
+    await this.telemetry.keep(this.env.WORK, tenantId, hostId, report.sentAt, stored);
     const { holds, orders } = await this.standingOf(hostId);
     const { memoryOversubscriptionPercent } = await this.hostEntry(tenantId, hostId);
     const openOrders = openOrdersOf([...next, ...orders, ...(await this.openSetupOrders(tenantId, hostId, now))]);
@@ -1048,7 +1049,10 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
           throw causeOf(failure);
         },
       );
-      const question = this.questionOf(hostId);
+      const answered = message.type === "TurnReady" ? message.sessionId : undefined;
+      const question = this.questionsOn(hostId).find(
+        ({ sessionId }) => sessionId !== answered && !this.answering.has(sessionId),
+      );
       if (question !== undefined) await this.turnReady(hostId, question);
       return stored;
     });
@@ -1226,7 +1230,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   private async finish(): Promise<void> {
     const tenantId = this.tenantName();
     await this.tellHosts();
-    await this.answerQuestions(tenantId);
+    await this.answerFreed(tenantId);
     await this.advanceDrains(tenantId, Date.now());
     await this.offerDue(tenantId);
     const subscriptionDirty = this.takeSubscriptionAlarmDirty();

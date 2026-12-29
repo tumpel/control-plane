@@ -50,11 +50,12 @@ type LocalEnv = {
         takeQueued(): Promise<WorkMessage[]>;
         takeListed(): Promise<string[]>;
         takeHeard(): Promise<string[]>;
+        takeDeliveries(count: number): Promise<{ metrics: unknown; stored: boolean }[]>;
         takeTold(): Promise<Told[]>;
         ringForReal(): Promise<void>;
         takeDeletionDelays(): Promise<(number | undefined)[]>;
         alarmAt(): Promise<number | null>;
-        resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
+        resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" | "Answered" }): Promise<void>;
         hold(step: "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row"): Promise<void>;
         reached(): Promise<void>;
         release(): Promise<void>;
@@ -122,6 +123,8 @@ const SIGNED_HOSTS = [
   "snapping",
   "signs",
   "stored-points",
+  "stored-pair",
+  "stored-reconnect",
   "stored-step",
   "stored-question",
   "unstored",

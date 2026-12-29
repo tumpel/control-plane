@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { METRICS_LIMITS, metricBatches, metricPointsOf } from "./metrics-store.ts";
+import { fitsRecord, METRICS_LIMITS, metricBatches, metricPointsOf } from "./metrics-store.ts";
 
 test("a turn point is written under the turn index and a sample under the tenant's own index", () => {
   const at = "2026-11-16T10:00:00Z";
@@ -18,7 +18,7 @@ test("a turn point is written under the turn index and a sample under the tenant
   );
 });
 
-test("a batch splits into parts that each fit a queue message, and keeps the declarations of metrics without points", () => {
+test("a batch splits into parts that fit a queue message, keeps every declaration, and never parts a point from its own", () => {
   const instruments = Array.from({ length: 20 }, (_, at) => ({
     metric: `turn.step_${at}`,
     unit: "s",
@@ -34,7 +34,7 @@ test("a batch splits into parts that each fit a queue message, and keeps the dec
   const plain = { ...point, metric: declared.metric, dimensions: {} as Record<string, string> };
   const partsOf = (turns: (typeof plain)[]) => {
     const parts = metricBatches({ instruments, samples: [], turns }, METRICS_LIMITS);
-    for (const part of parts) assert.ok(Buffer.byteLength(JSON.stringify(part)) <= METRICS_LIMITS.bytesPerRecord);
+    for (const part of parts) assert.ok(fitsRecord(part, METRICS_LIMITS) || part === parts.at(-1));
     assert.deepEqual(new Set(parts.flatMap((part) => part.instruments)), new Set(instruments));
     assert.deepEqual(
       parts.flatMap((part) => part.turns),
@@ -42,8 +42,9 @@ test("a batch splits into parts that each fit a queue message, and keeps the dec
     );
     return parts;
   };
-  partsOf([]);
-  partsOf([{ ...plain, dimensions }]);
+  assert.ok(partsOf([]).every((part) => fitsRecord(part, METRICS_LIMITS)));
+  const pair = { ...plain, dimensions };
+  assert.deepEqual(partsOf([pair]).at(-1), { instruments: [declared], samples: [], turns: [pair] });
   const withPoint = partsOf([plain]).filter(({ turns }) => turns.length > 0);
   assert.deepEqual(withPoint, [{ instruments: [declared], samples: [], turns: [plain] }]);
 });

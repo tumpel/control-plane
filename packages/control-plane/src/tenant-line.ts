@@ -16,7 +16,7 @@ export const PROMPT_ON_HOST = "The host of this turn holds its prompt and has no
 
 export type LineTurn = Omit<typeof lineTurns.$inferSelect, "sender" | "asked"> & { sender: SentBy };
 
-export type Question = { hostId: string; sessionId: string; boxId?: string; turnIds: string[] };
+export type Question = { hostId: string; sessionId: string; turnId: string; boxId: string | undefined };
 
 export type Given<Stored> =
   | { kind: "Taken"; stored: Stored }
@@ -33,7 +33,6 @@ export class HostLine {
   private readonly storage: () => DurableStorage;
   private readonly host: (hostId: string) => HostOrders;
   private readonly storing = new Map<string, Promise<unknown>>();
-  private mayHoldQuestions = true;
   private left: { turnId: string; hostId: string; since: number }[] = [];
 
   constructor(storage: () => DurableStorage, host: (hostId: string) => HostOrders) {
@@ -85,33 +84,36 @@ export class HostLine {
       .run();
   }
 
-  ask(turnId: string, asked: { at: number; boxId?: string } | null): void {
-    this.mayHoldQuestions = true;
+  ask(turnId: string, asked: { boxId: string | undefined } | null): void {
     this.db()
       .update(lineTurns)
-      .set({ asked: asked === null ? NOT_ASKED : JSON.stringify(asked) })
+      .set({ asked: asked === null ? NOT_ASKED : JSON.stringify({ boxId: asked.boxId ?? null }) })
       .where(eq(lineTurns.turnId, turnId))
       .run();
   }
 
-  questions(hostId?: string): Question[] {
-    if (!this.mayHoldQuestions) return [];
-    const rows = this.db()
-      .select({ hostId: lineTurns.hostId, sessionId: lineTurns.sessionId, asked: lineTurns.asked })
-      .from(lineTurns)
-      .where(and(hostId === undefined ? undefined : eq(lineTurns.hostId, hostId), ne(lineTurns.asked, NOT_ASKED)))
-      .all();
-    if (hostId === undefined) this.mayHoldQuestions = rows.length > 0;
-    return rows.map(({ hostId, sessionId, asked }) => {
-      const { boxId } = JSON.parse(asked);
-      return { hostId, sessionId, boxId, turnIds: this.of(sessionId).map(({ turnId }) => turnId) };
-    });
+  questionsOn(hostId: string): Question[] {
+    return this.questions(eq(lineTurns.hostId, hostId));
   }
 
-  async prompts({ hostId, turnIds }: Question): Promise<TurnReady["waiting"]> {
+  questionsOf(sessionId: string): Question[] {
+    return this.questions(eq(lineTurns.sessionId, sessionId));
+  }
+
+  private questions(where: ReturnType<typeof eq>): Question[] {
+    const { hostId, sessionId, turnId, asked } = lineTurns;
+    return this.db()
+      .select({ hostId, sessionId, turnId, asked })
+      .from(lineTurns)
+      .where(and(where, ne(asked, NOT_ASKED)))
+      .all()
+      .map(({ asked, ...question }) => ({ ...question, boxId: JSON.parse(asked).boxId ?? undefined }));
+  }
+
+  async prompts(hostId: string, turnIds: string[]): Promise<TurnReady["waiting"] | null> {
     const read = { type: "LineRead" as const, turnIds: turnIds.slice(0, TURNS_PER_ORDER) };
     const answer = await this.order(hostId, read, Date.now());
-    return answer.type === "LineTurns" ? answer.waiting : [];
+    return answer.type === "LineTurns" ? answer.waiting : null;
   }
 
   take(turnIds: string[]): void {
