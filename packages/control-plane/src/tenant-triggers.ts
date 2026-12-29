@@ -23,7 +23,7 @@ import type { HarnessCatalogEntry } from "./harness-catalog.ts";
 import type { Outcome } from "./hosts.ts";
 import { type Refused, refuse } from "./http.ts";
 import { newId } from "./id.ts";
-import type { LimitsProfile } from "./limits.ts";
+import { WAKE_TRIGGER_LIMITS } from "./limits.ts";
 import { absentKey, keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { SettingsUnreadError, UNNAMED_MODEL } from "./persona-model.ts";
 import { promptKey, readPrompt, type StoredPrompt, shownText } from "./prompts.ts";
@@ -324,9 +324,7 @@ const schedulePrompt = {
 const TRIGGER_ORDER = { ...NAMED_ORDER, NextRun: "nextRunAt", LastRun: "lastRunAt" } as const;
 
 export abstract class TenantTriggers extends TenantWebhooks {
-  private signalledWakes: ReadonlyMap<string, number> = new Map();
-
-  protected abstract limitsProfile(): LimitsProfile;
+  private signalledWakes: ReadonlySet<string> = new Set();
 
   protected override retireSession(sessionId: string, by: "Stop" | "Archive"): void {
     super.retireSession(sessionId, by);
@@ -807,7 +805,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     now: number,
     store: () => void,
   ): void {
-    const { signalled, signals } = wakeSignals(this.signalledWakes, sessionId, before, after, this.limitsProfile());
+    const { signalled, signals } = wakeSignals(this.signalledWakes, sessionId, before, after);
     this.records.transaction(() => {
       store();
       for (const signal of signals) this.appendEvent(signal, now);
@@ -831,10 +829,9 @@ export abstract class TenantTriggers extends TenantWebhooks {
     );
     if (unattached !== -1) return { kind: "ConnectorNotAttached", place: unattached + 1 };
     if (sources.length <= replaced) return null;
-    const { wakeTriggersPerSession, wakeTriggersPerTenant } = this.limitsProfile();
     const ofSession = others.filter((wake) => wake.sessionId === sessionId);
-    const inSession = { scope: "Session", held: ofSession.length, hard: wakeTriggersPerSession.hard } as const;
-    const inTenant = { scope: "Tenant", held: others.length, hard: wakeTriggersPerTenant.hard } as const;
+    const inSession = { scope: "Session", held: ofSession.length, hard: WAKE_TRIGGER_LIMITS.Session.hard } as const;
+    const inTenant = { scope: "Tenant", held: others.length, hard: WAKE_TRIGGER_LIMITS.Tenant.hard } as const;
     const fullest = roomOf(inTenant) < roomOf(inSession) ? inTenant : inSession;
     const room = roomOf(fullest);
     return sources.length <= room ? null : { kind: "LimitReached", ...fullest, place: room + 1 };

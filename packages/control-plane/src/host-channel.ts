@@ -5,14 +5,6 @@ import { eq } from "drizzle-orm";
 import { errorOf } from "./backoff.ts";
 import * as control from "./channel/control.ts";
 import { causeOf, durableObjectReset, refusal, resendable } from "./channel/failure.ts";
-import {
-  admitFrame,
-  type FrameRate,
-  type FramesOfPreviousRelease,
-  frameRateAt,
-  hasFrameRate,
-  signalled,
-} from "./channel/frame-rate.ts";
 import { HostLedger } from "./channel/ledger.ts";
 import type {
   BoxHold,
@@ -34,7 +26,6 @@ import {
   parseEnvelope,
   STEER_CHANNEL_PROTOCOL,
 } from "./channel/protocol.ts";
-import { passedHard, type SoftLimitPass } from "./client-rate.ts";
 import { sha256Hex } from "./crypto.ts";
 import { hosts } from "./db/central-schema.ts";
 import { centralDb, type DurableDb, durableDb } from "./db/client.ts";
@@ -46,8 +37,7 @@ import { type OfferSent, storeHostVersions, supportsAntigravityGuest } from "./h
 import { problem } from "./http";
 import { newId } from "./id.ts";
 import type { Env } from "./index";
-import { LIMITS_MAX_AGE_MS, limitsInForce, type RateLimit, readHostLimits } from "./limits.ts";
-import { operationalIndex, writeOperationalMetric, writeRateRefused } from "./metrics-sink.ts";
+import { operationalIndex, writeOperationalMetric } from "./metrics-sink.ts";
 import { DISK_ALLOWANCE_MIB, HOST_PRESSURE_FLOOR_MIB } from "./placement.ts";
 import { presenceGraceMs, settingsOf } from "./settings.ts";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
@@ -71,7 +61,7 @@ interface ForwardedBeat {
 interface Attachment {
   connection: control.ControlConnection;
   boxCapacity: number | null;
-  frames: FramesOfPreviousRelease | FrameRate;
+  frames: object;
   forwarded: ForwardedBeat | null;
   wakes: number;
   heardAt: number | null;
@@ -88,7 +78,7 @@ type Handled = { kind: "Stored"; reply: HostReply | null } | { kind: "Unstored";
 
 type FrameOutcome = "Stored" | "Refused" | "Unstored" | "Reset";
 
-type FrameRefusalReason = "RateLimited" | "Protocol" | "Tenant";
+type FrameRefusalReason = "Protocol" | "Tenant";
 
 const boxCapacityOf = (attachment: Attachment): number => {
   if (attachment.boxCapacity === null) throw new Error("a host channel took a Heartbeat on a connection with no Hello");
@@ -96,7 +86,7 @@ const boxCapacityOf = (attachment: Attachment): number => {
 };
 
 const isAttachment = (value: unknown): value is AttachmentBeforePresence & Partial<Attachment> =>
-  typeof value === "object" && value !== null && "connection" in value && "boxCapacity" in value && "frames" in value;
+  typeof value === "object" && value !== null && "connection" in value && "boxCapacity" in value;
 
 const HEARD_AT_KEY = "heardAt";
 const DOOR_KEY = "behindSupervisorApi";
@@ -190,7 +180,7 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
     if (host === null) throw new Error("revoke reached a host object that was never registered");
     this.db.update(hostSchema.host).set({ revoked: 1 }).run();
     for (const socket of this.ctx.getWebSockets()) {
-      control.revoke(this.context(socket, { ...host, revoked: 1 }, null), reason);
+      control.revoke(this.context(socket, { ...host, revoked: 1 }), reason);
     }
     await this.ctx.storage.deleteAlarm();
     await this.inbound;
@@ -264,10 +254,10 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
     const onlyOpen = !answersReady && (message.type === "TurnOffer" || needed > ChannelProtocol.Oldest);
     if (onlyOpen && this.openSocket() === undefined) return "Offline";
     if (this.openSocket() === undefined) {
-      await control.send({ phase: "Closed" }, message, this.context(null, host, null), undefined, request);
+      await control.send({ phase: "Closed" }, message, this.context(null, host), undefined, request);
       return this.revokedMark() ? "Offline" : "Sent";
     }
-    const spoken = prepared ?? (await control.prepare(message, this.context(null, host, null)));
+    const spoken = prepared ?? (await control.prepare(message, this.context(null, host)));
     const read = this.openSocket();
     const guest =
       read !== undefined &&
@@ -278,7 +268,7 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
     const open = this.openSocket();
     if (onlyOpen && open === undefined) return "Offline";
     if (open === undefined) {
-      await control.send({ phase: "Closed" }, message, this.context(null, host, null), spoken, request);
+      await control.send({ phase: "Closed" }, message, this.context(null, host), spoken, request);
       return this.revokedMark() ? "Offline" : "Sent";
     }
     const attachment = this.attachment(open);
@@ -290,7 +280,7 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
       attachment.connection.protocolVersion >= ANTIGRAVITY_CHANNEL_PROTOCOL
     )
       attachment.connection = { ...attachment.connection, antigravity: true };
-    const sent = control.send(attachment.connection, message, this.context(open, host, attachment), spoken, request);
+    const sent = control.send(attachment.connection, message, this.context(open, host), spoken, request);
     open.serializeAttachment(attachment);
     await sent;
     if (this.revokedMark()) return "Offline";
@@ -310,7 +300,7 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
     const host = this.host();
     if (host === null) throw new Error("a revoked host object lost its host row");
     if (socket.readyState === WebSocket.READY_STATE_OPEN)
-      control.revoke(this.context(socket, host, null), "the tenant revoked this host");
+      control.revoke(this.context(socket, host), "the tenant revoked this host");
   }
 
   async welcome(holds: BoxHold[], orders: BoxOrder[]): Promise<void> {
@@ -321,7 +311,7 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
     const [socket] = welcoming;
     if (host === null || socket === undefined || welcoming.length > 1)
       throw new Error(`holds reached a host object with ${welcoming.length} connections waiting for Welcome, not one`);
-    await control.welcome(holds, this.context(socket, host, this.attachment(socket)), orders);
+    await control.welcome(holds, this.context(socket, host), orders);
   }
 
   private openSocket(): WebSocket | undefined {
@@ -349,7 +339,7 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
       });
     }
     if (host.revoked === 1) return this.refuseUpgrade();
-    const { tenantId, limit } = await this.frameLimit(host.hostId);
+    const tenantId = await this.tenantOf(host.hostId);
     if (this.revokedMark()) return this.refuseUpgrade();
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
     this.ctx.acceptWebSocket(server);
@@ -357,7 +347,7 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
     const attachment: Attachment = {
       connection: { phase: "Closed" },
       boxCapacity: null,
-      frames: frameRateAt(limit, null, Date.now()),
+      frames: {},
       forwarded: null,
       wakes: 0,
       heardAt: null,
@@ -367,26 +357,6 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
     attachment.connection = control.challenge(this.port(server));
     server.serializeAttachment(attachment);
     return new Response(null, { status: 101, webSocket: client });
-  }
-
-  private async frameLimit(hostId: string): Promise<{ tenantId: string; limit: RateLimit }> {
-    const read = await readHostLimits(this.env.DB, hostId);
-    if (read === null) throw new Error(`host ${hostId} has a channel but no row in the hosts table; enrol it again`);
-    return { tenantId: read.tenantId, limit: limitsInForce(read.stored).limits.hostFrames };
-  }
-
-  private async readFrameLimitAgain(socket: WebSocket, hostId: string): Promise<void> {
-    const { limit } = await this.frameLimit(hostId);
-    const attachment = this.attachment(socket);
-    socket.serializeAttachment({ ...attachment, frames: frameRateAt(limit, attachment.frames, Date.now()) });
-  }
-
-  private async recordPass(socket: WebSocket, hostId: string, pass: SoftLimitPass, now: number): Promise<void> {
-    const tenantId = await this.tenantOf(hostId);
-    await tenantApi(this.env.TENANT, tenantId).call("recordSoftLimitPass", { tenantId, pass, now });
-    const attachment = this.attachment(socket);
-    if (!hasFrameRate(attachment.frames)) throw new Error(`host ${hostId} passed a frame limit its channel never read`);
-    socket.serializeAttachment({ ...attachment, frames: signalled(attachment.frames) });
   }
 
   private refuseUpgrade(): Response {
@@ -470,10 +440,8 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
   private async handle(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
     const host = this.host();
     if (host === null) throw new Error("a message reached a host object that was never registered");
-    if (!hasFrameRate(this.attachment(socket).frames)) await this.readFrameLimitAgain(socket, host.hostId);
     const attachment = this.attachment(socket);
-    const passes: SoftLimitPass[] = [];
-    const context = this.context(socket, host, attachment, (pass) => passes.push(pass));
+    const context = this.context(socket, host);
     if (typeof message !== "string") {
       control.close(context.port, CloseCode.ProtocolError, "channel messages are JSON text, not binary");
       return;
@@ -490,19 +458,9 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
         other.close(CloseCode.Replaced, "a newer connection from this host replaced this one");
       }
     }
-    for (const pass of passes) {
-      await this.recordPass(socket, host.hostId, pass, now).catch((error: unknown) => {
-        console.error(`host ${host.hostId} passed its soft frame limit, and the tenant did not record it`, error);
-      });
-    }
     if (event.kind === "FrameRefused") {
       console.error(`FrameRefused: host ${host.hostId} frame ${event.seq}: ${event.reason}`);
       this.recordRefused(operationalIndex(attachment.tenantId ?? this.tenantId), event.frameType, "Protocol", now);
-      return;
-    }
-    if (event.kind === "FrameRateLimited") {
-      this.recordRefused(operationalIndex(attachment.tenantId ?? this.tenantId), event.frameType, "RateLimited", now);
-      writeRateRefused(this.env, await this.tenantOf(host.hostId), "HostFrames", "Host", now);
       return;
     }
     if (event.kind === "Message") return this.take(socket, host.hostId, event.frame, attachment, context);
@@ -576,13 +534,6 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
   ): Promise<void> {
     if (attachment.connection.phase !== "Open") return;
     await this.heard(socket, now);
-    const held = this.attachment(socket);
-    if (hasFrameRate(held.frames) && now - held.frames.readAt >= LIMITS_MAX_AGE_MS) {
-      socket.serializeAttachment({ ...held, frames: { ...held.frames, readAt: now } });
-      await this.readFrameLimitAgain(socket, hostId).catch((error: unknown) => {
-        console.error(`host ${hostId} keeps its frame limit for a minute, because reading it failed`, error);
-      });
-    }
     const tenantId = await this.tenantOf(hostId);
     const { stored, memory } = splitTurnMemory(beat.telemetry);
     this.ctx.waitUntil(this.telemetry.record(tenantId, hostId, stored));
@@ -748,12 +699,7 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
     };
   }
 
-  private context(
-    socket: WebSocket | null,
-    host: HostRow,
-    attachment: Attachment | null,
-    softLimitPassed: (pass: SoftLimitPass) => unknown = () => undefined,
-  ): control.ControlContext {
+  private context(socket: WebSocket | null, host: HostRow): control.ControlContext {
     return {
       port: this.port(socket),
       host: { hostId: host.hostId, publicKey: host.publicKey, revoked: host.revoked === 1 },
@@ -787,21 +733,6 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
         return prepared;
       },
       messageVersions: control.CONTROL_MESSAGE_VERSIONS,
-      admitFrame: (type) => {
-        if (attachment === null || !hasFrameRate(attachment.frames))
-          throw new Error("a frame reached a host channel with no connection, or before its limit was read");
-        const { hard } = attachment.frames.limit;
-        const { frames, pass, retryAt } = admitFrame(attachment.frames, host.hostId, type, Date.now());
-        attachment.frames = frames;
-        if (pass !== null) softLimitPassed(pass);
-        if (retryAt === null) return null;
-        const retryAfter = new Date(retryAt);
-        return {
-          reason: `${passedHard({ kind: "Host", hostId: host.hostId }, "HostFrames", hard)}, so the control plane recorded nothing of this frame; send no frames until ${retryAfter.toISOString()}`,
-          framesPerMinute: hard.perMinute,
-          retryAfter,
-        };
-      },
       now: () => new Date(),
     };
   }

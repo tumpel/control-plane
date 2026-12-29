@@ -16,7 +16,6 @@ const BUILT_IN: SubscriptionSettings = {
     "SessionFailed",
     "StartRefused",
     "CapacityAvailable",
-    "SoftLimitPassed",
     "WakeTriggersNearLimit",
   ],
 };

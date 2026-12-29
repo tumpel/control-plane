@@ -85,6 +85,7 @@ export default {
 type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Archive" | "Clock" | "Table" | "Judge";
 type Told = { name: string; dueAt?: string; cron?: string; work?: WorkMessage["work"] };
 type Step = "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row" | "Write";
+type Delivery = { metrics: unknown; stored: boolean };
 type Reset = { messageType: string; when: "Before" | "After" };
 
 type Request = { callDepth: number };
@@ -174,8 +175,11 @@ export class Tenant extends LiveTenant {
   private readonly handling = new Set<Promise<unknown>>();
   private queued: WorkMessage[] = [];
   private heard: string[] = [];
+  private deliveries: Delivery[] = [];
+  private noticed: () => void = () => undefined;
   private told: Told[] = [];
   private refusedWrite: string | null = null;
+  private deletesAtOnce = false;
   private ringsForReal = false;
   private deletionDelays: (number | undefined)[] = [];
   private failure: Failure | null = null;
@@ -218,6 +222,8 @@ export class Tenant extends LiveTenant {
         this.queued.push(...messages.map(({ body }) => body));
         const judged = messages.filter(({ body }) => body.work.type === "JudgeTurn");
         if (judged.length > 0) await env.CALLS.sendBatch(judged);
+        const measured = messages.filter(({ body }) => body.work.type === "RecordMetrics");
+        if (measured.length > 0) await env.WORK.sendBatch(measured);
       },
     });
     const tell = (told: Told): void => {
@@ -230,7 +236,8 @@ export class Tenant extends LiveTenant {
         async (messages: { delaySeconds?: number }[]): Promise<unknown> => {
           if (this.fails("Archive")) throw new Error("the queue is full");
           this.deletionDelays.push(...messages.map(({ delaySeconds }) => delaySeconds));
-          return Reflect.get(queue, name).call(queue, messages);
+          const sent = this.deletesAtOnce ? messages.map((each) => ({ ...each, delaySeconds: 0 })) : messages;
+          return Reflect.get(queue, name).call(queue, sent);
         },
     });
     const CLOCK: Clock = {
@@ -317,8 +324,30 @@ export class Tenant extends LiveTenant {
     return super.hostSent(...input);
   }
 
+  override recordMetrics(...input: Parameters<LiveTenant["recordMetrics"]>): Promise<void> {
+    const recorded = super.recordMetrics(...input);
+    const note = (stored: boolean) => (): void => {
+      this.deliveries.push({ metrics: input[0].metrics, stored });
+      this.noticed();
+    };
+    recorded.then(note(true), note(false));
+    return recorded;
+  }
+
+  async takeDeliveries(count: number): Promise<Delivery[]> {
+    while (this.deliveries.length < count)
+      await new Promise<void>((resolve) => {
+        this.noticed = resolve;
+      });
+    return this.deliveries.splice(0);
+  }
+
   takeHeard(): string[] {
     return this.heard.splice(0);
+  }
+
+  deleteAtOnce(): void {
+    this.deletesAtOnce = true;
   }
 
   refuseWrites(owner: string): void {

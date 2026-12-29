@@ -1,5 +1,5 @@
 import type { MetricBatchSchema } from "@tumpel/schemas";
-import { count, eq, ne, or, sql } from "drizzle-orm";
+import { count, ne, or, sql } from "drizzle-orm";
 import type { z } from "zod";
 import type { DurableDb } from "./db/client.ts";
 import * as metricsSchema from "./db/metrics-schema.ts";
@@ -7,6 +7,8 @@ import { inJsonList } from "./db/values.ts";
 import { type MetricPoint, turnIndex } from "./metrics-sink.ts";
 
 export type MetricBatch = z.infer<typeof MetricBatchSchema>;
+
+export type MetricKind = { metric: string; kind: string };
 
 export type MetricsDb = DurableDb<typeof metricsSchema>;
 
@@ -17,6 +19,7 @@ export interface MetricsLimits {
   dimensionLength: number;
   retentionMs: number;
   pointsPerRecord: number;
+  bytesPerRecord: number;
   rowsPerQuery: number;
   instrumentsPerTenant: number;
 }
@@ -28,6 +31,7 @@ export const METRICS_LIMITS: MetricsLimits = {
   dimensionLength: 128,
   retentionMs: 90 * DAY_MS,
   pointsPerRecord: 250,
+  bytesPerRecord: 120_000,
   rowsPerQuery: 10_000,
   instrumentsPerTenant: 1_000,
 };
@@ -81,49 +85,71 @@ export const changeMergedPointOf = (tenantId: string, point: Point): MetricPoint
 
 export const pointCount = (batch: MetricBatch): number => batch.samples.length + batch.turns.length;
 
+export const fitsRecord = (batch: MetricBatch, limits: MetricsLimits): boolean =>
+  pointCount(batch) <= limits.pointsPerRecord &&
+  new TextEncoder().encode(JSON.stringify(batch)).byteLength <= limits.bytesPerRecord;
+
 export const metricBatches = (batch: MetricBatch, limits: MetricsLimits): MetricBatch[] => {
-  const size = limits.pointsPerRecord;
-  if (pointCount(batch) <= size) return [batch];
-  const chunks: MetricBatch[] = [];
-  for (let start = 0; start < batch.samples.length; start += size) {
-    chunks.push({ instruments: batch.instruments, samples: batch.samples.slice(start, start + size), turns: [] });
+  const { instruments, samples, turns } = batch;
+  const points = pointCount(batch);
+  if (fitsRecord(batch, limits)) return [batch];
+  const partsOf = (halves: MetricBatch[]): MetricBatch[] => halves.flatMap((half) => metricBatches(half, limits));
+  const declaredFor = (half: Pick<MetricBatch, "samples" | "turns">): MetricBatch["instruments"] => {
+    const metrics = new Set([...half.samples, ...half.turns].map(({ metric }) => metric));
+    return instruments.filter(({ metric }) => metrics.has(metric));
+  };
+  const used = declaredFor(batch);
+  const pointless = instruments.filter((instrument) => !used.includes(instrument));
+  if (points > 0 && pointless.length > 0)
+    return partsOf([
+      { instruments: pointless, samples: [], turns: [] },
+      { instruments: used, samples, turns },
+    ]);
+  if (points > 1) {
+    const middle = Math.ceil(points / 2);
+    const turnsFrom = Math.max(0, middle - samples.length);
+    const halves = [
+      { samples: samples.slice(0, middle), turns: turns.slice(0, turnsFrom) },
+      { samples: samples.slice(middle), turns: turns.slice(turnsFrom) },
+    ];
+    return partsOf(halves.map((half) => ({ ...half, instruments: declaredFor(half) })));
   }
-  for (let start = 0; start < batch.turns.length; start += size) {
-    chunks.push({ instruments: batch.instruments, samples: [], turns: batch.turns.slice(start, start + size) });
-  }
-  return chunks;
+  if (points === 1 || instruments.length <= 1) return [batch];
+  const middle = Math.ceil(instruments.length / 2);
+  return partsOf([
+    { ...batch, instruments: instruments.slice(0, middle) },
+    { ...batch, instruments: instruments.slice(middle) },
+  ]);
 };
 
 const BUILT_IN_PREFIX = "arbiter.";
 
 export const declareInstruments = (
   db: MetricsDb,
-  instruments: MetricBatch["instruments"],
+  batch: MetricBatch,
   now: number,
   limits: MetricsLimits,
-): void => {
-  for (const { metric, unit, kind, description } of instruments) {
-    const known = db
-      .select({ metric: instrumentTable.metric })
-      .from(instrumentTable)
-      .where(eq(instrumentTable.metric, metric))
-      .all();
-    if (known.length > 0) continue;
+): { kinds: MetricKind[] } | { refusal: string } => {
+  const known = declaredKinds(db, metricsOf(batch));
+  const kinds = new Map(known.map(({ metric, kind }) => [metric, kind]));
+  const fresh = batch.instruments.filter(({ metric, kind }) => !kinds.has(metric) && kinds.set(metric, kind));
+  if (fresh.length > 0) {
     const declared = db
       .select({ count: count() })
       .from(instrumentTable)
       .where(ne(sql`substr(${instrumentTable.metric}, 1, ${BUILT_IN_PREFIX.length})`, BUILT_IN_PREFIX))
       .get();
-    if ((declared?.count ?? 0) >= limits.instrumentsPerTenant) {
-      throw new Error(
-        `metric ${metric} would pass the limit of ${limits.instrumentsPerTenant} metrics per tenant; send points only for the metrics the host already declared`,
-      );
-    }
-    db.insert(instrumentTable)
-      .values({ metric, unit, kind, description, createdAt: now, updatedAt: now })
-      .onConflictDoNothing({ target: instrumentTable.metric })
-      .run();
+    const over = fresh[Math.max(0, limits.instrumentsPerTenant - (declared?.count ?? 0))];
+    if (over !== undefined)
+      return {
+        refusal: `metric ${over.metric} would pass the limit of ${limits.instrumentsPerTenant} metrics per tenant; send points only for the metrics the host already declared`,
+      };
   }
+  const refusal = kindRefusal(batch, (metric) => kinds.get(metric));
+  if (refusal !== null) return { refusal };
+  for (const { metric, unit, kind, description } of fresh)
+    db.insert(instrumentTable).values({ metric, unit, kind, description, createdAt: now, updatedAt: now }).run();
+  return { kinds: [...kinds].map(([metric, kind]) => ({ metric, kind })) };
 };
 
 export const isBuiltIn = (metric: string): boolean => metric.startsWith(BUILT_IN_PREFIX);
@@ -176,7 +202,7 @@ export const kindRefusal = (batch: MetricBatch, kindOf: (metric: string) => stri
   return null;
 };
 
-export const declaredKinds = (db: MetricsDb, metrics: string[]): { metric: string; kind: string }[] =>
+const declaredKinds = (db: MetricsDb, metrics: string[]): MetricKind[] =>
   db
     .select({ metric: instrumentTable.metric, kind: instrumentTable.kind })
     .from(instrumentTable)

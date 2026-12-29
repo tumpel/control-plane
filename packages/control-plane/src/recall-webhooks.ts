@@ -16,16 +16,10 @@ import * as tenantSchema from "./db/tenant-schema.ts";
 import { fromBase64, toBase64 } from "./envelope.ts";
 import { noContent, problem, withTimeout } from "./http.ts";
 import type { Env } from "./index.ts";
-import { type AdmissionRefused, markCounted, nameCall, rateRefused, refuse } from "./rate-limit.ts";
+import { markCounted, nameCall, refuse } from "./rate-limit.ts";
 import { sendFailure } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
-import {
-  ADMISSION_TENANT_API_VERSION,
-  type TenantInput,
-  type TenantLimitRefusal,
-  type TenantResult,
-  tenantApi,
-} from "./tenant-api.ts";
+import { type TenantInput, type TenantResult, TenantSkew, tenantApi } from "./tenant-api.ts";
 import type { RecallAccount } from "./tenant-connectors.ts";
 import type { SessionDetails, SessionRecord } from "./tenant-records.ts";
 import type { Claim } from "./tenant-sessions.ts";
@@ -74,7 +68,8 @@ export const handleRecallWebhook = async (request: Request, url: URL, env: Env):
     now: Date.now(),
   });
   if ("pastBudget" in delivered) return refuse(env, webhookOf(`connector ${connectorId}`, tenantId));
-  if (delivered.refused !== undefined) throw rateRefused(delivered.refused);
+  if (delivered.refused !== undefined)
+    throw new TenantSkew(`tenant ${tenantId} runs older code that refused this delivery`);
   if (!delivered.accepted) return signatureRefused();
   markCounted(env);
   return noContent();
@@ -171,11 +166,7 @@ const recallPrompt = (event: RecallWorkEvent): string => {
 const wokenBy = ({ recallWakes }: SessionDetails, connectorId: string, seq: number): boolean =>
   recallWakes.some((wake) => wake.connectorId === connectorId && wake.seq === seq);
 
-export type DeliveryRefused = AdmissionRefused | TenantLimitRefusal;
-
 export abstract class TenantRecallWebhooks extends TenantConnectorWebhooks {
-  protected abstract admitDelivery(source: string, call: string, now: number): Promise<DeliveryRefused | null>;
-
   protected async readRecallAccount(origin: string, accessToken: string): Promise<RecallAccount> {
     const text = await recallRequest(new URL("/v2/me", origin), accessToken, "GET");
     const account = RecallAccountSchema.safeParse(JSON.parse(text));
@@ -183,10 +174,12 @@ export abstract class TenantRecallWebhooks extends TenantConnectorWebhooks {
     return { origin, accountId: account.data.accountId };
   }
 
-  protected async connectorDelivered(
-    { tenantId, connectorId, body, headers, now }: TenantInput<"connectorDelivered">,
-    tenantApiVersion: number,
-  ): Promise<TenantResult<"connectorDelivered"> | TenantLimitRefusal> {
+  protected async connectorDelivered({
+    tenantId,
+    connectorId,
+    body,
+    headers,
+  }: TenantInput<"connectorDelivered">): Promise<TenantResult<"connectorDelivered">> {
     const { recallWebhooks } = tenantSchema;
     const registered = durableDb(this.ctx.storage, tenantSchema)
       .select({ secret: recallWebhooks.secret })
@@ -205,13 +198,8 @@ export abstract class TenantRecallWebhooks extends TenantConnectorWebhooks {
       if (error instanceof WebhookVerificationError) return { accepted: false };
       throw error;
     }
-    const source = `connector ${connectorId}`;
-    if (!(await hasRoom(this.env.WEBHOOK_BUDGET, webhookOf(source, tenantId)))) return { pastBudget: true };
-    const refused =
-      tenantApiVersion < ADMISSION_TENANT_API_VERSION
-        ? null
-        : await this.admitDelivery(source, "webhook delivery", now);
-    if (refused !== null) return "refusal" in refused ? refused : { accepted: true, refused };
+    if (!(await hasRoom(this.env.WEBHOOK_BUDGET, webhookOf(`connector ${connectorId}`, tenantId))))
+      return { pastBudget: true };
     await this.catchUpRecall(tenantId, connectorId);
     return { accepted: true };
   }

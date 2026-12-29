@@ -92,8 +92,7 @@ export const handleMetrics = async (
       ...memory.value.metrics,
     ];
     metrics.sort((left, right) => (left.metric < right.metric ? -1 : 1));
-    const { usage } = await tenant.call("readUsage", { tenantId: caller.tenantId });
-    return json(TenantMetricCatalogSchema.parse({ metrics, usage }));
+    return json(TenantMetricCatalogSchema.parse({ metrics, usage: { tier: "Configured", counters: [] } }));
   }
   const metric = metricOf(metricPath[1] ?? "");
   if (!metric.ok) return answer(metric);

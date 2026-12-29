@@ -128,11 +128,11 @@ export class TenantMetrics extends LiveTenantMetrics {
   private readonly batches: unknown[] = [];
   private stored: () => void = () => undefined;
 
-  override record(batch: unknown): { metric: string; kind: string }[] {
-    const kinds = super.record(batch);
+  override record(batch: unknown): ReturnType<LiveTenantMetrics["record"]> {
+    const recorded = super.record(batch);
     this.batches.push(batch);
     this.stored();
-    return kinds;
+    return recorded;
   }
 
   async recorded(count: number): Promise<unknown[]> {

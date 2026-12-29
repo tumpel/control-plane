@@ -1,7 +1,6 @@
 import { countCursor } from "./operation-rows.ts";
-import type { Rows } from "./usage-meter.ts";
 
-const meteredStorage = (storage: DurableObjectStorage, cursors: Rows[]): DurableObjectStorage =>
+const meteredStorage = (storage: DurableObjectStorage): DurableObjectStorage =>
   new Proxy(storage, {
     get: (target, property) => {
       if (property !== "sql") {
@@ -14,7 +13,6 @@ const meteredStorage = (storage: DurableObjectStorage, cursors: Rows[]): Durable
           if (name !== "exec") return typeof member === "function" ? member.bind(inner) : member;
           return (query: string, ...bindings: unknown[]) => {
             const cursor = inner.exec(query, ...bindings);
-            cursors.push(cursor);
             countCursor(cursor);
             return cursor;
           };
@@ -23,10 +21,10 @@ const meteredStorage = (storage: DurableObjectStorage, cursors: Rows[]): Durable
     },
   });
 
-export const meteredState = <Props>(ctx: DurableObjectState<Props>, cursors: Rows[]): DurableObjectState<Props> =>
+export const meteredState = <Props>(ctx: DurableObjectState<Props>): DurableObjectState<Props> =>
   new Proxy(ctx, {
     get: (target, property) => {
-      if (property === "storage") return meteredStorage(target.storage, cursors);
+      if (property === "storage") return meteredStorage(target.storage);
       const value: unknown = Reflect.get(target, property);
       return typeof value === "function" ? value.bind(target) : value;
     },

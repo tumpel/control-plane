@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { after, type TestContext, test } from "node:test";
+import { setTimeout as pause } from "node:timers/promises";
 import { newId } from "../src/id.ts";
 import { MINUTE, openCrew, PERSON, promptFilesOf, removeSession, wakeSubscriptions } from "./foreman-crew.ts";
 import { harness, supervisorApi } from "./hosted-tenant.ts";
@@ -167,6 +168,7 @@ test("a wake set whose last write is refused, after a wake went meanwhile, leave
     });
   const [held, repeated, added] = [newId(), newId(), newId()];
   await setWakes([{ triggerId: held, prompt: "kept" }]);
+  await tenant().deleteAtOnce();
   await tenant().refuseWrites(repeated);
   await tenant().hold("Write");
   const set = assert.rejects(
@@ -177,10 +179,40 @@ test("a wake set whose last write is refused, after a wake went meanwhile, leave
   );
   await tenant().reached();
   await call("deleteTrigger", { triggerId: held, now: await at() });
-  await tenant().takeDeletionDelays();
   await tenant().release();
   await set;
   assert.deepEqual(await store("SELECT * FROM wake_triggers"), []);
+  const staged = async () => {
+    const owners = (await promptFilesOf(id)).map((key) => key.split("/")[2] ?? "");
+    return owners.filter((owner) => [held, repeated, added].includes(owner));
+  };
+  assert.ok((await staged()).includes(added));
   await call("getSession", { sessionId: foreman });
-  assert.equal((await tenant().takeDeletionDelays()).length, 2);
+  for (let tries = 0; (await staged()).length > 0 && tries < 100; tries += 1) await pause(100);
+  assert.deepEqual(await staged(), []);
+});
+
+test("prompts that fit one turn only without the warning about a connector run one after the other", async (t) => {
+  const { store, claimOffer, complete, startJob, readTurn, send, channel } = await openSigned(t, "warned");
+  const job = await startJob();
+  await store("INSERT INTO connector_names (connector_id, name, created_at, updated_at) VALUES ('down', 'down', 1, 1)");
+  await store("INSERT INTO static_connectors (connector_id, url) VALUES ('down', 'https://down.example')");
+  await store("UPDATE session_records SET details = json_set(details, '$.connectorIds', json_array('down'))");
+  const prompts = ["a".repeat(50_000), "b".repeat(49_600)];
+  const turnIds = [];
+  for (const prompt of prompts) turnIds.push(await send(job.sessionId, prompt));
+  await complete(job);
+  const first = await claimOffer();
+  assert.equal((await channel().next("TurnStart")).turnId, turnIds[1]);
+  await complete(first);
+  await channel().send({
+    type: "TurnReady",
+    sessionId: job.sessionId,
+    waiting: [{ turnId: turnIds[1] ?? "", prompt: prompts[1] ?? "" }],
+  });
+  const { offer } = await channel().next("TurnGo");
+  for (const [at, prompt] of [first.prompt, offer.prompt].entries()) {
+    assert.ok(prompt.startsWith(`${prompts[at]}\n\nthe connector down is not connected`));
+    assert.equal(prompt, (await readTurn(turnIds[at] ?? "")).prompt);
+  }
 });
