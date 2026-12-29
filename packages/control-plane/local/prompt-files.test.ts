@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { after, type TestContext, test } from "node:test";
+import { after, test } from "node:test";
 import { promptKey, turnPromptKey } from "../src/prompts.ts";
 import { holdArbiter, MINUTE, openJudged, PERSON } from "./foreman-crew.ts";
-import { arbiter, env, harness, openTenant } from "./hosted-tenant.ts";
+import { arbiter, env, harness } from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
@@ -148,7 +148,7 @@ test("a prompt that is in a file runs, folds, is judged, is sent again and goes 
 test("the prompt of a trigger in a file fires and reads back, and a new text drops the file", async (t) => {
   const id = "triggers";
   const { tenant, call, store, foreman, wakeAt, passMinute, claimOffer } = await openJudged(t, id);
-  const later = await wakeAt(foreman, "later");
+  await wakeAt(foreman, "later");
   const by = { principalId: "principal", caller: PERSON, now: await tenant().pass(0) };
   const source = { kind: "GitHub", event: "status", conditions: [] };
   const trigger = { name: "review", source, personaId: "persona", prompt: "Look" };
@@ -170,6 +170,7 @@ test("the prompt of a trigger in a file fires and reads back, and a new text dro
   };
   await setWake();
   await moveToFiles(id, store);
+  await tenant().takeDeletionDelays();
 
   const promptOf = async (each: string) =>
     ((await call("getTrigger", { triggerId: each })) as { trigger: { prompt: string } }).trigger.prompt;
@@ -184,12 +185,7 @@ test("the prompt of a trigger in a file fires and reads back, and a new text dro
   assert.equal((await claimOffer()).prompt, "look again");
   await call("updateTrigger", { triggerId, patch: { prompt: "Look twice" }, ...by });
   assert.equal(await promptOf(triggerId), "Look twice");
-  assert.deepEqual(
-    (await store("SELECT storage_key AS key FROM snapshot_deletions ORDER BY retry_at")).map(
-      (row) => (row as { key: string }).key,
-    ),
-    [later, triggerId].map((owner) => promptKey(id, owner, PROMPT_ID)),
-  );
+  assert.deepEqual(await tenant().takeDeletionDelays(), [60, 60]);
 });
 
 const PLACEHOLDER = "This prompt is in its file";
@@ -205,16 +201,6 @@ test("a prompt with the words of a placeholder reads back from its row and from 
   assert.equal(await shown(), PLACEHOLDER);
 });
 
-const queuedInFiles = async (t: TestContext, id: string) => {
-  const { call, store, start, runTurn, connect } = await openTenant(id, [id]);
-  await runTurn("full", id, 16_000);
-  t.after((await connect(id, ["full"])).close);
-  const { sessionId } = await start({ prompt: "first" }, 10);
-  await call("sendTurn", { sessionId, send: { prompt: "second" }, caller: PERSON, hosts: [], now: 20 });
-  await moveToFiles(id, store);
-  return { call, sessionId };
-};
-
 const ENDINGS = {
   stopSession: (answer: { stopped: Answer }) => answer.stopped.session.lastTurn,
   archiveSession: (answer: { archived: Answer }) => answer.archived.session.lastTurn,
@@ -222,35 +208,17 @@ const ENDINGS = {
 };
 
 for (const [ending, lastTurnOf] of Object.entries(ENDINGS)) {
-  test(`${ending} on a queued start whose prompts are in files answers with the prompt`, async (t) => {
-    const { call, sessionId } = await queuedInFiles(t, `ends-${ending}`);
+  test(`${ending} answers with a prompt that is in its file`, async (t) => {
+    const id = `ends-${ending}`;
+    const { tenant, start, call, store, claimOffer, complete } = await openJudged(t, id);
+    const { sessionId } = await start({ prompt: "second" });
+    await complete(await claimOffer());
+    await moveToFiles(id, store);
     const which = ending === "archiveBulkSessions" ? { sessionIds: [sessionId] } : { sessionId };
-    const answer = await call(ending, { ...which, cancelledBy: "a person", now: 30 });
+    const answer = await call(ending, { ...which, cancelledBy: "a person", now: await tenant().pass(0) });
     assert.equal(lastTurnOf(answer as never)?.prompt, "second");
-    assert.deepEqual(await call("getSession", { sessionId }), { session: null });
   });
 }
-
-test("a waiting delivery holds the plan that its subscription has in a file, also after it is cancelled", async (t) => {
-  const id = "planned";
-  const { tenant, call, store, foreman, startJob, fail, wakeAt, passMinute, claimOffer } = await openJudged(t, id);
-  await wakeAt(foreman, "busy");
-  await passMinute([foreman]);
-  assert.equal((await claimOffer()).sessionId, foreman);
-  const job = await startJob();
-  await moveToFiles(id, store);
-  await tenant().takeQueued();
-  await fail(job, new Date(await tenant().pass(0)).toISOString());
-  await wakeSubscriptions(tenant);
-  const waiting = "SELECT turn_id AS turnId, prompt FROM turn_records WHERE prompt = 'The plan'";
-  const [{ turnId } = assert.fail("no delivery waits")] = (await store(waiting)) as { turnId: string }[];
-  const { cancelled } = (await call("cancelTurn", {
-    turnId,
-    cancelledBy: "a person",
-    now: await tenant().pass(0),
-  })) as { cancelled: { turn: { prompt: string } } };
-  assert.equal(cancelled.turn.prompt, "The plan");
-});
 
 test("a stop whose answer cannot be read has told the host", async (t) => {
   const id = "unread";

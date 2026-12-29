@@ -189,6 +189,7 @@ test("a wake that Tumpel sends waits for a host that reconnects, and is refused 
   const wakes = `SELECT json_extract(details, '$.rateLimitWakes') AS due FROM session_records WHERE session_id = '${limited}'`;
   assert.deepEqual(await store(wakes), [{ due: "[]" }]);
   const back = await reconnect([]);
+  await back.beat({ sessionIds: [], turnIds: [] });
   const offers = [await claimTurn(back), await claimTurn(back), await claimTurn(back)];
   const prompts = new Map(offers.map(({ sessionId, prompt }) => [sessionId, prompt]));
   assert.equal(prompts.get(pushed), "pushed");
