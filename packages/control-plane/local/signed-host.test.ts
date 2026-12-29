@@ -129,7 +129,7 @@ test("a revoked host still signs in until its last turn has ended", async () => 
   const { sessionId } = await startNow();
   const offer = await goTurn(host, sessionId);
   const drainUntil = Date.now() + MINUTE_MS;
-  await env.DB.prepare(`UPDATE hosts SET state = 'Revoked', drain_until = ${drainUntil}`).run();
+  await env.DB.prepare(`UPDATE hosts SET state = 'Revoked', is_draining = 1`).run();
   await call("revokeHost", { hostId: "revoked", hostName: "revoked", drainUntil, alreadyRevoked: false });
   await completeTurn(offer, host);
   await storeSnapshot(host);

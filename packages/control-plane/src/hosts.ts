@@ -227,7 +227,7 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
           placement: columnDefault("placement", hostsTable.placement),
           runtime: columnDefault("runtime", hostsTable.runtime),
           weight: columnDefault("weight", hostsTable.weight),
-          drainUntil: columnDefault("drainUntil", hostsTable.drainUntil),
+          isDraining: columnDefault("isDraining", hostsTable.isDraining),
         })
         .from(enrolmentTokens)
         .where(unusedTokens(byHash, now)),
@@ -313,7 +313,7 @@ export const storeHostVersions = async (
 };
 
 export const hostRevokeFinished = async (database: D1Database, hostId: string): Promise<void> => {
-  await centralDb(database).update(hostsTable).set({ drainUntil: 0 }).where(eq(hostsTable.hostId, hostId));
+  await centralDb(database).update(hostsTable).set({ isDraining: 0 }).where(eq(hostsTable.hostId, hostId));
 };
 
 export const listHosts = async (env: Pick<Env, "DB">, tenantId: string) => {
@@ -451,7 +451,7 @@ export const revokeHost = async (
     .update(hostsTable)
     .set({
       state: "Revoked",
-      drainUntil: sql`iif(${hostsTable.state} = 'Revoked', ${hostsTable.drainUntil}, ${now + drainMs})`,
+      isDraining: sql`iif(${hostsTable.state} = 'Revoked', ${hostsTable.isDraining}, 1)`,
       updatedAt: laterThan(now),
     })
     .where(and(eq(hostsTable.hostId, hostId), eq(hostsTable.tenantId, tenantId)))

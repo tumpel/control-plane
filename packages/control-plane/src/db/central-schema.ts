@@ -191,7 +191,7 @@ export const hosts = sqliteTable(
     placement: text("placement").notNull().default(sql`'Open'`),
     runtime: text("runtime").notNull().default(sql`'{}'`),
     weight: integer("weight").notNull().default(sql`0`),
-    drainUntil: integer("drain_until").notNull().default(sql`0`),
+    isDraining: integer("is_draining").notNull().default(sql`0`),
   },
   (table) => [index("hosts_by_tenant").on(table.tenantId, table.createdAt)],
 );

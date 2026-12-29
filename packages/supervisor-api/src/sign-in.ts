@@ -44,7 +44,7 @@ export const signIn = async (env: SignInEnv, request: Request, hostId: string, b
           tenantId: hosts.tenantId,
           publicKey: hosts.publicKey,
           state: hosts.state,
-          drainUntil: hosts.drainUntil,
+          isDraining: hosts.isDraining,
         })
         .from(hosts)
         .where(eq(hosts.hostId, hostId))
@@ -79,7 +79,7 @@ export const signIn = async (env: SignInEnv, request: Request, hostId: string, b
       fix: "Enrol the host again with tumpel-supervisor enrol",
     });
   }
-  if (host.state === "Revoked" && host.drainUntil <= now) {
+  if (host.state === "Revoked" && host.isDraining === 0) {
     return refuse(403, {
       code: "HostRevoked",
       title: "Host revoked",
