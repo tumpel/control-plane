@@ -60,12 +60,9 @@ GitHub Actions runs the image build on `ubuntu-latest` and publishes it to the R
 
 ## Host setup
 
-`tumpel-supervisor install --endpoint <url> --token-file <path|->` turns the host into an enrolled, running Tumpel host in one run. Run it as the login user, never as root. It asks for admin rights only for its one-time setup. A second run on a set-up host repeats the setup steps and leaves their results as they are. A run that stopped part way finishes when run again. The running supervisor never escalates.
+`tumpel-supervisor install --endpoint <supervisor API url> --token-file <path|->` turns the host into an enrolled, running Tumpel host in one run. Run it as the login user, never as root. It asks for admin rights only for its one-time setup. A second run on a set-up host repeats the setup steps and leaves their results as they are. A run that stopped part way finishes when run again. The running supervisor never escalates.
 
-```sh
-ssh "$TUMPEL_PROOF_HOST" 'curl -fL -o tumpel-supervisor <url>/v1/releases/supervisor/Amd64 && chmod +x tumpel-supervisor'
-tumpel host mint-token --expires-in 600 | ssh "$TUMPEL_PROOF_HOST" ./tumpel-supervisor install --endpoint <url> --token-file -
-```
+On your own machine, run `tumpel host mint-token --expires-in 600`. It prints an example that mints a token and installs the host over SSH, with both addresses filled in. Run that example with the SSH destination of the host in place of `<host>`.
 
 The installer:
 
@@ -77,7 +74,7 @@ The installer:
 6. turns on lingering for the user, copies itself to `~/.local/bin/tumpel-supervisor` and enables the user unit `tumpel-supervisor.service`, which runs `tumpel-supervisor run` after the rollback check;
 7. enrols the host with the token from the file or stdin and starts the unit.
 
-To change the pool size, edit `boxCapacity` in `runtime.json` and run `tumpel-supervisor install` again; without `--endpoint` and `--token-file` it only sets up the host and restarts an enrolled supervisor. To enrol again, delete `~/.local/state/tumpel-supervisor` and repeat the install command above with `--endpoint` and `--token-file`. The host key is bound to the host id, not to the control plane hostname, so to move an enrolled host to a new endpoint, set `endpoint` in `~/.local/state/tumpel-supervisor/supervisor.json` and run `systemctl --user restart tumpel-supervisor`.
+To change the pool size, edit `boxCapacity` in `runtime.json` and run `tumpel-supervisor install` again; without `--endpoint` and `--token-file` it only sets up the host and restarts an enrolled supervisor. To enrol again, delete `~/.local/state/tumpel-supervisor` and repeat the install with `--endpoint` and `--token-file`. The host key is bound to the host id, not to the control plane hostname, so to move an enrolled host to a new endpoint, set `endpoint` in `~/.local/state/tumpel-supervisor/supervisor.json` and run `systemctl --user restart tumpel-supervisor`.
 
 Check: `ip -br addr show` lists `tumpel0` to `tumpel7`, each `/sys/class/net/tumpel<k>/owner` is the user's uid, `systemctl is-active tumpel-guest-filter` is `active`, and `sysctl net.ipv4.ip_forward` is 1. All four hold after a reboot, on both hosts of the proof matrix.
 

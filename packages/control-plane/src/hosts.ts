@@ -75,7 +75,7 @@ export const mintEnrolmentToken = async (
   db: D1Database,
   caller: Caller,
   expiresInSeconds: number,
-  origin: string,
+  origins: { api: string; supervisorApi: string },
   now: number,
 ): Promise<MintedEnrolmentToken> => {
   const token = randomToken();
@@ -105,9 +105,9 @@ export const mintEnrolmentToken = async (
     },
     token,
     installCommand: [
-      `curl -fL ${origin}/v1/releases/supervisor/Amd64 -o tumpel-supervisor`,
+      `curl -fL ${origins.api}/v1/releases/supervisor/Amd64 -o tumpel-supervisor`,
       "chmod +x tumpel-supervisor",
-      `./tumpel-supervisor install --endpoint ${origin} --token-file -`,
+      `./tumpel-supervisor install --endpoint ${origins.supervisorApi} --token-file -`,
     ].join(" && "),
   });
 };
