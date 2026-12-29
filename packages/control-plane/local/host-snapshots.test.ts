@@ -88,7 +88,7 @@ test("an eviction and a revoke during a snapshot end the turn SnapshotNotStored"
     tenantId: "tenant",
     hostId: "revoked",
     hostName: "revoked",
-    drainUntil: await pass("revoked", 0),
+    drainUntil: await pass(0),
     alreadyRevoked: false,
   });
   assert.deepEqual(await ended("revoked"), { state: "Failed", reason: "SnapshotNotStored", stored: 0, failed: 1 });

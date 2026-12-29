@@ -27,7 +27,7 @@ type LocalTenant = {
 };
 type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown> } };
-  HOST: { getByName(name: string): { pass(ms: number, hostId: string): Promise<number> } };
+  HOST: { getByName(name: string): { pass(ms: number): Promise<number> } };
   TENANT: { getByName(name: string): LocalTenant };
 };
 export type SignedIn = { device: string; session: string; access: string };
@@ -192,7 +192,7 @@ export const openWorker = async (edgeLimit: number, vars: Record<string, unknown
     supervisorApi: origin.replace(new URL(origin).hostname, "localhost"),
     points,
     webhookSecret: gitHub.webhookSecret,
-    pass: (ms: number): Promise<number> => env.HOST.getByName("clock").pass(ms, "clock"),
+    pass: (ms: number): Promise<number> => env.HOST.getByName("clock").pass(ms),
     ring: (tenantId: string): Promise<void> => env.TENANT.getByName(tenantId).ring(),
     tenant: (tenantId: string): LocalTenant => env.TENANT.getByName(tenantId),
     inTenant,

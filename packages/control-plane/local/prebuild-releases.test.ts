@@ -224,7 +224,7 @@ test("a session that comes back from a host of another architecture boots an ima
   const [armImage] = armImages.filter(({ harness }) => harness === "ClaudeCode");
   assert.ok(armImage);
   for (const key of diskImageKeys({ kind: "Full", image: armImage })) await env.RELEASES.put(key, new Uint8Array());
-  await env.HOST.getByName("host").pass(RELEASE_CACHE_MS, "host");
+  await env.HOST.getByName("host").pass(RELEASE_CACHE_MS);
   await host.beat({ sessionIds: [], turnIds: [] });
   await enrol("arm-host", "Arm64");
   const arm = connect("arm-host");

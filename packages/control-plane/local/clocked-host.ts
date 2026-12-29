@@ -4,12 +4,14 @@ import { fileURLToPath } from "node:url";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import type { Channel, HostLine, HostMessage } from "../../control-plane-test/test/channel.ts";
 import { dialSigned } from "../../control-plane-test/test/signed-host.ts";
+import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import { tenantApi } from "../src/tenant-api.ts";
 import { emptySessionDetails, emptyTurnDetails, type SnapshotRequest } from "../src/tenant-records.ts";
 import { listenGitHubStub } from "./github-stub.ts";
+import { localRelease } from "./release.ts";
 import { supervisorApiAt } from "./supervisor-api.ts";
 
-type HostStub = { pass(ms: number, hostId: string): Promise<number> };
+type HostStub = { pass(ms: number): Promise<number> };
 
 type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown> } };
@@ -60,6 +62,7 @@ export const origin = (await harness.listen()).url.href;
 const supervisorApi = origin.replace(new URL(origin).hostname, "localhost");
 await worker.applyD1Migrations("DB");
 export const env = (await worker.getEnv()) as LocalEnv;
+await env.RELEASES.put(CURRENT_RELEASE_KEY, JSON.stringify(localRelease()));
 
 await env.DB.prepare(
   "INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('tenant', 't', 1, 1)",
@@ -159,7 +162,7 @@ export const stopSession = (sessionId: string): Promise<unknown> =>
     now: Date.now(),
   });
 
-export const pass = (hostId: string, ms: number): Promise<number> => env.HOST.getByName("clock").pass(ms, hostId);
+export const pass = (ms: number): Promise<number> => env.HOST.getByName("clock").pass(ms);
 
 export const enrol = async (hostId: string): Promise<void> => {
   await env.DB.prepare(

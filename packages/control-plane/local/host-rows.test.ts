@@ -141,7 +141,7 @@ test("a turn cost takes its basis from the credential its own host was handed, a
 });
 
 test("a running turn's box gets its tokens once its session may write no more", async () => {
-  const now = await pass("unused", 0);
+  const now = await pass(0);
   await env.DB.prepare(
     "INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('spent', 'spent', 1, 1)",
   ).run();
@@ -383,7 +383,7 @@ test("a turn whose host went silent keeps its steers Pending and takes no new on
   await channel.send({ type: "TurnClaim", turnId: id, boxId: "box", takesSteers: true });
   await steerIdOf(id, "use pnpm");
   channel.close();
-  await pass(id, GRACE_MS);
+  await pass(GRACE_MS);
   assert.deepEqual((await steer(id, "hurry")).sent, { kind: "NotRunning", state: "Unknown" });
   assert.deepEqual(await steerStates(id), { "use pnpm": "Pending" });
 });

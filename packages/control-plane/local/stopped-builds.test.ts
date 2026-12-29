@@ -62,7 +62,7 @@ const setStatus = async (id: string, status: "Active" | "Inactive"): Promise<unk
     prebuildConfigurationId: id,
     status,
     principalId: "principal",
-    now: await pass(id, 0),
+    now: await pass(0),
   });
 
 const deleteConfiguration = (id: string): Promise<{ deleted: boolean }> =>
@@ -238,7 +238,7 @@ test("a setup session with a stored layer reads Stopped when its host is revoked
     tenantId: "tenant",
     hostId: id,
     hostName: id,
-    drainUntil: await pass(id, 0),
+    drainUntil: await pass(0),
     alreadyRevoked: false,
   });
   const { state } = await rowsIn("TENANT", "tenant", `SELECT state FROM session_records WHERE session_id = '${id}'`);

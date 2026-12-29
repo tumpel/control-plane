@@ -45,6 +45,8 @@ type LocalEnv = {
         takeHeard(): Promise<string[]>;
         takeTold(): Promise<Told[]>;
         ringForReal(): Promise<void>;
+        wakeForReal(): Promise<void>;
+        ringDue(): Promise<void>;
         takeDeletionDelays(): Promise<(number | undefined)[]>;
         alarmAt(): Promise<number | null>;
         resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
@@ -232,7 +234,7 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
 
   const start = async (
     own: { boxMemoryMib?: number; tags?: string[] } = {},
-    now = 10,
+    now?: number,
     startedBy: object = { kind: "Person", principalId: "principal" },
   ): Promise<Session> => {
     const { started } = (await call("startSession", {
@@ -245,13 +247,14 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
         endpoint: "http://api.localhost",
         start: { personaId: "persona", repository: "https://github.com/a/b", prompt: "prompt", ...own },
       },
-      now,
+      now: now ?? (await tenant().pass(0)),
     })) as { started: { started: { session: Session } } };
+    assert.ok(started.started, JSON.stringify(started));
     return started.started.session;
   };
 
   const queueSessions = async (count: number): Promise<void> => {
-    for (let at = 0; at < count; at += 1) await start({}, 10 + at);
+    for (let at = 0; at < count; at += 1) await start();
     assert.deepEqual(await store("SELECT count(*) AS queued FROM queued_starts"), [{ queued: count }]);
   };
 

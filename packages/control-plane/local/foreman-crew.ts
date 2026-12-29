@@ -13,6 +13,7 @@ type Turn = { sessionId: string; turnId: string; prompt: string };
 export const openCrew = async (t: TestContext, tenantId: string) => {
   const { tenant, call, store, start, connect, sessionOf } = await openTenant(tenantId, [tenantId]);
   await store("UPDATE personas SET tumpel_mcp = 1");
+  await tenant().wakeForReal();
   let channel = await connect(tenantId, []);
   t.after(() => channel.close());
   const lines = new Map<string, number>();
@@ -85,7 +86,7 @@ export const openCrew = async (t: TestContext, tenantId: string) => {
   const passMinute = async (sessionIds: string[]): Promise<void> => {
     await tenant().pass(MINUTE);
     await channel.beat({ sessionIds, turnIds: [] });
-    await tenant().ring();
+    await tenant().ringDue();
   };
 
   const first = await startJob({});
@@ -138,7 +139,7 @@ export const openJudged = async (t: TestContext, tenantId: string) => {
   const goalMet = { judge: "Arbiter" as const, arbiterId, condition: "the goal is met" };
 
   const startOwn = async (conditions: object[]): Promise<Turn> => {
-    await start({ tags: ["crew:x"] }, 10, {
+    await start({ tags: ["crew:x"] }, undefined, {
       kind: "Turn",
       principalId: "principal",
       sessionId: foreman,

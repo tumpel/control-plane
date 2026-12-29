@@ -79,7 +79,7 @@ const activate = async (): Promise<void> => {
 };
 
 const passAnHour = async (): Promise<void> => {
-  await env.HOST.getByName("host").pass(HOUR_MS, "host");
+  await env.HOST.getByName("host").pass(HOUR_MS);
   await host.beat({ sessionIds: [], turnIds: [] });
   await tenant().ring();
 };
@@ -172,7 +172,7 @@ test("a build whose host was away, whose box never answered, whose layer was not
 
   await activate();
   const revoked = await claimTurn(host);
-  const now = await env.HOST.getByName("host").pass(0, "host");
+  const now = await env.HOST.getByName("host").pass(0);
   await env.DB.prepare("UPDATE hosts SET state = 'Revoked' WHERE host_id = 'host'").run();
   await call("revokeHost", { hostId: "host", hostName: "host", drainUntil: now, alreadyRevoked: false });
   host.close();

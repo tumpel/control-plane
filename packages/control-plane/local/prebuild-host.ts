@@ -28,7 +28,7 @@ type LocalEnv = {
   STORE: Bucket;
   R2_BUCKET_NAME: string;
   RELEASES: Bucket & { delete(key: string): Promise<void>; head(key: string): Promise<object | null> };
-  HOST: { getByName(name: string): { pass(ms: number, hostId: string): Promise<number> } };
+  HOST: { getByName(name: string): { pass(ms: number): Promise<number> } };
   TENANT: {
     getByName(name: string): {
       handle(request: object): Promise<object>;
@@ -129,7 +129,7 @@ export const call = async (operation: string, input: object): Promise<unknown> =
 
 export const release = async (releaseVersion: string, imageDigest: string): Promise<ReleaseBaseImage> => {
   const baseImage = await publish(releaseVersion, imageDigest);
-  await env.HOST.getByName("host").pass(RELEASE_CACHE_MS, "host");
+  await env.HOST.getByName("host").pass(RELEASE_CACHE_MS);
   await host.beat({ sessionIds: [], turnIds: [] });
   await call("baseImageReleased", { releaseVersion, baseImage });
   await env.TENANT.getByName("tenant").ring();

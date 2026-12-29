@@ -70,7 +70,7 @@ test("a build waits its turn for a host that builds prebuilds, and a newer merge
   const [first, second] = await fillHost();
   await assertWaits(await merge("one"));
 
-  const later = (await env.HOST.getByName("host").pass(1000, "host")) + 1;
+  const later = (await env.HOST.getByName("host").pass(1000)) + 1;
   const elsewhere = await start(true, "ClaudeCode", later);
   await enrol("plain-host", "Amd64");
   const plain = dialSigned({ origin: supervisorApi, hostId: "plain-host", key: keys.privateKey, boxCapacity: 1 });
