@@ -93,6 +93,10 @@ const main = async () => {
     const rawSql = `SELECT blob1, blob2 FROM ${table.dataset} WHERE index1 IN ('${tenantId}', '${turnIndex(tenantId)}') GROUP BY blob1, blob2`;
     const rawBlobs = async () =>
       new Set(value(await queryAnalytics(env, rawSql)).map((row) => `${row.blob1}|${row.blob2}`));
+    const record = async (batch) => {
+      const { refusal } = await metrics.record(batch);
+      if (refusal !== undefined) throw new Error(refusal);
+    };
     const settle = async (ready) => {
       let live = await read();
       let blobs = await rawBlobs();
@@ -104,7 +108,7 @@ const main = async () => {
       return { live, blobs };
     };
 
-    await metrics.record({ instruments: [instrument], samples: [], turns: [pointOf(base)] });
+    await record({ instruments: [instrument], samples: [], turns: [pointOf(base)] });
     let { live, blobs } = await settle((current, seen) => countOf(current) === 1 && seen.has(baseBlob));
     if (countOf(live) !== 1 || !blobs.has(baseBlob)) {
       throw new Error(
@@ -112,7 +116,7 @@ const main = async () => {
       );
     }
 
-    await metrics.record({ instruments: [instrument], samples: [], turns: [pointOf(stamped)] });
+    await record({ instruments: [instrument], samples: [], turns: [pointOf(stamped)] });
     ({ live, blobs } = await settle(
       (current, seen) => countOf(current) === 1 && seen.has(baseBlob) && seen.has(stampedBlob),
     ));
@@ -165,7 +169,7 @@ const main = async () => {
       value: 5,
       dimensions: { harness: "Pi", model },
     });
-    await metrics.record({
+    await record({
       instruments: [sampleInstrument],
       samples: [sampleOf("model-a"), sampleOf("model-b")],
       turns: [],
@@ -228,7 +232,7 @@ const main = async () => {
       pointOf({ harness: "Pi", tokenKind: "Input" }, "turn.cost", "turn-boundary"),
       pointOf({ harness: "Pi", tokenKind: "Output" }, "turn.cost", "turn-boundary"),
     ];
-    await metrics.record({ instruments: [boundaryInstrument], samples: [], turns: boundary });
+    await record({ instruments: [boundaryInstrument], samples: [], turns: boundary });
     const boundaryBlobs = boundary.map((point) => `${point.metric}|${canonicalOf(point.dimensions)}`);
     ({ blobs } = await settle((_, seen) => boundaryBlobs.every((blob) => seen.has(blob))));
     if (!boundaryBlobs.every((blob) => blobs.has(blob))) {

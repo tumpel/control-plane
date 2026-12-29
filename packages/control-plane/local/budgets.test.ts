@@ -139,7 +139,7 @@ test("a session past its budget is refused before anything reaches its tenant", 
   assert.deepEqual(await statusesOf(2, whoami(session)), { 200: 2 });
   await tenant("unread").endNext("Fault");
   assert.equal((await whoami(session)()).status, 429);
-  assert.equal((await whoami(device)()).status, 500);
+  assert.equal((await request("GET", "/v1/crews", device)).status, 500);
 });
 
 test("a device past its budget leaves no trace of its refused request", async () => {

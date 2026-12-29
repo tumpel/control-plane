@@ -97,7 +97,7 @@ export class ClockNotes {
     this.note(nameOf(work), { kind: "Cancel" });
   }
 
-  owesClock(): boolean {
+  private owesClock(): boolean {
     return this.notes().length > 0;
   }
 

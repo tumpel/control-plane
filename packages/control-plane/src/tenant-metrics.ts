@@ -31,11 +31,10 @@ import {
   builtInRefusal,
   CHANGE_MERGED_INSTRUMENT,
   CHANGE_MERGED_METRIC,
-  declaredKinds,
   declareInstruments,
   isBuiltIn,
-  kindRefusal,
   METRICS_LIMITS,
+  type MetricKind,
   metricPointsOf,
   metricsOf,
   pointCount,
@@ -55,12 +54,12 @@ export class TenantMetrics extends DurableObject<Env> {
     });
   }
 
-  record(batch: unknown): { metric: string; kind: string }[] {
+  record(batch: unknown): { kinds: MetricKind[] } | { refusal: string } {
     const parsed = MetricBatchSchema.safeParse(batch);
     if (!parsed.success) {
-      throw new Error(
-        `the metric batch does not match MetricBatch in typespec: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "batch"}: ${issue.message}`).join("; ")}; fix the points its sender built`,
-      );
+      return {
+        refusal: `the metric batch does not match MetricBatch in typespec: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "batch"}: ${issue.message}`).join("; ")}; fix the points its sender built`,
+      };
     }
     if (pointCount(parsed.data) > METRICS_LIMITS.pointsPerRecord) {
       throw new Error(
@@ -68,20 +67,17 @@ export class TenantMetrics extends DurableObject<Env> {
       );
     }
     const reserved = builtInRefusal(parsed.data);
-    if (reserved !== null) throw new Error(reserved);
+    if (reserved !== null) return { refusal: reserved };
     const db = durableDb(this.ctx.storage, metricsSchema);
-    const kinds = this.ctx.storage.transactionSync(() => {
-      declareInstruments(db, parsed.data.instruments, Date.now(), METRICS_LIMITS);
-      const declared = declaredKinds(db, metricsOf(parsed.data));
-      const refusal = kindRefusal(parsed.data, (metric) => declared.find((each) => each.metric === metric)?.kind);
-      if (refusal !== null) throw new Error(refusal);
-      return declared;
-    });
+    const recorded = this.ctx.storage.transactionSync(() =>
+      declareInstruments(db, parsed.data, Date.now(), METRICS_LIMITS),
+    );
+    if ("refusal" in recorded) return recorded;
     const sink = metricSink(this.env);
     for (const point of metricPointsOf(this.table().tenantId, parsed.data)) {
       sink.write(point);
     }
-    return kinds;
+    return recorded;
   }
 
   recordBuiltIn(batch: unknown): void {

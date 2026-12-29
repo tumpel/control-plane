@@ -10,6 +10,7 @@ import type {
   OutsideCallEndSchema,
   OutsideCallSchema,
   OutsideWorkSchema,
+  RecordMetricsSchema,
   VerdictsSchema,
   WakeSubscriptionSchema,
   WorkMessageSchema,
@@ -28,6 +29,7 @@ export type SendPush = Extract<OutsideWork, { type: "SendPush" }>;
 export type OutsideCall = z.infer<typeof OutsideCallSchema>;
 export type OutsideCallEnd = z.infer<typeof OutsideCallEndSchema>;
 export type CallEnd = OutsideCallEnd["end"];
+export type RecordMetrics = z.infer<typeof RecordMetricsSchema>;
 export type JudgeTurn = z.infer<typeof JudgeTurnSchema>;
 export type Judgement = z.infer<typeof JudgementSchema>;
 export type Verdicts = z.infer<typeof VerdictsSchema>;
@@ -53,6 +55,7 @@ export interface TenantWork {
   wakeSubscription(work: WakeSubscription): Promise<void>;
   outsideCall(work: OutsideWork): Promise<OutsideCall | NothingToDo>;
   outsideCallEnded(ended: OutsideCallEnd): Promise<void>;
+  recordMetrics(work: RecordMetrics): Promise<void>;
   judgement(work: JudgeTurn): Promise<Judgement | NothingToDo>;
   judged(judged: Verdicts): Promise<void>;
   judgingFailed(failed: JudgingFailed): Promise<void>;

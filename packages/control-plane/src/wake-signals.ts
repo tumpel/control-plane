@@ -1,9 +1,8 @@
-import type { LimitsProfile } from "./limits.ts";
+import { WAKE_TRIGGER_LIMITS } from "./limits.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";
 
 type Wake = { readonly sessionId: string };
 type WakeSignal = Extract<NewTenantEvent, { event: "WakeTriggersNearLimit" }>;
-type WakeLimits = Pick<LimitsProfile, "wakeTriggersPerSession" | "wakeTriggersPerTenant">;
 
 const HOLDERS = 10;
 
@@ -17,28 +16,22 @@ const holdersOf = (wakes: readonly Wake[]): WakeSignal["holders"] => {
 };
 
 export const wakeSignals = (
-  signalled: ReadonlyMap<string, number>,
+  signalled: ReadonlySet<string>,
   sessionId: string,
   before: readonly Wake[],
   after: readonly Wake[],
-  { wakeTriggersPerSession, wakeTriggersPerTenant }: WakeLimits,
-): { signalled: ReadonlyMap<string, number>; signals: WakeSignal[] } => {
-  const next = new Map(signalled);
+): { signalled: ReadonlySet<string>; signals: WakeSignal[] } => {
+  const next = new Set(signalled);
   const ofSession = (wake: Wake): boolean => wake.sessionId === sessionId;
   const scopes = [
-    {
-      scope: "Session",
-      key: sessionId,
-      limit: wakeTriggersPerSession,
-      had: before.filter(ofSession),
-      has: after.filter(ofSession),
-    },
-    { scope: "Tenant", key: "Tenant", limit: wakeTriggersPerTenant, had: before, has: after },
+    { scope: "Session", key: sessionId, had: before.filter(ofSession), has: after.filter(ofSession) },
+    { scope: "Tenant", key: "Tenant", had: before, has: after },
   ] as const;
-  const signals = scopes.flatMap(({ scope, key, limit: { soft, hard }, had, has }): WakeSignal[] => {
-    if (had.length <= soft / 2 || next.get(key) !== soft) next.delete(key);
+  const signals = scopes.flatMap(({ scope, key, had, has }): WakeSignal[] => {
+    const { soft, hard } = WAKE_TRIGGER_LIMITS[scope];
+    if (had.length <= soft / 2) next.delete(key);
     if (has.length <= had.length || has.length <= soft || next.has(key)) return [];
-    next.set(key, soft);
+    next.add(key);
     const holders = holdersOf(has);
     return [{ event: "WakeTriggersNearLimit", sessionId, scope, used: has.length, soft, hard, holders }];
   });

@@ -1,10 +1,7 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { claimTurn } from "../../control-plane-test/test/turns.ts";
-import { boxGone, type Created, env, HOUR, harness, openTenant, planFor, turnRequests } from "./hosted-tenant.ts";
-
-const SOFT_WRITES = 2;
-const MINUTE = 60_000;
+import { boxGone, type Created, HOUR, harness, openTenant, planFor } from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
@@ -49,58 +46,7 @@ test("a queued session takes a subscription, and its first delivery holds the cr
   assert.match(delivery.prompt, /The plan[\s\S]*crew broke/);
 });
 
-test("a crew session that passes the soft limit shows in its foreman's next turn and in the events of that session", async (t) => {
-  const { tenant, call, store, runTurn, stopSession, queueSessions, connect } = await openTenant("noisy", ["noisy"]);
-  await tenant().wakeForReal();
-  await runTurn("full", "noisy", 16_000);
-  await runTurn("crew", "noisy", 64);
-  await store(
-    "UPDATE session_records SET details = json_set(details, '$.tags', json_array('crew:x')) WHERE session_id = 'crew'",
-  );
-  await store("UPDATE personas SET tumpel_mcp = 1");
-  const channel = await connect("noisy", ["full", "crew"]);
-  t.after(channel.close);
-  await queueSessions(1);
-  const [queued] = (await store("SELECT session_id AS sessionId FROM queued_starts")) as { sessionId: string }[];
-  assert.ok(queued);
-  const created = await planFor(call, queued.sessionId, { events: ["SoftLimitPassed"], crewTags: ["crew:x"] });
-  assert.equal(created.kind, "Created");
-
-  const writes = {
-    soft: { perMinute: SOFT_WRITES, burst: SOFT_WRITES },
-    hard: { perMinute: 2 * SOFT_WRITES, burst: 2 * SOFT_WRITES },
-  };
-  await env.DB.prepare(
-    `INSERT INTO tenant_limit_overrides (tenant_id, overrides, updated_at) VALUES ('noisy', '${JSON.stringify({ writes })}', 1)`,
-  ).run();
-  const request = await turnRequests("noisy", "crew", await tenant().pass(MINUTE));
-  await channel.beat({ sessionIds: ["full", "crew"], turnIds: ["full", "crew"] });
-  for (let sent = 0; sent <= SOFT_WRITES; sent += 1) {
-    const response = await request("/v1/crews/none", { method: "DELETE" });
-    assert.equal(response.status, 404);
-  }
-
-  const filter = { events: [], sessionId: "crew", triggerId: null, afterEventId: 0 };
-  const { listed } = (await call("listEvents", filter)) as { listed: { page: { events: object[] } } };
-  const signal = listed.page.events.find((event) => "event" in event && event.event === "SoftLimitPassed");
-  assert.ok(signal);
-  assert.deepEqual("most" in signal && signal.most, {
-    client: { kind: "Session", sessionId: "crew" },
-    used: SOFT_WRITES + 1,
-    calls: [{ call: "DELETE /v1/crews/{crewId}", used: SOFT_WRITES + 1 }],
-  });
-
-  await stopSession("full");
-  await channel.send(boxGone("full"));
-  const { turnId } = await claimTurn(channel);
-  const failedAt = new Date().toISOString();
-  await channel.send({ type: "TurnFailed", turnId, reason: "HarnessExited", detail: "first turn ended", failedAt });
-  const delivery = await claimTurn(channel);
-  assert.equal(delivery.sessionId, queued.sessionId);
-  assert.ok(delivery.prompt.includes(JSON.stringify(signal)));
-});
-
-test("a crew session that passes the soft limits on wake-up triggers shows in its foreman's next turn and in the limits, with who holds most", async (t) => {
+test("a crew session that passes the soft limit on wake-up triggers shows in its foreman's next turn, with who holds most", async (t) => {
   const { tenant, call, store, runTurn, stopSession, queueSessions, connect } = await openTenant("waits", ["waits"]);
   await tenant().wakeForReal();
   await runTurn("full", "waits", 16_000);
@@ -117,36 +63,27 @@ test("a crew session that passes the soft limits on wake-up triggers shows in it
   const created = await planFor(call, queued.sessionId, { events: ["WakeTriggersNearLimit"], crewTags: ["crew:x"] });
   assert.equal(created.kind, "Created");
 
-  const limits = { wakeTriggersPerSession: { soft: 1, hard: 5 }, wakeTriggersPerTenant: { soft: 3, hard: 5 } };
-  await env.DB.prepare(
-    `INSERT INTO tenant_limit_overrides (tenant_id, overrides, updated_at) VALUES ('waits', '${JSON.stringify(limits)}', 1)`,
-  ).run();
-  const request = await turnRequests("waits", "crew", await tenant().pass(MINUTE));
-  await channel.beat({ sessionIds: ["full", "crew"], turnIds: ["full", "crew"] });
   const source = { kind: "GitHub", event: "status", conditions: [] };
   const by = { principalId: "principal", caller: { kind: "Person", principalId: "principal" }, now: Date.now() };
-  const wake = (triggerId: string) => ({ triggerId, source, prompt: "Look" });
-  await call("setWakeTriggers", { sessionId: "full", wakeName: "pr-1", triggers: [wake("one")], ...by });
-  await call("setWakeTriggers", { sessionId: "crew", wakeName: "pr-2", triggers: [wake("two"), wake("three")], ...by });
+  for (const wakeName of ["pr-1", "pr-2"]) {
+    const triggers = Array.from({ length: 9 }, (_, at) => ({ triggerId: `${wakeName}-${at}`, source, prompt: "Look" }));
+    await call("setWakeTriggers", { sessionId: "crew", wakeName, triggers, ...by });
+  }
   const trigger = { name: "review", source, personaId: "persona", sessionId: "crew", prompt: "Look" };
   const { created: added } = (await call("createTrigger", { trigger, ...by })) as { created: Created };
   assert.equal(added.kind, "Created");
 
-  const { signals } = (await (await request("/v1/limits", {})).json()) as {
-    signals: { eventId: number; createdAt: number }[];
-  };
-  const signal = { event: "WakeTriggersNearLimit", tenantId: "waits", sessionId: "crew", hard: 5 };
-  const inTenant = [
-    { sessionId: "crew", used: 3 },
-    { sessionId: "full", used: 1 },
-  ];
-  assert.deepEqual(
-    signals.map(({ eventId: _eventId, createdAt: _createdAt, ...passed }) => passed),
-    [
-      { ...signal, scope: "Tenant", used: 4, soft: 3, holders: inTenant },
-      { ...signal, scope: "Session", used: 2, soft: 1, holders: [{ sessionId: "crew", used: 2 }] },
-    ],
-  );
+  const filter = { events: ["WakeTriggersNearLimit"], sessionId: "crew", triggerId: null, afterEventId: 0 };
+  const { listed } = (await call("listEvents", filter)) as { listed: { page: { events: object[] } } };
+  const [signal, ...others] = listed.page.events;
+  assert.deepEqual(others, []);
+  assert.partialDeepStrictEqual(signal, {
+    scope: "Session",
+    used: 19,
+    soft: 18,
+    hard: 30,
+    holders: [{ sessionId: "crew", used: 19 }],
+  });
 
   await stopSession("full");
   await channel.send(boxGone("full"));
@@ -155,7 +92,7 @@ test("a crew session that passes the soft limits on wake-up triggers shows in it
   await channel.send({ type: "TurnFailed", turnId, reason: "HarnessExited", detail: "first turn ended", failedAt });
   const delivery = await claimTurn(channel);
   assert.equal(delivery.sessionId, queued.sessionId);
-  for (const each of signals) assert.ok(delivery.prompt.includes(JSON.stringify(each)), delivery.prompt);
+  assert.ok(delivery.prompt.includes(JSON.stringify(signal)), delivery.prompt);
 });
 
 for (const ending of ["stopSession", "archiveSession", "cancelTurn", "deleteSession"]) {

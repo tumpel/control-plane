@@ -36,16 +36,6 @@ after(() => harness.close());
 
 const GRACE_MS = 90_000;
 
-const _report = (hostId: string): Promise<Record<string, unknown>> =>
-  rowsIn("TENANT", "tenant", `SELECT present, heard_at FROM host_reports WHERE host_id = '${hostId}'`);
-
-const rate = (perMinute: number, burst: number) => ({ soft: { perMinute, burst }, hard: { perMinute, burst } });
-
-const ownLimits = (tenantId: string, own: object): Promise<unknown> =>
-  env.DB.prepare(
-    `INSERT INTO tenant_limit_overrides (tenant_id, overrides, updated_at) VALUES ('${tenantId}', '${JSON.stringify(own)}', 1)`,
-  ).run();
-
 test("a turn whose harness printed its result before a restart completes after it with the whole cost of its lines, or none when an older release stored some", async () => {
   await enrol("results");
   const printed = { result: "Success" };
@@ -140,7 +130,7 @@ test("a turn cost takes its basis from the credential its own host was handed, a
   ]);
 });
 
-test("a running turn's box gets its tokens once its session may write no more", async () => {
+test("a running turn's box gets its tokens", async () => {
   const now = await pass(0);
   await env.DB.prepare(
     "INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('spent', 'spent', 1, 1)",
@@ -161,18 +151,6 @@ test("a running turn's box gets its tokens once its session may write no more", 
     `INSERT INTO github_installations (installation_id, tenant_id, account_login, account_type, status, created_at, updated_at)
      VALUES (2001, 'spent', 'local-user', 'User', 'Active', 1, 1)`,
   ).run();
-
-  await ownLimits("spent", { writes: rate(1, 1) });
-  const write = async () =>
-    tenantApi(env.TENANT, "spent").call("admit", {
-      tenantId: "spent",
-      sender: { kind: "Turn", turnId: "polls" },
-      call: "POST /v1/sessions",
-      kind: "Writes",
-      budgets: "All",
-      now,
-    });
-  assert.deepEqual([(await write()).kind, (await write()).kind], ["Admitted", "Refused"]);
 
   const key = await keyStore.signingKey(TURN_TOKEN_PURPOSE);
   const post = async (path: string, box: string, holder: string): Promise<unknown> => {

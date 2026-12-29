@@ -4,7 +4,7 @@ Tenant operations have an MCP tool and a CLI command backed by the same REST han
 
 Naming: an operation `Group_op` is the tool `tumpel_<noun>_<verb>` and the command
 `tumpel <noun> <verb>`, where the verb is `op` in kebab-case and the noun comes from the group:
-Identity `(none)`, Devices `devices`, Members `member`, Invitations `invitation`, EnrolmentTokens `host`, Hosts `host`, HarnessCatalog `harness`, Releases `release`, Personas `persona`, Crews `crew`, SecretSets `secret-set`, GitHubConnections `github`, Sessions `session`, SessionStatuses `session`, SessionViews `session`, WakeTriggers `session`, SmartSubscriptions `session`, Turns `turn`, Transcripts `transcript`, Snapshots `snapshot`, Prebuilds `prebuild`, PrebuildTemplates `prebuild-template`, PrebuildConfigurations `prebuild-configuration`, PrebuildConfigurationSecretSets `prebuild-secret-set`, PrebuildSettingsOperations `prebuild-settings`, DeploymentLimitsOperations `deployment-limits`, Connections `connection`, GitHubActionsConnections `github-actions`, CircleCIConnections `circleci`, CircleCIProjects `circleci project`, NamespaceConnections `namespace`, TenantConfigs `config`, OAuthGrants `oauth-grant`, ClaudeSetups `claude-setup`, OpenRouterConnections `openrouter`, MistralConnections `mistral`, Connectors `connector`, Events `events`, StaticConnectors `connector`, OAuthConnectors `connector`, Subscriptions `subscription`, SubscriptionSettingsOperations `subscription-settings`, Triggers `trigger`, Arbiters `arbiter`, Rulings `ruling`.
+Identity `(none)`, Devices `devices`, Members `member`, Invitations `invitation`, EnrolmentTokens `host`, Hosts `host`, HarnessCatalog `harness`, Releases `release`, Personas `persona`, Crews `crew`, SecretSets `secret-set`, GitHubConnections `github`, Sessions `session`, SessionStatuses `session`, SessionViews `session`, WakeTriggers `session`, SmartSubscriptions `session`, Turns `turn`, Transcripts `transcript`, Snapshots `snapshot`, Prebuilds `prebuild`, PrebuildTemplates `prebuild-template`, PrebuildConfigurations `prebuild-configuration`, PrebuildConfigurationSecretSets `prebuild-secret-set`, PrebuildSettingsOperations `prebuild-settings`, Connections `connection`, GitHubActionsConnections `github-actions`, CircleCIConnections `circleci`, CircleCIProjects `circleci project`, NamespaceConnections `namespace`, TenantConfigs `config`, OAuthGrants `oauth-grant`, ClaudeSetups `claude-setup`, OpenRouterConnections `openrouter`, MistralConnections `mistral`, Connectors `connector`, Events `events`, StaticConnectors `connector`, OAuthConnectors `connector`, Subscriptions `subscription`, SubscriptionSettingsOperations `subscription-settings`, Triggers `trigger`, Arbiters `arbiter`, Rulings `ruling`.
 `EnrolmentTokens_mint`, `_list` and `_revoke` take the verbs `mint-token`, `list-tokens` and `revoke-token`,
 `Turns_getFailure` and `Prebuilds_getFailure` the verb `failure`, `PrebuildSettingsOperations_update` the verb `set`,
 `StaticConnectors_create` and `OAuthConnectors_create`
@@ -48,8 +48,6 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Crews_get`                              | `tumpel_crew_get`                            | `tumpel crew get`                            |
 | `Crews_list`                             | `tumpel_crew_list`                           | `tumpel crew list`                           |
 | `Crews_update`                           | `tumpel_crew_update`                         | `tumpel crew update`                         |
-| `DeploymentLimitsOperations_get`         | `tumpel_deployment_limits_get`               | `tumpel deployment-limits get`               |
-| `DeploymentLimitsOperations_update`      | `tumpel_deployment_limits_set`               | `tumpel deployment-limits set`               |
 | `Devices_list`                           | `tumpel_devices_list`                        | `tumpel devices list`                        |
 | `Devices_revoke`                         | `tumpel_devices_revoke`                      | `tumpel devices revoke`                      |
 | `EnrolmentTokens_list`                   | `tumpel_host_list_tokens`                    | `tumpel host list-tokens`                    |
@@ -76,8 +74,6 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Invitations_create`                     | `tumpel_invitation_create`                   | `tumpel invitation create`                   |
 | `Invitations_list`                       | `tumpel_invitation_list`                     | `tumpel invitation list`                     |
 | `Invitations_revoke`                     | `tumpel_invitation_revoke`                   | `tumpel invitation revoke`                   |
-| `Limits_get`                             | `tumpel_limits_get`                          | `tumpel limits get`                          |
-| `Limits_set`                             | `tumpel_limits_set`                          | `tumpel limits set`                          |
 | `Members_list`                           | `tumpel_member_list`                         | `tumpel member list`                         |
 | `Members_remove`                         | `tumpel_member_remove`                       | `tumpel member remove`                       |
 | `Metrics_catalog`                        | `tumpel_metrics_catalog`                     | `tumpel metrics catalog`                     |
@@ -195,6 +191,10 @@ MCP only: tenant operations with an MCP tool and no CLI command:
 
 Allowlist: operations that are not tenant operations, with no tool or command:
 
+- `Limits_get`: removed: the control plane no longer serves it, and the next protocol release leaves it out.
+- `Limits_set`: removed: the control plane no longer serves it, and the next protocol release leaves it out.
+- `DeploymentLimitsOperations_get`: removed: the control plane no longer serves it, and the next protocol release leaves it out.
+- `DeploymentLimitsOperations_update`: removed: the control plane no longer serves it, and the next protocol release leaves it out.
 - `DeviceFlow_approve`: browser-only page behind the identity-aware proxy, signed in by its assertion.
 - `DeviceFlow_deny`: browser-only page behind the identity-aware proxy, signed in by its assertion.
 - `Invitations_accept`: browser-only page behind the identity-aware proxy, signed in by its assertion.

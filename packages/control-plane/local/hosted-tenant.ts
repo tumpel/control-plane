@@ -45,6 +45,7 @@ type LocalEnv = {
         takeQueued(): Promise<WorkMessage[]>;
         takeListed(): Promise<string[]>;
         takeHeard(): Promise<string[]>;
+        takeDeliveries(count: number): Promise<{ metrics: unknown; stored: boolean }[]>;
         takeTold(): Promise<Told[]>;
         ringForReal(): Promise<void>;
         wakeForReal(): Promise<void>;

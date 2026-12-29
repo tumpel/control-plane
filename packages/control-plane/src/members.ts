@@ -61,30 +61,6 @@ export const ownerRequired = (caller: Caller, operation: string): Response | nul
         fix: "Ask an Owner of the tenant to do it",
       });
 
-export const isOperator = (caller: Caller, operatorTenantId: string | undefined): boolean =>
-  caller.origin.kind === "Person" && caller.role === "Owner" && caller.tenantId === operatorTenantId;
-
-export const operatorRequired = (
-  caller: Caller,
-  operatorTenantId: string | undefined,
-  operation: string,
-): Response | null => {
-  if (isOperator(caller, operatorTenantId)) return null;
-  const operator =
-    operatorTenantId === undefined
-      ? "this deployment names no operator, because its config value OPERATOR_TENANT_ID is unset"
-      : "you are not one: an operator is an Owner of the tenant that runs this deployment, signed in to that tenant";
-  return problem(403, {
-    code: "OperatorRequired",
-    title: "Operator only",
-    detail: `${operation} is for an operator of this deployment, and ${operator}`,
-    fix:
-      operatorTenantId === undefined
-        ? "Set OPERATOR_TENANT_ID to the id of the tenant that runs this deployment, and deploy"
-        : "Ask an operator of this deployment to do it",
-  });
-};
-
 export const listMembers = async (db: D1Database, tenantId: string): Promise<Principal[]> => {
   const rows = await centralDb(db)
     .select({

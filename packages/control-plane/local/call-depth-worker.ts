@@ -87,6 +87,7 @@ export default {
 type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Archive" | "Clock" | "Table" | "Judge";
 type Told = { name: string; dueAt?: string; cron?: string; work?: WorkMessage["work"] };
 type Step = "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row";
+type Delivery = { metrics: unknown; stored: boolean };
 type Reset = { messageType: string; when: "Before" | "After" };
 
 type Request = { callDepth: number };
@@ -176,6 +177,8 @@ export class Tenant extends LiveTenant {
   private readonly handling = new Set<Promise<unknown>>();
   private queued: WorkMessage[] = [];
   private heard: string[] = [];
+  private deliveries: Delivery[] = [];
+  private noticed: () => void = () => undefined;
   private told: Told[] = [];
   private ringsForReal = false;
   private deletionDelays: (number | undefined)[] = [];
@@ -216,6 +219,8 @@ export class Tenant extends LiveTenant {
         if (judged.length > 0) await env.CALLS.sendBatch(judged);
         const wakes = messages.filter(({ body }) => body.work.type === "WakeSubscription");
         if (wakes.length > 0 && wakingTenants.has(String(ctx.id.name))) await env.WORK.sendBatch(wakes);
+        const measured = messages.filter(({ body }) => body.work.type === "RecordMetrics");
+        if (measured.length > 0) await env.WORK.sendBatch(measured);
       },
     });
     const tell = (told: Told): void => {
@@ -314,6 +319,24 @@ export class Tenant extends LiveTenant {
   override hostSent(...input: Parameters<LiveTenant["hostSent"]>): ReturnType<LiveTenant["hostSent"]> {
     this.heard.push((input[2] as { type: string }).type);
     return super.hostSent(...input);
+  }
+
+  override recordMetrics(...input: Parameters<LiveTenant["recordMetrics"]>): Promise<void> {
+    const recorded = super.recordMetrics(...input);
+    const note = (stored: boolean) => (): void => {
+      this.deliveries.push({ metrics: input[0].metrics, stored });
+      this.noticed();
+    };
+    recorded.then(note(true), note(false));
+    return recorded;
+  }
+
+  async takeDeliveries(count: number): Promise<Delivery[]> {
+    while (this.deliveries.length < count)
+      await new Promise<void>((resolve) => {
+        this.noticed = resolve;
+      });
+    return this.deliveries.splice(0);
   }
 
   takeHeard(): string[] {

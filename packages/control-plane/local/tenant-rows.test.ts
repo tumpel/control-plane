@@ -454,8 +454,8 @@ test("an operation reads the open subscriptions, not the ended ones, and expires
     FROM session_records WHERE session_id = 'running-1' OR (session_id LIKE 'archived-%' AND created_at <= 200)`);
 
   const { subscription } = await call("getSubscription", { subscriptionId: "subscription-running-1" });
-  await call("readUsage", {});
-  const { read } = await rowsOf("readUsage");
+  await call("readSubscriptionSettings", {});
+  const { read } = await rowsOf("readSubscriptionSettings");
 
   const { state, reason } = subscription as { state: string; reason: string };
   assert.deepEqual({ state, reason }, { state: "Ended", reason: "Expired" });
@@ -843,12 +843,12 @@ test("a subscription of a queued session writes its row and an index entry, and 
   });
   const { session } = (started as { started: { session: { sessionId: string; state: string } } }).started;
   assert.equal(session.state, "Queued");
-  await call("readUsage", {});
-  const before = await rowsOf("readUsage");
+  await call("readSubscriptionSettings", {});
+  const before = await rowsOf("readSubscriptionSettings");
   await subscribe(session.sessionId, "TurnCompleted", []);
   const { written } = await rowsOf("createSubscription");
-  await call("readUsage", {});
-  const { read } = await rowsOf("readUsage");
+  await call("readSubscriptionSettings", {});
+  const { read } = await rowsOf("readSubscriptionSettings");
   assert.deepEqual({ written, read }, { written: 2, read: before.read });
   await call("archiveSession", { sessionId: session.sessionId, now: Date.now() });
 });

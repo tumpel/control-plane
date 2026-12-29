@@ -1,12 +1,9 @@
-import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
-import type { TenantLimitsSchema } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
-import type { z } from "zod";
 import { sha256Hex } from "../src/crypto.ts";
 import { convertManifest } from "../src/github.ts";
 import { storeApp } from "../src/github-store.ts";
@@ -35,18 +32,13 @@ type LocalEnv = {
 };
 export type SignedIn = { device: string; session: string; access: string };
 export type Point = { metric: string; dimensions: Record<string, string>; index: string };
-export type Limits = z.infer<typeof TenantLimitsSchema>;
 
 export const MINUTE = 60_000;
 export const DAY = 86_400_000;
-export const NEVER = 99_999_999_999_999;
+const NEVER = 99_999_999_999_999;
 export const NONE = "00000000-0000-4000-8000-000000000000";
-export const OPERATOR = "operator";
 export const INSTALLATION = 2001;
 export const SECRETS_KEK = randomBytes(32).toString("base64");
-
-export const rate = (perMinute: number, burst = perMinute) => ({ perMinute, burst });
-export const limit = (soft: number, hard: number) => ({ soft: rate(soft), hard: rate(hard) });
 
 export const refusal = async (response: Response): Promise<{ status: number; code: string; detail: string }> => {
   const { code, detail } = (await response.json()) as { code: string; detail: string };
@@ -100,7 +92,6 @@ export const openWorker = async (budget: number, vars: Record<string, unknown> =
             DASHBOARD_ORIGIN: "http://dashboard.localhost",
             ISSUER_HOSTNAME: "issuer.localhost",
             GITHUB_API_ORIGIN: gitHub.origin,
-            OPERATOR_TENANT_ID: OPERATOR,
             SECRETS_KEK,
             ...vars,
           },
@@ -150,11 +141,11 @@ export const openWorker = async (budget: number, vars: Record<string, unknown> =
     return mintTurnToken(key, claims);
   };
 
-  const signIn = async (tenantId: string, tier = "Configured"): Promise<SignedIn> => {
+  const signIn = async (tenantId: string): Promise<SignedIn> => {
     const [device, access] = [randomBytes(32).toString("base64url"), randomBytes(32).toString("base64url")];
     const person = `person-${tenantId}`;
     for (const statement of [
-      `INSERT INTO tenants (tenant_id, name, tier, created_at, updated_at) VALUES ('${tenantId}', 'named', '${tier}', 1, 1)`,
+      `INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('${tenantId}', 'named', 1, 1)`,
       `INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES ('${person}', '${person}@localhost', 1, 1)`,
       `INSERT INTO memberships (tenant_id, principal_id, role, created_at) VALUES ('${tenantId}', '${person}', 'Owner', 1)`,
       `INSERT INTO devices (device_id, token_sha256, tenant_id, principal_id, name, created_at, last_used_at)
@@ -179,13 +170,6 @@ export const openWorker = async (budget: number, vars: Record<string, unknown> =
       const { message: kind, ...line } = message.startsWith("{") ? JSON.parse(message) : { message };
       return kind === "RequestAnswered" ? [line] : [];
     });
-
-  const setLimits = async (token: string, change: object): Promise<Limits> => {
-    const response = await request("PUT", "/v1/limits", token, change);
-    const body = await response.json();
-    assert.equal(response.status, 200, JSON.stringify(body));
-    return body as Limits;
-  };
 
   const connectGitHub = async (tenantId: string): Promise<void> => {
     const converted = await convertManifest(fetch, gitHub.origin, "code");
@@ -214,11 +198,7 @@ export const openWorker = async (budget: number, vars: Record<string, unknown> =
     signIn,
     request,
     answered,
-    setLimits,
-    deleteCrew: (token: string): Promise<Response> => request("DELETE", `/v1/crews/${NONE}`, token),
     connectGitHub,
-    readLimits: async (token: string): Promise<Limits> =>
-      (await (await request("GET", "/v1/limits", token)).json()) as Limits,
   };
 };
 
