@@ -135,15 +135,7 @@ export const SessionDetailsSchema = z.strictObject({
   recallWakes: z.array(
     z.strictObject({ connectorId: z.string(), seq: z.number(), refusal: z.record(z.string(), z.unknown()).optional() }),
   ),
-  rateLimitWakes: z.array(
-    z.strictObject({
-      wakeAt: z.string(),
-      action: z.string(),
-      refusedAt: z.string(),
-      attempts: z.number(),
-      dueAt: z.string().optional(),
-    }),
-  ),
+  rateLimitWakes: z.array(z.unknown()),
 });
 
 export const TurnDetailsSchema = z.strictObject({

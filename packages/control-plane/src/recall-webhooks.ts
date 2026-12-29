@@ -19,7 +19,7 @@ import type { Env } from "./index.ts";
 import { markCounted, nameCall, refuse } from "./rate-limit.ts";
 import { sendFailure } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
-import { type TenantInput, type TenantResult, TenantSkew, tenantApi } from "./tenant-api.ts";
+import { type TenantInput, type TenantResult, tenantApi } from "./tenant-api.ts";
 import type { RecallAccount } from "./tenant-connectors.ts";
 import type { SessionDetails, SessionRecord } from "./tenant-records.ts";
 import type { Claim } from "./tenant-sessions.ts";
@@ -68,8 +68,6 @@ export const handleRecallWebhook = async (request: Request, url: URL, env: Env):
     now: Date.now(),
   });
   if ("pastBudget" in delivered) return refuse(env, webhookOf(`connector ${connectorId}`, tenantId));
-  if (delivered.refused !== undefined)
-    throw new TenantSkew(`tenant ${tenantId} runs older code that refused this delivery`);
   if (!delivered.accepted) return signatureRefused();
   markCounted(env);
   return noContent();

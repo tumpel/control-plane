@@ -51,30 +51,6 @@ test("a tenant still on older code answers 503 until the deploy reaches it, and 
   assert.equal((await read()).status, 200);
 });
 
-test("a Worker of the release before gets its requests and frames admitted, and restarts no tenant when it reads the limits", async () => {
-  await signIn("before");
-  const now = await pass(5 * SECOND);
-  const ask = async (operation: string, input: object) => {
-    const envelope = { tenantApiVersion: TenantApiProtocol.Version, operation, input };
-    return JSON.stringify(await tenant("before").handle(envelope));
-  };
-  const tenantId = "before";
-  const started = await tenant(tenantId).started();
-  const request = { call: "POST /v1/sessions", kind: "Writes", budgets: "All", now };
-  assert.equal(
-    await ask("admit", { tenantId, sender: { kind: "Turn", turnId: "a" }, ...request }),
-    '{"result":{"kind":"Admitted"}}',
-  );
-  const client = { kind: "Host", hostId: "host" };
-  const most = { client, used: 221, calls: [{ call: "TurnLines", used: 221 }] };
-  const passed = { limit: "HostFrames", scope: "Client", softPerMinute: 220, softBurst: 300, used: 221, since: now };
-  assert.equal(await ask("recordSoftLimitPass", { tenantId, pass: { ...passed, most }, now }), '{"result":{}}');
-  for (const operation of ["readUsage", "readLimits", "setLimits"])
-    assert.equal(await ask(operation, { tenantId }), JSON.stringify({ refusal: "TenantOperationUnknown", operation }));
-  await pass(5 * SECOND);
-  assert.equal(await tenant(tenantId).started(), started);
-});
-
 test("the request log gives the call, the status and the signed-in client of each request, also inside an MCP call", async () => {
   const { device, access, session } = await signIn("logged");
   const params = { name: "tumpel_crew_delete", arguments: { crewId: NONE } };
@@ -118,10 +94,6 @@ test("the request log names every operation the Worker serves by its published p
   }
   assert.deepEqual(wrong, [
     "POST /v1/connector-webhooks/{tenantId}/{connectorId}: Unrouted 404",
-    "GET /v1/deployment-limits: Unrouted 404",
-    "PATCH /v1/deployment-limits: Unrouted 404",
-    "GET /v1/limits: Unrouted 404",
-    "PUT /v1/limits: Unrouted 404",
     "POST /v1/tools: Unrouted 404",
     "GET /v1/tools: Unrouted 404",
     "GET /v1/tools/{toolId}: Unrouted 404",

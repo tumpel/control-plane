@@ -74,7 +74,6 @@ import { absentKey, keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import { readPrompts } from "./prompt-answers.ts";
 import type { PromptText } from "./prompts.ts";
-import { dueWakes, retryWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
 import {
   type Boot,
   closeRun,
@@ -240,7 +239,7 @@ type DueSend = {
   ring: Ring | undefined;
   take: () => boolean;
   retry: (at: string) => void;
-  sendFailed?: (error: unknown) => void;
+  sendFailed: (error: unknown) => void;
 };
 
 type PersonaRow = typeof tenantSchema.personas.$inferSelect & { maxIdleSeconds: number | null };
@@ -328,7 +327,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     await this.takeDueSteps(tenantId, now);
     await this.revokeDue(tenantId, now);
     await this.resendDue(tenantId, now);
-    await this.wakeDue(tenantId, now);
     this.expireSubscriptions(now);
     this.expireQueuedSubscriptions(now);
     if (!this.clock.keepsHostless()) {
@@ -405,23 +403,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     });
   }
 
-  private async wakeDue(tenantId: string, now: number, ring?: Ring): Promise<void> {
-    const due = dueWakes(this.sessionsOfRing(ring?.only), new Date(now).toISOString());
-    if (due.length === 0) return;
-    const hosts = await this.hostRecords(tenantId);
-    for (const wake of due) {
-      const caller = { kind: "Person" as const, principalId: wake.principalId };
-      const send = { prompt: wakePrompt(wake) };
-      await this.sendDue(tenantId, wake.sessionId, send, caller, hosts, now, {
-        sender: { kind: "ControlPlane" },
-        attempts: wake.attempts,
-        ring,
-        take: () => takeWake(this.records, wake),
-        retry: (at) => retryWake(this.records, wake, at),
-      });
-    }
-  }
-
   private async sendDue(
     tenantId: string,
     sessionId: string,
@@ -432,9 +413,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     due: DueSend,
   ): Promise<void> {
     const record = this.sendRefused(caller, hosts, now, due.take);
-    const sendFailed = due.sendFailed;
     let recording = false;
-    const attempting = this.sendTurn(
+    const sent = await this.sendTurn(
       tenantId,
       sessionId,
       send,
@@ -447,14 +427,10 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
         recording = true;
         record(launch, session, refusal);
       },
-    );
-    const sent =
-      sendFailed === undefined
-        ? await attempting
-        : await attempting.catch((error: unknown) => {
-            if (!recording) sendFailed(error);
-            throw error;
-          });
+    ).catch((error: unknown) => {
+      if (!recording) due.sendFailed(error);
+      throw error;
+    });
     if (sent.kind === "Sent" || sent.kind === "Stranded" || sent.kind === "Unplaced") return;
     tryAgainLater(due.ring, sent);
     if (sent.kind === "Draining" && due.ring === undefined && due.attempts < DUE_SEND_RETRIES) {
@@ -710,10 +686,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   }
 
   private async runOperation(request: TenantRequest): Promise<TenantResponse> {
-    const admits = request.operation === "admit";
-    if (!admits) this.expireSubscriptions(Date.now());
+    this.expireSubscriptions(Date.now());
     const response = await serveTenantRequest(request, this.operations, () => this.resetOntoDeployedCode());
-    if (admits) return response;
     try {
       await this.finish();
     } catch (error: unknown) {
@@ -786,7 +760,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       case "ResendDue":
         return this.resendDue(tenantId, now, { only: work.sessionId, dueAt, lastTry });
       case "LimitWakeDue":
-        return this.wakeDue(tenantId, now, { only: work.sessionId, dueAt, lastTry });
+        return this.clock.cancel(work);
       case "SubscriptionDue":
         return this.expireSubscriptions(now, work.subscriptionId);
       case "HostDrainDue":
@@ -1470,8 +1444,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     runningTurnsByHost: () => ({ running: this.runningTurnsByHost() }),
     listHostUsage: (input) => this.pageHostUsage(input),
     readHostUsage: ({ tenantId, hostIds }) => ({ usage: this.readHostUsage(tenantId, hostIds) }),
-    admit: () => ({ kind: "Admitted" }),
-    recordSoftLimitPass: () => ({}),
     prepareOffer: async ({ tenantId, turnId, hostId, boxId, now }) => ({
       prepared: await this.prepareOffer(tenantId, turnId, hostId, boxId, now),
     }),
