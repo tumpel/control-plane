@@ -34,6 +34,12 @@ const USAGE = [
   "  -h, --help           Show this help.",
 ].join("\n");
 
+const ADD_TENANT_OF_SCHEDULE = `CREATE TRIGGER IF NOT EXISTS local_tenant_of_schedule BEFORE INSERT ON clock_schedules
+  WHEN NOT EXISTS (SELECT 1 FROM tenants WHERE tenant_id = new.tenant_id)
+  BEGIN
+    INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES (new.tenant_id, new.tenant_id, 0, 0);
+  END`;
+
 type LocalEnv = { STORE: Bucket; RELEASES: Bucket; R2_BUCKET_NAME: string; RELEASES_BUCKET_NAME: string };
 
 const loadKek = async (dataDir: string | undefined): Promise<string> => {
@@ -132,8 +138,10 @@ const miniflareOf = ({ raw, config }: StartedWorker) => {
   return mf;
 };
 
+const databaseOf = (started: StartedWorker) => miniflareOf(started).getD1Database("DB", started.config.name);
+
 const migrate = async (started: StartedWorker): Promise<void> => {
-  const db = await miniflareOf(started).getD1Database("DB", started.config.name);
+  const db = await databaseOf(started);
   await db.prepare("CREATE TABLE IF NOT EXISTS local_migrations (name TEXT PRIMARY KEY)").run();
   const { results } = await db.prepare("SELECT name FROM local_migrations").all<{ name: string }>();
   const applied = new Set(results.map(({ name }) => name));
@@ -157,6 +165,7 @@ await migrate(controlPlane);
 const supervisor = await start("supervisor-api");
 const clock = await start("clock");
 await migrate(clock);
+await (await databaseOf(clock)).prepare(ADD_TENANT_OF_SCHEDULE).run();
 
 const mf = miniflareOf(controlPlane);
 const workerName = controlPlane.config.name;
