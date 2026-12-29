@@ -60,7 +60,6 @@ interface ForwardedBeat {
 interface Attachment {
   connection: control.ControlConnection;
   boxCapacity: number | null;
-  frames: object;
   forwarded: ForwardedBeat | null;
   wakes: number;
   heardAt: number | null;
@@ -333,7 +332,6 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
     const attachment: Attachment = {
       connection: { phase: "Closed" },
       boxCapacity: null,
-      frames: {},
       forwarded: null,
       wakes: 0,
       heardAt: null,

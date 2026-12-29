@@ -46,16 +46,12 @@ const nameOf = (work: DueWork): string => {
 };
 
 const sessionDues = ({ sessionId, details }: SessionRecord): Due[] => {
-  const { due, resend, rateLimitWakes } = details;
+  const { due, resend } = details;
   return [
     ...(due === undefined ? [] : [{ work: { type: "SessionStepDue" as const, sessionId }, at: due.dueAt }]),
     ...(resend === undefined
       ? []
       : [{ work: { type: "ResendDue" as const, sessionId }, at: Date.parse(resend.resendAt) }]),
-    ...rateLimitWakes.map(({ dueAt, wakeAt }) => ({
-      work: { type: "LimitWakeDue" as const, sessionId },
-      at: Date.parse(dueAt ?? wakeAt),
-    })),
   ];
 };
 

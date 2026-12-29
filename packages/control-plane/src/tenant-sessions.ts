@@ -5727,9 +5727,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected retireSession(sessionId: string, _by: "Stop" | "Archive"): void {
     this.records.transaction(() => {
-      const { resend, rateLimitWakes } = this.records.presentSession(sessionId).details;
-      if (resend === undefined && rateLimitWakes.length === 0) return;
-      this.records.updateSession(sessionId, { details: { resend: undefined, rateLimitWakes: [] } });
+      if (this.records.presentSession(sessionId).details.resend === undefined) return;
+      this.records.updateSession(sessionId, { details: { resend: undefined } });
       this.records.mayRest(sessionId);
     });
   }

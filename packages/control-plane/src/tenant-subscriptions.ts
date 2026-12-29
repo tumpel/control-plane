@@ -496,7 +496,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const { sessionId, details } = session;
     return (
       details.resend !== undefined ||
-      details.rateLimitWakes.length > 0 ||
       waking.has(sessionId) ||
       this.records.openTurns(session).some(inFlight) ||
       this.line.of(sessionId).length > 0 ||

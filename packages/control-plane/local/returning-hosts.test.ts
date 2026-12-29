@@ -146,13 +146,11 @@ test("a steer that a host took but never delivered goes out again when the host 
 
 test("a wake that Tumpel sends waits for a host that reconnects, and is refused when the host is offline", async (t) => {
   const opened = await openLine(t, "rewoken");
-  const { tenant, call, store, channel, start, startNow, send, complete, disconnect, reconnect } = opened;
+  const { tenant, call, channel, start, startNow, send, complete, disconnect, reconnect } = opened;
   const { sessionId: pushed } = await startNow();
   await complete(await goTurn(channel(), pushed));
   const { sessionId: scheduled } = await startNow();
   await complete(await goTurn(channel(), scheduled));
-  const { sessionId: limited } = await startNow();
-  const writing = await goTurn(channel(), limited);
 
   const now = Date.now();
   const by = { principalId: "principal", caller: PERSON, now };
@@ -167,38 +165,22 @@ test("a wake that Tumpel sends waits for a host that reconnects, and is refused 
   const when = { kind: "At", at: new Date(now + 60_000).toISOString() };
   const later = { name: "later", source: { kind: "Schedule", when }, personaId: "persona", prompt: "scheduled" };
   await call("createTrigger", { trigger: { ...later, sessionId: scheduled }, ...by });
-  const wakeAt = new Date(now + 60_000).toISOString();
-  const limitWake = {
-    wakeAt,
-    action: "DELETE /v1/crews/{crewId}",
-    refusedAt: new Date(now).toISOString(),
-    attempts: 0,
-  };
-  await store(
-    `UPDATE session_records SET details = json_set(details, '$.rateLimitWakes', json('${JSON.stringify([limitWake])}'))
-     WHERE session_id = '${limited}'`,
-  );
-  await complete(writing);
 
   disconnect();
   assert.equal((await send(pushed, "from a person")).kind, "Unplaced");
   const { fired: waits } = (await call("triggerFired", { triggerId: "first", ...push, now: Date.now() })) as Fired;
   assert.equal(waits.kind, "Sent");
   const due = await tenant().pass(60_000);
-  await channel().beat({ sessionIds: [pushed, scheduled, limited], turnIds: [] });
+  await channel().beat({ sessionIds: [pushed, scheduled], turnIds: [] });
   const told = (await tenant().takeTold()).filter(({ work }) => work?.type === "TriggerDue");
   assert.equal(told.length, 1);
-  const wakes = [...told, { work: { type: "LimitWakeDue", sessionId: limited } as const, dueAt: wakeAt }];
-  for (const { work, dueAt } of [...wakes, ...wakes]) if (work && dueAt) await tenant().due(work, dueAt, false);
-  const left = `SELECT json_extract(details, '$.rateLimitWakes') AS due FROM session_records WHERE session_id = '${limited}'`;
-  assert.deepEqual(await store(left), [{ due: "[]" }]);
+  for (const { work, dueAt } of [...told, ...told]) if (work && dueAt) await tenant().due(work, dueAt, false);
   const back = await reconnect([]);
   await back.beat({ sessionIds: [], turnIds: [] });
-  const offers = [await claimTurn(back), await claimTurn(back), await claimTurn(back)];
+  const offers = [await claimTurn(back), await claimTurn(back)];
   const prompts = new Map(offers.map(({ sessionId, prompt }) => [sessionId, prompt]));
   assert.equal(prompts.get(pushed), "pushed");
   assert.equal(prompts.get(scheduled), "scheduled");
-  assert.match(prompts.get(limited) ?? "", /hard limit for writes/);
 
   const { sessionId: busy } = await start({}, due);
   await goTurn(back, busy);
