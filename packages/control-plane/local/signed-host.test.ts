@@ -1,9 +1,20 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { setTimeout as pause } from "node:timers/promises";
-import type { Channel, HostMessage } from "../../control-plane-test/test/channel.ts";
+import { type Channel, DialSocket, type HostMessage } from "../../control-plane-test/test/channel.ts";
 import { completeTurn, goTurn } from "../../control-plane-test/test/turns.ts";
-import { env, harness, openTenant, personRequests, RESULT, REVOKED_HOSTS, supervisorApi } from "./hosted-tenant.ts";
+import {
+  apiOrigin,
+  env,
+  harness,
+  openTenant,
+  personRequests,
+  personToken,
+  RESULT,
+  REVOKED_HOSTS,
+  requestsWith,
+  supervisorApi,
+} from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
@@ -61,6 +72,104 @@ test("a session runs from its first turn to its teardown while every message com
     { state: "Completed", lines: 1 },
     { state: "Failed", lines: 0 },
   ]);
+});
+
+type Appended = { event: string; after: number; page: { lines: { text: string }[] } };
+
+const follow = async (token: string, sessionId: string) => {
+  const url = new URL("/v1/events?transcripts=true", apiOrigin.replace(/^http/, "ws"));
+  const socket = new DialSocket(url, { headers: { authorization: `Bearer ${token}` } });
+  const [following, stopped] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const appended: Appended[] = [];
+  socket.addEventListener("message", ({ data }) => {
+    const event = JSON.parse(String(data)) as Appended;
+    if (event.event === "TranscriptFollowing") following.resolve();
+    if (event.event === "TranscriptAppended") appended.push(event);
+    if (event.event === "SessionIdle") stopped.resolve();
+  });
+  await new Promise((resolve) => socket.addEventListener("open", resolve));
+  socket.send(JSON.stringify({ type: "TranscriptFollow", sessions: [{ sessionId, compact: false }] }));
+  await following.promise;
+  return { appended, stopped: stopped.promise, close: () => socket.close() };
+};
+
+const storedOf = async (turnId: string): Promise<unknown[]> => {
+  const { results } = await env.DB.prepare(`SELECT * FROM turn_transcripts WHERE turn_id = '${turnId}'`).run();
+  const { objects } = await env.STORE.list({ prefix: "" });
+  return [results, objects.map(({ key }) => key).filter((key) => key.includes(`/lines/${turnId}/`))];
+};
+
+test("lines reach a follower and the store past the tenant's object, and a batch sent again changes nothing", async (t) => {
+  const id = "passes";
+  const { tenant, dial, startNow, turnOf, call } = await openSigned(id);
+  const host = await dial();
+  const { sessionId } = await startNow();
+  const { turnId } = await goTurn(host, sessionId);
+  const token = await personToken(id);
+  const followed = await follow(token, sessionId);
+  t.after(followed.close);
+  await Promise.all([tenant().takeHeard(), tenant().takeListed()]);
+  const printed = [...Array.from({ length: 599 }, (_, at) => JSON.stringify({ line: at + 1 })), RESULT];
+  for (const at of [0, 200, 400])
+    await host.send({ type: "TurnLines", turnId, firstLineSeq: at + 1, lines: printed.slice(at, at + 200) });
+  assert.deepEqual(await tenant().takeHeard(), []);
+  await host.send({ type: "TurnComplete", turnId, lastLineSeq: 600, completedAt: new Date().toISOString() });
+  await storeSnapshot(host);
+  await followed.stopped;
+  assert.deepEqual(
+    followed.appended.map(({ after }) => after),
+    [0, 200, 400],
+  );
+  assert.deepEqual(
+    followed.appended.flatMap(({ page }) => page.lines.map(({ text }) => text)),
+    printed,
+  );
+
+  const { state, lineCount } = await turnOf(turnId);
+  assert.deepEqual([state, lineCount], ["Completed", 600]);
+  const read = await requestsWith(token)(
+    `/v1/sessions/${sessionId}/transcript?after=250&limit=1000&maxBytes=1048576`,
+    {},
+  );
+  const { lines } = (await read.json()) as Appended["page"];
+  assert.deepEqual(
+    lines.map(({ text }) => text),
+    printed.slice(250),
+  );
+  const [, files] = (await storedOf(turnId)) as [unknown, string[]];
+  assert.deepEqual(
+    files,
+    [1, 2, 3].map((file) => `${id}/lines/${turnId}/${file}.jsonl`),
+  );
+  await call("deleteSession", { sessionId });
+  assert.deepEqual([await storedOf(turnId), await tenant().takeListed()], [[[], []], []]);
+});
+
+test("lines of a turn that is not the host's, that has ended or that miss a batch are refused and stored nowhere", async (t) => {
+  const { dial, startNow, turnOf } = await openSigned("refuses", ["refuses"]);
+  const host = await dial();
+  const stranger = await (await openSigned("stranger")).dial();
+  const { sessionId } = await startNow();
+  const { turnId } = await goTurn(host, sessionId);
+  const followed = await follow(await personToken("refuses"), sessionId);
+  t.after(followed.close);
+  await host.send({ type: "TurnLines", turnId, firstLineSeq: 1, lines: ["{}"] });
+  const before = await storedOf(turnId);
+  const next = { type: "TurnLines" as const, turnId, firstLineSeq: 2, lines: [RESULT] };
+  await assert.rejects(stranger.send(next), /messages got 422.*which is not offered to it/);
+  await assert.rejects(
+    stranger.send({ ...next, turnId: "nothing" }),
+    /messages got 422.*turn nothing, which is not offered to it/,
+  );
+  await assert.rejects(host.send({ ...next, firstLineSeq: 3 }), /messages got 422.*do not follow on line 1/);
+  assert.deepEqual(await storedOf(turnId), before);
+
+  await host.send({ type: "TurnComplete", turnId, lastLineSeq: 3, completedAt: new Date().toISOString() });
+  const { state, reason, lineCount } = await turnOf(turnId);
+  assert.deepEqual([state, reason, lineCount], ["Failed", "TranscriptGap", 1]);
+  await assert.rejects(host.send(next), /messages got 422.*which is not offered to it/);
+  const [, files] = await storedOf(turnId);
+  assert.deepEqual([files, followed.appended.length], [before[1], 1]);
 });
 
 test("a message about what is on another host is refused and changes nothing", async () => {

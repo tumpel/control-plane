@@ -26,6 +26,9 @@ const giveRow = (tenantId: string, { sessionId, turnId }: Turn, firstLineSeq: nu
      VALUES ('${turnId}', '${tenantId}', '${tenantId}', '${sessionId}', 'ClaudeCode', 1, ${firstLineSeq}, ${firstLineSeq - 1}, 0, '{"cost":"None"}', 1)`,
   ).run();
 
+const dropRow = ({ turnId }: Turn): Promise<unknown> =>
+  env.DB.prepare(`DELETE FROM turn_transcripts WHERE turn_id = '${turnId}'`).run();
+
 const rowOf = async (turnId: string): Promise<unknown> =>
   (
     await env.DB.prepare(
@@ -70,7 +73,6 @@ test("a turn with a row keeps its lines in numbered files, reads back from any l
   t.after(channel.close);
   await start({}, Date.now());
   const turn = await claimTurn(channel);
-  await giveRow(id, turn, 1);
   await tenant().takeListed();
   const printed = [...said(1, 699), RESULT];
   for (let first = 0; first < 700; first += FILE_LINES) {
@@ -115,19 +117,20 @@ test("a session reads and goes in one piece when only some of its turns have a r
   t.after(channel.close);
   await start({}, Date.now());
   const first = await claimTurn(channel);
+  await dropRow(first);
   await sendLines(first, 1, said(1, 3));
   await sendLines(first, 4, [RESULT]);
   await complete(first, 4);
   await snapshot();
   await request(`/v1/sessions/${first.sessionId}/turns`, GO_ON);
   const second = await claimTurn(channel);
-  await giveRow(id, second, 5);
   await sendLines(second, 5, said(5, 2));
   await sendLines(second, 7, [RESULT]);
   await complete(second, 7);
   await snapshot();
   await request(`/v1/sessions/${first.sessionId}/turns`, GO_ON);
   const third = await claimTurn(channel);
+  await dropRow(third);
   await sendLines(third, 8, [...said(8, 2), RESULT]);
   await complete(third, 10);
   await snapshot();
@@ -151,7 +154,6 @@ test("a turn with a row fails on lines that are left out, and what comes after i
   t.after(channel.close);
   await start({}, Date.now());
   const gap = await claimTurn(channel);
-  await giveRow(id, gap, 1);
   await sendLines(gap, 1, said(1, 2));
   await sendLines(gap, 4, said(4, 1));
   const failed = await turnOf(gap.turnId);
@@ -160,7 +162,6 @@ test("a turn with a row fails on lines that are left out, and what comes after i
 
   await request(`/v1/sessions/${gap.sessionId}/turns`, GO_ON);
   const short = await claimTurn(channel);
-  await giveRow(id, short, 3);
   await sendLines(short, 3, [RESULT]);
   await complete(short, 5);
   assert.equal((await turnOf(short.turnId)).reason, "TranscriptGap");
@@ -177,7 +178,6 @@ test("a host sends the end of a turn again when the table of transcripts gave no
   const { tenant, start, sendLines, connect, channel, turnOf } = await openTranscript(id);
   await start({}, Date.now());
   const turn = await claimTurn(channel);
-  await giveRow(id, turn, 1);
   await sendLines(turn, 1, [RESULT]);
   await tenant().failNext("Table");
   void channel.send({
@@ -294,7 +294,6 @@ test("a judge reads the end of turns with a row without a listing", async (t) =>
   const { tenant, goalMet, startOwn, complete, claimOffer, judgedOf } = await openJudged(t, id);
   arbiter.rule = ({ state }) => ({ choice: state.includes("all of it") ? "Yes" : "No", probability: 1 });
   const job = await startOwn([goalMet, { judge: "Regex", pattern: "PR #\\d+ is open" }]);
-  await giveRow(id, job, 1);
   await tenant().takeListed();
   await complete(job, "all of it: PR #12 is open");
   await claimOffer();

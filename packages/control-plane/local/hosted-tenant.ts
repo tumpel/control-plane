@@ -31,6 +31,7 @@ type LocalEnv = {
       ): Promise<void>;
       takeQueued(): Promise<WorkMessage[]>;
       takeListed(): Promise<string[]>;
+      takeHeard(): Promise<string[]>;
       resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
       hold(step: "Lookup" | "Fleet" | "Wake" | "Revoked" | "Publish"): Promise<void>;
       reached(): Promise<void>;
@@ -79,7 +80,19 @@ export const REVOKED_HOSTS = [
   "0e1a7c52-6a53-4c1e-9d0b-3f4f5b1c2d02",
   "0e1a7c52-6a53-4c1e-9d0b-3f4f5b1c2d03",
 ];
-const SIGNED_HOSTS = ["twice", "mine", "other", "dropped", "waited", "restarted", "switches", ...REVOKED_HOSTS];
+const SIGNED_HOSTS = [
+  "passes",
+  "refuses",
+  "stranger",
+  "twice",
+  "mine",
+  "other",
+  "dropped",
+  "waited",
+  "restarted",
+  "switches",
+  ...REVOKED_HOSTS,
+];
 export const RESULT = JSON.stringify({ type: "result", subtype: "success", is_error: false });
 const SECRETS_KEK = randomBytes(32).toString("base64");
 type Question = { state: string; questions: { ruling: { instructions: string } } };
@@ -146,6 +159,7 @@ export const harness = createTestHarness({
     {
       config: {
         ...work,
+        main: "local/unlisting-work.ts",
         triggers: { crons: [] },
         vars: { TRIES: QUEUE_TRIES, SYSTEM_ONE_BASE, ARBITER_CALL_SECONDS },
         queues: { consumers: consumers.map((consumer) => ({ ...consumer, max_retries: QUEUE_TRIES - 1 })) },
@@ -167,6 +181,7 @@ const keys = generateKeyPairSync("ed25519");
 const publicKey = Buffer.from(keys.publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
 
 const origin = (await harness.listen()).url.href;
+export const apiOrigin = origin;
 export const supervisorApi = origin.replace(new URL(origin).hostname, SUPERVISOR_API_HOST);
 await worker.applyD1Migrations("DB");
 export const env = (await worker.getEnv()) as LocalEnv;
@@ -348,20 +363,22 @@ const joinTenant = async (tenantId: string): Promise<string> => {
   return principalId;
 };
 
-const requestsWith =
+export const requestsWith =
   (token: string) =>
   (path: string, init: RequestInit): Promise<Response> =>
     fetch(new URL(path, origin), { ...init, headers: { authorization: `Bearer ${token}` } });
 
-export const personRequests = async (tenantId: string) => {
+export const personToken = async (tenantId: string): Promise<string> => {
   const principalId = await joinTenant(tenantId);
   const token = randomBytes(32).toString("base64url");
   await env.DB.prepare(
     `INSERT INTO devices (device_id, token_sha256, tenant_id, principal_id, name, created_at, last_used_at)
      VALUES ('device-${tenantId}', '${await sha256Hex(token)}', '${tenantId}', '${principalId}', 'laptop', 1, 1)`,
   ).run();
-  return requestsWith(token);
+  return token;
 };
+
+export const personRequests = async (tenantId: string) => requestsWith(await personToken(tenantId));
 
 export const turnRequests = async (tenantId: string, id: string, now: number, turnId = id) => {
   const principalId = await joinTenant(tenantId);

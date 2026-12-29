@@ -4,9 +4,8 @@ import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { sha256Hex } from "./crypto.ts";
 import { newId } from "./id.ts";
-import type { Caller } from "./identity.ts";
 import { askSystemOne, systemOneBaseOf } from "./system-one.ts";
-import { type TenantNamespace, tenantApi } from "./tenant-api.ts";
+import { type TenantInput, type TenantNamespace, tenantApi } from "./tenant-api.ts";
 
 type Ruling = z.infer<typeof RulingSchema>;
 type MetricBatch = z.infer<typeof MetricBatchSchema>;
@@ -58,7 +57,10 @@ type AskedArbiter =
   | { kind: "NotFound" }
   | ({ kind: "CredentialMissing" | "Declined" | "ProviderFailed" } & RulingFailure);
 
-type ArbiterQuestion = Pick<Caller, "tenantId" | "principalId" | "origin"> & {
+type ArbiterQuestion = {
+  tenantId: string;
+  principalId: string;
+  origin: TenantInput<"recordRuling">["ruling"]["caller"];
   arbiterId: string;
   question: string;
   state: string;
