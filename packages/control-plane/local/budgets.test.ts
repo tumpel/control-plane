@@ -1,26 +1,33 @@
 import assert from "node:assert/strict";
-import { createHmac, generateKeyPairSync } from "node:crypto";
-import { request as send } from "node:http";
-import { after, beforeEach, test } from "node:test";
+import { createHmac, generateKeyPairSync, randomBytes } from "node:crypto";
+import { createServer, request as send } from "node:http";
+import type { AddressInfo } from "node:net";
+import { after, before, beforeEach, test } from "node:test";
+import { setTimeout as pause } from "node:timers/promises";
+import { Webhook } from "standardwebhooks";
 import { signedHeaders } from "../../control-plane-test/test/signed-host.ts";
-import { INSTALLATION, openWorker, statusesOf } from "./signed-in.ts";
+import { seal } from "../src/envelope.ts";
+import { keyStoreOf } from "../src/key-store.ts";
+import { INSTALLATION, MINUTE, NONE, openWorker, SECRETS_KEK, statusesOf } from "./signed-in.ts";
 
 const BUDGET = 2;
-const TENANT_LIMIT = 3;
-const { db, harness, origin, webhookSecret, tenant, signIn, request, connectGitHub } = await openWorker(
+const CEILING = 100;
+const SETTLING_MS = 10_000;
+const { db, harness, inTenant, origin, pass, webhookSecret, tenant, signIn, request, connectGitHub } = await openWorker(
   BUDGET,
   {},
-  TENANT_LIMIT,
+  { TENANT_LIMIT: 3, EDGE_GUARD: CEILING },
 );
+const hostKeys = generateKeyPairSync("ed25519");
 
-const postFrom = (localAddress: string, path: string, headers = {}): Promise<number | undefined> =>
+const postFrom = (localAddress: string, path: string, headers = {}, method = "POST"): Promise<number | undefined> =>
   new Promise((resolve, reject) => {
-    send(new URL(path, origin), { method: "POST", localAddress, headers }, (answer) => {
+    send(new URL(path, origin), { method, localAddress, headers }, (answer) => {
       answer.resume();
       resolve(answer.statusCode);
     })
       .on("error", reject)
-      .end("{}");
+      .end(method === "POST" ? "{}" : undefined);
   });
 
 const linesOf = (message: string): object[] =>
@@ -38,7 +45,29 @@ const callTool = (token: string) => () =>
     params: { name: "tumpel_whoami", arguments: {} },
   });
 
-beforeEach(() => harness.clearLogs());
+const messageFrom = async (hostId: string, address: string, signed = true): Promise<number> => {
+  const [path, body] = [`/v1/hosts/${hostId}/messages`, "not JSON"];
+  const signature = signed ? signedHeaders(hostKeys.privateKey, "POST", path, body) : {};
+  const sent = { method: "POST", headers: { ...signature, "cf-connecting-ip": address }, body };
+  return (await harness.getWorker("tumpel-supervisor-api").fetch(path, sent)).status;
+};
+
+before(async () => {
+  await signIn("hosts");
+  const key = Buffer.from(hostKeys.publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
+  for (const name of ["prodesk", "tumpel-host"])
+    await db
+      .prepare(
+        `INSERT INTO hosts (host_id, tenant_id, name, state, architecture, cpu_count, memory_bytes, public_key, supervisor_version, created_at, updated_at)
+         VALUES ('${name}', 'hosts', '${name}', 'Enrolled', 'Amd64', 1, 1, '${key}', 'v', 1, 1)`,
+      )
+      .run();
+});
+beforeEach(async () => {
+  const left = MINUTE - (Date.now() % MINUTE);
+  if (left < SETTLING_MS) await pause(left);
+  harness.clearLogs();
+});
 after(() => harness.close());
 
 test("a request without a valid sign-in counts for its address", async () => {
@@ -113,16 +142,55 @@ test("a session past its budget is refused before anything reaches its tenant", 
   assert.equal((await whoami(device)()).status, 500);
 });
 
-test("a delivery counts for its connector or its App installation, and a forged one for its address", async () => {
+test("a device past its budget leaves no trace of its refused request", async () => {
+  const { device } = await signIn("idle");
+  const lastUsed = async () =>
+    (await db.prepare("SELECT last_used_at FROM devices WHERE device_id = 'device-idle'").first())?.last_used_at;
+  assert.deepEqual(await statusesOf(2, whoami(device)), { 200: 2 });
+  await db.prepare("UPDATE devices SET last_used_at = 1 WHERE device_id = 'device-idle'").run();
+  assert.deepEqual([(await whoami(device)()).status, (await callTool(device)()).status], [429, 200]);
+  assert.ok(Number(await lastUsed()) > 1);
+  await db.prepare("UPDATE devices SET last_used_at = 1 WHERE device_id = 'device-idle'").run();
+  assert.deepEqual([(await whoami(device)()).status, await lastUsed()], [429, 1]);
+});
+
+test("a forged connector delivery spends the budget of its address, and the connector's own deliveries get through", async (t) => {
+  const tenantId = "00000000-0000-4000-8000-000000000001";
+  await signIn(tenantId);
+  const source = createServer((_, outgoing) => outgoing.end(JSON.stringify({ events: [] })));
+  t.after(() => source.close());
+  await new Promise<void>((resolve) => source.listen(0, "127.0.0.1", resolve));
+  const { port } = source.address() as AddressInfo;
+  const secret = `whsec_${randomBytes(24).toString("base64")}`;
+  const [key] = await inTenant(tenantId, "SELECT wrapped FROM data_keys");
+  const dataKey = await keyStoreOf({ SECRETS_KEK }).unwrap(String(key?.wrapped));
+  for (const statement of [
+    `INSERT INTO connector_names VALUES ('${NONE}', 'recall', 1, 1)`,
+    `INSERT INTO static_connectors VALUES ('${NONE}', 'http://127.0.0.1:${port}/mcp')`,
+    `INSERT INTO static_connector_tokens VALUES ('${NONE}', '${await seal(dataKey, "token", `connector/${NONE}/credential`)}', 1)`,
+    `INSERT INTO recall_webhooks VALUES ('${NONE}', 'http://127.0.0.1:${port}', 'account', 'hook', '${secret}', 0)`,
+  ])
+    await inTenant(tenantId, statement);
+  const now = await pass(0);
+  const deliverFrom = (address: string, signature: string) =>
+    postFrom(address, `/v1/recall/webhook/${tenantId}/${NONE}`, {
+      "webhook-id": "delivery",
+      "webhook-timestamp": String(Math.floor(now / 1000)),
+      "webhook-signature": signature,
+    });
+  const signature = new Webhook(secret).sign("delivery", new Date(now), "{}");
+  const forged = () => deliverFrom("127.0.0.4", "v1,none");
+  assert.deepEqual([await forged(), await forged(), await forged(), await forged()], [401, 401, 429, 429]);
+  const delivered = () => deliverFrom("127.0.0.4", signature);
+  assert.deepEqual([await delivered(), await delivered(), await delivered()], [204, 204, 429]);
+  const address = { endpoint: "NoClient", clientKind: "Address", clientId: "127.0.0.4" };
+  const connector = { endpoint: "Webhooks", tenantId, clientKind: "Webhook", clientId: `connector ${NONE}` };
+  assert.deepEqual(linesOf("RequestRefused"), [address, address, connector]);
+});
+
+test("a GitHub delivery counts for its App installation, and a forged one for its address", async () => {
   await signIn("hooked");
   await connectGitHub("hooked");
-  const signed = { "webhook-id": "w", "webhook-timestamp": "1", "webhook-signature": "v1,AAAA" };
-  const deliverTo = (connector: string, headers = {}) =>
-    postFrom("127.0.0.4", `/v1/recall/webhook/hooked/${connector}`, headers);
-  assert.deepEqual([await deliverTo("one", signed), await deliverTo("one", signed)], [401, 401]);
-  assert.deepEqual([await deliverTo("one", signed), await deliverTo("two", signed)], [429, 401]);
-  assert.deepEqual([await deliverTo("one"), await deliverTo("two"), await deliverTo("three")], [401, 401, 429]);
-
   const deliver = (installation: number, right = true) => {
     const body = JSON.stringify({
       installation: { id: installation },
@@ -141,8 +209,6 @@ test("a delivery counts for its connector or its App installation, and a forged 
   assert.deepEqual(await statusesOf(3, () => deliver(INSTALLATION)), { 204: 2, 429: 1 });
   assert.equal((await deliver(INSTALLATION + 1)).status, 204);
   assert.deepEqual(linesOf("RequestRefused"), [
-    { endpoint: "Webhooks", tenantId: "hooked", clientKind: "Webhook", clientId: "connector one" },
-    { endpoint: "NoClient", clientKind: "Address", clientId: "127.0.0.4" },
     { endpoint: "NoClient", clientKind: "Address", clientId: "127.0.0.1" },
     {
       endpoint: "Webhooks",
@@ -154,27 +220,22 @@ test("a delivery counts for its connector or its App installation, and a forged 
 });
 
 test("a host past its budget at the supervisor API is refused, and another host works on", async () => {
-  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  const key = Buffer.from(publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
-  await signIn("hosts");
-  for (const name of ["prodesk", "tumpel-host"])
-    await db
-      .prepare(
-        `INSERT INTO hosts (host_id, tenant_id, name, state, architecture, cpu_count, memory_bytes, public_key, supervisor_version, created_at, updated_at)
-         VALUES ('${name}', 'hosts', '${name}', 'Enrolled', 'Amd64', 1, 1, '${key}', 'v', 1, 1)`,
-      )
-      .run();
-  const body = "not JSON";
-  const FORGED = { "cf-connecting-ip": "192.0.2.1" };
-  const sendAs = async (hostId: string, headers?: Record<string, string>): Promise<number> => {
-    const path = `/v1/hosts/${hostId}/messages`;
-    const sent = { method: "POST", headers: headers ?? signedHeaders(privateKey, "POST", path, body), body };
-    return (await harness.getWorker("tumpel-supervisor-api").fetch(path, sent)).status;
-  };
-  assert.deepEqual([await sendAs("prodesk"), await sendAs("prodesk"), await sendAs("prodesk")], [422, 422, 429]);
+  const send = (hostId: string, signed = true) => messageFrom(hostId, "192.0.2.1", signed);
+  assert.deepEqual([await send("prodesk"), await send("prodesk"), await send("prodesk")], [422, 422, 429]);
   assert.deepEqual(linesOf("RequestRefused"), [
     { endpoint: "SupervisorApi", tenantId: "hosts", clientKind: "Host", clientId: "prodesk" },
   ]);
-  assert.deepEqual([await sendAs("prodesk", FORGED), await sendAs("prodesk", FORGED)], [401, 401]);
-  assert.deepEqual([await sendAs("prodesk", FORGED), await sendAs("tumpel-host")], [429, 422]);
+  assert.deepEqual([await send("prodesk", false), await send("prodesk", false)], [401, 401]);
+  assert.deepEqual([await send("prodesk", false), await send("tumpel-host")], [429, 422]);
+});
+
+test("an address past the ceiling is refused at both Workers before its sign-in is read", async () => {
+  const { device } = await signIn("flooding");
+  const readAs = (address: string) => postFrom(address, "/v1/whoami", { authorization: `Bearer ${device}` }, "GET");
+  await Promise.all(Array.from({ length: CEILING }, () => postFrom("127.0.0.5", "/nowhere")));
+  harness.clearLogs();
+  assert.deepEqual([await readAs("127.0.0.5"), await messageFrom("tumpel-host", "127.0.0.5")], [429, 429]);
+  const line = { endpoint: "NoClient", clientKind: "Address", clientId: "127.0.0.5" };
+  assert.deepEqual(linesOf("RequestRefused"), [line, line]);
+  assert.equal(await readAs("127.0.0.6"), 200);
 });

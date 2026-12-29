@@ -40,6 +40,8 @@ const openOrders = async (request: Request, env: Env, ctx: ExecutionContext, hos
 
 export default {
   async fetch(request, env, ctx): Promise<Response> {
+    const flooded = await overBudget(env.EDGE_GUARD, addressOf(request));
+    if (flooded !== null) return flooded;
     const path = new URL(request.url).pathname;
     const ordersOf = request.method === "GET" ? ORDERS_PATH.exec(path)?.[1] : undefined;
     if (ordersOf !== undefined) return openOrders(request, env, ctx, ordersOf);

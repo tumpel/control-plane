@@ -8,7 +8,6 @@ import {
   type BudgetClient,
   hasRoom,
   passedBudget,
-  type Refused,
 } from "./budgets.ts";
 import { idOf, passedHard, type SignedInClient } from "./client-rate.ts";
 import { BodyRefused } from "./http.ts";
@@ -21,6 +20,7 @@ type AdmitSender = z.infer<typeof AdmitSenderSchema>;
 type AdmitBudgets = z.infer<typeof AdmitBudgetsSchema>;
 
 export type BudgetEnv = Record<
+  | "EDGE_GUARD"
   | "SIGN_IN_BUDGET"
   | "DEVICE_BUDGET"
   | "SESSION_BUDGET"
@@ -49,7 +49,7 @@ type Tracked = {
   call: string;
   refusedBody: Response | null;
   sender: Sender;
-  guard: { counted: boolean; refused: Refused | null };
+  guard: { counted: boolean; refused: BudgetClient | null };
 };
 
 const UNROUTED = "Unrouted";
@@ -97,31 +97,35 @@ export const nameSender = (env: object, sender: Sender): void => {
   trackedOf(env).sender = sender;
 };
 
-export const senderOf = (env: object): Sender & { call: string; refused: Refused | null } => {
+export const senderOf = (env: object): Sender & { call: string; refused: BudgetClient | null } => {
   const { call, sender, guard } = trackedOf(env);
   return { call, refused: guard.refused, ...sender };
 };
 
-const guardClient = async (
-  env: object,
-  budget: Budget,
-  client: BudgetClient,
-  tenantLimit: Budget | null = null,
-): Promise<void> => {
+type TenantOf = () => Promise<string | null>;
+
+const spend = async (env: object, budget: Budget, client: BudgetClient, tenantOf?: TenantOf): Promise<void> => {
+  if (await hasRoom(budget, client)) return;
+  const refused = tenantOf === undefined ? client : { ...client, tenantId: (await tenantOf()) ?? undefined };
+  trackedOf(env).guard.refused = refused;
+  throw new RateLimited(passedBudget(refused), BUDGET_SECONDS, BUDGET_FIX);
+};
+
+const guardClient = async (env: object, budget: Budget, client: BudgetClient, tenantOf?: TenantOf): Promise<void> => {
   const { guard } = trackedOf(env);
   if (guard.counted) return;
   guard.counted = true;
-  if (!(await hasRoom(budget, client))) guard.refused = client;
-  else if (tenantLimit !== null && !(await tenantLimit.limit({ key: String(client.tenantId) })).success)
-    guard.refused = { ...client, endpoint: "Tenant" };
-  if (guard.refused !== null) throw new RateLimited(passedBudget(guard.refused), BUDGET_SECONDS, BUDGET_FIX);
+  await spend(env, budget, client, tenantOf);
 };
+
+export const guardIngress = (env: BudgetEnv, request: Request): Promise<void> =>
+  spend(env, env.EDGE_GUARD, addressOf(request));
 
 export const guardAddress = (env: BudgetEnv, request: Request): Promise<void> =>
   guardClient(env, env.ADDRESS_BUDGET, addressOf(request));
 
-export const guardWebhook = (env: BudgetEnv, tenantId: string | undefined, source: string): Promise<void> =>
-  guardClient(env, env.WEBHOOK_BUDGET, { endpoint: "Webhooks", tenantId, clientKind: "Webhook", clientId: source });
+export const guardWebhook = (env: BudgetEnv, source: string, tenantOf: TenantOf): Promise<void> =>
+  guardClient(env, env.WEBHOOK_BUDGET, { endpoint: "Webhooks", clientKind: "Webhook", clientId: source }, tenantOf);
 
 const API_BUDGETS = {
   SignIn: "SIGN_IN_BUDGET",
@@ -130,16 +134,19 @@ const API_BUDGETS = {
   Turn: "SESSION_BUDGET",
 } as const;
 
-export const guardCaller = (
+export const guardCaller = async (
   env: BudgetEnv,
   tenantId: string,
   clientKind: keyof typeof API_BUDGETS,
   clientId: string,
 ): Promise<void> => {
+  const { guard, call } = trackedOf(env);
+  if (guard.counted) return;
   const client = { tenantId, clientKind, clientId };
-  return trackedOf(env).call === "POST /mcp"
-    ? guardClient(env, env.MCP_BUDGET, { endpoint: "McpServer", ...client }, env.TENANT_LIMIT)
-    : guardClient(env, env[API_BUDGETS[clientKind]], { endpoint: "ControlPlaneApi", ...client }, env.TENANT_LIMIT);
+  await (call === "POST /mcp"
+    ? guardClient(env, env.MCP_BUDGET, { endpoint: "McpServer", ...client })
+    : guardClient(env, env[API_BUDGETS[clientKind]], { endpoint: "ControlPlaneApi", ...client }));
+  await spend(env, env.TENANT_LIMIT, { endpoint: "Tenant", ...client });
 };
 
 export const nameOpenCall = (

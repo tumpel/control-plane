@@ -269,6 +269,7 @@ import {
   type BudgetEnv,
   guardAddress,
   guardCaller,
+  guardIngress,
   nameCall,
   nameCaller,
   nameOpenCall,
@@ -542,7 +543,7 @@ const deviceCaller = async (request: Request, env: Env): Promise<Caller | Respon
   const token = connectorTokens.get(request) ?? bearerOf(request);
   const now = Date.now();
   const caller =
-    (await callerForDeviceToken(env.DB, token, now)) ??
+    (await callerForDeviceToken(env.DB, token, now, (caller) => nameCaller(env, caller))) ??
     (await callerForAccessToken(env.DB, token, now)) ??
     (await turnCaller(env, token, now));
   if (caller === null) {
@@ -2050,7 +2051,7 @@ const mcpCaller = async (request: Request, env: Env): Promise<Caller | Response>
   const now = Date.now();
   const caller =
     (await callerForAccessToken(env.DB, token, now)) ??
-    (await callerForDeviceToken(env.DB, token, now)) ??
+    (await callerForDeviceToken(env.DB, token, now, (caller) => nameCaller(env, caller))) ??
     (await turnCaller(env, token, now));
   if (caller === null) {
     return mcpRefusal(
@@ -2497,14 +2498,21 @@ const logged = (env: Env, answered: Response): Response => {
   return answered;
 };
 
-const answer = async (request: Request, url: URL, env: Env): Promise<Response> => {
+const answerCounted = async (request: Request, url: URL, env: Env): Promise<Response> => {
   if (url.hostname === env.ISSUER_HOSTNAME) return handleIssuerHost(request, url, env);
-  if (request.method === "OPTIONS") return noContent();
   const bounded = await withinBodyBound(request, bodyBoundOf(request.method, url.pathname));
   if (!(bounded instanceof Response)) return routeRequest(bounded, url, env);
   refuseBody(env, bounded);
   await routeRequest(request, url, env);
   return bounded;
+};
+
+const answer = async (request: Request, url: URL, env: Env): Promise<Response> => {
+  await guardIngress(env, request);
+  if (request.method === "OPTIONS" && url.hostname !== env.ISSUER_HOSTNAME) return noContent();
+  const answered = await answerCounted(request, url, env);
+  await guardAddress(env, request);
+  return answered;
 };
 
 const statusClass = (status: number): "1xx" | "2xx" | "3xx" | "4xx" | "5xx" => {
@@ -2523,13 +2531,7 @@ const routeOf = (request: Request, url: URL, env: Env): string => {
 
 const serve = async (request: Request, url: URL, env: Env): Promise<Response> => {
   const limited = tracked(env);
-  const answered = await answer(request, url, limited)
-    .catch(requestFailed)
-    .then(async (response) => {
-      if (request.method !== "OPTIONS") await guardAddress(limited, request);
-      return response;
-    })
-    .catch(requestFailed);
+  const answered = await answer(request, url, limited).catch(requestFailed);
   const cors = url.hostname === env.ISSUER_HOSTNAME ? {} : corsHeaders(request, env);
   return logged(limited, withHeaders(answered, cors));
 };

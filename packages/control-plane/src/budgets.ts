@@ -20,17 +20,15 @@ const PLACES = {
   McpServer: "at the MCP server",
   Webhooks: "at the webhook URLs",
   SupervisorApi: "at the supervisor API",
-  NoClient: "for requests without a valid sign-in",
+  NoClient: "at all endpoints",
 };
 
 export type BudgetClient = {
-  endpoint: keyof typeof PLACES;
+  endpoint: keyof typeof PLACES | "Tenant";
   tenantId?: string;
   clientKind: keyof typeof CLIENT_NAMES;
   clientId: string;
 };
-
-export type Refused = Omit<BudgetClient, "endpoint"> & { endpoint: BudgetClient["endpoint"] | "Tenant" };
 
 export const addressOf = (request: Request): BudgetClient => ({
   endpoint: "NoClient",
@@ -40,10 +38,13 @@ export const addressOf = (request: Request): BudgetClient => ({
 
 export const hasRoom = async (
   budget: Budget,
-  { tenantId, clientKind, clientId }: Omit<BudgetClient, "endpoint">,
-): Promise<boolean> => (await budget.limit({ key: `${tenantId} ${clientKind} ${clientId}` })).success;
+  { endpoint, tenantId, clientKind, clientId }: BudgetClient,
+): Promise<boolean> => {
+  const key = endpoint === "Tenant" ? `${tenantId}` : `${tenantId} ${clientKind} ${clientId}`;
+  return (await budget.limit({ key })).success;
+};
 
-export const passedBudget = ({ endpoint, tenantId, clientKind, clientId }: Refused): string => {
+export const passedBudget = ({ endpoint, tenantId, clientKind, clientId }: BudgetClient): string => {
   const passed =
     endpoint === "Tenant"
       ? `Tenant ${tenantId} passed the limit of requests a minute that all its people and agents share`
@@ -51,5 +52,5 @@ export const passedBudget = ({ endpoint, tenantId, clientKind, clientId }: Refus
   return `${passed}. Nothing of this request was written`;
 };
 
-export const logRefused = ({ endpoint, tenantId, clientKind, clientId }: Refused): void =>
+export const logRefused = ({ endpoint, tenantId, clientKind, clientId }: BudgetClient): void =>
   console.log(JSON.stringify({ message: "RequestRefused", endpoint, tenantId, clientKind, clientId }));

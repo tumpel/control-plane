@@ -28,7 +28,8 @@
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["HostOrders"] }],
   "ratelimits": [
-    { "name": "ADDRESS_BUDGET", "namespace_id": "1005", "simple": { "limit": 300, "period": 60 } },
+    { "name": "EDGE_GUARD", "namespace_id": "1005", "simple": { "limit": 30000, "period": 60 } },
+    { "name": "ADDRESS_BUDGET", "namespace_id": "1013", "simple": { "limit": 300, "period": 60 } },
     { "name": "HOST_BUDGET", "namespace_id": "1011", "simple": { "limit": 500, "period": 60 } }
   ],
   "env": {
@@ -55,7 +56,8 @@
         ]
       },
       "ratelimits": [
-        { "name": "ADDRESS_BUDGET", "namespace_id": "2005", "simple": { "limit": 300, "period": 60 } },
+        { "name": "EDGE_GUARD", "namespace_id": "2005", "simple": { "limit": 30000, "period": 60 } },
+        { "name": "ADDRESS_BUDGET", "namespace_id": "2013", "simple": { "limit": 300, "period": 60 } },
         { "name": "HOST_BUDGET", "namespace_id": "2011", "simple": { "limit": 500, "period": 60 } }
       ]
     }

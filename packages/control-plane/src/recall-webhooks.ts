@@ -28,6 +28,7 @@ import {
 import type { RecallAccount } from "./tenant-connectors.ts";
 import type { SessionDetails, SessionRecord } from "./tenant-records.ts";
 import type { Claim } from "./tenant-sessions.ts";
+import { within } from "./within.ts";
 
 const RECALL_WEBHOOK_ROOT = "/v1/recall/webhook";
 const RECALL_WEBHOOK_ROUTE = new RegExp(`^${RECALL_WEBHOOK_ROOT}/(?<tenantId>[^/]+)/(?<connectorId>[^/]+)$`, "d");
@@ -64,18 +65,21 @@ export const handleRecallWebhook = async (request: Request, url: URL, env: Env):
     signature: request.headers.get("webhook-signature"),
   });
   if (!headers.success) return signatureRefused();
-  await guardWebhook(env, tenantId, `connector ${connectorId}`);
   const body = toBase64(new Uint8Array(await request.arrayBuffer()));
+  const delivery = { connectorId, body, headers: headers.data };
+  const verifying = env.TENANT.getByName(tenantId).verifiesDelivery(delivery);
+  if (!(await within(REQUEST_TIMEOUT_MS, "the tenant", verifying))) return signatureRefused();
+  await guardWebhook(env, `connector ${connectorId}`, async () => tenantId);
   const { accepted, refused } = await tenantApi(env.TENANT, tenantId).call("connectorDelivered", {
     tenantId,
-    connectorId,
-    body,
-    headers: headers.data,
+    ...delivery,
     now: Date.now(),
   });
   if (refused !== undefined) throw rateRefused(refused);
   return accepted ? noContent() : signatureRefused();
 };
+
+type SignedDelivery = Pick<TenantInput<"connectorDelivered">, "connectorId" | "body" | "headers">;
 
 const RECALL_EVENTS = [
   "item.created",
@@ -180,17 +184,14 @@ export abstract class TenantRecallWebhooks extends TenantConnectorWebhooks {
     return { origin, accountId: account.data.accountId };
   }
 
-  protected async connectorDelivered(
-    { tenantId, connectorId, body, headers, now }: TenantInput<"connectorDelivered">,
-    tenantApiVersion: number,
-  ): Promise<TenantResult<"connectorDelivered"> | TenantLimitRefusal> {
+  verifiesDelivery({ connectorId, body, headers }: SignedDelivery): boolean {
     const { recallWebhooks } = tenantSchema;
     const registered = durableDb(this.ctx.storage, tenantSchema)
       .select({ secret: recallWebhooks.secret })
       .from(recallWebhooks)
       .where(eq(recallWebhooks.connectorId, connectorId))
       .get();
-    if (registered === undefined) return { accepted: false };
+    if (registered === undefined) return false;
     const signed = {
       "webhook-id": headers.webhookId,
       "webhook-timestamp": headers.timestamp,
@@ -199,9 +200,18 @@ export abstract class TenantRecallWebhooks extends TenantConnectorWebhooks {
     try {
       new Webhook(registered.secret).verify(fromBase64(body), signed, { jsonParse: false });
     } catch (error) {
-      if (error instanceof WebhookVerificationError) return { accepted: false };
+      if (error instanceof WebhookVerificationError) return false;
       throw error;
     }
+    return true;
+  }
+
+  protected async connectorDelivered(
+    { tenantId, now, ...delivery }: TenantInput<"connectorDelivered">,
+    tenantApiVersion: number,
+  ): Promise<TenantResult<"connectorDelivered"> | TenantLimitRefusal> {
+    if (!this.verifiesDelivery(delivery)) return { accepted: false };
+    const { connectorId } = delivery;
     const refused =
       tenantApiVersion < ADMISSION_TENANT_API_VERSION
         ? null

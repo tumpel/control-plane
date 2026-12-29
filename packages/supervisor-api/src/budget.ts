@@ -10,6 +10,7 @@ import {
 import { problem } from "./problem.ts";
 
 export interface BudgetEnv {
+  EDGE_GUARD: Budget;
   HOST_BUDGET: Budget;
   ADDRESS_BUDGET: Budget;
 }
