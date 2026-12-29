@@ -849,7 +849,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       const current = this.records.subscription(subscriptionId);
       return current !== null && this.hasDelivery(current) ? null : { kind: "NotFound" };
     });
-    if (sent.kind === "Unplaced") throw new Error(`host ${line} did not take the events of ${subscriptionId}`);
+    if (sent.kind === "Unplaced") this.records.transaction(() => this.deliverIfDue(subscriptionId, now));
   }
 
   private hasDelivery(row: SubscriptionRecord): boolean {

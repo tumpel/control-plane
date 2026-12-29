@@ -626,7 +626,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
           take,
         );
       };
-      if (refused.kind === "Unplaced") return record(unplaced(refused.hosts, "send the turn again").problem);
+      if (refused.kind === "Unplaced")
+        return record(unplaced(refused.hosts, "send the turn again", refused.refusal).problem);
       if (!("hostId" in launch))
         throw new Error(`stranded send of session ${session.session_id} came without its host`);
       record(stranded({ sessionId: session.session_id, hostId: launch.hostId }, hosts, refused.missingTurnIds).problem);
@@ -1001,7 +1002,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
 
   protected override async finish(): Promise<void> {
     const tenantId = this.tenantName();
-    await this.tellHosts(Date.now());
+    await this.tellHosts();
     await this.answerReadies(tenantId);
     await this.advanceDrains(tenantId, Date.now());
     await this.offerDue(tenantId);

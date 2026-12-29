@@ -28,19 +28,28 @@ export type Health = Pick<Extract<HostEnvelope, { type: "Heartbeat" }>, "health"
 
 type WaitingTurn = Extract<HostMessage, { type: "TurnReady" }>["waiting"][number];
 
-export type HostLine = { answers: boolean; turns: Map<string, WaitingTurn & { sessionId: string }> };
+export type HostLine = {
+  answers: boolean;
+  refusal?: string;
+  refusesStops?: boolean;
+  turns: Map<string, WaitingTurn & { sessionId: string }>;
+};
 
 export const newLine = (): HostLine => ({ answers: true, turns: new Map() });
 
-export const answerTo = ({ orderId, order }: Order, { turns }: HostLine): OrderAnswer => {
+export const answerTo = ({ orderId, order }: Order, { turns, refusal, refusesStops }: HostLine): OrderAnswer => {
   if (order.type === "LineRead") {
     const waiting = order.turnIds.flatMap((turnId) => turns.get(turnId) ?? []);
     return { type: "LineTurns", orderId, waiting: waiting.map(({ sessionId: _, ...turn }) => turn) };
   }
+  if (order.type === "TurnStart" && refusal !== undefined)
+    return { type: "OrderRefused", orderId, reason: "LineNotStored", detail: refusal };
   if (order.type === "TurnStart") {
     const { turnId, sessionId, prompt, goal } = order;
     turns.set(turnId, { turnId, sessionId, prompt, ...(goal === undefined ? {} : { goal }) });
   }
+  if (order.type === "TurnStop" && refusesStops)
+    return { type: "OrderRefused", orderId, reason: "NotRunning", detail: "the turn does not run on this host now" };
   if (order.type === "TurnStop") for (const turnId of order.turnIds) turns.delete(turnId);
   return { type: "OrderTaken", orderId };
 };

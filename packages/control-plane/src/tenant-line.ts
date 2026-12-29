@@ -26,7 +26,7 @@ export class HostLine {
   private readonly storage: () => DurableStorage;
   private readonly host: (hostId: string) => HostOrders;
   private readonly storing = new Map<string, Promise<unknown>>();
-  private left: LineTurn[] = [];
+  private left: { turnId: string; hostId: string; since: number }[] = [];
 
   constructor(storage: () => DurableStorage, host: (hostId: string) => HostOrders) {
     this.storage = storage;
@@ -81,9 +81,9 @@ export class HostLine {
     this.db().delete(lineTurns).where(inJsonList(lineTurns.turnId, turnIds)).run();
   }
 
-  leave(turns: LineTurn[]): void {
+  leave(turns: LineTurn[], since: number): void {
     this.take(turns.map(({ turnId }) => turnId));
-    this.left.push(...turns);
+    this.left.push(...turns.map(({ turnId, hostId }) => ({ turnId, hostId, since })));
   }
 
   async order(hostId: string, order: HostOrder, since: number): Promise<OrderAnswer | OrderUnanswered> {
@@ -114,14 +114,24 @@ export class HostLine {
     await Promise.allSettled(ids.map((id) => this.storing.get(id)));
   }
 
+  async kept(hostId: string, waiting: LineTurn[]): Promise<string[]> {
+    const kept: string[] = [];
+    for (let start = 0; start < waiting.length; start += TURNS_PER_ORDER) {
+      const turnIds = waiting.slice(start, start + TURNS_PER_ORDER).map(({ turnId }) => turnId);
+      const read = await this.order(hostId, { type: "LineRead", turnIds }, Date.now());
+      kept.push(...(read.type === "LineTurns" ? read.waiting.map(({ turnId }) => turnId) : turnIds));
+    }
+    return kept;
+  }
+
   async tellHosts(
-    since: number,
     storePrompts: (waiting: Extract<OrderAnswer, { type: "LineTurns" }>["waiting"]) => void,
   ): Promise<void> {
     const left = this.left.splice(0);
+    const calls = new Map(left.map(({ hostId, since }) => [`${hostId}/${since}`, { hostId, since }]));
     await Promise.all(
-      [...new Set(left.map(({ hostId }) => hostId))].map(async (hostId) => {
-        const turns = left.filter((turn) => turn.hostId === hostId);
+      [...calls.values()].map(async ({ hostId, since }) => {
+        const turns = left.filter((turn) => turn.hostId === hostId && turn.since === since);
         for (let start = 0; start < turns.length; start += TURNS_PER_ORDER) {
           const turnIds = turns.slice(start, start + TURNS_PER_ORDER).map(({ turnId }) => turnId);
           const read = await this.order(hostId, { type: "LineRead", turnIds }, since);

@@ -29,7 +29,7 @@ const REQUEST_MS = 30_000;
 const TURN_SECONDS = 180;
 const CONNECT_SECONDS = 90;
 const DEPLOY_SECONDS = 1800;
-const RECONNECT_SECONDS = 300;
+const CODE_UPDATE_SECONDS = 300;
 const RECEIVER_PORT = 8790;
 const WEBHOOK_PATH = "/echo-proof-webhook";
 const PUSH_PATH = "/echo-proof-push";
@@ -157,7 +157,7 @@ const TURNS = [
     },
   },
   {
-    name: "wait, a deploy, the steer end",
+    name: "wait, a deploy, a restart of the echo, the steer end",
     ends: ["Completed"],
     deploys: true,
     run: async (on) => {
@@ -307,10 +307,10 @@ const main = async () => {
       fail(`enrolling at ${next} ended with ${enrolled.status}: ${enrolled.stderr.trim().split("\n").at(-1)}`);
   };
 
-  const connected = async (endpoint, from, seconds, what) => {
+  const connected = async (endpoint, from) => {
     const hostId = ownHostId();
     const host = `connected to ${endpoint.replace(/^http/, "ws")}/v1/hosts/${hostId}`;
-    await waitFor(what, seconds, async () => {
+    await waitFor(`the echo connecting to ${endpoint}`, CONNECT_SECONDS, async () => {
       if (echo.failed) fail(`${supervisor} did not start: ${echo.failed.message}`);
       if (echo.exitCode !== null || echo.signalCode !== null)
         fail(`the echo ended by itself with ${echo.exitCode ?? echo.signalCode}`);
@@ -337,7 +337,7 @@ const main = async () => {
     });
     closeSync(log);
     echo = child;
-    await connected(endpoint, from, CONNECT_SECONDS, `the echo connecting to ${endpoint}`);
+    await connected(endpoint, from);
   };
 
   const stopEcho = async () => {
@@ -409,9 +409,11 @@ const main = async () => {
         await startEcho(endpoint);
       },
       deploy: async () => {
-        const from = logged(ECHO_LOG).length;
         await runDeploy();
-        await connected(endpoint, from, RECONNECT_SECONDS, "the deploy dropping the echo's line and the echo's return");
+        await pause(CODE_UPDATE_SECONDS * 1000, undefined, { signal: interrupted }).catch(() =>
+          interrupted.throwIfAborted(),
+        );
+        await on.restart();
       },
       record: async () => {
         const turns = await every("/v1/sessions/{sessionId}/turns", { order: "CreatedAscending" }, { sessionId });
@@ -600,7 +602,10 @@ const main = async () => {
     console.error(`proof:echo: cleaning up failed, and the next run cleans up first: ${unclean.message}`);
   if (failure === undefined) {
     if (!receiver) console.log("Left out, because --receiver was not passed: a webhook, a push and a wake");
-    if (leftOut.length > 0) console.log(`Left out, because --deploy was not passed: ${leftOut.join("; ")}`);
+    if (leftOut.length > 0) {
+      console.log(`Left out, because --deploy was not passed: ${leftOut.join("; ")}`);
+      console.log("Pass --deploy a command that deploys, and that ends with an error when it did not deploy");
+    }
     console.log(
       `No difference: ${run.length} of ${turns.length} turns went the same at ${old}, ${next} and ${old} again.`,
     );

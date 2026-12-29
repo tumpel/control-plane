@@ -168,6 +168,7 @@ import {
   OpenRouterCallbackResultSchema,
   OpenRouterSecretSetsInputSchema,
   OpenRouterSecretSetsResultSchema,
+  OrderRefusedSchema,
   PatchPersonaFilesInputSchema,
   PatchPersonaFilesResultSchema,
   PatchPersonaInputSchema,
@@ -266,6 +267,7 @@ import {
   StartSessionFromIssueResultSchema,
   StartSessionInputSchema,
   StartSessionResultSchema,
+  StartUnplacedSchema,
   SteerTurnInputSchema,
   SteerTurnResultSchema,
   StopSessionInputSchema,
@@ -341,6 +343,15 @@ export const PagedPrebuildConfigurationListQuerySchema = PrebuildConfigurationLi
 );
 const ListPrebuildsInput = ListPrebuildsInputSchema.extend({ after: listAfter });
 export const PagedSessionStatusQuerySchema = SessionStatusQuerySchema.extend({ after: listAfter });
+const UnplacedSchema = StartUnplacedSchema.extend({ refusal: OrderRefusedSchema.shape.detail.optional() });
+const [startedSession, startDraining, , ...startRefusals] = StartSessionResultSchema.shape.started.options;
+const StartSessionPlacedSchema = z.object({
+  started: z.union([startedSession, startDraining, UnplacedSchema, ...startRefusals]),
+});
+const [startedFromIssue] = StartSessionFromIssueResultSchema.shape.started.options;
+const StartSessionFromIssuePlacedSchema = z.object({
+  started: z.union([startedFromIssue, startDraining, UnplacedSchema, ...startRefusals]),
+});
 const StartSessionInput = StartSessionInputSchema;
 const StartSessionFromIssueInput = StartSessionFromIssueInputSchema;
 const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
@@ -370,7 +381,7 @@ const [
   turnSent,
   turnDraining,
   turnStranded,
-  turnUnplaced,
+  ,
   turnDisconnected,
   turnReleaseUnreadable,
   turnSessionNotFound,
@@ -385,7 +396,7 @@ const SendTurnSentSchema = z.object({
     turnSent,
     turnDraining,
     turnStranded,
-    turnUnplaced,
+    UnplacedSchema,
     turnDisconnected,
     turnReleaseUnreadable,
     turnSessionNotFound,
@@ -712,8 +723,8 @@ export const TENANT_OPERATIONS = {
   prebuildPushed: { input: PrebuildPushedInputSchema, result: PrebuildPushedResultSchema },
   baseImageReleased: { input: BaseImageReleasedInputSchema, result: BaseImageReleasedResultSchema },
   repositoryReadToken: { input: RepositoryReadTokenInputSchema, result: RepositoryReadTokenResultSchema },
-  startSession: { input: StartSessionInput, result: StartSessionResultSchema },
-  startSessionFromIssue: { input: StartSessionFromIssueInput, result: StartSessionFromIssueResultSchema },
+  startSession: { input: StartSessionInput, result: StartSessionPlacedSchema },
+  startSessionFromIssue: { input: StartSessionFromIssueInput, result: StartSessionFromIssuePlacedSchema },
   sendTurn: { input: SendTurnInputSchema, result: SendTurnSentSchema },
   stopSession: { input: StopSessionInputSchema, result: StopSessionResultSchema },
   cancelTurn: { input: CancelTurnInputSchema, result: CancelTurnResultSchema },
