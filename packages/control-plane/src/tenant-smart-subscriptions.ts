@@ -14,7 +14,7 @@ import type { NewTenantEvent } from "./tenant-events.ts";
 import type { TurnRecord } from "./tenant-records.ts";
 import type { TurnSettled } from "./tenant-sessions.ts";
 import { carriesTags } from "./tenant-subscriptions.ts";
-import { deletePrefix, readEnd, transcriptPrefix } from "./transcript.ts";
+import { readEnd } from "./transcript.ts";
 
 type SmartSubscription = z.infer<typeof SmartSubscriptionSchema>;
 
@@ -122,7 +122,6 @@ export abstract class TenantSmartSubscriptions extends TenantArbiters {
     const judged = and(inArray(rulings.rulingId, ofSession), sql`instr(${rulings.question}, ${JUDGED_QUESTION}) = 1`);
     const documents = db.select({ documentKey: rulings.documentKey }).from(rulings).where(judged).all();
     await this.deleteObjects(documents.map(({ documentKey }) => documentKey));
-    await deletePrefix(this.env.STORE, judgedRulingsPrefix(tenantId, sessionId));
     db.delete(rulings).where(judged).run();
   }
 
@@ -219,12 +218,10 @@ export abstract class TenantSmartSubscriptions extends TenantArbiters {
       where: (each) => isNull(sql`json_extract(${each.details}, '$.previousTurnId')`),
       limit: 1,
     });
-    const end = await readEnd(
-      this.env.STORE,
-      transcriptPrefix(tenantId, sessionId),
-      compactorOf(HarnessSchema.parse(harness)),
-      { turnId, lastLineSeq },
-    );
+    const end = await readEnd(this.env, { tenantId, sessionId }, compactorOf(HarnessSchema.parse(harness)), {
+      turnId,
+      lastLineSeq,
+    });
     const asked = [first, ...(first.turnId === turnId ? [] : [turn])].map((each) =>
       this.withFolded(each).map(({ prompt, details: { goal } }) => ({ prompt, goal })),
     );

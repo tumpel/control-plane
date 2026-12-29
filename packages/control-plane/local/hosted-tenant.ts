@@ -36,8 +36,9 @@ type LocalEnv = {
   TENANT: {
     getByName(name: string): TenantWork & {
       handle(request: object): Promise<object>;
-      failNext(failure: "Depth" | "Read" | "Lookup" | "Queue" | "Clock", failures?: number): Promise<void>;
+      failNext(failure: "Depth" | "Read" | "Lookup" | "Queue" | "Clock" | "Table", failures?: number): Promise<void>;
       takeQueued(): Promise<WorkMessage[]>;
+      takeListed(): Promise<string[]>;
       takeTold(): Promise<Told[]>;
       ringForReal(): Promise<void>;
       takeDeletionDelays(): Promise<(number | undefined)[]>;
@@ -57,6 +58,7 @@ type LocalEnv = {
   RELEASES: { put(key: string, value: Uint8Array): Promise<unknown>; delete(key: string): Promise<unknown> };
   STORE: {
     put(key: string, value: string): Promise<unknown>;
+    delete(key: string): Promise<void>;
     list(options: { prefix: string }): Promise<{ objects: { key: string }[] }>;
   };
 };

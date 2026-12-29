@@ -1,14 +1,15 @@
-import { HostChannel as LiveHostChannel, Tenant as LiveTenant } from "../src/index.ts";
+import live, { type Env, HostChannel as LiveHostChannel, Tenant as LiveTenant } from "../src/index.ts";
 import type { Clock, WorkMessage } from "../src/work.ts";
 
 export * from "../src/index.ts";
-export { default } from "../src/index.ts";
 
 const CALL_DEPTH_LIMIT = 16;
 const HOST_LOOKUP_MS = 20;
 const HOST_LOOKUP = '"hosts"."host_id" = ?';
 const FLEET_LOOKUP = 'where "hosts"."tenant_id" = ?';
 const HOST_UPDATE = 'update "hosts" set';
+const TRANSCRIPTS = "turn_transcripts";
+const OVERLOADED = "D1_ERROR: D1 DB is overloaded. Requests queued for too long.";
 const DEPTH_REACHED = "Subrequest depth limit exceeded.";
 const READ_DEPTH_REACHED = "get: The request exceeded the maximum Workers subrequest depth. (10034)";
 
@@ -17,7 +18,24 @@ let passed = 0;
 let releaseId = "first";
 Date.now = () => wallClock() + passed;
 
-type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Clock";
+const listed: string[] = [];
+const listing = (store: R2Bucket): R2Bucket =>
+  new Proxy(store, {
+    get: (target, name) => {
+      if (name !== "list") return Reflect.get(target, name).bind(target);
+      return (options?: R2ListOptions) => {
+        listed.push(options?.prefix ?? "");
+        return target.list(options);
+      };
+    },
+  });
+
+export default {
+  ...live,
+  fetch: (request, env) => live.fetch(request, { ...env, STORE: listing(env.STORE) }),
+} satisfies ExportedHandler<Env>;
+
+type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Clock" | "Table";
 type Told = { name: string; dueAt?: string; cron?: string; work?: WorkMessage["work"] };
 type Step = "Lookup" | "Fleet" | "Wake" | "Revoked";
 type Reset = { messageType: string; when: "Before" | "After" };
@@ -123,10 +141,13 @@ export class Tenant extends LiveTenant {
     const DB = new Proxy(env.DB, {
       get: (db, name) => {
         if (name !== "prepare") return Reflect.get(db, name).bind(db);
-        return (query: string) => this.slowed(query, db.prepare(query));
+        return (query: string) => {
+          if (query.includes(TRANSCRIPTS) && this.fails("Table")) throw new Error(OVERLOADED);
+          return this.slowed(query, db.prepare(query));
+        };
       },
     });
-    const STORE = new Proxy(env.STORE, {
+    const STORE = new Proxy(listing(env.STORE), {
       get: (store, name) => {
         if (name === "get" && this.fails("Read")) return () => Promise.reject(new Error(READ_DEPTH_REACHED));
         return Reflect.get(store, name).bind(store);
@@ -229,6 +250,10 @@ export class Tenant extends LiveTenant {
     const { queued } = this;
     this.queued = [];
     return queued;
+  }
+
+  takeListed(): string[] {
+    return listed.splice(0);
   }
 
   takeTold(): Told[] {
