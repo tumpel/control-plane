@@ -9,6 +9,7 @@ const HOST_LOOKUP = '"hosts"."host_id" = ?';
 const FLEET_LOOKUP = 'where "hosts"."tenant_id" = ?';
 const HOST_UPDATE = 'update "hosts" set';
 const TRANSCRIPTS = "turn_transcripts";
+const OVERLOADED = "D1_ERROR: D1 DB is overloaded. Requests queued for too long.";
 const DEPTH_REACHED = "Subrequest depth limit exceeded.";
 const READ_DEPTH_REACHED = "get: The request exceeded the maximum Workers subrequest depth. (10034)";
 
@@ -34,12 +35,9 @@ export default {
   fetch: (request, env) => live.fetch(request, { ...env, STORE: listing(env.STORE) }),
 } satisfies ExportedHandler<Env>;
 
-const lost = () => Promise.reject(new Error("D1_ERROR: Network connection lost."));
-const lostStatement: object = { bind: () => lostStatement, run: lost, all: lost, raw: lost, first: lost };
-
-type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Table" | "Next" | "Judge" | "Clock";
+type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Clock" | "Table" | "Judge";
 type Told = { name: string; dueAt?: string; cron?: string; work?: WorkMessage["work"] };
-type Step = "Lookup" | "Fleet" | "Wake" | "Revoked" | "Publish";
+type Step = "Lookup" | "Fleet" | "Wake" | "Revoked";
 type Reset = { messageType: string; when: "Before" | "After" };
 
 type Request = { callDepth: number };
@@ -145,7 +143,7 @@ export class Tenant extends LiveTenant {
       get: (db, name) => {
         if (name !== "prepare") return Reflect.get(db, name).bind(db);
         return (query: string) => {
-          if (query.includes(TRANSCRIPTS) && this.fails("Table")) return lostStatement;
+          if (query.includes(TRANSCRIPTS) && this.fails("Table")) throw new Error(OVERLOADED);
           return this.slowed(query, db.prepare(query));
         };
       },
@@ -333,15 +331,9 @@ export class Tenant extends LiveTenant {
     throw new Error("the tenant was reset");
   }
 
-  protected override async startWaiting(...input: Parameters<LiveTenant["startWaiting"]>): Promise<void> {
-    if (this.fails("Next")) throw new Error(DEPTH_REACHED);
-    return super.startWaiting(...input);
-  }
-
   override handle(...input: Parameters<LiveTenant["handle"]>): ReturnType<LiveTenant["handle"]> {
     const handled = this.requests.run(input, async (...own) => {
       const request = JSON.stringify(own);
-      if (request.includes('"publishRuling"')) await this.reach("Publish");
       if (request.includes('"TurnLines"') && this.fails("Depth")) throw new Error(DEPTH_REACHED);
       const { resets } = this;
       if (resets === null || !request.includes(`"${resets.messageType}"`)) return super.handle(...own);

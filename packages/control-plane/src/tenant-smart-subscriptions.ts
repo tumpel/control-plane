@@ -14,7 +14,6 @@ import { type Judgement, type JudgingFailed, NOTHING_TO_DO, type NothingToDo, ty
 type SmartSubscription = z.infer<typeof SmartSubscriptionSchema>;
 
 const { judgementsDue, rulings, rulingTurnCallers, smartSubscriptions, turnRecords } = tenantSchema;
-const IS_JUDGED = sql`instr(${rulings.question}, ${JUDGED_QUESTION}) = 1`;
 const JUDGING_MS = 600_000;
 const ConditionsSchema = z.array(SmartConditionSchema);
 
@@ -111,7 +110,7 @@ export abstract class TenantSmartSubscriptions extends TenantArbiters {
       .select({ rulingId: rulingTurnCallers.rulingId })
       .from(rulingTurnCallers)
       .where(eq(rulingTurnCallers.sessionId, sessionId));
-    const judged = and(inArray(rulings.rulingId, ofSession), IS_JUDGED);
+    const judged = and(inArray(rulings.rulingId, ofSession), sql`instr(${rulings.question}, ${JUDGED_QUESTION}) = 1`);
     const documents = db.select({ documentKey: rulings.documentKey }).from(rulings).where(judged).all();
     await this.deleteObjects(documents.map(({ documentKey }) => documentKey));
     db.delete(rulings).where(judged).run();
@@ -195,16 +194,6 @@ export abstract class TenantSmartSubscriptions extends TenantArbiters {
     const { caller, question } = ruling;
     const isLate = question.startsWith(JUDGED_QUESTION) && caller.kind === "Turn" && !this.isDue(caller.turnId);
     return !isLate && super.recordRuling(tenantId, ruling);
-  }
-
-  protected override publishRuling(rulingId: string): boolean {
-    const judged = this.smartDb()
-      .select({ turnId: rulingTurnCallers.turnId })
-      .from(rulings)
-      .innerJoin(rulingTurnCallers, eq(rulingTurnCallers.rulingId, rulings.rulingId))
-      .where(and(eq(rulings.rulingId, rulingId), IS_JUDGED))
-      .get();
-    return (judged === undefined || this.isDue(judged.turnId)) && super.publishRuling(rulingId);
   }
 
   private isDue(turnId: string): boolean {

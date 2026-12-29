@@ -37,7 +37,7 @@ type LocalEnv = {
     getByName(name: string): TenantWork & {
       handle(request: object): Promise<object>;
       failNext(
-        failure: "Depth" | "Read" | "Lookup" | "Queue" | "Table" | "Next" | "Judge" | "Clock",
+        failure: "Depth" | "Read" | "Lookup" | "Queue" | "Clock" | "Table" | "Judge",
         failures?: number,
       ): Promise<void>;
       takeQueued(): Promise<WorkMessage[]>;
@@ -48,7 +48,7 @@ type LocalEnv = {
       takeDeletionDelays(): Promise<(number | undefined)[]>;
       alarmAt(): Promise<number | null>;
       resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
-      hold(step: "Lookup" | "Fleet" | "Wake" | "Revoked" | "Publish"): Promise<void>;
+      hold(step: "Lookup" | "Fleet" | "Wake" | "Revoked"): Promise<void>;
       reached(): Promise<void>;
       release(): Promise<void>;
       reset(release?: string): Promise<void>;
@@ -99,6 +99,7 @@ export const REVOKED_HOSTS = [
 const SIGNED_HOSTS = [
   "passes",
   "refuses",
+  "overloads",
   "stranger",
   "twice",
   "mine",

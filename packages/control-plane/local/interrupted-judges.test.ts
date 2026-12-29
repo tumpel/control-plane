@@ -152,21 +152,3 @@ test("a ruling that arrives after its job is deleted leaves nothing behind", asy
   assert.deepEqual(await rulingDocuments("judged-late"), [`judged-late/rulings/${rulingId}.json`]);
   assert.deepEqual(await store("SELECT ruling_id AS rulingId FROM rulings"), [{ rulingId }]);
 });
-
-test("a ruling shows nowhere before it is marked ready, and nothing is left when its job is deleted by then", async (t) => {
-  const crew = await openJudged(t, "judged-writing");
-  const { tenant, call, store, goalMet, startOwn, complete } = crew;
-  const held = holdArbiter();
-  const job = await startOwn([goalMet]);
-  await complete(job, "done");
-  await held.asked;
-  await tenant().hold("Publish");
-  held.answer({ choice: "Yes", probability: 1 });
-  await tenant().reached();
-  assert.equal((await rulingDocuments("judged-writing")).length, 1);
-  assert.deepEqual(((await call("listRulings", { filter: {} })) as { rulings: object[] }).rulings, []);
-  await call("deleteSession", { sessionId: job.sessionId });
-  await tenant().release();
-  assert.deepEqual(await rulingDocuments("judged-writing"), []);
-  assert.deepEqual(await store("SELECT ruling_id FROM rulings"), []);
-});

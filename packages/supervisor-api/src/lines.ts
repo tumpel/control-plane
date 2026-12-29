@@ -27,7 +27,7 @@ export const storeTurnLines = async (
   const stored = isOffered ? await storeLines(env, row, { firstLineSeq, texts: lines, now: Date.now() }) : null;
   if (stored === null || stored.kind === "Closed")
     return `host ${hostId} sent TurnLines for turn ${turnId}, which is not offered to it`;
-  if (stored.kind === "Gap" || stored.kind === "Differs")
+  if (stored.kind === "Gap")
     return `the lines of turn ${turnId} from lineSeq ${firstLineSeq} do not follow on line ${row.lastLineSeq}, the last one stored`;
   if (stored.kind === "Stored") await tellFollowers(env.EVENTS.getByName(tenantId), row.harness, stored.read);
   return { type: "MessageStored" };

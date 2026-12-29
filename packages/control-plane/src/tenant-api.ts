@@ -544,7 +544,6 @@ const RecordRulingInputSchema = ListArbitersInputSchema.extend({
     principalId: z.string().min(1).max(64),
     arbiterModel: ArbiterSchema.shape.model,
     document: z.object({ key: z.string().min(1), digest: z.string().length(64), size: z.int().min(1) }),
-    isReady: z.boolean().default(true),
   }),
 });
 const GetRulingInputSchema = RulingMetadataSchema.pick({ tenantId: true, rulingId: true });
@@ -575,7 +574,6 @@ export const TENANT_OPERATIONS = {
   },
   arbiterKey: { input: GetArbiterInputSchema, result: ArbiterKeyResultSchema },
   recordRuling: { input: RecordRulingInputSchema, result: z.object({ recorded: z.boolean() }) },
-  publishRuling: { input: GetRulingInputSchema, result: z.object({ published: z.boolean() }) },
   listRulings: {
     input: ListArbitersInputSchema.extend({ filter: pagedQuery(RulingListQuerySchema, "CreatedDescending") }),
     result: z.object({ rulings: RulingMetadataSchema.array(), nextCursor: RulingPageSchema.shape.nextCursor }),

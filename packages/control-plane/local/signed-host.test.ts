@@ -145,6 +145,22 @@ test("lines reach a follower and the store past the tenant's object, and a batch
   assert.deepEqual([await storedOf(turnId), await tenant().takeListed()], [[[], []], []]);
 });
 
+test("lines that the table of transcripts does not take come back as a 500, and are there once when sent again", async () => {
+  const { dial, startNow, turnOf } = await openSigned("overloads");
+  const host = await dial();
+  const { turnId } = await goTurn(host, (await startNow()).sessionId);
+  await env.DB.prepare(
+    `CREATE TRIGGER refuses_lines BEFORE UPDATE ON turn_transcripts WHEN OLD.turn_id = '${turnId}' BEGIN SELECT RAISE(ABORT, 'not now'); END`,
+  ).run();
+  await assert.rejects(host.send({ type: "TurnLines", turnId, firstLineSeq: 1, lines: ["{}"] }), /messages got 500/);
+  await env.DB.prepare("DROP TRIGGER refuses_lines").run();
+  await host.send({ type: "TurnLines", turnId, firstLineSeq: 1, lines: ["{}", RESULT] });
+  await host.send({ type: "TurnComplete", turnId, lastLineSeq: 2, completedAt: new Date().toISOString() });
+  await storeSnapshot(host);
+  const { state, lineCount } = await turnOf(turnId);
+  assert.deepEqual([state, lineCount], ["Completed", 2]);
+});
+
 test("lines of a turn that is not the host's, that has ended or that miss a batch are refused and stored nowhere", async (t) => {
   const { dial, startNow, turnOf } = await openSigned("refuses", ["refuses"]);
   const host = await dial();

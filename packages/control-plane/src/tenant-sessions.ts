@@ -7339,7 +7339,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (message.type === "SuspendedDiskEvicted") return this.suspendedDiskEvicted(tenantId, hostId, message);
     const offered = this.offeredTurn(hostId, message);
     if (offered.type === "Refused") return offered;
-    if (message.type === "TurnComplete") await this.cancelConfirmed(tenantId, offered.turn);
+    if (message.type === "TurnComplete") {
+      await this.cancelConfirmed(tenantId, offered.turn);
+      if (offered.turn.state === "Running") {
+        const closed = await this.closedTail(tenantId, offered.turn).catch(unprocessed);
+        if ("unprocessed" in closed) return closed;
+      }
+    }
     await this.turnEvent(tenantId, offered, message);
     return null;
   }
@@ -7444,10 +7450,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const { turn, session } = offered;
 
     await this.cancelConfirmed(tenantId, turn);
-    if (!IN_FLIGHT.includes(turn.state)) {
-      await this.finishEnd(tenantId, session.session_id);
-      return null;
-    }
     const now = Date.now();
     if (message.reason === "HostUpdating" && turn.state === "Offered") {
       await this.offerElsewhere(tenantId, session, turn);
@@ -7470,7 +7472,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       message.reason === "HostUpdating" &&
       turn.state === "Running" &&
       linesIn(await this.closedTail(tenantId, turn)) === 0;
-    if (handedOver || message.reason === "NotClaimed") {
+    if (handedOver || (message.reason === "NotClaimed" && IN_FLIGHT.includes(turn.state))) {
       this.records.updateTurn(turn.turn_id, {
         state: "Offered",
         phase: "Offered",
@@ -7491,6 +7493,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const orders = await this.ordersOutOf(turn).catch(unprocessed);
       if (!Array.isArray(orders)) return orders;
       for (const order of orders) this.adopt(order);
+      const closed = await this.closedTail(tenantId, turn).catch(unprocessed);
+      if ("unprocessed" in closed) return closed;
     }
     await this.failTurn(tenantId, turn.turn_id, message.reason, detail, message.failedAt, "Idle", message.resetsAt);
     return null;
@@ -7567,8 +7571,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const now = Date.now();
     if (message.type === "TurnRepositoryReady") return this.recordCheckout(turn, session, message);
     if (message.type === "TurnImageFetching") return;
-    if (message.type === "TurnComplete" && !IN_FLIGHT.includes(turn.state))
-      return this.finishEnd(tenantId, session.session_id);
     if (turn.state !== "Running") return;
     if (message.type === "TurnSteerDelivered") return this.steerDelivered(turn.turn_id, message.steerId);
     if (message.type === "TurnLines")
@@ -7705,12 +7707,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (next !== null) await this.startWaiting(tenantId, turn.session_id, next);
   }
 
-  private async finishEnd(tenantId: string, sessionId: string): Promise<void> {
-    await this.armAlarm();
-    const next = this.nextQueued(sessionId);
-    if (next !== null) await this.startWaiting(tenantId, sessionId, next);
-  }
-
   private async appendLines(
     tenantId: string,
     session: SessionRow,
@@ -7726,16 +7722,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
         ? await this.storeListed(tenantId, session, turn, last, sent)
         : await storeLines(this.env, row, sent);
     if (stored.kind === "Held" || stored.kind === "Closed") return;
-    if (stored.kind === "Gap" || stored.kind === "Differs") {
-      const lost =
-        stored.kind === "Gap"
-          ? "the lines in between were lost on the channel"
-          : "it holds other lines under the next numbers";
+    if (stored.kind === "Gap") {
       return this.failTurn(
         tenantId,
         turn.turn_id,
         "TranscriptGap",
-        `the turn sent lines from lineSeq ${firstLineSeq}, but the control plane holds lines up to ${last}; ${lost}, so the control plane stopped the turn; send the turn again to continue from the work it did`,
+        `the turn sent lines from lineSeq ${firstLineSeq}, but the control plane holds lines up to ${last}; the lines in between were lost on the channel, so the control plane stopped the turn; send the turn again to continue from the work it did`,
         iso(now),
         "Idle",
         undefined,

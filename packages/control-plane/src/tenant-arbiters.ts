@@ -306,7 +306,6 @@ export abstract class TenantArbiters extends TenantCrews {
           documentKey: document.key,
           documentDigest: document.digest,
           documentSize: document.size,
-          isReady: Number(ruling.isReady),
         })
         .run();
       if (caller.kind === "Turn") {
@@ -318,16 +317,6 @@ export abstract class TenantArbiters extends TenantCrews {
       }
       return true;
     });
-  }
-
-  protected publishRuling(rulingId: string): boolean {
-    const published = durableDb(this.ctx.storage, tenantSchema)
-      .update(rulings)
-      .set({ isReady: 1 })
-      .where(eq(rulings.rulingId, rulingId))
-      .returning({ rulingId: rulings.rulingId })
-      .all();
-    return published.length > 0;
   }
 
   private selectRulings(
@@ -371,7 +360,7 @@ export abstract class TenantArbiters extends TenantCrews {
       .leftJoin(rulingOutcomes, eq(rulingOutcomes.rulingId, rulings.rulingId))
       .leftJoin(rulingOverrules, eq(rulingOverrules.rulingId, rulings.rulingId))
       .leftJoin(rulingOutcomeTurnCallers, eq(rulingOutcomeTurnCallers.rulingId, rulings.rulingId))
-      .where(and(eq(rulings.isReady, 1), where))
+      .where(where)
       .orderBy(...orderBy)
       .limit(limit)
       .all();

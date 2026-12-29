@@ -1165,7 +1165,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     deleteArbiter: ({ tenantId, arbiterId }) => ({ deleted: this.deleteArbiter(tenantId, arbiterId) }),
     arbiterKey: async ({ tenantId, arbiterId }) => ({ found: await this.arbiterKey(tenantId, arbiterId) }),
     recordRuling: ({ tenantId, ruling }) => ({ recorded: this.recordRuling(tenantId, ruling) }),
-    publishRuling: ({ rulingId }) => ({ published: this.publishRuling(rulingId) }),
     listRulings: ({ tenantId, filter }) => this.listRulings(tenantId, filter),
     getRuling: ({ tenantId, rulingId }) => ({ found: this.getRuling(tenantId, rulingId) }),
     recordRulingOutcome: (input) => ({ recorded: this.recordRulingOutcome(input) }),

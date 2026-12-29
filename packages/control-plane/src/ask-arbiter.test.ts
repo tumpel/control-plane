@@ -13,7 +13,7 @@ const ARBITER = {
   updatedAt: 1,
 };
 
-const stepsOf = async (t: TestContext, recorded: boolean, published = recorded): Promise<string[]> => {
+const stepsOf = async (t: TestContext, recorded: boolean): Promise<string[]> => {
   const steps: string[] = [];
   const answers = { ruling: { type: "choice", choice: "Yes", confidence: 1, probabilities: { Yes: 1, No: 0 } } };
   t.mock.method(globalThis, "fetch", async () =>
@@ -21,10 +21,6 @@ const stepsOf = async (t: TestContext, recorded: boolean, published = recorded):
   );
   const handle: ReturnType<ArbiterEnv["TENANT"]["getByName"]>["handle"] = async ({ operation, input }) => {
     if (operation === "arbiterKey") return { result: { found: { kind: "Found", arbiter: ARBITER, key: "key" } } };
-    if (operation === "publishRuling") {
-      steps.push("published");
-      return { result: { published } };
-    }
     steps.push(`recorded ${(input as { ruling: { document: { key: string } } }).ruling.document.key}`);
     return { result: { recorded } };
   };
@@ -51,16 +47,12 @@ const stepsOf = async (t: TestContext, recorded: boolean, published = recorded):
   return [...steps, kind].map((step) => step.replace(/\/[^/]+\.json$/, ""));
 };
 
-const WRITTEN = ["recorded tenant/rulings", "stored tenant/rulings", "published"];
+const WRITTEN = ["stored tenant/rulings", "recorded tenant/rulings"];
 
-test("a ruling is recorded before its document is written, and published after", async (t) => {
+test("a ruling is recorded once its document is stored", async (t) => {
   assert.deepEqual(await stepsOf(t, true), [...WRITTEN, "Ruled"]);
 });
 
-test("a ruling that is deleted while its document is written takes the document with it", async (t) => {
-  assert.deepEqual(await stepsOf(t, true, false), [...WRITTEN, "deleted tenant/rulings", "NotFound"]);
-});
-
 test("a ruling that is not recorded leaves no document", async (t) => {
-  assert.deepEqual(await stepsOf(t, false), ["recorded tenant/rulings", "NotFound"]);
+  assert.deepEqual(await stepsOf(t, false), [...WRITTEN, "deleted tenant/rulings", "NotFound"]);
 });

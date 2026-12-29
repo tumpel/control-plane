@@ -173,48 +173,29 @@ test("a turn with a row fails on lines that are left out, and what comes after i
   );
 });
 
-test("a host sends the end of a turn again when the table of transcripts gave no answer", async (t) => {
-  const id = "unanswered";
-  const { tenant, start, sendLines, connect, channel, turnOf } = await openTranscript(id);
-  await start({}, Date.now());
-  const turn = await claimTurn(channel);
-  await sendLines(turn, 1, [RESULT]);
-  await tenant().failNext("Table");
-  void channel.send({
-    type: "TurnComplete",
-    turnId: turn.turnId,
-    lastLineSeq: 1,
-    completedAt: new Date().toISOString(),
+const failedAt = new Date().toISOString();
+const ENDS = [
+  { type: "TurnComplete", lastLineSeq: 1, completedAt: failedAt, leaves: "Running" },
+  { type: "TurnFailed", reason: "HarnessExited", detail: "ended", failedAt, leaves: "Failed" },
+] as const;
+for (const { leaves, ...end } of ENDS)
+  test(`a host sends ${end.type} again when the table of transcripts is overloaded`, async (t) => {
+    const id = `overloaded-${end.type}`;
+    const { tenant, start, sendLines, connect, channel, turnOf } = await openTranscript(id);
+    await start({}, Date.now());
+    const turn = await claimTurn(channel);
+    await sendLines(turn, 1, [RESULT]);
+    await tenant().failNext("Table");
+    void channel.send({ ...end, turnId: turn.turnId });
+    assert.equal((await channel.closed).code, CloseCode.StoreFailed);
+    assert.equal((await turnOf(turn.turnId)).state, "Running");
+
+    const again = await connect(id, [turn.turnId], channel.received());
+    t.after(again.close);
+    await Promise.all(channel.unacked().map(again.send));
+    await again.next("SnapshotRequest");
+    assert.equal((await turnOf(turn.turnId)).state, leaves);
   });
-  assert.equal((await channel.closed).code, CloseCode.StoreFailed);
-
-  const again = await connect(id, [turn.turnId], channel.received());
-  t.after(again.close);
-  await Promise.all(channel.unacked().map(again.send));
-  await again.next("SnapshotRequest");
-  assert.equal((await turnOf(turn.turnId)).state, "Running");
-});
-
-test("the end of a turn that comes twice starts the next turn when the first one stopped before that", async (t) => {
-  const { tenant, start, request, channel, turnOf } = await openTranscript("unfinished");
-  t.after(channel.close);
-  await start({}, Date.now());
-  const { turnId, sessionId } = await claimTurn(channel);
-  await request(`/v1/sessions/${sessionId}/turns`, GO_ON);
-  const end = () =>
-    channel.send({
-      type: "TurnFailed",
-      turnId,
-      reason: "HarnessExited",
-      detail: "ended",
-      failedAt: new Date().toISOString(),
-    });
-  await tenant().failNext("Next");
-  await assert.rejects(end());
-  assert.equal((await turnOf(turnId)).state, "Failed");
-  await end();
-  assert.match((await channel.next("TurnOffer")).prompt, /go on/);
-});
 
 const stores = env as unknown as TranscriptStores;
 const textsOf = async (files: AsyncIterable<{ lines: { text: string }[] }>): Promise<string[]> => {
@@ -243,23 +224,13 @@ const storeListed = async ({ sessionId, turnId }: Turn, firstLineSeq: number, ba
   await stores.STORE.put(chunkKey(sessionId, sessionId, turnId, firstLineSeq, last), encodeLines(lines));
 };
 
-test("a numbered file never changes, and a batch sent again counts only when it is the same", async () => {
+test("a batch that is stored again after its row was lost is there once", async () => {
   const turn = { sessionId: "once", turnId: "once" };
-  const row = await openRow(turn, 1);
-  const sendBatch = (now: number, lines: string[]) => storeLines(stores, row, { firstLineSeq: 1, texts: lines, now });
-  const answers = await Promise.allSettled([sendBatch(1, said(1, 3)), sendBatch(2, said(1, 5))]);
-  const counted = answers.filter((answer) => answer.status === "fulfilled" && answer.value.kind === "Stored");
-  assert.equal(counted.length, 1);
-  const { last_line_seq: last } = (await rowOf("once")) as { last_line_seq: number };
+  await storeTurn(turn, 1, said(1, 3));
+  await env.DB.prepare("DELETE FROM turn_transcripts WHERE turn_id = 'once'").run();
+  await storeTurn(turn, 1, said(1, 3), said(4, 2));
   const owner = { tenantId: "once", sessionId: "once" };
-  assert.deepEqual(await textsOf(filesAfter(stores, owner, null, 0, 9)), said(1, last));
-
-  await env.DB.prepare("UPDATE turn_transcripts SET file_count = 0, last_line_seq = 0 WHERE turn_id = 'once'").run();
-  assert.equal((await sendBatch(3, said(6, last))).kind, "Differs");
-  assert.deepEqual(await rowOf("once"), { is_open: 1, first_line_seq: 1, last_line_seq: 0, file_count: 0 });
-  const again = await sendBatch(3, said(1, last));
-  assert.notEqual(again.kind === "Stored" && again.read[0]?.line.createdAt, 3);
-  assert.deepEqual(await rowOf("once"), { is_open: 1, first_line_seq: 1, last_line_seq: last, file_count: 1 });
+  assert.deepEqual(await textsOf(filesAfter(stores, owner, null, 0, 5)), said(1, 5));
 });
 
 test("a page ends at its last line while the turn goes on", async () => {
