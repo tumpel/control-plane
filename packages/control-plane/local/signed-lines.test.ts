@@ -1,30 +1,10 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { DialSocket } from "../../control-plane-test/test/channel.ts";
 import { goTurn } from "../../control-plane-test/test/turns.ts";
-import { apiOrigin, env, harness, personToken, RESULT, requestsWith } from "./hosted-tenant.ts";
-import { openSigned, storeSnapshot } from "./signed-tenant.ts";
+import { env, harness, personToken, RESULT, requestsWith } from "./hosted-tenant.ts";
+import { type Appended, follow, openSigned, storeSnapshot } from "./signed-tenant.ts";
 
 after(() => harness.close());
-
-type Appended = { event: string; after: number; page: { lines: { text: string }[] } };
-
-const follow = async (token: string, sessionId: string) => {
-  const url = new URL("/v1/events?transcripts=true", apiOrigin.replace(/^http/, "ws"));
-  const socket = new DialSocket(url, { headers: { authorization: `Bearer ${token}` } });
-  const [following, stopped] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
-  const appended: Appended[] = [];
-  socket.addEventListener("message", ({ data }) => {
-    const event = JSON.parse(String(data)) as Appended;
-    if (event.event === "TranscriptFollowing") following.resolve();
-    if (event.event === "TranscriptAppended") appended.push(event);
-    if (event.event === "SessionIdle") stopped.resolve();
-  });
-  await new Promise((resolve) => socket.addEventListener("open", resolve));
-  socket.send(JSON.stringify({ type: "TranscriptFollow", sessions: [{ sessionId, compact: false }] }));
-  await following.promise;
-  return { appended, stopped: stopped.promise, close: () => socket.close() };
-};
 
 const storedOf = async (turnId: string): Promise<unknown[]> => {
   const { results } = await env.DB.prepare(`SELECT * FROM turn_transcripts WHERE turn_id = '${turnId}'`).run();

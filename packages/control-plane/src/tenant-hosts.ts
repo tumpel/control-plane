@@ -44,6 +44,8 @@ const requests = new AsyncLocalStorage<HostRequest>();
 
 export const requestSignedAt = (): number | undefined => requests.getStore()?.signedAt;
 
+export const requestHost = (): string | undefined => requests.getStore()?.hostId;
+
 export const serveHost = async <Answer>(
   hostId: string,
   signedAt: string,

@@ -139,7 +139,7 @@ import {
 } from "./tenant-api.ts";
 import { type Ring, tryAgainLater } from "./tenant-due.ts";
 import { eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
-import { openOrdersOf, serveHost, storeHostMessage } from "./tenant-hosts.ts";
+import { openOrdersOf, requestHost, serveHost, storeHostMessage } from "./tenant-hosts.ts";
 import type { Question } from "./tenant-line.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import type { TurnRecord } from "./tenant-records.ts";
@@ -638,7 +638,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
           lastTry,
         });
       case "SessionStepDue":
-        return this.takeDueStep(tenantId, now, work.sessionId);
+        await this.takeDueStep(tenantId, now, work.sessionId);
+        return this.offerHeld(tenantId, [work.sessionId]);
       case "ResendDue":
         return this.resendDue(tenantId, now, { only: work.sessionId, dueAt, lastTry });
       case "LimitWakeDue":
@@ -646,7 +647,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       case "SubscriptionDue":
         return this.expireSubscription(work.subscriptionId, now);
       case "HostDrainDue":
-        return this.revokeDue(tenantId, now, work.hostId);
+        if (await this.revokeDue(tenantId, now, work.hostId)) return;
+        return this.roomAvailable(tenantId, work.hostId, false);
       case "KeyReadDue":
         return this.takeDueKeyReads(tenantId, now, work.prebuildConfigurationId);
     }
@@ -729,13 +731,16 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
         return { kind: "Refused", detail: `turns ${ofOthers} are not of session ${message.sessionId}` };
       if (elsewhere.length > 0) return { kind: "TakenWithReply", reply: { type: "TurnNotWanted", turnIds: elsewhere } };
     }
+    const free = this.questionsOn(hostId).map(({ sessionId }) => sessionId);
     const { answer, next } = await serveHost(hostId, signedAt, async () => {
       const stored = await storeHostMessage({ getByName: () => this }, this.tenantName(), hostId, message).catch(
         (failure: unknown) => {
           throw causeOf(failure);
         },
       );
-      const question = this.questionsOn(hostId).find(({ sessionId }) => !this.answering.has(sessionId));
+      const question = this.questionsOn(hostId).find(
+        ({ sessionId }) => !free.includes(sessionId) && !this.answering.has(sessionId),
+      );
       if (question !== undefined) await this.turnReady(hostId, question);
       return stored;
     });
@@ -912,9 +917,12 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
 
   private async finish(): Promise<void> {
     const tenantId = this.tenantName();
-    await this.tellHosts();
+    const sender = requestHost();
+    const told = this.tellHosts(sender);
+    this.ctx.waitUntil(this.tellHosts());
+    await told;
     await this.advanceDrains(tenantId, Date.now());
-    await this.offerDue(tenantId);
+    await (sender === undefined ? this.offerDue(tenantId) : this.releaseRooms(tenantId));
     this.wakeEvents();
     this.ctx.waitUntil(
       this.work.sendCopy(this.env, tenantId).catch((error: unknown) => {
