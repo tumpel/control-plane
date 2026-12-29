@@ -270,7 +270,6 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   }
 
   protected noteKeyReads(which?: SQL): void {
-    if (!this.clock.keepsHostless()) return;
     const held = this.prebuildDb()
       .select({ prebuildConfigurationId: keyReads.prebuildConfigurationId, dueAt: keyReads.dueAt })
       .from(keyReads)
@@ -292,7 +291,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   ): Promise<TenantResult<"createPrebuildConfiguration">["created"]> {
     const { repository, branch, secretSetIds, principalId, now } = input;
     const prebuildConfigurationId = prebuildConfigurationIdOf(repository);
-    const created = this.records.transaction(() => {
+    return this.records.transaction(() => {
       const existing = this.configOfRepository(repository);
       if (existing !== null)
         return { kind: "Exists" as const, prebuildConfiguration: this.presentConfiguration(existing) };
@@ -318,8 +317,6 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       this.writeKeyRead(prebuildConfigurationId, { kind: "Onboarding", principalId }, now);
       return this.writtenConfiguration(prebuildConfigurationId);
     });
-    if (created.kind === "Written") await this.armAlarm();
-    return created;
   }
 
   private writtenConfiguration(prebuildConfigurationId: string): Written {
@@ -568,7 +565,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     if (this.configRow(prebuildConfigurationId) === null) return { kind: "NotFound" };
     if (status === "Inactive") await this.pauseConfiguration(tenantId, prebuildConfigurationId, now);
     else await this.stopLeftBuilds(tenantId, prebuildConfigurationId, now);
-    const updated = this.records.transaction(() => {
+    return this.records.transaction(() => {
       if (this.configRow(prebuildConfigurationId) === null) return { kind: "NotFound" as const };
       if (status === "Active") {
         this.clearFailure(prebuildConfigurationId);
@@ -577,8 +574,6 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       }
       return this.writtenConfiguration(prebuildConfigurationId);
     });
-    await this.armAlarm();
-    return updated;
   }
 
   private queueLayerDeletions(prebuildIds: readonly string[], now: number): void {
@@ -642,7 +637,6 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       }
       return db.delete(baseImages).returning({ imageDigest: baseImages.imageDigest }).all();
     });
-    await this.armAlarm();
     await this.dropHolds(
       tenantId,
       last.map(({ imageDigest }) => imageDigest),
@@ -676,7 +670,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     deliveryId,
     now,
   }: TenantInput<"prebuildPushed">): Promise<boolean> {
-    const queued = this.records.transaction(() => {
+    return this.records.transaction(() => {
       const row = this.configOfRepository(repository);
       if (row === null || row.branch !== branch) return false;
       const trigger = {
@@ -688,8 +682,6 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       this.writeKeyRead(row.prebuildConfigurationId, { kind: "Merge", deliveryId }, now);
       return true;
     });
-    if (queued) await this.armAlarm();
-    return queued;
   }
 
   protected async baseImageReleased({
@@ -720,7 +712,6 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       return { dropped, written: rebuilt.length };
     });
     await this.dropHolds(tenantId, dropped);
-    if (written > 0) await this.armAlarm();
     return written;
   }
 
@@ -1086,14 +1077,14 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     detail: string,
     fault: BuildFault,
     now: number,
-  ): boolean {
+  ): void {
     const db = this.prebuildDb();
     const build = db
       .select()
       .from(builds)
       .where(and(eq(builds.sessionId, sessionId), inArray(builds.state, RUNNING_BUILD_STATES)))
       .get();
-    if (build === undefined) return false;
+    if (build === undefined) return;
     const row = this.configRow(build.prebuildConfigurationId);
     if (row === null) throw new Error(`prebuild ${build.prebuildId} has no configuration`);
     const reason = `prebuild ${build.prebuildId} failed in ${phase}: ${detail}`;
@@ -1105,7 +1096,6 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       .run();
     this.noteKeyReads(eq(builds.sessionId, sessionId));
     this.appendEvent({ event: "PrebuildFailed", prebuildId: build.prebuildId, repository: row.repository, phase }, now);
-    return true;
   }
 
   private failConfiguration(build: BuildRow, row: ConfigRow, reason: string, now: number): string {

@@ -1,4 +1,4 @@
-import type { SessionDetails, SessionRecord, TenantRecords } from "./tenant-records.ts";
+import type { SessionDetails, TenantRecords } from "./tenant-records.ts";
 
 export type RateLimitWaker = { sessionId: string; turnId: string; action: string };
 
@@ -24,36 +24,18 @@ export const storeWake = (
   });
 };
 
-const dueAtOf = ({ dueAt, wakeAt }: DueWake): string => dueAt ?? wakeAt;
+export const dueWake = (records: TenantRecords, sessionId: string, now: string): DueWake | null => {
+  const session = records.session(sessionId);
+  const wake = session?.details.rateLimitWakes.find(({ dueAt, wakeAt }) => (dueAt ?? wakeAt) <= now);
+  return session === null || wake === undefined ? null : { ...wake, sessionId, principalId: session.principalId };
+};
 
-export const dueWakes = (sessions: SessionRecord[], now: string): DueWake[] =>
-  sessions
-    .flatMap(({ sessionId, principalId, details }) =>
-      details.rateLimitWakes.map((wake) => ({ ...wake, sessionId, principalId })),
-    )
-    .filter((wake) => dueAtOf(wake) <= now)
-    .sort((a, b) => (dueAtOf(a) < dueAtOf(b) ? -1 : 1));
-
-const replaceWake = (
-  records: TenantRecords,
-  wake: DueWake,
-  replace: (held: SessionDetails["rateLimitWakes"][number]) => SessionDetails["rateLimitWakes"],
-): boolean => {
-  const wakes = records.session(wake.sessionId)?.details.rateLimitWakes ?? [];
-  if (!wakes.some(({ wakeAt }) => wakeAt === wake.wakeAt)) return false;
-  const rateLimitWakes = wakes.flatMap((held) => (held.wakeAt === wake.wakeAt ? replace(held) : [held]));
-  records.updateSession(wake.sessionId, { details: { rateLimitWakes } });
+export const takeWake = (records: TenantRecords, { sessionId, wakeAt }: DueWake): boolean => {
+  const wakes = records.session(sessionId)?.details.rateLimitWakes ?? [];
+  if (!wakes.some((held) => held.wakeAt === wakeAt)) return false;
+  records.updateSession(sessionId, { details: { rateLimitWakes: [] } });
+  records.mayRest(sessionId);
   return true;
-};
-
-export const retryWake = (records: TenantRecords, wake: DueWake, dueAt: string): void => {
-  replaceWake(records, wake, (held) => [{ ...held, attempts: wake.attempts + 1, dueAt }]);
-};
-
-export const takeWake = (records: TenantRecords, wake: DueWake): boolean => {
-  const taken = replaceWake(records, wake, () => []);
-  if (taken) records.mayRest(wake.sessionId);
-  return taken;
 };
 
 export const wakePrompt = ({ action, refusedAt }: DueWake): string =>
