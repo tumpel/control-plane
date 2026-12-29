@@ -1,6 +1,4 @@
 import {
-  AdmitInputSchema,
-  AdmitResultSchema,
   ApplyConfigInputSchema,
   ApplyConfigResultSchema,
   ArbiterCreateSchema,
@@ -195,8 +193,6 @@ import {
   ReadSubscriptionSettingsResultSchema,
   RecordSendRefusalInputSchema,
   RecordSendRefusalResultSchema,
-  RecordSoftLimitPassInputSchema,
-  RecordSoftLimitPassResultSchema,
   RecordStartRefusalInputSchema,
   RecordStartRefusalResultSchema,
   RecordTurnMemoryInputSchema,
@@ -824,8 +820,6 @@ export const TENANT_OPERATIONS = {
   runningTurnsByHost: { input: RunningTurnsByHostInputSchema, result: RunningTurnsByHostResultSchema },
   listHostUsage: { input: ListHostUsageInputSchema, result: ListHostUsageResultSchema },
   readHostUsage: { input: ReadHostUsageInputSchema, result: ReadHostUsageResultSchema },
-  admit: { input: AdmitInputSchema, result: AdmitResultSchema },
-  recordSoftLimitPass: { input: RecordSoftLimitPassInputSchema, result: RecordSoftLimitPassResultSchema },
   readSessionLifecycle: { input: ReadSessionLifecycleInputSchema, result: ReadSessionLifecycleResultSchema },
   setSessionLifecycle: { input: SetSessionLifecycleInputSchema, result: SetSessionLifecycleResultSchema },
   prepareOffer: { input: PrepareOfferInputSchema, result: PrepareOfferResultSchema },
@@ -849,8 +843,6 @@ export type TenantHandlers = Handlers<Exclude<TenantOperation, "listSecretSets">
 const EnvelopeSchema = z.object({ tenantApiVersion: z.int(), operation: z.string(), input: z.unknown() });
 
 const known = (operation: string): operation is TenantOperation => Object.hasOwn(TENANT_OPERATIONS, operation);
-
-const REMOVED: ReadonlySet<string> = new Set(["readUsage", "readLimits", "setLimits"]);
 
 const CALLER_CHECKED: ReadonlySet<string> = new Set([
   "createPersona",
@@ -893,7 +885,7 @@ export const serveTenantRequest = async (
   if (!envelope.success) return invalid("unknown", envelope.error);
   const { tenantApiVersion, operation, input } = envelope.data;
   const protocol = protocolOf(operation);
-  const stale = tenantApiVersion > protocol.Version || !(known(operation) || REMOVED.has(operation));
+  const stale = tenantApiVersion > protocol.Version || !known(operation);
   if (stale) setTimeout(reset, 0);
   if (tenantApiVersion < protocol.Oldest || tenantApiVersion > protocol.Version) {
     return {

@@ -152,7 +152,7 @@ const limitReached = (
     code: "TriggerLimitReached",
     title: "Too many wake-up triggers",
     detail: `${holder} may have at most ${hard} wake-up triggers and holds ${held}${asked}. ${unchanged}`,
-    fix: `${fix}. Or set a Schedule trigger, which no limit counts, and look again then. An Owner can raise the limit`,
+    fix: `${fix}. Or set a Schedule trigger, which no limit counts, and look again then`,
   });
 };
 

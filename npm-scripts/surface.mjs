@@ -107,15 +107,10 @@ const OAUTH_WIRE = "OAuth wire a client signs in with before it holds a token";
 const DISCOVERY = "OAuth and OpenID discovery document a client reads before it signs in";
 const DEVICE_WIRE = "device-code wire the CLI signs in with before it holds a token";
 const RELEASE_DOWNLOAD = "release download the installer and the supervisor fetch without sign-in";
-const REMOVED = "removed: the control plane no longer serves it, and the next protocol release leaves it out";
 const DELIVERY_CHANNEL = "delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19";
 const TOOLS_LATER = "tool management of #236: served from task 4, CLI in task 7";
 
 const ALLOWLIST = {
-  Limits_get: REMOVED,
-  Limits_set: REMOVED,
-  DeploymentLimitsOperations_get: REMOVED,
-  DeploymentLimitsOperations_update: REMOVED,
   DeviceFlow_approve: BROWSER_ONLY,
   DeviceFlow_deny: BROWSER_ONLY,
   Invitations_accept: BROWSER_ONLY,
