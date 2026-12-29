@@ -33,7 +33,7 @@ export class CollectedWork {
   }
 
   add(workId: string, work: Work): void {
-    const isOurs = work.type === "WakeSubscription" || work.type === "SessionStepDue";
+    const isOurs = ["WakeSubscription", "SessionStepDue", "HostDrainDue"].includes(work.type);
     this.addTo(isOurs ? "WORK" : "CALLS", workId, work);
   }
 

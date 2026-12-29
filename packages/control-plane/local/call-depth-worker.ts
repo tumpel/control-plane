@@ -178,14 +178,18 @@ export class HostChannel extends LiveHostChannel {
 }
 
 export class EventChannel extends LiveEventChannel {
-  private held: Promise<void> | null = null;
+  private held: PromiseWithResolvers<void> | null = null;
 
   holdLines(): void {
-    this.held = new Promise(() => undefined);
+    this.held = Promise.withResolvers<void>();
+  }
+
+  releaseLines(): void {
+    this.held?.resolve();
   }
 
   override async lines(...input: Parameters<LiveEventChannel["lines"]>): Promise<void> {
-    await this.held;
+    await this.held?.promise;
     return super.lines(...input);
   }
 }
@@ -244,7 +248,9 @@ export class Tenant extends LiveTenant {
         if (judged.length > 0) await env.CALLS.sendBatch(judged);
         const wakes = messages.filter(({ body }) => body.work.type === "WakeSubscription");
         if (wakes.length > 0 && wakingTenants.has(String(ctx.id.name))) await env.WORK.sendBatch(wakes);
-        const direct = messages.filter(({ body }) => ["RecordMetrics", "SessionStepDue"].includes(body.work.type));
+        const direct = messages.filter(({ body }) =>
+          ["RecordMetrics", "SessionStepDue", "HostDrainDue"].includes(body.work.type),
+        );
         if (direct.length > 0) await env.WORK.sendBatch(direct);
       },
     });

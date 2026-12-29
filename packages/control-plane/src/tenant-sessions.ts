@@ -2708,13 +2708,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
   }
 
-  private queueOffers(sessionId: string): void {
+  private queueNext(sessionId: string): void {
     this.work.add(`session-step/${sessionId}/${iso(Date.now())}`, { type: "SessionStepDue", sessionId });
   }
 
-  protected async offerAfterStep(tenantId: string, sessionId: string): Promise<void> {
-    const session = this.sessionRow(sessionId);
-    if (session !== null && session.state !== "Stopping") await this.roomAvailable(tenantId, session.host_id, false);
+  private queueRoom(hostId: string): void {
+    this.work.add(`host-drain/${hostId}/${iso(Date.now())}`, { type: "HostDrainDue", hostId });
   }
 
   protected async roomAvailable(tenantId: string, hostId: string, evicts = true): Promise<void> {
@@ -3658,7 +3657,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { idle, suspended };
     });
     for (const session of idle) await this.stopBox(tenantId, session);
-    for (const sessionId of suspended) this.queueOffers(sessionId);
+    for (const sessionId of suspended) this.queueNext(sessionId);
   }
 
   private releaseDisk(sessionId: string): void {
@@ -5301,21 +5300,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async offerElsewhere(tenantId: string, session: SessionRow, turn: TurnRow): Promise<void> {
-    const moved = await this.placeElsewhere(tenantId, session, turn);
-    if (moved !== null && this.requeue(turn.turn_id, moved, "Stopped")) this.queueOffers(session.session_id);
-  }
-
-  private async placeElsewhere(tenantId: string, session: SessionRow, turn: TurnRow): Promise<SessionRow | null> {
     const now = Date.now();
     const movable = this.unsnapshottedTurns(session.session_id).length === 0;
     const image = await this.imageAvailability(session.harness, this.bootEntry(session.harness).harnessVersion, now);
     if (image.kind === "ReleaseUnreadable") {
       await this.failTurn(tenantId, turn.turn_id, "ImageNotReleased", image.detail, iso(now));
-      return null;
+      return;
     }
     const from = `host ${await this.hostName(tenantId, session.host_id)}`;
     const fleet = await this.hostRecords(tenantId, session.harness);
-    if (this.awaitsKeyRead(session.session_id) && this.requeue(turn.turn_id, session, "Stopped")) return null;
+    if (this.awaitsKeyRead(session.session_id) && this.requeue(turn.turn_id, session, "Stopped")) return;
     const nextMemoryMib = nextBoxMemoryMib(this.records.presentSession(session.session_id));
     const moving: SessionRow = { ...session, next_box_memory_mib: nextMemoryMib };
     const discarding = this.discardingHosts(session.session_id);
@@ -5331,7 +5325,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
     if (this.holdsTurn(moving, turn.turn_id, placement, hosts, usages, image.image, now)) {
       await this.wakeDiskShort(tenantId, [session.box_disk_mib]);
-      return null;
+      return;
     }
     if (placement.kind === "Refused") {
       const healthy = !degradedOnly(placement.hosts);
@@ -5340,19 +5334,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
         ? `no host of your tenant has room for the turn: ${reasons}; ${refusedAction(placement.hosts, "send the turn again")}`
         : `no host of your tenant is healthy enough to take the turn: ${reasons}`;
       await this.failTurn(tenantId, turn.turn_id, healthy ? "PoolExhausted" : "HostDegraded", detail, iso(now));
-      return null;
+      return;
     }
     const moved = inNextBox(moving, placement.host.hostId, newId());
     const { host_id: hostId, box_id: boxId, box_memory_mib: boxMemoryMib } = moved;
     this.settleSnapshotRequests(session, from, placement.host.name, iso(now));
     this.records.transaction(() => {
       this.records.updateSession(session.session_id, { hostId, boxId, boxMemoryMib, updatedAt: now });
-      this.records.updateTurn(turn.turn_id, { hostId, boxId, updatedAt: now });
+      this.records.updateTurn(turn.turn_id, { hostId, boxId, phase: "Waiting", unheldHeartbeats: 0, updatedAt: now });
     });
     await this.discardLeftDisk(session.session_id, hostId);
     await this.discardBox(session.session_id, session.host_id, session.box_id);
-    if (placement.evict.length > 0) return this.evictFirst(tenantId, moved, turn, placement.evict);
-    return (await this.armOffer(tenantId, moved, turn)) === null ? null : moved;
+    if (placement.evict.length > 0) return this.offerAfter(tenantId, moved, turn, placement.evict);
+    this.queueRoom(hostId);
   }
 
   private keptDisk(sessionId: string): { hostId: string; boxId: string } | undefined {
@@ -5418,11 +5412,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private async discardBox(sessionId: string, hostId: string, boxId: string): Promise<void> {
     this.storeDiscard(sessionId, hostId, boxId);
     await this.host(hostId).send({ type: "BoxDiscard", sessionId, boxId });
-  }
-
-  private async evictFirst(tenantId: string, session: SessionRow, turn: TurnRow, victims: HeldBox[]): Promise<null> {
-    await this.offerAfter(tenantId, session, turn, victims);
-    return null;
   }
 
   private runTurn(
@@ -6026,7 +6015,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const latest = this.lastRanTurn(session.session_id);
     if (latest === null) {
       this.setSessionState(session.session_id, "Stopped", Date.now());
-      return this.queueOffers(session.session_id);
+      return this.queueRoom(session.host_id);
     }
     const order = this.snapshotOrTeardown(session.session_id, session.box_id, latest);
     if (order === null) return;
@@ -6047,7 +6036,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     if (session.state === "Archived") return null;
     if (session.state === "Suspended") {
-      this.queueOffers(session.session_id);
+      this.queueRoom(hostId);
       return null;
     }
     if (session.state !== "Idle" && session.state !== "Stopping") {
@@ -6064,7 +6053,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       });
       this.setSessionState(session.session_id, "Suspended", now);
     });
-    this.queueOffers(session.session_id);
+    this.queueRoom(hostId);
     return null;
   }
 
@@ -6091,7 +6080,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.releaseDisk(session.session_id);
       this.setSessionState(session.session_id, "Stopped", now);
     });
-    this.queueOffers(session.session_id);
+    this.queueRoom(hostId);
     return null;
   }
 
@@ -6139,7 +6128,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (message.type === "BoxGone") {
       const held = ["Starting", "Running", "Idle", "Stopping", "Suspended"].includes(session.state);
       if (held && session.box_id === message.boxId) await this.boxGone(tenantId, hostId, session);
-      else this.queueOffers(session.session_id);
+      else this.queueRoom(hostId);
       return null;
     }
     if (session.box_id !== message.boxId || session.state !== "Stopping") return null;
@@ -6191,7 +6180,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return reoffered.length > 0;
     });
     if (requeued) await this.wakeDiskShort(tenantId, [current.box_disk_mib]);
-    this.queueOffers(session.session_id);
+    this.queueRoom(hostId);
   }
 
   private async snapshotsGone(
@@ -6231,7 +6220,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.setSessionState(sessionId, retained ? "Suspended" : "Idle", Date.now());
       this.records.updateSession(sessionId, { details: { due: undefined } });
     });
-    this.queueOffers(sessionId);
+    this.queueNext(sessionId);
   }
 
   protected async readSession(tenantId: string, sessionId: string): Promise<Session | null> {
@@ -7731,7 +7720,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const { next, request } = advanced;
     this.runningTails.delete(turn.turn_id);
     if (request !== null) return this.sendSnapshotRequest(turn.host_id, request);
-    if (next !== null) this.queueOffers(turn.session_id);
+    if (next !== null) this.queueNext(turn.session_id);
   }
 
   private async appendLines(
@@ -7762,7 +7751,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
         true,
       );
     }
-    await tellFollowers(this.env.EVENTS.getByName(tenantId), HarnessSchema.parse(session.harness), stored.read);
+    this.ctx.waitUntil(
+      tellFollowers(this.env.EVENTS.getByName(tenantId), HarnessSchema.parse(session.harness), stored.read),
+    );
   }
 
   private async storeListed(
@@ -8047,7 +8038,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (boxless) {
         if (this.sessionRow(session.session_id)?.state === "Stopping")
           this.setSessionState(session.session_id, "Stopped", Date.now());
-        this.queueOffers(session.session_id);
+        this.queueRoom(hostId);
       }
       if (session.state === "Stopping" && message.reason !== "BoxNotFound") this.returnToIdle(session.session_id);
       return null;
@@ -8062,7 +8053,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return notStored("Rejected");
     }
     const { now, next } = outcome;
-    if (next !== null) this.queueOffers(request.sessionId);
+    if (next !== null) this.queueNext(request.sessionId);
     if (this.sessionRow(session.session_id)?.state === "Stopping") {
       await this.stopBox(tenantId, session);
     }

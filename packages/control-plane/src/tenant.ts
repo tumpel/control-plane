@@ -639,7 +639,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
         });
       case "SessionStepDue":
         await this.takeDueStep(tenantId, now, work.sessionId);
-        return this.offerAfterStep(tenantId, work.sessionId);
+        return this.offerHeld(tenantId, [work.sessionId]);
       case "ResendDue":
         return this.resendDue(tenantId, now, { only: work.sessionId, dueAt, lastTry });
       case "LimitWakeDue":
@@ -647,7 +647,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       case "SubscriptionDue":
         return this.expireSubscription(work.subscriptionId, now);
       case "HostDrainDue":
-        return this.revokeDue(tenantId, now, work.hostId);
+        await this.revokeDue(tenantId, now, work.hostId);
+        return this.roomAvailable(tenantId, work.hostId, false);
       case "KeyReadDue":
         return this.takeDueKeyReads(tenantId, now, work.prebuildConfigurationId);
     }

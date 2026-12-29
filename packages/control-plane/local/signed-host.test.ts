@@ -266,8 +266,17 @@ test("a wake that its host took too late runs in the warm box, though an older t
   await completeTurn(first, host);
   await storeSnapshot(host);
 
-  while ((await host.next("TurnStart")).prompt === "prompt");
-  await host.next("TurnStart");
+  const starts = [];
+  for (let at = 0; at < 4; at += 1) starts.push(await host.next("TurnStart"));
+  assert.deepEqual(
+    starts.map(({ sessionId: of, prompt }) => [of === sessionId, prompt.includes(crew.turnId) ? "wake" : prompt]),
+    [
+      [true, "prompt"],
+      [false, "prompt"],
+      [true, "lined"],
+      [true, "wake"],
+    ],
+  );
   const woken = await goTurn(host, sessionId, first.boxId);
   assert.match(woken.prompt, new RegExp(crew.turnId));
   assert.equal(woken.boxId, first.boxId);
