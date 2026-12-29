@@ -657,7 +657,9 @@ test("the event that ends a turn counts the steers it missed, and a later confir
     return { channel, unread: await steerIdOf(id, "unread") };
   };
   const completed = await running("missed-completed");
-  await completed.channel.send(complete("missed-completed"));
+  const lines = [JSON.stringify({ type: "result", subtype: "success", is_error: false })];
+  await completed.channel.send({ type: "TurnLines", turnId: "missed-completed", firstLineSeq: 1, lines });
+  await completed.channel.send({ ...complete("missed-completed"), lastLineSeq: 1 });
   const request = await completed.channel.next("SnapshotRequest");
   assert.deepEqual((await steer("missed-completed", "too late")).sent, { kind: "NotRunning", state: "Running" });
   await answerSnapshot(request, completed.channel);
