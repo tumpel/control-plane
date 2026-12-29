@@ -35,7 +35,7 @@ export default {
   fetch: (request, env) => live.fetch(request, { ...env, STORE: listing(env.STORE) }),
 } satisfies ExportedHandler<Env>;
 
-type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Clock" | "Table";
+type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Clock" | "Table" | "Judge";
 type Told = { name: string; dueAt?: string; cron?: string; work?: WorkMessage["work"] };
 type Step = "Lookup" | "Fleet" | "Wake" | "Revoked";
 type Reset = { messageType: string; when: "Before" | "After" };
@@ -126,6 +126,7 @@ export class Tenant extends LiveTenant {
   private readonly requests = new OpenRequests();
   private readonly handling = new Set<Promise<unknown>>();
   private queued: WorkMessage[] = [];
+  private heard: string[] = [];
   private told: Told[] = [];
   private ringsForReal = false;
   private deletionDelays: (number | undefined)[] = [];
@@ -160,6 +161,8 @@ export class Tenant extends LiveTenant {
       get: () => async (messages: { body: WorkMessage }[]) => {
         if (this.fails("Queue")) throw new Error("the queue is full");
         this.queued.push(...messages.map(({ body }) => body));
+        const judged = messages.filter(({ body }) => body.work.type === "JudgeTurn");
+        if (judged.length > 0) await env.CALLS.sendBatch(judged);
       },
     });
     const tell = (told: Told): void => {
@@ -252,6 +255,15 @@ export class Tenant extends LiveTenant {
     return queued;
   }
 
+  override hostSent(...input: Parameters<LiveTenant["hostSent"]>): ReturnType<LiveTenant["hostSent"]> {
+    this.heard.push((input[2] as { type: string }).type);
+    return super.hostSent(...input);
+  }
+
+  takeHeard(): string[] {
+    return this.heard.splice(0);
+  }
+
   takeListed(): string[] {
     return listed.splice(0);
   }
@@ -289,6 +301,16 @@ export class Tenant extends LiveTenant {
   async release(): Promise<void> {
     this.departure.resolve();
     await Promise.allSettled(this.handling);
+  }
+
+  override async judgement(...input: Parameters<LiveTenant["judgement"]>): ReturnType<LiveTenant["judgement"]> {
+    if (this.fails("Judge")) throw new Error("the tenant is away");
+    return super.judgement(...input);
+  }
+
+  override async judgingFailed(...input: Parameters<LiveTenant["judgingFailed"]>): Promise<void> {
+    if (this.fails("Judge")) throw new Error("the tenant is away");
+    return super.judgingFailed(...input);
   }
 
   pass(ms: number): number {

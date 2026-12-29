@@ -36,9 +36,13 @@ type LocalEnv = {
   TENANT: {
     getByName(name: string): TenantWork & {
       handle(request: object): Promise<object>;
-      failNext(failure: "Depth" | "Read" | "Lookup" | "Queue" | "Clock" | "Table", failures?: number): Promise<void>;
+      failNext(
+        failure: "Depth" | "Read" | "Lookup" | "Queue" | "Clock" | "Table" | "Judge",
+        failures?: number,
+      ): Promise<void>;
       takeQueued(): Promise<WorkMessage[]>;
       takeListed(): Promise<string[]>;
+      takeHeard(): Promise<string[]>;
       takeTold(): Promise<Told[]>;
       ringForReal(): Promise<void>;
       takeDeletionDelays(): Promise<(number | undefined)[]>;
@@ -93,6 +97,10 @@ export const REVOKED_HOSTS = [
   "0e1a7c52-6a53-4c1e-9d0b-3f4f5b1c2d03",
 ];
 const SIGNED_HOSTS = [
+  "passes",
+  "refuses",
+  "overloads",
+  "stranger",
   "twice",
   "mine",
   "other",
@@ -129,6 +137,8 @@ await new Promise<void>((resolve) => arbiterServer.listen(0, "127.0.0.1", resolv
 arbiterServer.unref();
 arbiterServer.on("connection", (socket) => socket.unref());
 const arbiterOrigin = `http://127.0.0.1:${(arbiterServer.address() as AddressInfo).port}`;
+const SYSTEM_ONE_BASE = { TypeSafe: arbiterOrigin, OpenRouter: arbiterOrigin };
+const ARBITER_CALL_SECONDS = 2;
 
 const { origin: gitHub } = await listenGitHubStub();
 
@@ -153,8 +163,8 @@ export const harness = createTestHarness({
         API_ORIGIN: "http://api.localhost",
         DASHBOARD_ORIGIN: "http://dashboard.localhost",
         GITHUB_API_ORIGIN: gitHub,
-        SYSTEM_ONE_BASE: { TypeSafe: arbiterOrigin, OpenRouter: arbiterOrigin },
-        TUMPEL_SETTINGS: { ...(config.vars.TUMPEL_SETTINGS as object), arbiterCallSeconds: 2 },
+        SYSTEM_ONE_BASE,
+        TUMPEL_SETTINGS: { ...(config.vars.TUMPEL_SETTINGS as object), arbiterCallSeconds: ARBITER_CALL_SECONDS },
       },
       secrets: {
         R2_ACCOUNT_ID: "account",
@@ -170,8 +180,9 @@ export const harness = createTestHarness({
     {
       config: {
         ...work,
+        main: "local/unlisting-work.ts",
         triggers: { crons: [] },
-        vars: { TRIES: QUEUE_TRIES },
+        vars: { TRIES: QUEUE_TRIES, SYSTEM_ONE_BASE, ARBITER_CALL_SECONDS },
         queues: { consumers: consumers.map((consumer) => ({ ...consumer, max_retries: QUEUE_TRIES - 1 })) },
       },
     },
@@ -192,6 +203,7 @@ const keys = generateKeyPairSync("ed25519");
 const publicKey = Buffer.from(keys.publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
 
 const origin = (await harness.listen()).url.href;
+export const apiOrigin = origin;
 export const supervisorApi = origin.replace(new URL(origin).hostname, SUPERVISOR_API_HOST);
 await worker.applyD1Migrations("DB");
 export const env = (await worker.getEnv()) as LocalEnv;
@@ -386,20 +398,22 @@ const joinTenant = async (tenantId: string): Promise<string> => {
   return principalId;
 };
 
-const requestsWith =
+export const requestsWith =
   (token: string) =>
   (path: string, init: RequestInit): Promise<Response> =>
     fetch(new URL(path, origin), { ...init, headers: { authorization: `Bearer ${token}` } });
 
-export const personRequests = async (tenantId: string) => {
+export const personToken = async (tenantId: string): Promise<string> => {
   const principalId = await joinTenant(tenantId);
   const token = randomBytes(32).toString("base64url");
   await env.DB.prepare(
     `INSERT INTO devices (device_id, token_sha256, tenant_id, principal_id, name, created_at, last_used_at)
      VALUES ('device-${tenantId}', '${await sha256Hex(token)}', '${tenantId}', '${principalId}', 'laptop', 1, 1)`,
   ).run();
-  return requestsWith(token);
+  return token;
 };
+
+export const personRequests = async (tenantId: string) => requestsWith(await personToken(tenantId));
 
 export const turnRequests = async (tenantId: string, id: string, now: number, turnId = id) => {
   const principalId = await joinTenant(tenantId);

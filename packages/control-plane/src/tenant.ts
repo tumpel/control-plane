@@ -10,8 +10,6 @@ import {
   type SecretSetPatchSchema,
   SecretSetSchema,
   type SecretSetUpdateSchema,
-  TranscriptFollowingSchema,
-  TranscriptFollowSchema,
   type TriggerLimitScopeSchema,
 } from "@tumpel/schemas";
 import {
@@ -55,14 +53,12 @@ import { seal, unseal } from "./envelope.ts";
 import {
   acceptEventSocket,
   deliverEvents,
-  EventAttachmentSchema,
   eventCursorExpired,
   readEventPages,
   readEventSubscription,
-  sendEvent,
   sendReady,
 } from "./event-sockets.ts";
-import { type GitHubUser, parseJson, REPOSITORY_TOKEN } from "./github.ts";
+import { type GitHubUser, REPOSITORY_TOKEN } from "./github.ts";
 import type { HarnessCatalogEntry } from "./harness-catalog.ts";
 import { HostTelemetry } from "./host-telemetry.ts";
 import { type Outcome, storeHostVersions } from "./hosts.ts";
@@ -186,12 +182,16 @@ import type {
   HostDoor,
   HostMessageResult,
   HostReportResult,
+  Judgement,
+  JudgeTurn,
+  JudgingFailed,
   NothingToDo,
   OutsideCall,
   OutsideCallEnd,
   OutsideWork,
   TenantHosts,
   TenantWork,
+  Verdicts,
   WakeSubscription,
 } from "./work.ts";
 
@@ -352,7 +352,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
       await this.takeDueKeyReads(tenantId, now);
     }
-    this.endLateJudgements(now);
+    this.judgeAgain(now);
     this.takeLifecycleAlarmDirty();
     this.takePushDirty();
     this.ctx.waitUntil(this.deliverPushes(tenantId));
@@ -843,23 +843,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     return new Response(null, { status: 101, webSocket: accepted.client });
   }
 
-  override webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): void {
-    const subscription = EventAttachmentSchema.parse(socket.deserializeAttachment());
-    if (!subscription.transcripts) {
-      socket.close(1003, "the event channel sends events and takes no messages");
-      return;
-    }
-    const follow = TranscriptFollowSchema.safeParse(typeof message === "string" ? parseJson(message) : null);
-    if (!follow.success) {
-      socket.close(1003, "send a valid TranscriptFollow message");
-      return;
-    }
-    subscription.follows = follow.data.sessions;
-    socket.serializeAttachment(subscription);
-    sendEvent(
-      socket,
-      JSON.stringify(TranscriptFollowingSchema.parse({ event: "TranscriptFollowing", sessions: subscription.follows })),
-    );
+  override webSocketMessage(socket: WebSocket): void {
+    socket.close(1003, "this connection sends events and takes no messages");
   }
 
   override webSocketClose(socket: WebSocket, code: number, reason: string): void {
@@ -1078,6 +1063,24 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     });
   }
 
+  judgement({ turnId }: JudgeTurn): Promise<Judgement | NothingToDo> {
+    return this.serveWork("judgement", async () => this.judgementOf(turnId));
+  }
+
+  async judged(judged: Verdicts): Promise<void> {
+    await this.serveWork("judged", async () => {
+      this.storeVerdicts(judged);
+      await this.finish();
+    });
+  }
+
+  async judgingFailed(failed: JudgingFailed): Promise<void> {
+    await this.serveWork("judgingFailed", async () => {
+      this.endJudging(failed);
+      await this.finish();
+    });
+  }
+
   private async serveWork<Answer>(operation: string, serve: () => Promise<Answer>): Promise<Answer> {
     await this.opened;
     const held = this.heldRefusal();
@@ -1092,7 +1095,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     await this.deleteSnapshotObjects(storageKey);
   }
 
-  protected override async finish(): Promise<void> {
+  private async finish(): Promise<void> {
     const tenantId = this.tenantName();
     await this.tellHosts();
     await this.answerReadies(tenantId);
@@ -1105,8 +1108,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     this.wakeEvents();
     this.wakeWebhooks();
     if (pushDirty) this.ctx.waitUntil(this.deliverPushes(tenantId));
-    const judged = this.takeTurnsToJudge();
-    if (judged.length > 0) this.ctx.waitUntil(this.judgeTurns(tenantId, judged));
     await Promise.all([
       this.clock.tell(this.env.CLOCK, tenantId).finally(() => this.work.send(this.env, tenantId)),
       this.clock.keepsHostless() ? this.sendDeletions(tenantId) : undefined,

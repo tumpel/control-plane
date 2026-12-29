@@ -159,7 +159,13 @@ const migrate = async (started: StartedWorker): Promise<void> => {
   }
 };
 
-const work = await start("work");
+const ofControlPlane = Object.fromEntries(
+  Object.entries({ DB: "CentralDatabase", STORE: "SessionStore" }).map(([name, entrypoint]) => [
+    name,
+    { type: "service" as const, service: "tumpel-control-plane", entrypoint },
+  ]),
+);
+const work = await start("work", { bindings: ofControlPlane });
 const controlPlane = await start("control-plane", {
   entrypoint: fileURLToPath(new URL("./serve-worker.ts", import.meta.url)),
   bindings: {
@@ -169,9 +175,7 @@ const controlPlane = await start("control-plane", {
   },
 });
 await migrate(controlPlane);
-const supervisor = await start("supervisor-api", {
-  bindings: { DB: { type: "service", service: controlPlane.config.name, entrypoint: "CentralDatabase" } },
-});
+const supervisor = await start("supervisor-api", { bindings: ofControlPlane });
 const clock = await start("clock");
 await migrate(clock);
 await (await databaseOf(clock)).prepare(ADD_TENANT_OF_SCHEDULE).run();

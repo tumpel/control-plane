@@ -146,7 +146,7 @@ export const openJudged = async (t: TestContext, tenantId: string) => {
     ...by,
   })) as { written: { arbiter: { arbiterId: string } } };
   const { arbiterId } = written.arbiter;
-  const goalMet = { judge: "Arbiter", arbiterId, condition: "the goal is met" };
+  const goalMet = { judge: "Arbiter" as const, arbiterId, condition: "the goal is met" };
 
   const startOwn = async (conditions: object[]): Promise<Turn> => {
     await start({ tags: ["crew:x"] }, 10, {

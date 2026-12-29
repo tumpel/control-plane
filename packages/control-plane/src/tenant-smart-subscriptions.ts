@@ -1,32 +1,23 @@
 import { HarnessSchema, SmartConditionSchema, type SmartSubscriptionSchema } from "@tumpel/schemas";
 import { and, eq, exists, inArray, isNull, lte, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
-import { askArbiter, judgedRulingsPrefix, recordPoints } from "./arbiters.ts";
-import { compactorOf } from "./compact.ts";
 import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
-import { type AskArbiter, type ConditionVerdict, JUDGED_QUESTION, type JudgedTurn, judge, unjudged } from "./judges.ts";
-import { reportingRows } from "./operation-rows.ts";
-import { settingsOf } from "./settings.ts";
+import { JUDGED_QUESTION, unjudged } from "./judges.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { TenantArbiters } from "./tenant-arbiters.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";
-import type { TurnRecord } from "./tenant-records.ts";
 import type { TurnSettled } from "./tenant-sessions.ts";
 import { carriesTags } from "./tenant-subscriptions.ts";
-import { readEnd } from "./transcript.ts";
+import { type Judgement, type JudgingFailed, NOTHING_TO_DO, type NothingToDo, type Verdicts } from "./work.ts";
 
 type SmartSubscription = z.infer<typeof SmartSubscriptionSchema>;
 
 const { judgementsDue, rulings, rulingTurnCallers, smartSubscriptions, turnRecords } = tenantSchema;
-const JUDGED_TOO_LATE = "the judge did not answer in time, for example because Tumpel restarted while it judged";
+const JUDGING_MS = 600_000;
 const ConditionsSchema = z.array(SmartConditionSchema);
 
 export abstract class TenantSmartSubscriptions extends TenantArbiters {
-  private readonly turnsToJudge: string[] = [];
-
-  protected abstract finish(): Promise<void>;
-
   private smartDb() {
     return durableDb(this.ctx.storage, tenantSchema);
   }
@@ -151,101 +142,73 @@ export abstract class TenantSmartSubscriptions extends TenantArbiters {
     if (!this.records.openSubscriptions(smart.foremanSessionId).some((open) => carriesTags(open, tags))) return;
     this.smartDb()
       .insert(judgementsDue)
-      .values({ turnId, dueAt: now + 2 * settingsOf(this.env).arbiterCallSeconds * 1000 })
+      .values({ turnId, dueAt: now + JUDGING_MS })
       .run();
-    this.turnsToJudge.push(turnId);
+    this.judgeSoon(turnId);
   }
 
-  protected endLateJudgements(now: number): void {
-    const late = this.smartDb().select().from(judgementsDue).where(lte(judgementsDue.dueAt, now)).all();
-    for (const { turnId } of late) {
-      const { sessionId } = this.records.presentTurn(turnId);
-      const smart = this.smartSubscription(sessionId);
-      if (smart === undefined)
-        throw new Error(`turn ${turnId} is due a judgement, but session ${sessionId} has no conditions`);
-      this.storeVerdicts(turnId, sessionId, smart.foremanSessionId, unjudged(smart.conditions, JUDGED_TOO_LATE));
-    }
+  private judgeSoon(turnId: string): void {
+    this.work.add(`judge/${turnId}`, { type: "JudgeTurn", turnId });
   }
 
-  protected takeTurnsToJudge(): string[] {
-    return this.turnsToJudge.splice(0);
+  protected judgeAgain(now: number): void {
+    const lost = this.smartDb()
+      .update(judgementsDue)
+      .set({ dueAt: now + JUDGING_MS })
+      .where(lte(judgementsDue.dueAt, now))
+      .returning()
+      .all();
+    for (const { turnId } of lost) this.judgeSoon(turnId);
   }
 
-  protected judgeTurns(tenantId: string, turnIds: readonly string[]): Promise<void> {
-    return reportingRows(this.env, tenantId, { operation: "judgeTurns" }, async () => {
-      await this.armAlarm();
-      await Promise.all(turnIds.map((turnId) => this.judgeTurn(tenantId, turnId)));
-    });
-  }
-
-  private async judgeTurn(tenantId: string, turnId: string): Promise<void> {
+  protected judgementOf(turnId: string): Judgement | NothingToDo {
+    if (!this.isDue(turnId)) return NOTHING_TO_DO;
     const turn = this.records.presentTurn(turnId);
     const { sessionId } = turn;
+    const { harness, details, principalId } = this.records.presentSession(sessionId);
+    const [first = turn] = this.records.turnHistory(sessionId, {
+      from: details.newestTurnId,
+      where: (each) => isNull(sql`json_extract(${each.details}, '$.previousTurnId')`),
+      limit: 1,
+    });
+    const asked = [first, ...(first.turnId === turnId ? [] : [turn])].map((each) =>
+      this.withFolded(each).map(({ prompt, details: { goal } }) => ({ prompt, goal })),
+    );
+    const { conditions } = this.judgesOf(sessionId);
+    return { kind: "Judgement", sessionId, principalId, harness: HarnessSchema.parse(harness), conditions, asked };
+  }
+
+  private judgesOf(sessionId: string): SmartSubscription {
     const smart = this.smartSubscription(sessionId);
-    if (smart === undefined) return;
-    const judged = this.judgedTurn(tenantId, turn);
-    const ask = this.askingAs(tenantId, turn);
-    const verdicts = await Promise.all(smart.conditions.map((condition) => judge(condition, judged, ask)));
-    this.storeVerdicts(turnId, sessionId, smart.foremanSessionId, verdicts);
-    await this.finish();
+    if (smart === undefined) throw new Error(`session ${sessionId} is due a judgement, but it has no conditions`);
+    return smart;
+  }
+
+  protected endJudging({ turnId, detail }: JudgingFailed): void {
+    if (!this.isDue(turnId)) return;
+    const { conditions } = this.judgesOf(this.records.presentTurn(turnId).sessionId);
+    this.storeVerdicts({ turnId, verdicts: unjudged(conditions, detail) });
+  }
+
+  protected override recordRuling(tenantId: string, ruling: TenantInput<"recordRuling">["ruling"]): boolean {
+    const { caller, question } = ruling;
+    const isLate = question.startsWith(JUDGED_QUESTION) && caller.kind === "Turn" && !this.isDue(caller.turnId);
+    return !isLate && super.recordRuling(tenantId, ruling);
   }
 
   private isDue(turnId: string): boolean {
     return this.smartDb().select().from(judgementsDue).where(eq(judgementsDue.turnId, turnId)).get() !== undefined;
   }
 
-  private storeVerdicts(
-    turnId: string,
-    sessionId: string,
-    foremanSessionId: string,
-    verdicts: ConditionVerdict[],
-  ): void {
+  protected storeVerdicts({ turnId, verdicts }: Verdicts): void {
     this.records.transaction(() => {
       const due = this.smartDb().delete(judgementsDue).where(eq(judgementsDue.turnId, turnId)).returning().all();
       if (due.length === 0) return;
+      const { sessionId } = this.records.presentTurn(turnId);
+      const { foremanSessionId } = this.judgesOf(sessionId);
       const atRest = this.atRest(sessionId);
       this.appendEvent({ event: "TurnJudged", sessionId, turnId, foremanSessionId, atRest, verdicts }, Date.now());
       this.records.mayRest(sessionId);
     });
-  }
-
-  private async judgedTurn(tenantId: string, turn: TurnRecord): Promise<JudgedTurn> {
-    const { sessionId, turnId, lineCount } = turn;
-    const { harness, details } = this.records.presentSession(sessionId);
-    const lastLineSeq = this.records.linesBefore(turn) + lineCount;
-    const [first = turn] = this.records.turnHistory(sessionId, {
-      from: details.newestTurnId,
-      where: (each) => isNull(sql`json_extract(${each.details}, '$.previousTurnId')`),
-      limit: 1,
-    });
-    const end = await readEnd(this.env, { tenantId, sessionId }, compactorOf(HarnessSchema.parse(harness)), {
-      turnId,
-      lastLineSeq,
-    });
-    const asked = [first, ...(first.turnId === turnId ? [] : [turn])].map((each) =>
-      this.withFolded(each).map(({ prompt, details: { goal } }) => ({ prompt, goal })),
-    );
-    return { asked, ...end };
-  }
-
-  private askingAs(tenantId: string, { sessionId, turnId }: TurnRecord): AskArbiter {
-    const { principalId } = this.records.presentSession(sessionId);
-    return (arbiterId, asked) =>
-      askArbiter(
-        this.env,
-        {
-          arbiterKey: () => this.arbiterKey(tenantId, arbiterId),
-          recordRuling: (ruling) => this.isDue(turnId) && this.recordRuling(tenantId, ruling),
-          recordPoints: (samples) => this.ctx.waitUntil(recordPoints(this.env, tenantId, samples)),
-        },
-        {
-          tenantId,
-          principalId,
-          origin: { kind: "Turn", sessionId, turnId },
-          arbiterId,
-          documentPrefix: judgedRulingsPrefix(tenantId, sessionId),
-          ...asked,
-        },
-      );
   }
 }

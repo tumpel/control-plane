@@ -115,7 +115,7 @@ try {
   ]);
   wrangler(CONTROL_PLANE, ["d1", "migrations", "apply", "DB", "--remote", "--config", config]);
   deployWorker(CLOCK);
-  wrangler(WORK, ["deploy"]);
+  deployWorker(WORK);
   const dashboardRedirects = JSON.stringify([`${dashboardOrigin}/auth/callback`]);
   wrangler(CONTROL_PLANE, [
     "d1",
