@@ -31,6 +31,8 @@ type LocalEnv = {
     getByName(name: string): {
       handle(request: object): Promise<object>;
       ring(): Promise<void>;
+      ringOf(name: string): Promise<boolean>;
+      hostDoor(hostId: string, door: "SupervisorApi"): Promise<void>;
       armedAt(): Promise<number | null>;
       restart(): Promise<void>;
       holdDrop(): Promise<void>;

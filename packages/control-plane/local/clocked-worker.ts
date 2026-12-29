@@ -3,6 +3,7 @@ import {
   Tenant as LiveTenant,
   TenantMetrics as LiveTenantMetrics,
 } from "../src/index.ts";
+import type { Clock, DueWork } from "../src/work.ts";
 
 export * from "../src/index.ts";
 export { default } from "../src/index.ts";
@@ -151,12 +152,23 @@ const olderTenants = new Set<string>();
 
 export class Tenant extends LiveTenant {
   private readonly tenantId = String(this.ctx.id.name);
+  private readonly told = new Map<string, DueWork>();
   private endsNext: "Reset" | "Fault" | null = null;
   private readonly dropLands = Promise.withResolvers<void>();
   private readonly dropEnds = Promise.withResolvers<void>();
 
   constructor(...[ctx, env]: ConstructorParameters<typeof LiveTenant>) {
     super(ctx, env);
+    const CLOCK: Clock = {
+      schedule: async ({ tenantId, name, timing, work }) => {
+        this.told.set(name, work as DueWork);
+        return { tenantId, name, timing, nextAt: timing.kind === "At" ? timing.at : new Date(now).toISOString() };
+      },
+      cancel: async ({ name }) => {
+        this.told.delete(name);
+      },
+    };
+    this.env = { ...env, CLOCK };
     starts.set(this.tenantId, this.started() + 1);
   }
 
@@ -225,6 +237,14 @@ export class Tenant extends LiveTenant {
 
   finishDrop(): void {
     this.dropEnds.resolve();
+  }
+
+  async ringOf(name: string): Promise<boolean> {
+    const work = this.told.get(name);
+    if (work === undefined) return false;
+    this.told.delete(name);
+    await this.due(work, false);
+    return true;
   }
 
   armedAt(): Promise<number | null> {
