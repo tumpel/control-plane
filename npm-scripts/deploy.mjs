@@ -96,8 +96,15 @@ const writeDeployConfig = (cwd) => {
   writeFileSync(path, source.replaceAll(PLACEHOLDER_DATABASE_ID, databaseId), { flag: "wx" });
   return path;
 };
+const deployWorker = (cwd) => {
+  const config = writeDeployConfig(cwd);
+  try {
+    wrangler(cwd, ["deploy", "--config", config]);
+  } finally {
+    unlinkSync(config);
+  }
+};
 const config = writeDeployConfig(CONTROL_PLANE);
-const clockConfig = writeDeployConfig(CLOCK);
 try {
   wrangler(DASHBOARD, [
     "deploy",
@@ -107,7 +114,7 @@ try {
     `API_ORIGIN:${apiOrigin}`,
   ]);
   wrangler(CONTROL_PLANE, ["d1", "migrations", "apply", "DB", "--remote", "--config", config]);
-  wrangler(CLOCK, ["deploy", "--config", clockConfig]);
+  deployWorker(CLOCK);
   wrangler(WORK, ["deploy"]);
   const dashboardRedirects = JSON.stringify([`${dashboardOrigin}/auth/callback`]);
   wrangler(CONTROL_PLANE, [
@@ -146,7 +153,6 @@ try {
   ]);
 } finally {
   unlinkSync(config);
-  unlinkSync(clockConfig);
 }
-wrangler(SUPERVISOR_API, ["deploy"]);
+deployWorker(SUPERVISOR_API);
 console.log(`Deployed ${apiOrigin} and ${dashboardOrigin}.`);
