@@ -97,14 +97,7 @@ export interface ControlContext {
   prepareOffer(offer: StoredOffer): Promise<PreparedOffer>;
   prepareClaudeSetup(stored: StoredClaudeSetupOffer | StoredClaudeSetupCode): Promise<PreparedClaudeSetup>;
   messageVersions: MessageVersions;
-  admitFrame(type: HostMessage["type"]): FrameRateRefusal | null;
   now(): Date;
-}
-
-export interface FrameRateRefusal {
-  reason: string;
-  framesPerMinute: number;
-  retryAfter: Date;
 }
 
 export type RefusedFrameType = HostMessage["type"] | "Unknown";
@@ -147,7 +140,6 @@ export type ControlEvent =
     }
   | { kind: "Message"; frame: Frame<HostMessage> }
   | { kind: "FrameRefused"; seq: number; frameType: RefusedFrameType; reason: string }
-  | { kind: "FrameRateLimited"; seq: number; frameType: HostMessage["type"]; reason: string }
   | { kind: "Closed"; code: number; reason: string };
 
 export type Welcomed = Extract<ControlEvent, { kind: "Welcomed" }>;
@@ -366,14 +358,6 @@ export const send = async (
 
 export const refuseFrame = (port: Port<ControlEnvelope>, seq: number, reason: string): void =>
   port.send({ type: "FrameRefused", seq, reason });
-
-const refuseOverRate = (
-  port: Port<ControlEnvelope>,
-  seq: number,
-  { reason, framesPerMinute, retryAfter }: FrameRateRefusal,
-): void => {
-  port.send({ type: "FrameRateLimited", seq, reason, framesPerMinute, retryAfter: retryAfter.toISOString() });
-};
 
 export const revoke = (context: ControlContext, reason: string): Received =>
   close(context.port, CloseCode.Revoked, `host ${context.host.hostId} is revoked: ${reason}`);
@@ -603,14 +587,6 @@ export const receive = async (
   const { message } = envelope;
   const arrived = arrival(connection.cursor, envelope.seq);
   if (arrived.kind === "Duplicate") return duplicate(connection, envelope.seq, context);
-  const overRate = context.admitFrame(message.type);
-  if (overRate !== null) {
-    refuseOverRate(context.port, envelope.seq, overRate);
-    return {
-      connection,
-      event: { kind: "FrameRateLimited", seq: envelope.seq, frameType: message.type, reason: overRate.reason },
-    };
-  }
   if (arrived.kind === "Gap") return gap(context, arrived.expected, arrived.got);
   return {
     connection: ackedThrough(connection, envelope.ack),

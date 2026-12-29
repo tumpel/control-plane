@@ -1,5 +1,3 @@
-import type { AdmissionRefusedSchema, AdmitBudgetsSchema, AdmitSenderSchema } from "@tumpel/schemas";
-import type { z } from "zod";
 import {
   addressOf,
   BUDGET_FIX,
@@ -10,15 +8,9 @@ import {
   passedBudget,
   webhookOf,
 } from "./budgets.ts";
-import { idOf, passedHard, type SignedInClient } from "./client-rate.ts";
+import { idOf, type SignedInClient } from "./client-rate.ts";
 import { BodyRefused } from "./http.ts";
 import type { SignedInCaller } from "./identity.ts";
-import type { RateLimitKind } from "./limits.ts";
-import { type TenantNamespace, tenantApi } from "./tenant-api.ts";
-
-export type AdmissionRefused = z.infer<typeof AdmissionRefusedSchema>;
-type AdmitSender = z.infer<typeof AdmitSenderSchema>;
-type AdmitBudgets = z.infer<typeof AdmitBudgetsSchema>;
 
 export type BudgetEnv = Record<
   | "EDGE_GUARD"
@@ -31,7 +23,6 @@ export type BudgetEnv = Record<
   | "TENANT_LIMIT",
   Budget
 >;
-type AdmittingEnv = BudgetEnv & { TENANT: TenantNamespace };
 
 export class RateLimited extends Error {
   readonly retryAfterSeconds: number;
@@ -174,73 +165,7 @@ export const nameCaller = (env: BudgetEnv, { tenantId, client, origin }: SignedI
   return guardCaller(env, tenantId, client.kind, idOf(client));
 };
 
-export const secondsUntil = (at: string): number => Math.max(1, Math.ceil((Date.parse(at) - Date.now()) / 1000));
-
-export const rateRefused = ({ client, limit, hard, retryAt }: AdmissionRefused): RateLimited => {
-  const seconds = secondsUntil(retryAt);
-  return new RateLimited(
-    `${passedHard(client, limit, hard)}. Nothing of this request was written. Send it again after ${seconds} ${seconds === 1 ? "second" : "seconds"}`,
-    seconds,
-    "Send the same request again after that time. An Owner reads and raises the limits with /v1/limits",
-  );
-};
-
-const RECOVERY_CALL = "POST /ops/recovery";
-
-const READING_CALLS: ReadonlySet<string> = new Set([
-  "POST /v1/turns/{turnId}/connectors/{connectorId}/token",
-  "POST /v1/turns/{turnId}/github-tokens/{owner}",
-  "POST /v1/triggers/test",
-  "POST /v1/tenant-config/plan",
-  "POST /v1/prebuilds/preview",
-]);
-
-const UNBUDGETED_CALLS: ReadonlySet<string> = new Set([
-  "GET /v1/metrics",
-  "GET /v1/limits",
-  "PUT /v1/limits",
-  "GET /v1/deployment-limits",
-  "PATCH /v1/deployment-limits",
-]);
-
-const budgetsOf = (call: string): AdmitBudgets => {
-  if (UNBUDGETED_CALLS.has(call)) return "None";
-  return call.startsWith("GET ") ? "Reading" : "All";
-};
-
-const admit = async (
-  env: AdmittingEnv,
-  tenantId: string,
-  sender: AdmitSender,
-  request: { call: string; kind: RateLimitKind; budgets: AdmitBudgets },
-): Promise<void> => {
-  const answer = await tenantApi(env.TENANT, tenantId).call("admit", {
-    tenantId,
-    sender,
-    ...request,
-    now: Date.now(),
-  });
-  if (answer.kind === "Refused") throw rateRefused(answer);
-};
-
-const admitCall = (env: AdmittingEnv, tenantId: string, sender: AdmitSender): Promise<void> => {
-  const { call } = trackedOf(env);
-  const reads = call.startsWith("GET ") || READING_CALLS.has(call);
-  return admit(env, tenantId, sender, { call, kind: reads ? "Reads" : "Writes", budgets: budgetsOf(call) });
-};
-
-export const admitCaller = async (env: AdmittingEnv, { tenantId, client, origin }: SignedInCaller): Promise<void> => {
-  if (trackedOf(env).call === RECOVERY_CALL) return;
-  if (client.kind !== "Session") return admitCall(env, tenantId, client);
-  if (origin.kind !== "Turn") throw new Error(`session ${client.sessionId} sent a request that names no turn`);
-  return admitCall(env, tenantId, { kind: "Turn", turnId: origin.turnId });
-};
-
-export const admitTurn = async (env: AdmittingEnv, tenantId: string, turnId: string): Promise<void> => {
+export const nameTurn = (env: BudgetEnv, tenantId: string, turnId: string): Promise<void> => {
   nameSender(env, { tenantId, turnId });
-  await guardCaller(env, tenantId, "Turn", turnId);
-  await admitCall(env, tenantId, { kind: "Turn", turnId });
+  return guardCaller(env, tenantId, "Turn", turnId);
 };
-
-export const admitDelivery = (env: AdmittingEnv, tenantId: string, source: string, event: string): Promise<void> =>
-  admit(env, tenantId, { kind: "Webhook", source }, { call: event, kind: "WebhookDeliveries", budgets: "All" });

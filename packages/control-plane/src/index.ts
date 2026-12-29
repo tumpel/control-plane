@@ -20,7 +20,6 @@ import {
 import {
   BoxDiskLimit,
   BoxMemoryLimit,
-  DeploymentLimitsPatchSchema,
   DeviceApprovalSchema,
   DeviceAuthorizationSchema,
   DeviceCodeRequestSchema,
@@ -80,15 +79,12 @@ import {
   SignUpSchema,
   TenantConfigApplySchema,
   TenantConfigPlanRequestSchema,
-  TenantLimitsSchema,
-  TenantLimitsSetSchema,
   WhoamiSchema,
   WhoamiWithEndpointSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import { accessVerifier, type Verification, type Verify } from "./access";
 import { handleArbiters } from "./arbiters.ts";
-import { boundedTo } from "./bounded-detail.ts";
 import { logRefused } from "./budgets.ts";
 import { CHANNEL_PATH } from "./channel/protocol.ts";
 import { handleClaudeSetups } from "./claude-setups";
@@ -178,23 +174,9 @@ import {
   openIdConfiguration,
 } from "./issuer.ts";
 import { keyStoreOf } from "./key-store.ts";
-import {
-  bodyBoundOf,
-  deploymentFaults,
-  type LimitsPatch,
-  limitsInForce,
-  mergeDeploymentLimits,
-  mergeOwnLimits,
-  ownFromOldProfile,
-  pastMaximum,
-  readDeploymentLimits,
-  readStoredLimits,
-  resetOwnLimits,
-  type StoredLimits,
-  selfFaults,
-} from "./limits.ts";
+import { bodyBoundOf } from "./limits.ts";
 import { type Dispatch, mcpEndpoint, mcpRefusal } from "./mcp";
-import { handleMembers, isOperator, operatorRequired, ownerRequired } from "./members";
+import { handleMembers, ownerRequired } from "./members";
 import { handleMetrics } from "./metrics";
 import { CONTROL_PLANE_METRIC_INDEX, type MetricSinkEnv, writeOperationalMetric } from "./metrics-sink.ts";
 import { handleMistralSignIns } from "./mistral-connections.ts";
@@ -265,7 +247,6 @@ import { type SignerEnv, signerOf } from "./presign";
 import { requestFailed } from "./problems.ts";
 import { handlePushSubscriptions } from "./push-subscriptions.ts";
 import {
-  admitCaller,
   type BudgetEnv,
   guardAddress,
   guardCaller,
@@ -340,7 +321,6 @@ export interface Env extends SignerEnv, MetricSinkEnv, BudgetEnv {
   CLOCK: Clock;
   CF_VERSION_METADATA: WorkerVersionMetadata;
   TUMPEL_SETTINGS: unknown;
-  OPERATOR_TENANT_ID?: string;
   TUMPEL_RECOVERY?: unknown;
   ACCESS_ISSUER: string;
   ACCESS_AUD: string;
@@ -429,8 +409,7 @@ const handleSignUp = async (request: Request, url: URL, env: Env): Promise<Respo
   const body = await parseBody(request, SignUpSchema, "signUp");
   if (!body.ok) return body.response;
   const now = Date.now();
-  const { defaultTier } = await readDeploymentLimits(env.DB);
-  const { whoami, created } = await signUp(env.DB, signed.email, body.value.name, defaultTier, now);
+  const { whoami, created } = await signUp(env.DB, signed.email, body.value.name, now);
   if (created) {
     await tenantApi(env.TENANT, whoami.tenant.tenantId).call("open", { tenantId: whoami.tenant.tenantId, now });
   }
@@ -555,7 +534,6 @@ const deviceCaller = async (request: Request, env: Env): Promise<Caller | Respon
   await nameCaller(env, caller);
   const refused = turnRefusal(caller, request);
   if (refused !== null) return refused;
-  await admitCaller(env, caller);
   return caller;
 };
 
@@ -564,8 +542,7 @@ const handleWhoami = async (request: Request, env: Env): Promise<Response> => {
   if (caller instanceof Response) return caller;
   const endpoint = new URL(request.url).origin;
   const whoami = await whoamiOf(env.DB, caller);
-  const operator = isOperator(caller, env.OPERATOR_TENANT_ID);
-  return json(WhoamiWithEndpointSchema.parse({ ...whoami, endpoint, caller: caller.origin, operator }));
+  return json(WhoamiWithEndpointSchema.parse({ ...whoami, endpoint, caller: caller.origin }));
 };
 
 const handleListTenants = async (request: Request, url: URL, env: Env): Promise<Response> => {
@@ -1428,13 +1405,6 @@ const handleHarnessCatalog = async (request: Request, url: URL, env: Env): Promi
   return json(HarnessCatalogPageSchema.parse(listedPage(entries, query.value, "HarnessAscending", harnessPosition)));
 };
 
-const handleLimitsRead = async (request: Request, _url: URL, env: Env): Promise<Response> => {
-  const caller = await deviceCaller(request, env);
-  if (caller instanceof Response) return caller;
-  const { limits } = await tenantApi(env.TENANT, caller.tenantId).call("readLimits", { tenantId: caller.tenantId });
-  return json(TenantLimitsSchema.parse(limits));
-};
-
 const handleSessionLifecycleRead = async (request: Request, _url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
@@ -1457,77 +1427,6 @@ const handleSessionLifecycleSet = async (request: Request, _url: URL, env: Env):
     now: Date.now(),
   });
   return json(SessionLifecycleReadSchema.parse(lifecycle));
-};
-
-const aboveFreeTier = (detail: string): Response =>
-  problem(403, {
-    code: "AboveFreeTier",
-    title: "Above the Free tier",
-    detail: `the tenant is on the Free tier, and ${detail}`,
-    fix: "Set limits at or below the Free preset, or ask an operator of this deployment to raise it or to move the tenant off the Free tier",
-  });
-
-const invalidLimits = (faults: string[]): Response =>
-  problem(400, {
-    code: "InvalidRequest",
-    title: "Limits refused",
-    detail: boundedTo(ProblemSchema.shape.detail.maxLength, `nothing was changed: ${faults.join("; ")}`),
-    fix: "Correct each value it names. GET /v1/deployment-limits returns the ceiling",
-  });
-
-const ownLimitsRefusal = (patch: LimitsPatch, { deployment, tier }: StoredLimits): Response | null => {
-  const faults = selfFaults(patch);
-  if (faults.length > 0) return invalidLimits(faults);
-  const past = pastMaximum(patch, tier === "Free" ? deployment.free : deployment.ceiling);
-  if (past.length === 0) return null;
-  return tier === "Free"
-    ? aboveFreeTier(`the change goes past the Free preset: ${past.join("; ")}`)
-    : invalidLimits(past.map((fault) => `past the ceiling of this deployment: ${fault}`));
-};
-
-const handleLimitsSet = async (request: Request, _url: URL, env: Env): Promise<Response> => {
-  const caller = await deviceCaller(request, env);
-  if (caller instanceof Response) return caller;
-  const refused = ownerRequired(caller, "limits.set");
-  if (refused !== null) return refused;
-  const body = await parseBody(request, TenantLimitsSetSchema, "limits.set");
-  if (!body.ok) return body.response;
-  const set = body.value;
-  const now = Date.now();
-  if ("reset" in set) {
-    await resetOwnLimits(env.DB, caller.tenantId);
-  } else {
-    const stored = await readStoredLimits(env.DB, caller.tenantId);
-    const patch = "writesPerMinute" in set ? ownFromOldProfile(set, limitsInForce(stored).limits) : set;
-    const past = ownLimitsRefusal(patch, stored);
-    if (past !== null) return past;
-    await mergeOwnLimits(env.DB, caller.tenantId, patch, now);
-  }
-  const { limits } = await tenantApi(env.TENANT, caller.tenantId).call("setLimits", {
-    tenantId: caller.tenantId,
-    limits: set,
-    now,
-  });
-  return json(TenantLimitsSchema.parse(limits));
-};
-
-const handleDeploymentLimitsRead = async (request: Request, _url: URL, env: Env): Promise<Response> => {
-  const caller = await deviceCaller(request, env);
-  if (caller instanceof Response) return caller;
-  return json(await readDeploymentLimits(env.DB));
-};
-
-const handleDeploymentLimitsSet = async (request: Request, _url: URL, env: Env): Promise<Response> => {
-  const caller = await deviceCaller(request, env);
-  if (caller instanceof Response) return caller;
-  const refused = operatorRequired(caller, env.OPERATOR_TENANT_ID, "deploymentLimits.update");
-  if (refused !== null) return refused;
-  const body = await parseBody(request, DeploymentLimitsPatchSchema, "deploymentLimits.update");
-  if (!body.ok) return body.response;
-  const { ceiling } = await readDeploymentLimits(env.DB);
-  const faults = deploymentFaults(body.value, ceiling);
-  if (faults.length > 0) return invalidLimits(faults);
-  return json(await mergeDeploymentLimits(env.DB, body.value, Date.now()));
 };
 
 const DEVICE_PATH = /^\/v1\/devices\/(?<deviceId>.+)$/d;
@@ -1869,8 +1768,7 @@ const signerMemberships = async (
     const expected = env.ACCESS_PROOF_COMMON_NAME ?? "";
     if (expected === "" || !sameSecret(signed.commonName, expected)) return notTheProofToken();
     const now = Date.now();
-    const { defaultTier } = await readDeploymentLimits(env.DB);
-    const proof = await proofCaller(env.DB, signed.commonName, url.hostname, defaultTier, now);
+    const proof = await proofCaller(env.DB, signed.commonName, url.hostname, now);
     if (proof.created) {
       await tenantApi(env.TENANT, proof.caller.tenantId).call("open", { tenantId: proof.caller.tenantId, now });
     }
@@ -2365,10 +2263,6 @@ const ROUTES: Record<string, Route> = {
   "GET /v1/secret-sets": handleSecretSetsList,
   "POST /v1/secret-sets": handleSecretSetCreate,
   "GET /v1/harnesses": handleHarnessCatalog,
-  "GET /v1/limits": handleLimitsRead,
-  "PUT /v1/limits": handleLimitsSet,
-  "GET /v1/deployment-limits": handleDeploymentLimitsRead,
-  "PATCH /v1/deployment-limits": handleDeploymentLimitsSet,
   "GET /v1/session-lifecycle": handleSessionLifecycleRead,
   "PUT /v1/session-lifecycle": handleSessionLifecycleSet,
   "POST /v1/device/token": open((request, _url, env) => handleDeviceToken(request, env)),

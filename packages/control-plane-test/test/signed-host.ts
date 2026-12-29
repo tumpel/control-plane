@@ -118,7 +118,6 @@ export const dialSigned = ({ origin, hostId, key, boxCapacity = 2, line = newLin
     beat,
     received: () => 0,
     unacked: () => [],
-    resend: () => [],
     close: () => socket?.close(),
     standing: () => standing,
     reopen: open,

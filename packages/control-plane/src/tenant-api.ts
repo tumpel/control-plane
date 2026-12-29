@@ -189,14 +189,10 @@ import {
   PrepareClaudeSetupInputSchema,
   PrepareClaudeSetupResultSchema,
   PrepareOfferInputSchema as PrepareTurnOfferInputSchema,
-  ReadLimitsInputSchema,
-  ReadLimitsResultSchema,
   ReadSessionLifecycleInputSchema,
   ReadSessionLifecycleResultSchema,
   ReadSubscriptionSettingsInputSchema,
   ReadSubscriptionSettingsResultSchema,
-  ReadUsageInputSchema,
-  ReadUsageResultSchema,
   RecordSendRefusalInputSchema,
   RecordSendRefusalResultSchema,
   RecordSoftLimitPassInputSchema,
@@ -239,8 +235,6 @@ import {
   SessionViewSchema,
   SetBulkSessionTagsInputSchema,
   SetBulkSessionTagsResultSchema,
-  SetLimitsInputSchema,
-  SetLimitsResultSchema,
   SetPrebuildConfigurationStatusInputSchema,
   SetPrebuildConfigurationStatusResultSchema,
   SetSecretMemberInputSchema,
@@ -830,9 +824,6 @@ export const TENANT_OPERATIONS = {
   runningTurnsByHost: { input: RunningTurnsByHostInputSchema, result: RunningTurnsByHostResultSchema },
   listHostUsage: { input: ListHostUsageInputSchema, result: ListHostUsageResultSchema },
   readHostUsage: { input: ReadHostUsageInputSchema, result: ReadHostUsageResultSchema },
-  readUsage: { input: ReadUsageInputSchema, result: ReadUsageResultSchema },
-  readLimits: { input: ReadLimitsInputSchema, result: ReadLimitsResultSchema },
-  setLimits: { input: SetLimitsInputSchema, result: SetLimitsResultSchema },
   admit: { input: AdmitInputSchema, result: AdmitResultSchema },
   recordSoftLimitPass: { input: RecordSoftLimitPassInputSchema, result: RecordSoftLimitPassResultSchema },
   readSessionLifecycle: { input: ReadSessionLifecycleInputSchema, result: ReadSessionLifecycleResultSchema },
@@ -848,12 +839,8 @@ export type TenantResult<O extends TenantOperation> = z.infer<Operations[O]["res
 export type TenantRefusal = z.infer<typeof TenantRefusalSchema>;
 export type TenantRequest = { tenantApiVersion: number; operation: string; input: unknown };
 export type TenantResponse = { result: unknown } | TenantRefusal;
-type AdmittingOperation = "admit" | "connectorDelivered";
-type Answer<O extends TenantOperation> = O extends AdmittingOperation
-  ? TenantResult<O> | TenantLimitRefusal
-  : TenantResult<O>;
 type Handlers<Operation extends TenantOperation> = {
-  [O in Operation]: (input: TenantInput<O>, tenantApiVersion: number) => Answer<O> | Promise<Answer<O>>;
+  [O in Operation]: (input: TenantInput<O>) => TenantResult<O> | Promise<TenantResult<O>>;
 };
 export type TenantHandlers = Handlers<Exclude<TenantOperation, "listSecretSets">> & {
   listSecretSets: (input: TenantInput<"listSecretSets">) => TenantResult<"listSecretSets">;
@@ -872,8 +859,7 @@ const CALLER_CHECKED: ReadonlySet<string> = new Set([
   "removeSecretMember",
 ]);
 
-export const REPLACED_WORKER_TENANT_API_VERSION = 90;
-export const ADMISSION_TENANT_API_VERSION = 110;
+const REPLACED_WORKER_TENANT_API_VERSION = 90;
 
 const protocolOf = (operation: string): { Oldest: number; Version: number } =>
   operation === "hostMessage" || operation === "prepareOffer" || CALLER_CHECKED.has(operation)
@@ -886,19 +872,14 @@ const invalid = (operation: string, error: z.ZodError): TenantRefusal => ({
   issues: error.issues.map((issue) => `${issue.path.join(".") || "request"}: ${issue.message}`),
 });
 
-const isRefusal = (answer: object): answer is TenantLimitRefusal => "refusal" in answer;
-
 const run = <O extends Exclude<TenantOperation, "listSecretSets">>(
   handlers: Handlers<O>,
   operation: O,
   input: unknown,
-  tenantApiVersion: number,
 ) => {
   const parsed = TENANT_OPERATIONS[operation].input.safeParse(input);
   if (!parsed.success) return invalid(operation, parsed.error);
-  return Promise.resolve(handlers[operation](parsed.data as TenantInput<O>, tenantApiVersion)).then((answer) =>
-    isRefusal(answer) ? answer : { result: answer },
-  );
+  return Promise.resolve(handlers[operation](parsed.data as TenantInput<O>)).then((result) => ({ result }));
 };
 
 export const serveTenantRequest = async (
@@ -925,14 +906,15 @@ export const serveTenantRequest = async (
     if (!parsed.success) return invalid(operation, parsed.error);
     return { result: handlers.listSecretSets(parsed.data) };
   }
-  return run(handlers, operation, input, tenantApiVersion);
+  return run(handlers, operation, input);
 };
 
 export type TenantStub = { handle(request: TenantRequest): Promise<TenantResponse> };
 export type TenantNamespace = { getByName(name: string): TenantStub };
 
 const refused = (tenantId: string, operation: string, refusal: TenantRefusal): Error => {
-  if (refusal.refusal === "TenantLimitReached") return new TenantLimited(tenantId, refusal);
+  if (refusal.refusal === "TenantLimitReached")
+    return new TenantSkew(`tenant ${tenantId} runs older code that refused ${operation} over a limit`);
   if (refusal.refusal === "TenantRequestInvalid")
     return new TenantSkew(`tenant ${tenantId} refused ${operation} as invalid: ${refusal.issues.join("; ")}`);
   if (refusal.refusal === "TenantOperationUnknown")
@@ -959,19 +941,6 @@ export const tenantApi = (namespace: TenantNamespace, tenantId: string) => ({
 });
 
 export class TenantSkew extends Error {}
-
-export type TenantLimitRefusal = Extract<TenantRefusal, { refusal: "TenantLimitReached" }>;
-
-export class TenantLimited extends Error {
-  readonly refusal: TenantLimitRefusal;
-
-  constructor(tenantId: string, refusal: TenantLimitRefusal) {
-    super(
-      `tenant ${tenantId} on the ${refusal.tier} tier spent its limit of ${refusal.limit} ${refusal.measure} per ${refusal.window.toLowerCase()} (${refusal.used} used); it resets at ${refusal.resetsAt}`,
-    );
-    this.refusal = refusal;
-  }
-}
 
 export const tenantSkewed = (error: TenantSkew): Response =>
   problem(

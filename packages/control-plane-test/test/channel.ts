@@ -70,7 +70,6 @@ export type Channel = {
   beat(held: Held, memoryAvailableMib?: number, telemetry?: Schemas["MetricBatch"], health?: Health): Promise<void>;
   received(): number;
   unacked(): HostMessage[];
-  resend(): Promise<void>[];
   close(): void;
   standing?(): components["schemas"]["Channel.HostStanding"];
   reopen?(): void;
@@ -187,7 +186,7 @@ export const dial = ({
         unacked.delete(seq);
       }
     }
-    if (envelope.type === "FrameRefused" || envelope.type === "FrameRateLimited") {
+    if (envelope.type === "FrameRefused") {
       unacked
         .get(envelope.seq)
         ?.frame.reject(new Error(`the control plane refused frame ${envelope.seq}: ${envelope.reason}`));
@@ -234,13 +233,6 @@ export const dial = ({
     },
     received: () => cursor,
     unacked: () => [...unacked.values()].map(({ message }) => message),
-    resend: () =>
-      [...unacked].map(([seq, { message }]) => {
-        const frame = Promise.withResolvers<void>();
-        unacked.set(seq, { message, frame });
-        write({ type: "Frame", seq, ack: cursor, message });
-        return frame.promise;
-      }),
     close: () => socket.close(),
   };
 };

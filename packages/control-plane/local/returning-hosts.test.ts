@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { claimTurn, goTurn } from "../../control-plane-test/test/turns.ts";
-import { mergeOwnLimits } from "../src/limits.ts";
-import { env, harness, planFor, supervisorApi, turnRequests } from "./hosted-tenant.ts";
+import { harness, planFor, supervisorApi } from "./hosted-tenant.ts";
 import { failure, openLine, PERSON } from "./open-line.ts";
 
 type Fired = { fired: { kind: string } };
@@ -249,13 +248,17 @@ test("a wake that Tumpel sends waits for a host that reconnects, and is refused 
   const when = { kind: "At", at: new Date(now + 60_000).toISOString() };
   const later = { name: "later", source: { kind: "Schedule", when }, personaId: "persona", prompt: "scheduled" };
   await call("createTrigger", { trigger: { ...later, sessionId: scheduled }, ...by });
-  const one = { perMinute: 1, burst: 1 };
-  const limits = { writes: { soft: one, hard: one } };
-  await mergeOwnLimits(env.DB as Parameters<typeof mergeOwnLimits>[0], "rewoken", limits, now);
-  await call("setLimits", { limits, now });
-  const request = await turnRequests("rewoken", limited, now, writing.turnId);
-  assert.equal((await request(`/v1/crews/${limited}`, { method: "DELETE" })).status, 404);
-  assert.equal((await request(`/v1/crews/${limited}`, { method: "DELETE" })).status, 429);
+  const wakeAt = new Date(now + 60_000).toISOString();
+  const limitWake = {
+    wakeAt,
+    action: "DELETE /v1/crews/{crewId}",
+    refusedAt: new Date(now).toISOString(),
+    attempts: 0,
+  };
+  await store(
+    `UPDATE session_records SET details = json_set(details, '$.rateLimitWakes', json('${JSON.stringify([limitWake])}'))
+     WHERE session_id = '${limited}'`,
+  );
   await complete(writing);
 
   const received = channel().received();
@@ -264,13 +267,12 @@ test("a wake that Tumpel sends waits for a host that reconnects, and is refused 
   const { fired: waits } = (await call("triggerFired", { triggerId: "first", ...push, now: Date.now() })) as Fired;
   assert.equal(waits.kind, "Sent");
   const due = await tenant().pass(60_000);
-  const told = (await tenant().takeTold()).filter(({ work }) =>
-    ["TriggerDue", "LimitWakeDue"].includes(work?.type ?? ""),
-  );
-  assert.equal(told.length, 2);
-  for (const { work, dueAt } of [...told, ...told]) if (work && dueAt) await tenant().due(work, dueAt, false);
-  const wakes = `SELECT json_extract(details, '$.rateLimitWakes') AS due FROM session_records WHERE session_id = '${limited}'`;
-  assert.deepEqual(await store(wakes), [{ due: "[]" }]);
+  const told = (await tenant().takeTold()).filter(({ work }) => work?.type === "TriggerDue");
+  assert.equal(told.length, 1);
+  const wakes = [...told, { work: { type: "LimitWakeDue", sessionId: limited } as const, dueAt: wakeAt }];
+  for (const { work, dueAt } of [...wakes, ...wakes]) if (work && dueAt) await tenant().due(work, dueAt, false);
+  const left = `SELECT json_extract(details, '$.rateLimitWakes') AS due FROM session_records WHERE session_id = '${limited}'`;
+  assert.deepEqual(await store(left), [{ due: "[]" }]);
   const back = await reconnect([], received);
   const offers = [await back.next("TurnOffer"), await back.next("TurnOffer"), await back.next("TurnOffer")];
   const prompts = new Map(offers.map(({ sessionId, prompt }) => [sessionId, prompt]));

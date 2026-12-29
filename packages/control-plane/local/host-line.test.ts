@@ -3,8 +3,7 @@ import { after, type TestContext, test } from "node:test";
 import { newLine } from "../../control-plane-test/test/channel.ts";
 import { claimTurn, goTurn } from "../../control-plane-test/test/turns.ts";
 import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
-import { mergeOwnLimits } from "../src/limits.ts";
-import { env, harness, planFor, turnRequests } from "./hosted-tenant.ts";
+import { env, harness, planFor } from "./hosted-tenant.ts";
 import { failure, openLine, PERSON } from "./open-line.ts";
 
 after(() => harness.close());
@@ -12,7 +11,6 @@ after(() => harness.close());
 const ANSWER_MS = 3_000;
 const LATE_MS = 1_500;
 const MINUTE = 60_000;
-const ONE = { perMinute: 1, burst: 1 };
 
 test("prompts for a busy session wait on its host and run as one", async (t) => {
   const { store, channel, startNow, send, complete, turnOf, turnsOf, waitingTurns } = await openLine(t, "busy");
@@ -358,9 +356,7 @@ const openRunning = async (t: TestContext, id: string) => {
   const sentAfterMinute = async (ended: string[][]): Promise<string> => {
     await tenant().pass(MINUTE);
     await channel().beat({ sessionIds: [sessionId], turnIds: [] });
-    const told = (await tenant().takeTold()).find(({ work }) =>
-      ["LimitWakeDue", "ResendDue"].includes(work?.type ?? ""),
-    );
+    const told = (await tenant().takeTold()).find(({ work }) => work?.type === "ResendDue");
     assert.ok(told?.work && told.dueAt);
     await tenant().due(told.work, told.dueAt, false);
     const { turnId, prompt } = await channel().next("TurnStart");
@@ -373,18 +369,6 @@ const openRunning = async (t: TestContext, id: string) => {
   };
   return { ...opened, now, sessionId, first, sentAfterMinute };
 };
-
-test("a turn that Tumpel sends after a refused write can be read while it waits in the line", async (t) => {
-  const { call, now, sessionId, first, complete, sentAfterMinute } = await openRunning(t, "own-write");
-  const limits = { writes: { soft: ONE, hard: ONE } };
-  await mergeOwnLimits(env.DB as Parameters<typeof mergeOwnLimits>[0], "own-write", limits, now);
-  await call("setLimits", { limits, now });
-  const request = await turnRequests("own-write", sessionId, now, first.turnId);
-  const write = async () => (await request(`/v1/crews/${sessionId}`, { method: "DELETE" })).status;
-  assert.deepEqual([await write(), await write()], [404, 429]);
-  await complete(first);
-  assert.match(await sentAfterMinute([[first.turnId, "Completed"]]), /hard limit for writes/);
-});
 
 test("a turn that tells of refused wake-up triggers can be read while it waits in the line to go again", async (t) => {
   const { call, channel, now, sessionId, first, sentAfterMinute } = await openRunning(t, "own-notice");

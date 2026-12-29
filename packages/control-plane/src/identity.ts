@@ -13,7 +13,6 @@ import { devices, memberships, principals, tenants } from "./db/central-schema.t
 import { type CentralDb, centralDb } from "./db/client.ts";
 import { boundValue, singleRow } from "./db/values.ts";
 import { derivedId, newId } from "./id.ts";
-import type { TenantTier } from "./limits.ts";
 import { type TurnClaims, verifyTurnToken } from "./turn-token.ts";
 
 export type Whoami = z.infer<typeof WhoamiSchema>;
@@ -112,7 +111,6 @@ export const signUp = async (
   binding: D1Database,
   email: string,
   name: string,
-  tier: TenantTier,
   now: number,
 ): Promise<{ whoami: Whoami; created: boolean }> => {
   const db = centralDb(binding);
@@ -138,7 +136,7 @@ export const signUp = async (
             name: boundValue("name", name),
             createdAt: boundValue("createdAt", now),
             updatedAt: boundValue("updatedAt", now),
-            tier: boundValue("tier", tier),
+            tier: boundValue("tier", "Configured"),
           })
           .from(singleRow)
           .where(notExists(ownedByName)),
@@ -240,7 +238,6 @@ export const proofCaller = async (
   binding: D1Database,
   commonName: string,
   hostname: string,
-  tier: TenantTier,
   now: number,
 ): Promise<{ caller: Caller; created: boolean }> => {
   const tenantId = await derivedId("tenant", commonName);
@@ -250,7 +247,7 @@ export const proofCaller = async (
   const [tenant] = await db.batch([
     db
       .insert(tenants)
-      .values({ tenantId, name: PROOF_TENANT_NAME, tier, createdAt: now, updatedAt: now })
+      .values({ tenantId, name: PROOF_TENANT_NAME, createdAt: now, updatedAt: now })
       .onConflictDoNothing()
       .returning({ tenantId: tenants.tenantId }),
     db.insert(principals).values({ principalId, email, createdAt: now, updatedAt: now }).onConflictDoNothing(),

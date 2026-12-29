@@ -28,7 +28,7 @@ import { keyStoreOf } from "./key-store.ts";
 import { ownerRequired } from "./members";
 import { htmlPage } from "./pages";
 import { listQuery, pagedQuery } from "./paging.ts";
-import { admitTurn, nameCall, nameOpenCall } from "./rate-limit.ts";
+import { nameCall, nameOpenCall, nameTurn } from "./rate-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
 import type { ConnectorCallback, ConnectorWritten } from "./tenant-connectors.ts";
 
@@ -253,7 +253,7 @@ const fetchToken = async (request: Request, env: Env, rawTurn: string, rawConnec
   const key = await keyStoreOf(env).signingKey(TURN_TOKEN_PURPOSE);
   const bearer = await turnBearer(bearerOf(request).trim(), key, turnId, connectorId, `connector ${connectorId}`);
   if (bearer instanceof Response) return bearer;
-  await admitTurn(env, bearer.tenantId, turnId);
+  await nameTurn(env, bearer.tenantId, turnId);
   const { served } = await tenantApi(env.TENANT, bearer.tenantId).call("serveConnectorToken", {
     turnId,
     connectorId,

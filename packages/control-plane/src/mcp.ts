@@ -25,7 +25,6 @@ import {
   CrewListQuerySchema,
   CrewPathSchema,
   CrewUpdateSchema,
-  DeploymentLimitsPatchSchema,
   DeviceListQuerySchema,
   DevicePathSchema,
   DraftTriggerTestSchema,
@@ -120,7 +119,6 @@ import {
   SubscriptionTokenUpdateSchema,
   TenantConfigApplySchema,
   TenantConfigPlanRequestSchema,
-  TenantLimitsSetSchema,
   TranscriptQuerySchema,
   TriggerCreateSchema,
   TriggerListQuerySchema,
@@ -134,6 +132,7 @@ import {
 import { z } from "zod";
 import manifest from "../package.json";
 import { issues, type Problem, readBoundedJson } from "./http";
+import { WAKE_TRIGGER_LIMITS } from "./limits.ts";
 import { SessionListQueryWithLegacyFilters } from "./sessions";
 import {
   PagedPrebuildConfigurationListQuerySchema,
@@ -284,7 +283,7 @@ export const TOOLS: ToolDefinition[] = [
   {
     name: "tumpel_whoami",
     description:
-      "Name the endpoint you signed in to, the tenant and principal this connector acts as, the caller (Person or Turn), and whether you are an operator, who may change the limits of the deployment. Returns {endpoint, tenant, principal, caller, operator}.",
+      "Name the endpoint you signed in to, the tenant and principal this connector acts as and the caller (Person or Turn). Returns {endpoint, tenant, principal, caller}.",
     input: NO_ARGUMENTS,
     request: { method: "GET", path: "/v1/whoami" },
     answer: "rest",
@@ -422,34 +421,6 @@ export const TOOLS: ToolDefinition[] = [
     "/v1/harnesses",
     HarnessListQuerySchema,
     "List the harnesses, the version of each that the current release carries, and the credentials they accept. Listed gives suggested models for a credential. ProviderChecked leaves model selection to the provider.",
-  ),
-  rest(
-    "tumpel_limits_get",
-    "GET",
-    "/v1/limits",
-    NO_ARGUMENTS,
-    "Read the limits the tenant runs under. Returns {source, limits, own, profile, signals}. limits holds what counts: writes and reads for each session, device or sign-in, webhookDeliveries for each source, hostFrames for each host, usage, the budgets the whole tenant shares, and wakeTriggersPerSession and wakeTriggersPerTenant, how many GitHub and connector triggers may wait to wake one session and all sessions together. Every one has a soft and a hard value; a rate is {perMinute, burst}, and a wake-up trigger limit is one number. Past the hard value it refuses. Past the soft value it leaves a warning. own holds what an Owner set, which a lower ceiling may cap. source is Free or Configured for the preset of the tenant's tier, or Custom once an Owner set a limit. profile holds the hard values in the older shape. signals are the latest 20 warnings, newest first; SoftLimitPassed names the client that passed a limit and its calls, and WakeTriggersNearLimit the session whose new triggers passed a wake-up trigger limit and the sessions that hold most.",
-  ),
-  rest(
-    "tumpel_limits_set",
-    "PUT",
-    "/v1/limits",
-    TenantLimitsSetSchema,
-    "Set limits of the tenant, Owner only. Name the limits to change, each complete with its soft and hard value, such as {writes: {soft: {perMinute, burst}, hard: {perMinute, burst}}} or {wakeTriggersPerTenant: {soft, hard}}; every limit left out stays. A lower wake-up trigger limit removes no trigger. usage replaces the whole list of budgets. Pass {reset: true} to drop the tenant's own limits. A complete profile in the older shape (writesPerMinute, hostFramesPerMinute, usage) sets hard values. Refused InvalidRequest past the deployment's ceiling or with a soft value over its hard one, and AboveFreeTier for a Free tenant past the Free preset. It counts from the next request, and on a connected host within about a minute.",
-  ),
-  rest(
-    "tumpel_deployment_limits_get",
-    "GET",
-    "/v1/deployment-limits",
-    NO_ARGUMENTS,
-    "Read the default limits of this deployment. Returns {defaultTier, free, configured, ceiling}: free and configured are the presets a tenant of that tier starts from, and ceiling is the most an Owner may set. Any signed-in caller may read them.",
-  ),
-  rest(
-    "tumpel_deployment_limits_set",
-    "PATCH",
-    "/v1/deployment-limits",
-    DeploymentLimitsPatchSchema,
-    "Change the default limits or the ceiling of this deployment, operator only: name the limits to change under free, configured or ceiling, each complete with its soft and hard value, and every other value stays. A lower ceiling also lowers what counts for every tenant past it. Refused OperatorRequired for everyone who is not an Owner signed in to the tenant that runs this deployment, and for every session. It counts for every tenant within about a minute.",
   ),
   rest(
     "tumpel_session_lifecycle_get",
@@ -1057,7 +1028,7 @@ export const TOOLS: ToolDefinition[] = [
       wakeName: StoredWakeTriggerSetSchema.shape.wakeName,
       ...WakeTriggerSetSchema.shape,
     }),
-    "Replace every trigger the session holds under one wake name, all or none: triggers is the whole list, up to 10, and an empty list removes them. Each has a source, a GitHub or connector event with its conditions, and a prompt with {{field}} placeholders, and sends the session one turn when it fires, then deletes itself. Use one wake name per thing the session waits on, such as pr-123, and send the list again after a push. A repeat of the same list keeps the triggers as they are. A turn sets them on its own session only. A refused list changes nothing and names the refused trigger by its place. A list that leaves the session or the tenant with more triggers than its hard limit, in wakeTriggersPerSession and wakeTriggersPerTenant of tumpel_limits_get, is refused TriggerLimitReached; one no longer than the list it replaces never is. A turn that ends after such a refusal, without an accepted list under that wake name, is followed by one more turn that says so. A refusal in that extra turn is followed by none. Returns the wake name and its triggers without prompts.",
+    `Replace every trigger the session holds under one wake name, all or none: triggers is the whole list, up to 10, and an empty list removes them. Each has a source, a GitHub or connector event with its conditions, and a prompt with {{field}} placeholders, and sends the session one turn when it fires, then deletes itself. Use one wake name per thing the session waits on, such as pr-123, and send the list again after a push. A repeat of the same list keeps the triggers as they are. A turn sets them on its own session only. A refused list changes nothing and names the refused trigger by its place. A list that leaves the session or the tenant with more triggers than its limit, ${WAKE_TRIGGER_LIMITS.Session.hard} for a session and ${WAKE_TRIGGER_LIMITS.Tenant.hard} for the tenant, is refused TriggerLimitReached; one no longer than the list it replaces never is. A turn that ends after such a refusal, without an accepted list under that wake name, is followed by one more turn that says so. A refusal in that extra turn is followed by none. Returns the wake name and its triggers without prompts.`,
   ),
   rest(
     "tumpel_session_set_smart_subscriptions",
@@ -1156,7 +1127,7 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/triggers",
     TriggerCreateSchema,
-    "Create a trigger that starts a fresh session whenever a GitHub event of one type arrives through the stage's GitHub App and every condition holds on its payload. source is {kind: GitHub, event, conditions}: event is pull_request, pull_request_review, push, status, check_suite or issues; each condition names a dotted field path into the webhook payload, such as pull_request.base.ref, label.name or sender.login, and the values it may equal, compared as JSON text, so true matches a boolean; a path through an array matches any element. The session runs on personaId, on the event's repository, with prompt as its first prompt, where each {{field}} placeholder is filled from the payload. Leave model out to run the persona's own at each start; name one only to override it. Every session runs as you. Tumpel only listens: tell the session in the prompt how to report back, such as with a review or a commit status. Test it first with tumpel_trigger_test. Only an Owner creates a trigger that starts sessions. With sessionId set, the trigger instead sends that existing session one turn with the filled prompt and then deletes itself; personaId must be the session's, and model is best left out. A session may create such a trigger targeting itself. A trigger with sessionId that waits for an event counts toward the wakeTriggersPerSession and wakeTriggersPerTenant limits, which tumpel_limits_get returns, and one past a hard value is refused TriggerLimitReached. A turn that ends after such a refusal, without an accepted trigger or list under that name, is followed by one more turn that says so. A refusal in that extra turn is followed by none. A Connector trigger fires on a connector's webhook event instead: source is {kind: Connector, connectorId, event, conditions, repository}, where event is one of the names in the connector's webhook catalog, which tumpel_connector_get shows. Conditions and {{field}} placeholders address the whole delivery from its root, so an event field is data.runId and type and timestamp are fields too. With sessionId, the session must have the connector attached and source.repository is refused; arm one on your own session to wake when the event arrives. Without sessionId, only an Owner creates one: it starts a fresh session on source.repository on every matching delivery, and personaId must list the connector, so the session can report back through that connector's tools. A Schedule trigger fires at a time instead of on an event: source is {kind: Schedule, when, repository}, where when is {kind: Cron, expression, timeZone}, a five-field cron expression read in an IANA time zone such as Europe/Amsterdam, or {kind: At, at}, one ISO 8601 time that fires once and then deletes the trigger. Its prompt is sent as written and takes no placeholders. Set source.repository to start a fresh session or hand over, and omit it when setting sessionId for a wake-up. With sessionId it sends that session, its own included, one turn at each time, and a Cron one stays armed for its next match. handover names the session the new one takes over from: the fresh session runs with the prompt followed by a line naming the old session, which it reads with tumpel_transcript_read, and carries the old session's tags. handover with sessionId is refused, and so is handover on a GitHub or Connector source. A turn may create a Schedule trigger only as a wake-up that targets its own session with sessionId, or as a handover whose handover.sessionId is its own session; every other Schedule trigger is its person's, and a Member is refused.",
+    `Create a trigger that starts a fresh session whenever a GitHub event of one type arrives through the stage's GitHub App and every condition holds on its payload. source is {kind: GitHub, event, conditions}: event is pull_request, pull_request_review, push, status, check_suite or issues; each condition names a dotted field path into the webhook payload, such as pull_request.base.ref, label.name or sender.login, and the values it may equal, compared as JSON text, so true matches a boolean; a path through an array matches any element. The session runs on personaId, on the event's repository, with prompt as its first prompt, where each {{field}} placeholder is filled from the payload. Leave model out to run the persona's own at each start; name one only to override it. Every session runs as you. Tumpel only listens: tell the session in the prompt how to report back, such as with a review or a commit status. Test it first with tumpel_trigger_test. Only an Owner creates a trigger that starts sessions. With sessionId set, the trigger instead sends that existing session one turn with the filled prompt and then deletes itself; personaId must be the session's, and model is best left out. A session may create such a trigger targeting itself. A trigger with sessionId that waits for an event counts toward the limits of ${WAKE_TRIGGER_LIMITS.Session.hard} for its session and ${WAKE_TRIGGER_LIMITS.Tenant.hard} for the tenant, and one past a limit is refused TriggerLimitReached. A turn that ends after such a refusal, without an accepted trigger or list under that name, is followed by one more turn that says so. A refusal in that extra turn is followed by none. A Connector trigger fires on a connector's webhook event instead: source is {kind: Connector, connectorId, event, conditions, repository}, where event is one of the names in the connector's webhook catalog, which tumpel_connector_get shows. Conditions and {{field}} placeholders address the whole delivery from its root, so an event field is data.runId and type and timestamp are fields too. With sessionId, the session must have the connector attached and source.repository is refused; arm one on your own session to wake when the event arrives. Without sessionId, only an Owner creates one: it starts a fresh session on source.repository on every matching delivery, and personaId must list the connector, so the session can report back through that connector's tools. A Schedule trigger fires at a time instead of on an event: source is {kind: Schedule, when, repository}, where when is {kind: Cron, expression, timeZone}, a five-field cron expression read in an IANA time zone such as Europe/Amsterdam, or {kind: At, at}, one ISO 8601 time that fires once and then deletes the trigger. Its prompt is sent as written and takes no placeholders. Set source.repository to start a fresh session or hand over, and omit it when setting sessionId for a wake-up. With sessionId it sends that session, its own included, one turn at each time, and a Cron one stays armed for its next match. handover names the session the new one takes over from: the fresh session runs with the prompt followed by a line naming the old session, which it reads with tumpel_transcript_read, and carries the old session's tags. handover with sessionId is refused, and so is handover on a GitHub or Connector source. A turn may create a Schedule trigger only as a wake-up that targets its own session with sessionId, or as a handover whose handover.sessionId is its own session; every other Schedule trigger is its person's, and a Member is refused.`,
   ),
   rest(
     "tumpel_trigger_list",
@@ -1326,7 +1297,7 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/metrics",
     MetricWindowSchema,
-    "List every metric with series seen between from and to (ISO 8601 with an offset), each with its unit, kind and its dimensions with their values and series counts. filter takes dimension:value entries; one dimension repeated is OR, different dimensions AND. turn.memory.used is the most memory a turn's box had in use; read its max and p90 by personaName and repository to choose a boxMemoryMib. It counts the turns of the last 90 days alone, also in a longer window. Returns {metrics: [{metric, unit, kind, description, facets}], usage: {tier, counters: [{measure, window, used, limit, resetsAt}]}}, where usage is the tenant's use of each of its limits in the current windows.",
+    "List every metric with series seen between from and to (ISO 8601 with an offset), each with its unit, kind and its dimensions with their values and series counts. filter takes dimension:value entries; one dimension repeated is OR, different dimensions AND. turn.memory.used is the most memory a turn's box had in use; read its max and p90 by personaName and repository to choose a boxMemoryMib. It counts the turns of the last 90 days alone, also in a longer window. Returns {metrics: [{metric, unit, kind, description, facets}]}.",
   ),
   rest(
     "tumpel_metrics_query",
