@@ -12,6 +12,11 @@ export interface SignedHost {
   signedAt: string;
 }
 
+export interface SignInEnv {
+  DB: D1Database;
+  SIGNED_HOSTS: string[];
+}
+
 type SignedIn = { ok: true; host: SignedHost } | { ok: false; refusal: Response };
 
 const CONTEXT = "tumpel-host-request-v1";
@@ -27,7 +32,28 @@ const verifies = async (publicKey: string, signature: string, signed: string): P
   return crypto.subtle.verify({ name: "Ed25519" }, key, fromBase64(signature), new TextEncoder().encode(signed));
 };
 
-export const signIn = async (db: D1Database, request: Request, hostId: string, body: string): Promise<SignedIn> => {
+export const signIn = async (env: SignInEnv, request: Request, hostId: string, body: string): Promise<SignedIn> => {
+  const { pathname } = new URL(request.url);
+  const [host, digest] = await Promise.all([
+    within(
+      HOST_READ_MS,
+      "the hosts table",
+      centralDb(env.DB)
+        .select({ name: hosts.name, tenantId: hosts.tenantId, publicKey: hosts.publicKey, state: hosts.state })
+        .from(hosts)
+        .where(eq(hosts.hostId, hostId))
+        .get(),
+    ),
+    sha256Hex(body),
+  ]);
+  if (host === undefined || !env.SIGNED_HOSTS.includes(host.name)) {
+    return refuse(404, {
+      code: "NotFound",
+      title: "Host not let in",
+      detail: `No host that signs its requests is let in under ${pathname}`,
+      fix: "Use the channel of the host, or enrol it with tumpel-supervisor enrol",
+    });
+  }
   const signedAt = request.headers.get("tumpel-signed-at") ?? "";
   const now = Date.now();
   if (!(Math.abs(now - Date.parse(signedAt)) <= CLOCK_SKEW_MS)) {
@@ -36,27 +62,6 @@ export const signIn = async (db: D1Database, request: Request, hostId: string, b
       title: "The clock of this host is off",
       detail: `This request was signed at ${signedAt}, and it is ${new Date(now).toISOString()} here`,
       fix: "Set the clock of the host. It then goes on by itself",
-    });
-  }
-  const { pathname } = new URL(request.url);
-  const [host, digest] = await Promise.all([
-    within(
-      HOST_READ_MS,
-      "the hosts table",
-      centralDb(db)
-        .select({ tenantId: hosts.tenantId, publicKey: hosts.publicKey, state: hosts.state })
-        .from(hosts)
-        .where(eq(hosts.hostId, hostId))
-        .get(),
-    ),
-    sha256Hex(body),
-  ]);
-  if (host === undefined) {
-    return refuse(404, {
-      code: "NotFound",
-      title: "Host not found",
-      detail: `No host is enrolled under ${pathname}`,
-      fix: "Enrol the host with tumpel-supervisor enrol",
     });
   }
   const signed = [CONTEXT, request.method, pathname, signedAt, digest].join("\0");

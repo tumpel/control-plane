@@ -1,11 +1,10 @@
 import type { HostOrders } from "./host-orders.ts";
 import { problem } from "./problem.ts";
-import { signIn } from "./sign-in.ts";
+import { type SignInEnv, signIn } from "./sign-in.ts";
 
 export { HostOrders } from "./host-orders.ts";
 
-interface Env {
-  DB: D1Database;
+interface Env extends SignInEnv {
   HOST: DurableObjectNamespace;
   HOST_ORDERS: DurableObjectNamespace<HostOrders>;
   CONTROL_PLANE: Fetcher;
@@ -25,7 +24,7 @@ const targetOf = (request: Request, path: string, env: Env): Pick<Fetcher, "fetc
 };
 
 const openOrders = async (request: Request, env: Env, hostId: string): Promise<Response> => {
-  const signed = await signIn(env.DB, request, hostId, "");
+  const signed = await signIn(env, request, hostId, "");
   return signed.ok ? env.HOST_ORDERS.getByName(hostId).fetch(request) : signed.refusal;
 };
 
