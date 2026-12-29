@@ -955,7 +955,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     }
   }
 
-  async turnReady(hostId: string, ready: TurnReady): Promise<void> {
+  async turnReady(hostId: string, ready: TurnReady | Question): Promise<void> {
     await this.serveWork("turnReady", async () => {
       await this.turnReadyOn(this.tenantName(), hostId, ready);
       await this.finish();
@@ -1037,8 +1037,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
           throw causeOf(failure);
         },
       );
-      const freed = this.freedReady(hostId);
-      if (freed !== undefined) await this.turnReady(hostId, freed);
+      const question = this.questionOf(hostId);
+      if (question !== undefined) await this.turnReady(hostId, question);
       return stored;
     });
     if ("unprocessed" in answer) throw new Error(answer.unprocessed);
@@ -1189,7 +1189,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   private async finish(): Promise<void> {
     const tenantId = this.tenantName();
     await this.tellHosts();
-    await this.answerReadies(tenantId);
+    await this.answerQuestions(tenantId);
     await this.advanceDrains(tenantId, Date.now());
     await this.offerDue(tenantId);
     const subscriptionDirty = this.takeSubscriptionAlarmDirty();

@@ -585,11 +585,7 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
     }
     const tenantId = await this.tenantOf(hostId);
     const { stored, memory } = splitTurnMemory(beat.telemetry);
-    this.ctx.waitUntil(
-      this.telemetry.record(tenantId, hostId, stored).catch((error: unknown) => {
-        console.error(`TelemetryRejected: the points of host ${hostId} are lost: ${errorOf(error).message}`);
-      }),
-    );
+    this.ctx.waitUntil(this.telemetry.record(tenantId, hostId, stored));
     if (memory.length > 0)
       this.ctx.waitUntil(tenantApi(this.env.TENANT, tenantId).call("recordTurnMemory", { hostId, turns: memory }));
     const ledger = control.unackedLedger(attachment.connection, context);

@@ -210,6 +210,8 @@ export class Tenant extends LiveTenant {
         this.queued.push(...messages.map(({ body }) => body));
         const judged = messages.filter(({ body }) => body.work.type === "JudgeTurn");
         if (judged.length > 0) await env.CALLS.sendBatch(judged);
+        const measured = messages.filter(({ body }) => body.work.type === "RecordMetrics");
+        if (measured.length > 0) await env.WORK.sendBatch(measured);
       },
     });
     const tell = (told: Told): void => {
@@ -307,6 +309,10 @@ export class Tenant extends LiveTenant {
   override hostSent(...input: Parameters<LiveTenant["hostSent"]>): ReturnType<LiveTenant["hostSent"]> {
     this.heard.push((input[2] as { type: string }).type);
     return super.hostSent(...input);
+  }
+
+  override recordMetrics(...input: Parameters<LiveTenant["recordMetrics"]>): Promise<void> {
+    return super.recordMetrics(...input).finally(() => this.heard.push(input[0].type));
   }
 
   takeHeard(): string[] {

@@ -86,7 +86,7 @@ export class HostTelemetry {
     }
     const metrics = this.env.TENANT_METRICS.getByName(tenantId);
     for (const part of metricBatches(batch, METRICS_LIMITS)) {
-      const recorded = await metrics.recordOrRefuse(part);
+      const recorded = await metrics.record(part);
       if ("refusal" in recorded) {
         console.error(
           `TelemetryRejected: host ${hostId} sent a telemetry batch the metrics store refused: ${recorded.refusal}`,

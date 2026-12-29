@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { metricPointsOf } from "./metrics-store.ts";
+import { METRICS_LIMITS, metricBatches, metricPointsOf } from "./metrics-store.ts";
 
 test("a turn point is written under the turn index and a sample under the tenant's own index", () => {
   const at = "2026-11-16T10:00:00Z";
@@ -16,4 +16,34 @@ test("a turn point is written under the turn index and a sample under the tenant
       ["turn.cost", "turn:tenant-1"],
     ],
   );
+});
+
+test("a batch splits into parts that each fit a queue message, and keeps the declarations of metrics without points", () => {
+  const instruments = Array.from({ length: 20 }, (_, at) => ({
+    metric: `turn.step_${at}`,
+    unit: "s",
+    kind: "Turn" as const,
+    description: "\u0001".repeat(16_384),
+  }));
+  const [declared] = instruments;
+  assert.ok(declared);
+  const dimensions = Object.fromEntries(
+    Array.from({ length: 32 }, (_, at) => [`${at}`.padEnd(256, "k"), "\u0001".repeat(256)]),
+  );
+  const point = { at: "2026-11-16T10:00:00Z", value: 1, turnId: "turn", sessionId: "session" };
+  const plain = { ...point, metric: declared.metric, dimensions: {} };
+  const partsOf = (turns: (typeof plain)[]) => {
+    const parts = metricBatches({ instruments, samples: [], turns }, METRICS_LIMITS);
+    for (const part of parts) assert.ok(Buffer.byteLength(JSON.stringify(part)) <= METRICS_LIMITS.bytesPerRecord);
+    assert.deepEqual(new Set(parts.flatMap((part) => part.instruments)), new Set(instruments));
+    assert.deepEqual(
+      parts.flatMap((part) => part.turns),
+      turns,
+    );
+    return parts;
+  };
+  partsOf([]);
+  partsOf([{ ...plain, dimensions }]);
+  const withPoint = partsOf([plain]).filter(({ turns }) => turns.length > 0);
+  assert.deepEqual(withPoint, [{ instruments: [declared], samples: [], turns: [plain] }]);
 });

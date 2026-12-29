@@ -1,5 +1,5 @@
 import type { MetricBatchSchema } from "@tumpel/schemas";
-import { count, eq, ne, or, sql } from "drizzle-orm";
+import { count, ne, or, sql } from "drizzle-orm";
 import type { z } from "zod";
 import type { DurableDb } from "./db/client.ts";
 import * as metricsSchema from "./db/metrics-schema.ts";
@@ -7,6 +7,8 @@ import { inJsonList } from "./db/values.ts";
 import { type MetricPoint, turnIndex } from "./metrics-sink.ts";
 
 export type MetricBatch = z.infer<typeof MetricBatchSchema>;
+
+export type MetricKind = { metric: string; kind: string };
 
 export type MetricsDb = DurableDb<typeof metricsSchema>;
 
@@ -87,54 +89,72 @@ const fitsRecord = (batch: MetricBatch, limits: MetricsLimits): boolean =>
   pointCount(batch) <= limits.pointsPerRecord &&
   new TextEncoder().encode(JSON.stringify(batch)).byteLength <= limits.bytesPerRecord;
 
+const halvesOf = <Item>(items: Item[], middle: number): [Item[], Item[]] => [
+  items.slice(0, Math.max(0, middle)),
+  items.slice(Math.max(0, middle)),
+];
+
 export const metricBatches = (batch: MetricBatch, limits: MetricsLimits): MetricBatch[] => {
+  const { instruments, samples, turns } = batch;
   const points = pointCount(batch);
-  if (points <= 1 || fitsRecord(batch, limits)) return [batch];
-  const middle = Math.ceil(points / 2);
-  const turnsFrom = Math.max(0, middle - batch.samples.length);
-  const halves = [
-    { samples: batch.samples.slice(0, middle), turns: batch.turns.slice(0, turnsFrom) },
-    { samples: batch.samples.slice(middle), turns: batch.turns.slice(turnsFrom) },
-  ];
-  return halves.flatMap((half) => {
+  if (points + instruments.length <= 1 || fitsRecord(batch, limits)) return [batch];
+  const partsOf = (halves: MetricBatch[]): MetricBatch[] => halves.flatMap((half) => metricBatches(half, limits));
+  const declaredFor = (half: Pick<MetricBatch, "samples" | "turns">): MetricBatch["instruments"] => {
     const metrics = new Set([...half.samples, ...half.turns].map(({ metric }) => metric));
-    const instruments = batch.instruments.filter(({ metric }) => metrics.has(metric));
-    return metricBatches({ instruments, ...half }, limits);
-  });
+    return instruments.filter(({ metric }) => metrics.has(metric));
+  };
+  if (points === 0)
+    return partsOf(
+      halvesOf(instruments, Math.ceil(instruments.length / 2)).map((half) => ({ ...batch, instruments: half })),
+    );
+  const used = declaredFor(batch);
+  const pointless = instruments.filter((instrument) => !used.includes(instrument));
+  if (pointless.length > 0 || points === 1) {
+    const [apart, kept] = pointless.length > 0 ? [pointless, used] : [used, []];
+    return partsOf([
+      { instruments: apart, samples: [], turns: [] },
+      { ...batch, instruments: kept },
+    ]);
+  }
+  const middle = Math.ceil(points / 2);
+  const [firstSamples, lastSamples] = halvesOf(samples, middle);
+  const [firstTurns, lastTurns] = halvesOf(turns, middle - samples.length);
+  return partsOf(
+    [
+      { samples: firstSamples, turns: firstTurns },
+      { samples: lastSamples, turns: lastTurns },
+    ].map((half) => ({ ...half, instruments: declaredFor(half) })),
+  );
 };
 
 const BUILT_IN_PREFIX = "arbiter.";
 
-export class MetricsRefused extends Error {}
-
 export const declareInstruments = (
   db: MetricsDb,
-  instruments: MetricBatch["instruments"],
+  batch: MetricBatch,
   now: number,
   limits: MetricsLimits,
-): void => {
-  for (const { metric, unit, kind, description } of instruments) {
-    const known = db
-      .select({ metric: instrumentTable.metric })
-      .from(instrumentTable)
-      .where(eq(instrumentTable.metric, metric))
-      .all();
-    if (known.length > 0) continue;
+): { kinds: MetricKind[] } | { refusal: string } => {
+  const known = declaredKinds(db, metricsOf(batch));
+  const kinds = new Map(known.map(({ metric, kind }) => [metric, kind]));
+  const fresh = batch.instruments.filter(({ metric, kind }) => !kinds.has(metric) && kinds.set(metric, kind));
+  if (fresh.length > 0) {
     const declared = db
       .select({ count: count() })
       .from(instrumentTable)
       .where(ne(sql`substr(${instrumentTable.metric}, 1, ${BUILT_IN_PREFIX.length})`, BUILT_IN_PREFIX))
       .get();
-    if ((declared?.count ?? 0) >= limits.instrumentsPerTenant) {
-      throw new MetricsRefused(
-        `metric ${metric} would pass the limit of ${limits.instrumentsPerTenant} metrics per tenant; send points only for the metrics the host already declared`,
-      );
-    }
-    db.insert(instrumentTable)
-      .values({ metric, unit, kind, description, createdAt: now, updatedAt: now })
-      .onConflictDoNothing({ target: instrumentTable.metric })
-      .run();
+    const over = fresh[Math.max(0, limits.instrumentsPerTenant - (declared?.count ?? 0))];
+    if (over !== undefined)
+      return {
+        refusal: `metric ${over.metric} would pass the limit of ${limits.instrumentsPerTenant} metrics per tenant; send points only for the metrics the host already declared`,
+      };
   }
+  const refusal = kindRefusal(batch, (metric) => kinds.get(metric));
+  if (refusal !== null) return { refusal };
+  for (const { metric, unit, kind, description } of fresh)
+    db.insert(instrumentTable).values({ metric, unit, kind, description, createdAt: now, updatedAt: now }).run();
+  return { kinds: [...kinds].map(([metric, kind]) => ({ metric, kind })) };
 };
 
 export const isBuiltIn = (metric: string): boolean => metric.startsWith(BUILT_IN_PREFIX);
@@ -187,7 +207,7 @@ export const kindRefusal = (batch: MetricBatch, kindOf: (metric: string) => stri
   return null;
 };
 
-export const declaredKinds = (db: MetricsDb, metrics: string[]): { metric: string; kind: string }[] =>
+const declaredKinds = (db: MetricsDb, metrics: string[]): MetricKind[] =>
   db
     .select({ metric: instrumentTable.metric, kind: instrumentTable.kind })
     .from(instrumentTable)
