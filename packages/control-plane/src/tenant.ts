@@ -707,8 +707,10 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   }
 
   private async runOperation(request: TenantRequest): Promise<TenantResponse> {
-    this.expireSubscriptions(Date.now());
+    const admits = request.operation === "admit";
+    if (!admits) this.expireSubscriptions(Date.now());
     const response = await serveTenantRequest(request, this.operations, () => this.resetOntoDeployedCode());
+    if (admits) return response;
     try {
       await this.finish();
     } catch (error: unknown) {
