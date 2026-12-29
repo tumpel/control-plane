@@ -85,6 +85,8 @@ import { type CopyTurn, endedAfter, type OldTurn, type OldTurns, oldTurnAfter } 
 import { labelRows, reportingRows } from "./operation-rows.ts";
 import { absentKey, keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
+import { readPrompts } from "./prompt-answers.ts";
+import type { PromptText } from "./prompts.ts";
 import type { AdmissionRefused } from "./rate-limit.ts";
 import { dueWakes, retryWake, storeWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
 import {
@@ -387,8 +389,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       const sendFailed = (error: unknown): void => {
         if (ring === undefined || ring.lastTry) this.resendFailed(resend, error);
       };
-      await hosts.then(
-        (records) => this.resend(tenantId, resend, records, now, sendFailed, ring),
+      await Promise.all([hosts, this.textOf(resend.turn)]).then(
+        ([records, send]) => this.resend(tenantId, resend, send, records, now, sendFailed, ring),
         (error: unknown) => {
           sendFailed(error);
           throw error;
@@ -410,14 +412,13 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   private async resend(
     tenantId: string,
     resend: DueResend,
+    send: PromptText,
     hosts: TenantInput<"sendTurn">["hosts"],
     now: number,
     sendFailed: (error: unknown) => void,
     ring: Ring | undefined,
   ): Promise<void> {
     const { turn, attempts } = resend;
-    const { goal } = turn.details;
-    const send = { prompt: turn.prompt, ...(goal === undefined ? {} : { goal }) };
     const { sender, caller } = this.resentBy(turn);
     await this.sendDue(tenantId, turn.sessionId, send, caller, hosts, now, {
       sender,
@@ -878,6 +879,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       console.error(`WorkUnsent: tenant ${this.tenantName()} sends it again at its next call: ${error.message}`);
       await armTenantAlarm(this.ctx.storage, [Date.now() + SEND_TIMEOUT_MS]);
     }
+    if ("result" in response) await readPrompts(this.env.STORE, request.operation, response.result);
     return response;
   }
 
@@ -1076,7 +1078,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   }
 
   judgement({ turnId }: JudgeTurn): Promise<Judgement | NothingToDo> {
-    return this.serveWork("judgement", async () => this.judgementOf(turnId));
+    return this.serveWork("judgement", () => this.judgementOf(turnId));
   }
 
   async judged(judged: Verdicts): Promise<void> {
@@ -1466,8 +1468,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       if (created.kind === "LimitReached") this.countWakeRefused(created, caller, now);
       return { created };
     },
-    setWakeTriggers: (input) => {
-      const set = this.setWakeTriggers(input);
+    setWakeTriggers: async (input) => {
+      const set = await this.setWakeTriggers(input);
       if (set.kind === "LimitReached") this.countWakeRefused(set, input.caller, input.now);
       return { set };
     },

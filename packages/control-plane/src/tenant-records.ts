@@ -949,6 +949,17 @@ export class TenantRecords {
     return turn?.sessionId === sessionId ? turn : null;
   }
 
+  turnIds(sessionId: string): string[] {
+    const db = this.db();
+    const turns = turnsBack(db, sessionId, this.session(sessionId)?.details.newestTurnId);
+    return db
+      .with(turns)
+      .select({ turnId: turns.turnId })
+      .from(turns)
+      .all()
+      .map(({ turnId }) => turnId);
+  }
+
   turnHistory(sessionId: string, { from, where, orderBy, limit }: TurnQuery): TurnRecord[] {
     const db = this.db();
     const turns = turnsBack(db, sessionId, from);
