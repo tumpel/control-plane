@@ -1075,7 +1075,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private readonly offeringTurns = new Set<string>();
   protected readonly answering = new Set<string>();
   protected readonly work = new CollectedWork(() => this.ctx.storage);
-  protected readonly revoking = new Map<string, Promise<void>>();
   protected readonly line = new HostLine(
     () => this.ctx.storage,
     (hostId) => this.host(hostId),
@@ -1134,7 +1133,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
   ): void;
 
-  private readonly drainsTouched = new Set<string>();
   protected readonly deleting = new Map<string, Promise<SessionDeleted>>();
 
   private sessionRow(sessionId: string): SessionRow | null {
@@ -3237,79 +3235,61 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): Promise<void> {
     const { hostDrains } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
-    const draining = db
-      .select({ hostId: hostDrains.hostId })
+    const isNew = this.drainOf(hostId) === undefined;
+    const gone = alreadyRevoked && isNew;
+    db.insert(hostDrains)
+      .values({
+        hostId,
+        hostName: host,
+        revokeAt: gone ? now : drainUntil,
+        settlesAs: gone ? "Failed" : "Stopped",
+      })
+      .onConflictDoUpdate({
+        target: hostDrains.hostId,
+        set: { revokeAt: query`MIN(${hostDrains.revokeAt}, excluded.revoke_at)` },
+      })
+      .run();
+    this.noteDrain(hostId);
+    this.queueRoom(hostId);
+    await markHostRevoked(this.env.DB, tenantId, hostId, now).catch((error: unknown) => {
+      if (isNew) {
+        db.delete(hostDrains).where(eq(hostDrains.hostId, hostId)).run();
+        this.clock.cancel({ type: "HostDrainDue", hostId });
+      }
+      throw error;
+    });
+    await this.emptyHost(tenantId, hostId, now);
+  }
+
+  protected async emptyHost(tenantId: string, hostId: string, now: number): Promise<boolean> {
+    const drain = this.drainOf(hostId);
+    if (drain === undefined) return false;
+    await markHostRevoked(this.env.DB, tenantId, hostId, now);
+    const lined = `host ${drain.hostName} was revoked while the turn waited in its line, so the turn never ran; send it again`;
+    this.endLine(this.line.on(hostId), "HostRevoked", lined, now);
+    await this.tellHosts();
+    await this.moveDrained(tenantId, hostId, now);
+    if (!this.drainDue(hostId, now)) return false;
+    await this.finishRevoke(tenantId, hostId, now);
+    return true;
+  }
+
+  private drainOf(hostId: string) {
+    const { hostDrains } = tenantSchema;
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select()
       .from(hostDrains)
       .where(eq(hostDrains.hostId, hostId))
       .get();
-    const gone = alreadyRevoked && draining === undefined;
-    const record = (): void => {
-      db.insert(hostDrains)
-        .values({
-          hostId,
-          hostName: host,
-          revokeAt: gone ? now : drainUntil,
-          settlesAs: gone ? "Failed" : "Stopped",
-        })
-        .onConflictDoUpdate({
-          target: hostDrains.hostId,
-          set: { revokeAt: query`MIN(${hostDrains.revokeAt}, excluded.revoke_at)` },
-        })
-        .run();
-      this.noteDrain(hostId);
-    };
-    const marked = alreadyRevoked ? Promise.resolve() : markHostRevoked(this.env.DB, tenantId, hostId, now);
-    const recorded = marked.then(record);
-    this.revoking.set(hostId, recorded);
-    await recorded.finally(() => this.revoking.delete(hostId));
-    const lined = `host ${host} was revoked while the turn waited in its line, so the turn never ran; send it again`;
-    this.endLine(this.line.on(hostId), "HostRevoked", lined, now);
-    await this.tellHosts();
-    if (!gone) await this.moveDrained(tenantId, hostId, now);
-    if (gone || this.drainDue(hostId, now)) return this.finishRevoke(tenantId, hostId, now);
   }
 
   protected finishesUntil(hostId: string): number {
-    const { hostDrains } = tenantSchema;
-    const drain = durableDb(this.ctx.storage, tenantSchema)
-      .select({ revokeAt: hostDrains.revokeAt })
-      .from(hostDrains)
-      .where(eq(hostDrains.hostId, hostId))
-      .get();
-    return drain?.revokeAt ?? 0;
+    return this.drainOf(hostId)?.revokeAt ?? 0;
   }
 
   private touchDrain(sessionId: string): void {
-    const { hostDrains } = tenantSchema;
     const { hostId } = this.records.presentSession(sessionId);
-    const draining = durableDb(this.ctx.storage, tenantSchema)
-      .select({ hostId: hostDrains.hostId })
-      .from(hostDrains)
-      .where(eq(hostDrains.hostId, hostId))
-      .get();
-    if (draining !== undefined) this.drainsTouched.add(hostId);
-  }
-
-  protected async advanceDrains(tenantId: string, now: number): Promise<void> {
-    if (this.drainsTouched.size === 0) return;
-    const touched = [...this.drainsTouched];
-    const { hostDrains } = tenantSchema;
-    const db = durableDb(this.ctx.storage, tenantSchema);
-    const draining = db
-      .select({ hostId: hostDrains.hostId })
-      .from(hostDrains)
-      .where(inJsonList(hostDrains.hostId, touched))
-      .all();
-    for (const { hostId } of draining) {
-      await this.moveDrained(tenantId, hostId, now);
-      if (!this.drainDue(hostId, now)) continue;
-      db.update(hostDrains)
-        .set({ revokeAt: now })
-        .where(and(eq(hostDrains.hostId, hostId), gt(hostDrains.revokeAt, now)))
-        .run();
-      this.noteDrain(hostId);
-    }
-    for (const hostId of touched) this.drainsTouched.delete(hostId);
+    if (this.drainOf(hostId) !== undefined) this.queueRoom(hostId);
   }
 
   protected noteDrain(hostId: string): void {
@@ -3329,18 +3309,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .from(hostDrains)
       .all();
     for (const { hostId } of drains) this.noteDrain(hostId);
-  }
-
-  protected async revokeDue(tenantId: string, now: number, hostId: string): Promise<boolean> {
-    const { hostDrains } = tenantSchema;
-    const due = durableDb(this.ctx.storage, tenantSchema)
-      .select({ hostId: hostDrains.hostId })
-      .from(hostDrains)
-      .where(and(lte(hostDrains.revokeAt, now), eq(hostDrains.hostId, hostId)))
-      .get();
-    if (due === undefined) return false;
-    await this.finishRevoke(tenantId, hostId, now);
-    return true;
   }
 
   private dispatchedTurn(session: SessionRecord): TurnRow | undefined {
@@ -7135,6 +7103,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.endLine([lined], message.reason, message.detail, Date.now());
       return null;
     }
+    const { hostId: waitedOn = hostId } = this.records.turn(message.turnId) ?? {};
+    if (waitedOn === hostId && this.promptOwed(message.turnId))
+      this.line.tell([{ turnId: message.turnId, hostId }], Date.now());
     const known = this.turnRow(message.turnId) !== null;
     if (!known && (message.reason === "Cancelled" || this.queuedOwner(message.turnId) !== null)) return null;
     const offered = this.offeredTurn(hostId, message);

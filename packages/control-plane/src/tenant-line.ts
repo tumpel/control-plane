@@ -114,6 +114,10 @@ export class HostLine {
 
   leave(turns: LineTurn[], since: number): void {
     this.take(turns.map(({ turnId }) => turnId));
+    this.tell(turns, since);
+  }
+
+  tell(turns: Pick<LineTurn, "turnId" | "hostId">[], since: number): void {
     this.left.push(...turns.map(({ turnId, hostId }) => ({ turnId, hostId, since })));
   }
 

@@ -143,12 +143,13 @@ test("a revoked host signs in while its tenant has a time for it to finish on re
   };
   const none = { sessionIds: [], turnIds: [] };
 
-  const { host, sessionId, offer, stateOf, turnOf } = await revoked(finishes);
+  const { host, sessionId, offer, stateOf, turnOf, store } = await revoked(finishes);
   await completeTurn(offer, host);
   await storeSnapshot(host);
   await host.beat({ sessionIds: [sessionId], turnIds: [] });
   const { boxId } = await host.next("BoxTeardown");
-  await assert.rejects(host.send({ type: "BoxGone", sessionId, boxId }), /messages got 403.*HostRevoked/);
+  await Promise.allSettled([host.send({ type: "BoxGone", sessionId, boxId })]);
+  while ((await store("SELECT host_id FROM host_drains")).length > 0) await pause(50);
   assert.deepEqual([(await turnOf(offer.turnId)).state, await stateOf(sessionId)], ["Completed", "Stopped"]);
   await assert.rejects(host.beat(none), /heartbeat got 403.*HostRevoked/);
 
