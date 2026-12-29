@@ -44,6 +44,7 @@ export const dialSigned = ({
   guestProtocol = GUEST,
   boxCapacity = 2,
   line = newLine(),
+  held = { sessionIds: [], turnIds: [] },
 }: Dialled): Channel => {
   const { arrive, next } = newInbox(line);
   const carried = new Set<string>();
@@ -90,6 +91,7 @@ export const dialSigned = ({
     for (const order of standing.openOrders) carry(order as Pushed);
   };
   const send = async (message: HostMessage): Promise<void> => {
+    if (message.type === "BoxTeardownFailed") carried.delete(`BoxTeardown ${message.boxId}`);
     const stored = await post<Stored>("messages", message);
     const again = await post<Stored>("messages", message);
     if (stored.type === "MessageStoredWithReply") arrive(stored.reply);
@@ -110,7 +112,7 @@ export const dialSigned = ({
     });
     socket = orders;
   };
-  beat({ sessionIds: [], turnIds: [] }).then(open, opened.reject);
+  beat(held).then(open, opened.reject);
 
   return {
     line,

@@ -260,9 +260,16 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
   };
 
   const connect = async (hostId: string, turnIds: string[], line?: HostLine): Promise<Channel> => {
-    const channel = dialSigned({ origin: supervisorApi, hostId, key: keys.privateKey, boxCapacity: QUEUED, line });
+    const held = { sessionIds: turnIds, turnIds };
+    const channel = dialSigned({
+      origin: supervisorApi,
+      hostId,
+      key: keys.privateKey,
+      boxCapacity: QUEUED,
+      line,
+      held,
+    });
     await channel.welcome;
-    await channel.beat({ sessionIds: turnIds, turnIds });
     return channel;
   };
 

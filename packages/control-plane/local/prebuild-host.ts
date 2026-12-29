@@ -149,6 +149,13 @@ export const finishBuild = async (claimed?: TurnOffer, layer?: string): Promise<
   return storageKey;
 };
 
+export const askRefused = async (): Promise<string> => {
+  const { sessionId, turnId } = await host.next("TurnStart");
+  await host.ready(sessionId);
+  await host.next("TurnNotWanted");
+  return turnId;
+};
+
 export const caller = { kind: "Person", principalId: "principal" };
 
 export const askStart = async (

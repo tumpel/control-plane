@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { createTestHarness, unstable_readConfig } from "wrangler";
-import type { Channel, HostLine, HostMessage } from "../../control-plane-test/test/channel.ts";
+import type { Channel, Held, HostLine, HostMessage } from "../../control-plane-test/test/channel.ts";
 import { dialSigned } from "../../control-plane-test/test/signed-host.ts";
 import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import { tenantApi } from "../src/tenant-api.ts";
@@ -176,8 +176,8 @@ export const enrol = async (hostId: string): Promise<void> => {
   );
 };
 
-export const dial = async (hostId: string, line?: HostLine): Promise<Channel> => {
-  const channel = dialSigned({ origin: supervisorApi, hostId, key: keys.privateKey, line });
+export const dial = async (hostId: string, line?: HostLine, held: Held = IDLE): Promise<Channel> => {
+  const channel = dialSigned({ origin: supervisorApi, hostId, key: keys.privateKey, line, held });
   await channel.welcome;
   return channel;
 };

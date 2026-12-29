@@ -9,6 +9,7 @@ import {
 } from "../../control-plane-test/test/turns.ts";
 import {
   archive,
+  askRefused,
   askStart,
   buildEach,
   call,
@@ -135,8 +136,7 @@ test("a build that fails by itself still closes its repository until an Owner se
   assert.deepEqual([await stateOf(SANDBOX.repository), await reads()], [{ state: "Failing" }, []]);
   assert.match((await failureOf(build)).fix, /Read the build log/);
   assert.equal((await askStart(false)).kind, "PrebuildFailing");
-  await host.ready((await host.next("TurnStart")).sessionId);
-  await host.next("TurnNotWanted");
+  await askRefused();
   await archive(build);
 
   await activate();

@@ -157,9 +157,8 @@ test("a host that reconnects with the box of a stored layer tears it down after 
   first.close();
   assert.deepEqual(await deleteConfiguration(id), { deleted: true });
 
-  const second = await dial(id, first.line);
+  const second = await dial(id, first.line, { sessionIds: [id], turnIds: [] });
   t.after(second.close);
-  await second.beat({ sessionIds: [id], turnIds: [] });
   await confirmTeardown(id, second);
 });
 
@@ -184,7 +183,7 @@ test("a setup session that an older release asked for its layer twice stops when
   );
   await restart();
 
-  const second = await dial(id, first.line);
+  const second = await dial(id, first.line, { sessionIds: [id], turnIds: [] });
   t.after(second.close);
   await confirmTeardown(id, second);
   const { state } = await rowsIn("TENANT", "tenant", `SELECT state FROM session_records WHERE session_id = '${id}'`);

@@ -9,12 +9,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { promisify } from "node:util";
-import type { Channel } from "../../control-plane-test/test/channel.ts";
 import { claimTurn, finishTurn, runTurn, type TurnOffer } from "../../control-plane-test/test/turns.ts";
 import { CURRENT_RELEASE_KEY, diskImageKeys, RELEASE_CACHE_MS, rootfsKey } from "../src/releases.ts";
 import {
   addConfiguration,
   archive,
+  askRefused,
   bootedOn,
   call,
   caller,
@@ -32,6 +32,7 @@ import {
   SANDBOX,
   start,
   store,
+  supervisorApi,
   tenant,
   worker,
 } from "./prebuild-host.ts";
@@ -166,6 +167,13 @@ test("a suspended session wakes on its prebuild's base image after the tenant dr
   assert.equal(bootedOn(woken), "b".repeat(64));
 });
 
+const discardOf = async ({ sessionId, boxId }: TurnOffer): Promise<void> => {
+  await host.ready(sessionId, boxId);
+  const discard = await host.next("BoxDiscard");
+  assert.deepEqual([discard.sessionId, discard.boxId], [sessionId, boxId]);
+  await host.send({ type: "BoxGone", sessionId, boxId });
+};
+
 for (const [index, harness] of (["ClaudeCode", "Antigravity"] as const).entries()) {
   test(`a suspended ${harness} session whose base image left the release bucket restores its snapshot on the current one`, async () => {
     const pruned = await release(`0.0.8${index}`, `${index}`.repeat(64));
@@ -177,16 +185,14 @@ for (const [index, harness] of (["ClaudeCode", "Antigravity"] as const).entries(
     await release(`0.0.9${index}`, "f".repeat(64));
     await env.RELEASES.delete(rootfsKey(pruned));
     await call("sendTurn", { sessionId: first.sessionId, send: { prompt: "Next" }, hosts: [], caller });
-    const { sessionId, boxId } = await host.next("BoxDiscard");
-    assert.deepEqual({ sessionId, boxId }, { sessionId: first.sessionId, boxId: first.boxId });
-    const withdrawn = await host.next("TurnWithdrawn");
-    await host.send({ type: "BoxGone", sessionId, boxId });
+    const { turnId } = await host.next("TurnStart");
+    await discardOf(first);
 
     const restored = await runTurn(host);
     await archive(restored);
     assert.deepEqual(
       { on: bootedOn(restored), turnId: restored.turnId, snapshots: restored.snapshots.length },
-      { on: "f".repeat(64), turnId: withdrawn.turnId, snapshots: 1 },
+      { on: "f".repeat(64), turnId, snapshots: 1 },
     );
   });
 }
@@ -200,16 +206,14 @@ test("a suspended session whose stored image belongs to an earlier box restores 
 
   await release("0.0.92", "e".repeat(64));
   await call("sendTurn", { sessionId: first.sessionId, send: { prompt: "Next" }, hosts: [], caller });
-  const { sessionId, boxId } = await host.next("BoxDiscard");
-  assert.deepEqual({ sessionId, boxId }, { sessionId: first.sessionId, boxId: first.boxId });
-  await host.next("TurnWithdrawn");
-  await host.send({ type: "BoxGone", sessionId, boxId });
+  await host.next("TurnStart");
+  await discardOf(first);
   const restored = await runTurn(host);
   await archive(restored);
   assert.deepEqual([bootedOn(restored), restored.snapshots.length], ["e".repeat(64), 1]);
 });
 
-test("a session that comes back from a host of another architecture boots an image of its own host", async () => {
+test("a session that moves to a host of another architecture boots an image of that host", async () => {
   await start(true);
   const first = await claimTurn(host);
   await suspend(first);
@@ -228,29 +232,21 @@ test("a session that comes back from a host of another architecture boots an ima
   const arm = connect("arm-host");
   await arm.welcome;
 
-  const refuse = async (on: Channel, reason: "HostUpdating" | "PoolExhausted"): Promise<TurnOffer> => {
-    const offer = await on.next("TurnOffer");
-    const failedAt = new Date(NOW).toISOString();
-    await on.send({ type: "TurnFailed", turnId: offer.turnId, reason, detail: reason, failedAt });
-    return offer;
-  };
   await call("sendTurn", { sessionId: first.sessionId, send: { prompt: "Next" }, hosts: [], caller });
-  await refuse(host, "HostUpdating");
-  assert.equal(bootedOn(await refuse(arm, "PoolExhausted")), armImage.imageDigest);
-  for (const _ of ["kept", "refused"]) {
-    const { sessionId, boxId } = await host.next("BoxDiscard");
-    await host.send({ type: "BoxGone", sessionId, boxId });
-  }
-  const returned = await runTurn(host);
+  const { turnId } = await claimTurn(host);
+  const failedAt = new Date(NOW).toISOString();
+  const refusal = { type: "TurnFailed", turnId, reason: "HostUpdating", detail: "updating", failedAt } as const;
+  await assert.rejects(host.send(refusal), /messages got 422.*which is not offered to it/);
+  for (const _ of ["kept", "refused"]) await host.next("BoxDiscard");
+  const moved = await runTurn(arm);
+  assert.deepEqual([moved.turnId, bootedOn(moved)], [turnId, armImage.imageDigest]);
   arm.close();
   await env.DB.prepare("UPDATE hosts SET placement = 'Paused' WHERE host_id = 'arm-host'").run();
-  await archive(returned);
-  assert.equal(bootedOn(returned), "f".repeat(64));
 });
 
 test("a dropped base image fails a fresh boot and sets the configuration Failing", async () => {
   const sessionId = await start(false);
-  const { turnId } = await host.next("TurnWithdrawn");
+  const turnId = await askRefused();
   assert.deepEqual(
     await store(`SELECT turn_id AS turnId, json_extract(details, '$.failure.reason') AS reason FROM turn_records
       WHERE session_id = '${sessionId}'`),
@@ -289,6 +285,7 @@ test("under Failing a trigger that starts a session is refused, and one that tar
   };
   const starting = await fire("starting", {});
   assert.deepEqual([starting.kind, starting.refusal?.code], ["Refused", "PrebuildFailing"]);
+  await askRefused();
 
   assert.equal((await fire("targeting", failed as object)).kind, "Sent");
   const offer = await runTurn(host);
@@ -307,7 +304,7 @@ test("a release published right after another is the one its host and its superv
   ]) {
     const manifest = JSON.stringify({ ...release, releaseVersion, supervisors: [{ ...supervisor, downloadUrl }] });
     await env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(manifest));
-    const current = await worker.fetch("http://api.localhost/v1/releases/current");
+    const current = await fetch(new URL("/v1/releases/current", supervisorApi));
     assert.equal(await current.text(), manifest);
     const download = await worker.fetch("http://api.localhost/v1/releases/supervisor/Amd64", { redirect: "manual" });
     assert.equal(download.headers.get("location"), downloadUrl);

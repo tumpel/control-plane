@@ -116,6 +116,7 @@ export type Dialled = {
   guestProtocol?: hostApi["schemas"]["Tumpel.Channel.HostReport"]["guestProtocol"];
   boxCapacity?: number;
   line?: HostLine | undefined;
+  held?: Held;
 };
 
 export const DialSocket = WebSocket as unknown as new (

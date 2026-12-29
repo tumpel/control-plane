@@ -51,11 +51,11 @@ test("a turn that completes with a warning still shows it", async (t) => {
   );
 });
 
-test("a running turn that its host does not name ends HostDropped", async (t) => {
+test("a running turn that two heartbeats of its host do not name ends HostDropped", async (t) => {
   const id = "unasked";
   const channel = await runFinished(id);
   t.after(channel.close);
-  await channel.beat({ sessionIds: [id], turnIds: [] });
+  for (const _ of ["first", "second"]) await channel.beat({ sessionIds: [id], turnIds: [] });
   assert.deepEqual(await ended(id), { state: "Failed", reason: "HostDropped", stored: 0, failed: 0 });
 });
 
