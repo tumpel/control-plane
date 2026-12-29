@@ -94,7 +94,7 @@ export const dialSigned = ({
     if (message.type === "BoxTeardownFailed") carried.delete(`BoxTeardown ${message.boxId}`);
     const stored = await post<Stored>("messages", message);
     const again = await post<Stored>("messages", message);
-    if (stored.type === "MessageStoredWithReply") arrive(stored.reply);
+    if (stored.type === "MessageStoredWithReply") carry(stored.reply);
     else if (again.type === "MessageStoredWithReply") carry(again.reply);
   };
   const open = (): void => {

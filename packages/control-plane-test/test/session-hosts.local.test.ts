@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { after, test } from "node:test";
+import { after, beforeEach, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { done, must } from "@tumpel/control-plane-seed/client";
 import { profile, seed } from "@tumpel/control-plane-seed/seed";
@@ -15,6 +15,7 @@ const { personas, secretSets } = await seed(run, profile("session"));
 const channel = (await enrolTestHost(run, "Open")).dial();
 after(() => channel.close());
 await channel.welcome;
+beforeEach(() => channel.beat({ sessionIds: [], turnIds: [] }));
 
 test("a stopped session takes its scheduled turn from its snapshot, and is archived after its last trigger goes", async () => {
   const persona = must(
@@ -41,9 +42,7 @@ test("a stopped session takes its scheduled turn from its snapshot, and is archi
   run.ledger.record("Session", sessionId);
 
   const armAndStop = async (name: string, at: Date) => {
-    const offer = await channel.next("TurnOffer");
-    await channel.send({ type: "TurnClaim", turnId: offer.turnId, boxId: offer.boxId });
-    await channel.next("TurnClaimed");
+    const offer = await claimTurn(channel);
     const trigger = must(
       await run.api.POST("/v1/triggers", {
         body: {
@@ -166,10 +165,7 @@ test("a start and a warm session that nobody names a model for both wait for a n
   );
 
   const newer = await enrolTestHost(run, "Open", "newer-host");
-  const newest = newer.dial(undefined, {
-    guestProtocolOldest: GuestProtocol.Oldest,
-    guestProtocolVersion: GuestProtocol.Version,
-  });
+  const newest = newer.dial();
   after(() => newest.close());
   const suspend = await channel.next("BoxSuspend");
   assert.deepEqual(
