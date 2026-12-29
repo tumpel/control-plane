@@ -82,7 +82,7 @@ export class CollectedWork {
   }
 
   add(workId: string, work: Work): void {
-    const name = work.type === "CallWebhook" || work.type === "SendPush" ? "CALLS" : "WORK";
+    const name = work.type === "WakeSubscription" ? "WORK" : "CALLS";
     this.storage().kv.put<Unsent>(`${unsentPrefix(name)}${workId}`, { workId, work });
   }
 

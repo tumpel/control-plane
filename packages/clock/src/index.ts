@@ -1,11 +1,12 @@
 import { WorkerEntrypoint, WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
-import { and, asc, eq, gt, lt } from "drizzle-orm";
+import { and, asc, eq, gt, lte, ne } from "drizzle-orm";
 import { backoff } from "../../control-plane/src/backoff.ts";
 import { nextCronMoment } from "../../control-plane/src/cron.ts";
 import { clockSchedules } from "../../control-plane/src/db/central-schema.ts";
 import { centralDb } from "../../control-plane/src/db/client.ts";
-import { newOrderedId } from "../../control-plane/src/id.ts";
+import { newId } from "../../control-plane/src/id.ts";
 import type {
+  CancelInput,
   Schedule,
   ScheduleInput,
   ScheduleKey,
@@ -17,6 +18,7 @@ import type {
 } from "./contract.ts";
 
 type RingParams = ScheduleKey & { ringId: string; nextAt: string };
+type Stored = CancelInput & { timing: ScheduleWhen; work: string; nextAt: string };
 
 interface Env {
   DB: D1Database;
@@ -29,6 +31,7 @@ const ALREADY_STARTED = 10405;
 const USUAL_STORE_MS = 1_000;
 const LONGEST_STORE_MS = 60_000;
 const ACCEPT_TIMEOUT_MS = 10_000;
+const CANCELLED = "null";
 const TEN_TRIES = {
   retries: {
     limit: 9,
@@ -37,9 +40,6 @@ const TEN_TRIES = {
   },
   timeout: "30 seconds",
 } as const;
-
-const nextMoment = (timing: ScheduleWhen, after: number): string =>
-  timing.kind === "At" ? new Date(timing.at).toISOString() : nextCronMoment(timing, after);
 
 const startRing = async (env: Env, ring: RingParams): Promise<void> => {
   const id = `${ring.ringId}-${Date.parse(ring.nextAt)}`;
@@ -54,35 +54,41 @@ const isSchedule = ({ tenantId, name }: ScheduleKey) =>
 const isRingOf = (ring: RingParams) => and(isSchedule(ring), eq(clockSchedules.ringId, ring.ringId));
 
 export class Clock extends WorkerEntrypoint<Env> {
-  async schedule({ tenantId, name, timing, work }: ScheduleInput): Promise<Schedule | ScheduleRefused> {
-    const ringId = newOrderedId();
-    let nextAt: string;
+  async schedule({ tenantId, name, timing, work, dueAt, change }: ScheduleInput): Promise<Schedule | ScheduleRefused> {
     try {
-      nextAt = nextMoment(timing, Date.now());
+      if (timing.kind === "Cron") nextCronMoment(timing, Date.now());
     } catch (error) {
       return { kind: "ScheduleRefused", detail: `${name} has no next moment: ${String(error)}` };
     }
-    const ring = { ringId, nextAt };
-    const stored = { timing: JSON.stringify(timing), work: JSON.stringify(work), ...ring };
-    const accepted = startRing(this.env, { tenantId, name, ...ring }).then(() =>
-      centralDb(this.env.DB)
+    const nextAt = new Date(dueAt).toISOString();
+    await this.store({ tenantId, name, change, timing, work: JSON.stringify(work), nextAt });
+    return { tenantId, name, timing, nextAt };
+  }
+
+  async cancel(cancelled: CancelInput): Promise<void> {
+    const at = new Date(Date.now() + LONGEST_STORE_MS).toISOString();
+    await this.store({ ...cancelled, timing: { kind: "At", at }, work: CANCELLED, nextAt: at });
+  }
+
+  private async store({ tenantId, name, change, timing, work, nextAt }: Stored): Promise<void> {
+    const ring = { ringId: newId(), nextAt };
+    const stored = { timing: JSON.stringify(timing), work, change, ...ring };
+    const accepted = startRing(this.env, { tenantId, name, ...ring }).then(async () => {
+      const written = await centralDb(this.env.DB)
         .insert(clockSchedules)
         .values({ tenantId, name, ...stored })
         .onConflictDoUpdate({
           target: [clockSchedules.tenantId, clockSchedules.name],
           set: stored,
-          setWhere: lt(clockSchedules.ringId, ringId),
-        }),
-    );
+          setWhere: lte(clockSchedules.change, change),
+        })
+        .returning({ name: clockSchedules.name });
+      if (written.length === 0) throw new Error(`${name} already has a newer change than ${change}`);
+    });
     const tooLate = scheduler.wait(ACCEPT_TIMEOUT_MS).then(() => {
       throw new Error(`${name} was not stored within ${ACCEPT_TIMEOUT_MS} ms. Schedule it again.`);
     });
     await Promise.race([accepted, tooLate]);
-    return { tenantId, name, timing, nextAt };
-  }
-
-  async cancel(key: ScheduleKey): Promise<void> {
-    await centralDb(this.env.DB).delete(clockSchedules).where(isSchedule(key));
   }
 
   async list({ tenantId, after, limit = PAGE_LIMIT }: ScheduleListInput): Promise<SchedulePage> {
@@ -90,7 +96,11 @@ export class Clock extends WorkerEntrypoint<Env> {
       .select()
       .from(clockSchedules)
       .where(
-        and(eq(clockSchedules.tenantId, tenantId), after === undefined ? undefined : gt(clockSchedules.name, after)),
+        and(
+          eq(clockSchedules.tenantId, tenantId),
+          ne(clockSchedules.work, CANCELLED),
+          after === undefined ? undefined : gt(clockSchedules.name, after),
+        ),
       )
       .orderBy(asc(clockSchedules.name))
       .limit(limit + 1);
@@ -118,7 +128,7 @@ export class Ring extends WorkflowEntrypoint<Env, RingParams> {
         return null;
       }
       const timing: ScheduleWhen = JSON.parse(row.timing);
-      const following = timing.kind === "At" ? null : nextMoment(timing, Math.max(Date.now(), Date.parse(nextAt)));
+      const following = timing.kind === "At" ? null : nextCronMoment(timing, Math.max(Date.now(), Date.parse(nextAt)));
       return { work: row.work, following };
     });
     if (due === null) return;
@@ -129,7 +139,7 @@ export class Ring extends WorkflowEntrypoint<Env, RingParams> {
         await this.env.WORK.send({ workId: `${name}/${nextAt}`, tenantId, work: JSON.parse(work) });
       });
     if (following === null) {
-      await callBack();
+      if (work !== CANCELLED) await callBack();
       await step.do("forget the schedule", TEN_TRIES, async () => {
         await db.delete(clockSchedules).where(isRingOf(ring));
       });

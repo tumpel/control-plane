@@ -1132,10 +1132,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     (sessionIds) => this.settleRest(sessionIds),
     (before, session) => this.sessionStored(before, session),
   );
-  protected readonly clock = new ClockNotes(
-    () => this.ctx.storage,
-    (workId, work) => this.work.add(workId, work),
-  );
+  protected readonly clock = new ClockNotes(() => this.ctx.storage);
   protected readonly refusedTurns = new Map<string, Set<string>>();
 
   protected abstract settleRest(sessionIds: string[]): void;

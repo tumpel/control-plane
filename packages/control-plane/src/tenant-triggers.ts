@@ -851,8 +851,8 @@ export abstract class TenantTriggers extends TenantWebhooks {
     check: (trigger: Trigger) => Outcome<HarnessCatalogEntry>,
     ring?: Ring,
   ): Promise<void> {
-    const due = this.armedSchedules({ dueBy: new Date(now).toISOString(), only: ring?.only }).sort((a, b) =>
-      a.dueAt === b.dueAt ? a.triggerId.localeCompare(b.triggerId) : a.dueAt.localeCompare(b.dueAt),
+    const due = this.armedSchedules({ dueBy: ring?.dueAt ?? new Date(now).toISOString(), only: ring?.only }).sort(
+      (a, b) => (a.dueAt === b.dueAt ? a.triggerId.localeCompare(b.triggerId) : a.dueAt.localeCompare(b.dueAt)),
     );
     for (const row of due) {
       const trigger = this.getTrigger(tenantId, row.triggerId);
@@ -979,7 +979,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       const sessionId = this.startedFor({ triggerId: trigger.triggerId, deliveryId });
       return sessionId === null ? { kind: "NotFound" } : { kind: "Repeated", sessionId };
     }
-    if (begun.kind === "Unplaced") tryAgainLater(ring, begun);
+    if (begun.kind === "Unplaced" || begun.kind === "Draining") tryAgainLater(ring, begun);
     const started = placed(begun, entry.harness);
     if (started.ok) return { kind: "Started", started: started.value };
     return this.refuseFire(trigger, origin, refusalOf(started), now);
@@ -1084,6 +1084,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (remove || when.kind === "At") return this.deleteTrigger(triggerId);
     const dueAt = nextScheduleDue(when, now);
     const lastRun = { dueAt: deliveryId, firedAt: now };
+    if (this.clock.untold({ type: "TriggerDue", triggerId })) this.noteSchedule(triggerId, { when, dueAt });
     if (wake !== null) {
       updateWakeSchedule(db, wake, { dueAt, details: ran ? { lastRun } : {} });
       return true;

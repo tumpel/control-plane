@@ -138,7 +138,13 @@ import {
   type SupervisorUpdates,
   supervisorUpdatesByHost,
 } from "./supervisor-updates";
-import { armLaterTenantAlarm, epochMillis, PLATFORM_ALARM_RETRY_LIMIT, ringTenantAlarm } from "./tenant-alarm.ts";
+import {
+  armLaterTenantAlarm,
+  armTenantAlarm,
+  epochMillis,
+  PLATFORM_ALARM_RETRY_LIMIT,
+  ringTenantAlarm,
+} from "./tenant-alarm.ts";
 import {
   serveTenantRequest,
   type TenantHandlers,
@@ -148,7 +154,7 @@ import {
   type TenantResponse,
   type TenantResult,
 } from "./tenant-api.ts";
-import { clockUntold, type Ring, tryAgainLater } from "./tenant-due.ts";
+import { type Ring, tryAgainLater } from "./tenant-due.ts";
 import { eventCursor, type ListEventsInput, type Listed, latestSignals, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import {
@@ -305,9 +311,10 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
       await this.holdDataKey();
       await this.sealPlaintext();
       this.savedUsage = (await this.ctx.storage.get<SavedCounter[]>(USAGE_KEY)) ?? [];
-      await this.armAlarm();
       for (const hostId of this.work.movedHosts()) this.handOverHost(hostId);
       if (this.clock.keepsHostless()) this.handOverHostless(this.tenantName());
+      await this.armUntold();
+      await this.armAlarm();
       if (boot.kind !== "Finished") return;
       await ringTenantAlarm(this.ctx.storage, Date.now());
       await closeRun(this.ctx.storage, this.env.STORE, boot.run);
@@ -339,7 +346,10 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
     this.takeLifecycleAlarmDirty();
     this.takePushDirty();
     this.ctx.waitUntil(this.deliverPushes(tenantId));
-    await this.finish();
+    await this.finish().catch(async () => {
+      await this.clock.takeUntold(now, (work, dueAt) => this.takeDue(tenantId, work, dueAt, false));
+      await this.finish();
+    });
     await queueSnapshotDeletions(this.ctx.storage, this.env.SESSION_ARCHIVE, tenantId, Date.now());
     await this.armAlarm();
   }
@@ -860,16 +870,14 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
 
   private async runOperation(request: TenantRequest): Promise<TenantResponse> {
     const admits = request.operation === "admit";
-    const noted = this.clock.noted();
     if (!admits) this.expireSubscriptions(Date.now());
     const response = await serveTenantRequest(request, this.operations, () => this.resetOntoDeployedCode());
     await this.meterUsage(null);
     try {
-      if (!admits || this.eventsAppended || this.clock.untold()) await this.finish();
+      if (!admits || this.eventsAppended || this.clock.owesClock()) await this.finish();
     } catch (error: unknown) {
       if (!(error instanceof WorkUnsent)) throw error;
       if (this.sentByQueueHost(request)) return { result: { unprocessed: error.message } };
-      if (this.clock.noted() > noted && clockUntold(error)) throw error;
       console.error(`WorkUnsent: tenant ${this.tenantName()} sends it again at its next call: ${error.message}`);
     }
     return response;
@@ -884,8 +892,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
       const wasBehind = this.work.takesFrom(hostId);
       this.work.setDoor(hostId, door);
       if (door !== undefined && !wasBehind) this.handOverHost(hostId);
+      await this.tellClock(this.tenantName());
       await this.armAlarm();
-      await this.clock.tell(this.env.CLOCK, this.tenantName());
     });
   }
 
@@ -899,14 +907,15 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
     this.noteKeyReads();
   }
 
-  async due(work: DueWork, lastTry: boolean): Promise<void> {
+  async due(work: DueWork, dueAt: string, lastTry: boolean): Promise<void> {
     await this.serveWork("due", async () => {
-      await this.takeDue(this.tenantName(), work, lastTry, Date.now());
+      await this.takeDue(this.tenantName(), work, dueAt, lastTry);
       await this.finish();
     });
   }
 
-  private async takeDue(tenantId: string, work: DueWork, lastTry: boolean, now: number): Promise<void> {
+  private async takeDue(tenantId: string, work: DueWork, dueAt: string, lastTry: boolean): Promise<void> {
+    const now = Math.max(Date.now(), Date.parse(dueAt));
     if ((work.type === "TriggerDue" || work.type === "KeyReadDue") && !this.clock.keepsHostless())
       return this.clock.cancel(work);
     switch (work.type) {
@@ -914,14 +923,15 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
         if (this.getTrigger(tenantId, work.triggerId) === null) return this.clock.cancel(work);
         return this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now), {
           only: work.triggerId,
+          dueAt,
           lastTry,
         });
       case "SessionStepDue":
         return this.takeDueSteps(tenantId, now, work.sessionId);
       case "ResendDue":
-        return this.resendDue(tenantId, now, { only: work.sessionId, lastTry });
+        return this.resendDue(tenantId, now, { only: work.sessionId, dueAt, lastTry });
       case "LimitWakeDue":
-        return this.wakeDue(tenantId, now, { only: work.sessionId, lastTry });
+        return this.wakeDue(tenantId, now, { only: work.sessionId, dueAt, lastTry });
       case "SubscriptionDue":
         return this.expireSubscriptions(now, work.subscriptionId);
       case "HostDrainDue":
@@ -989,9 +999,20 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
     const judged = this.takeTurnsToJudge();
     if (judged.length > 0) this.ctx.waitUntil(this.judgeTurns(tenantId, judged));
     await Promise.all([
-      this.clock.tell(this.env.CLOCK, tenantId).finally(() => this.work.send(this.env, tenantId)),
+      this.tellClock(tenantId).finally(() => this.work.send(this.env, tenantId)),
       this.clock.keepsHostless() ? this.sendDeletions(tenantId) : undefined,
     ]);
+  }
+
+  private async tellClock(tenantId: string): Promise<void> {
+    await this.clock.tell(this.env.CLOCK, tenantId).catch(async (error: unknown) => {
+      await this.armUntold();
+      throw error;
+    });
+  }
+
+  private armUntold(): Promise<void> {
+    return armTenantAlarm(this.ctx.storage, this.clock.untoldMoments());
   }
 
   private async settleHostless(tenantId: string): Promise<void> {

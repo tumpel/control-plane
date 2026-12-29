@@ -3,7 +3,6 @@ import { BodyRefused, problem } from "./http";
 import { RateLimited, secondsUntil } from "./rate-limit.ts";
 import { storageFailed } from "./storage.ts";
 import { TenantLimited, TenantSkew, tenantSkewed } from "./tenant-api.ts";
-import { clockUntold } from "./tenant-due.ts";
 
 export const requestFailed = (error: unknown): Response => {
   if (error instanceof BodyRefused) return error.response;
@@ -38,19 +37,6 @@ export const requestFailed = (error: unknown): Response => {
         code: "StorageFailed",
         title: "Object storage failed",
         detail: `object storage failed: ${error.message}`,
-        fix: "Try again in a minute; read the resource before you send a create again",
-      },
-      { "retry-after": "30" },
-    );
-  }
-  if (clockUntold(error)) {
-    console.error(error.message);
-    return problem(
-      503,
-      {
-        code: "UnexpectedFault",
-        title: "The clock did not answer",
-        detail: "the change is stored, but the clock did not take the time at which its work is due",
         fix: "Try again in a minute; read the resource before you send a create again",
       },
       { "retry-after": "30" },

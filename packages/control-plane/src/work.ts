@@ -6,14 +6,11 @@ import type {
   OutsideCallEndSchema,
   OutsideCallSchema,
   OutsideWorkSchema,
-  ScheduleInputSchema,
-  ScheduleKeySchema,
-  ScheduleRefusedSchema,
-  ScheduleSchema,
   WakeSubscriptionSchema,
   WorkMessageSchema,
 } from "@tumpel/internal";
 import type { z } from "zod";
+import type { CancelInput, Schedule, ScheduleInput, ScheduleRefused } from "../../clock/src/contract.ts";
 import type { HostOrder, OrderAnswer, TurnReady } from "./channel/protocol.ts";
 
 export type WorkMessage = z.infer<typeof WorkMessageSchema>;
@@ -40,14 +37,12 @@ export interface TenantWork {
   wakeSubscription(work: WakeSubscription): Promise<void>;
   outsideCall(work: OutsideWork): Promise<OutsideCall | NothingToDo>;
   outsideCallEnded(ended: OutsideCallEnd): Promise<void>;
-  due(work: DueWork, lastTry: boolean): Promise<void>;
+  due(work: DueWork, dueAt: string, lastTry: boolean): Promise<void>;
 }
 
 export interface Clock {
-  schedule(
-    input: z.infer<typeof ScheduleInputSchema>,
-  ): Promise<z.infer<typeof ScheduleSchema> | z.infer<typeof ScheduleRefusedSchema>>;
-  cancel(key: z.infer<typeof ScheduleKeySchema>): Promise<void>;
+  schedule(input: ScheduleInput): Promise<Schedule | ScheduleRefused>;
+  cancel(cancelled: CancelInput): Promise<void>;
 }
 
 export const taken = (end: CallEnd): boolean => end.kind === "Answered" && end.status >= 200 && end.status < 300;

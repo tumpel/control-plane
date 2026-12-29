@@ -4,27 +4,38 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
+import type { D1Database } from "@cloudflare/workers-types/index.ts";
 import { TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
-import { type Channel, dial, type HostLine, type HostMessage } from "../../control-plane-test/test/channel.ts";
+import {
+  type Channel,
+  dial,
+  type GuestRange,
+  type HostLine,
+  type HostMessage,
+} from "../../control-plane-test/test/channel.ts";
+import { linkInstallation, storeApp } from "../src/github-store.ts";
 import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
 import { keyStoreOf } from "../src/key-store.ts";
 import { personaFileKey } from "../src/persona-files.ts";
-import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
+import { baseManifestKey, CURRENT_RELEASE_KEY, kernelKey, rootfsKey } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { mintTurnToken, TURN_TOKEN_SIGNING_PURPOSE } from "../src/turn-token.ts";
 import type { DueWork, TenantWork, WorkMessage } from "../src/work.ts";
-import { localRelease } from "./release.ts";
+import { listenGitHubStub } from "./github-stub.ts";
+import { localBaseManifest, localRelease } from "./release.ts";
 import { vapidSecrets, vapidVars } from "./vapid.ts";
 
+export type Told = { name: string; dueAt?: string; cron?: string; work?: DueWork };
+
 type LocalEnv = {
-  DB: { prepare(query: string): { run(): Promise<unknown> } };
+  DB: D1Database;
   TENANT: {
     getByName(name: string): TenantWork & {
       handle(request: object): Promise<object>;
       failNext(failure: "Depth" | "Read" | "Lookup" | "Queue" | "Clock", failures?: number): Promise<void>;
       takeQueued(): Promise<WorkMessage[]>;
-      takeTold(): Promise<{ name: string; at?: string; cron?: string; work?: DueWork }[]>;
+      takeTold(): Promise<Told[]>;
       ringForReal(): Promise<void>;
       takeDeletionDelays(): Promise<(number | undefined)[]>;
       alarmAt(): Promise<number | null>;
@@ -60,6 +71,7 @@ export type Address = {
   headers?: Record<string, string>;
   line?: HostLine;
   protocolVersion?: number;
+  guestProtocol?: GuestRange;
 };
 
 type Session = { sessionId: string; state: string; boxMemoryMib: number };
@@ -96,6 +108,8 @@ arbiterServer.unref();
 arbiterServer.on("connection", (socket) => socket.unref());
 const arbiterOrigin = `http://127.0.0.1:${(arbiterServer.address() as AddressInfo).port}`;
 
+const { origin: gitHub } = await listenGitHubStub();
+
 const SUPERVISOR_API_HOST = "localhost";
 const root = fileURLToPath(new URL("..", import.meta.url));
 const config = unstable_readConfig({ config: `${root}/wrangler.jsonc` });
@@ -116,6 +130,7 @@ export const harness = createTestHarness({
         ...vapidVars,
         API_ORIGIN: "http://api.localhost",
         DASHBOARD_ORIGIN: "http://dashboard.localhost",
+        GITHUB_API_ORIGIN: gitHub,
         SYSTEM_ONE_BASE: { TypeSafe: arbiterOrigin, OpenRouter: arbiterOrigin },
         TUMPEL_SETTINGS: { ...(config.vars.TUMPEL_SETTINGS as object), arbiterCallSeconds: 2 },
       },
@@ -315,10 +330,23 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
   };
 };
 
-export const publish = (release: object | string): Promise<unknown> =>
-  env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify(release)));
+const putRelease = (key: string, value: object | string): Promise<unknown> =>
+  env.RELEASES.put(key, new TextEncoder().encode(JSON.stringify(value)));
+
+export const publish = (release: object | string): Promise<unknown> => putRelease(CURRENT_RELEASE_KEY, release);
 
 await publish(localRelease());
+
+export const openRepositories = async (tenantId: string): Promise<void> => {
+  const app = await (await fetch(`${gitHub}/app-manifests/code/conversions`, { method: "POST" })).json();
+  await storeApp(env.DB, keyStoreOf({ SECRETS_KEK }), app, null, 1);
+  await linkInstallation(env.DB, tenantId, { id: 2001, account: { id: 1001, login: "local-user", type: "User" } }, 1);
+  for (const base of localRelease().bases) {
+    await putRelease(baseManifestKey(base), localBaseManifest());
+    await putRelease(rootfsKey(base), {});
+    await putRelease(kernelKey(base), {});
+  }
+};
 
 export const turnRequests = async (tenantId: string, id: string, now: number, turnId = id) => {
   const principalId = `person-${tenantId}`;

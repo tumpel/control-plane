@@ -3,10 +3,11 @@ import { after, before, test } from "node:test";
 import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createTestHarness, type TestHarness } from "wrangler";
+import { nextCronMoment } from "../../control-plane/src/cron.ts";
 import type {
+  CancelInput,
   Schedule,
   ScheduleInput,
-  ScheduleKey,
   ScheduleListInput,
   SchedulePage,
   ScheduleRefused,
@@ -15,7 +16,7 @@ import type {
 
 interface Clock {
   schedule(input: ScheduleInput): Promise<Schedule | ScheduleRefused>;
-  cancel(key: ScheduleKey): Promise<void>;
+  cancel(cancelled: CancelInput): Promise<void>;
   list(input: ScheduleListInput): Promise<SchedulePage>;
 }
 
@@ -83,6 +84,16 @@ before(async () => {
 
 after(() => harness?.close());
 
+type Asked = Omit<ScheduleInput, "change" | "dueAt"> & Partial<Pick<ScheduleInput, "change" | "dueAt">>;
+
+let changes = 0;
+const nextChange = (): string => String(++changes).padStart(9, "0");
+const asked = (input: Asked): ScheduleInput => ({
+  change: nextChange(),
+  ...input,
+  dueAt: input.dueAt ?? (input.timing.kind === "At" ? input.timing.at : nextCronMoment(input.timing, Date.now())),
+});
+
 const work = (triggerId: string) => ({ type: "TriggerDue" as const, triggerId });
 
 const messagesOf = async (name: string): Promise<{ message: WorkMessage; readAt: number }[]> => {
@@ -98,8 +109,8 @@ const firstMessageOf = async (name: string): Promise<{ message: WorkMessage; rea
   return firstMessageOf(name);
 };
 
-const scheduled = async (input: ScheduleInput): Promise<Schedule> => {
-  const answer = await clock.schedule(input);
+const scheduled = async (input: Asked): Promise<Schedule> => {
+  const answer = await clock.schedule(asked(input));
   assert.ok("nextAt" in answer, JSON.stringify(answer));
   return answer;
 };
@@ -130,7 +141,8 @@ test("a replaced schedule calls back only with the new work, a cancelled one nev
   await scheduled({ ...input, timing: { kind: "At", at } });
   await scheduled({ ...input, name: "cancelled", timing: { kind: "At", at } });
   await scheduled({ ...input, timing: { kind: "At", at: passed }, work: work("new") });
-  await clock.cancel({ tenantId: "tenant", name: "cancelled" });
+  await clock.cancel({ tenantId: "tenant", name: "cancelled", change: nextChange() });
+  assert.ok(!(await namesListed()).includes("cancelled"));
 
   await scheduled({ ...input, name: "last", timing: { kind: "At", at: new Date(Date.now() + 2500).toISOString() } });
   await firstMessageOf("last");
@@ -141,14 +153,42 @@ test("a replaced schedule calls back only with the new work, a cancelled one nev
   assert.deepEqual(await messagesOf("cancelled"), []);
 });
 
-test("a request that the clock got before a newer one never takes its place", async () => {
-  const input = { tenantId: "tenant", name: "ordered", work: work("ordered") };
-  await scheduled({ ...input, timing: { kind: "At", at: "2031-01-01T00:00:00.000Z" } });
-  await inside.DB.prepare("UPDATE clock_schedules SET ring_id = 'f' || ring_id WHERE name = 'ordered'").run();
-  await scheduled({ ...input, timing: { kind: "At", at: "2030-01-01T00:00:00.000Z" } });
-  const { items } = await clock.list({ tenantId: "tenant" });
-  assert.equal(items.find(({ name }) => name === "ordered")?.nextAt, "2031-01-01T00:00:00.000Z");
-  await clock.cancel({ tenantId: "tenant", name: "ordered" });
+test("the newest change of a caller stands, also when an older one arrives after it", async () => {
+  const at = new Date(Date.now() + 1500).toISOString();
+  const kept = { tenantId: "tenant", name: "kept-schedule", timing: { kind: "At" as const, at }, work: work("newest") };
+  const gone = { ...kept, name: "gone-schedule" };
+  const [older, newer] = [nextChange(), nextChange()];
+  await scheduled({ ...kept, change: newer });
+  await clock.cancel({ tenantId: "tenant", name: gone.name, change: newer });
+
+  await assert.rejects(
+    async () => clock.cancel({ tenantId: "tenant", name: kept.name, change: older }),
+    /newer change/,
+  );
+  await assert.rejects(async () => scheduled({ ...kept, work: work("older"), change: older }), /newer change/);
+  await assert.rejects(async () => scheduled({ ...gone, change: older }), /newer change/);
+
+  assert.deepEqual((await firstMessageOf(kept.name)).message.work, work("newest"));
+  assert.deepEqual(await messagesOf(gone.name), []);
+  assert.ok(!(await namesListed()).includes(gone.name));
+});
+
+test("a schedule of a tenant that does not exist is not stored", async () => {
+  const timing = { kind: "At" as const, at: "2031-01-01T00:00:00.000Z" };
+  await assert.rejects(async () => scheduled({ tenantId: "nobody", name: "lost", timing, work: work("lost") }));
+  assert.deepEqual((await clock.list({ tenantId: "nobody" })).items, []);
+});
+
+test("a Cron schedule whose first moment has passed calls back at once for that moment and goes on from now", async () => {
+  const timing = { kind: "Cron" as const, expression: "0 0 1 1 *", timeZone: "UTC" };
+  const missed = "2020-01-01T00:00:00.000Z";
+  await scheduled({ tenantId: "tenant", name: "passed", timing, dueAt: missed, work: work("passed") });
+  assert.equal((await firstMessageOf("passed")).message.workId, `passed/${missed}`);
+  const following = async () =>
+    (await clock.list({ tenantId: "tenant" })).items.find(({ name }) => name === "passed")?.nextAt;
+  while ((await following()) === missed) await pause(50);
+  assert.equal(await following(), nextCronMoment(timing, Date.now()));
+  await clock.cancel({ tenantId: "tenant", name: "passed", change: nextChange() });
 });
 
 test("after a gap a Cron schedule calls back once and goes on from now", async () => {
@@ -176,7 +216,9 @@ test("a schedule without a next moment is refused, and a list goes on after its 
     ["0 0 * * *", "Mars/Base"],
   ] as const) {
     const timing = { kind: "Cron" as const, expression, timeZone };
-    const answer = await clock.schedule({ tenantId: "tenant", name: "refused", timing, work: work("refused") });
+    const answer = await clock.schedule(
+      asked({ tenantId: "tenant", name: "refused", timing, dueAt: "2031-01-01T00:00:00Z", work: work("refused") }),
+    );
     assert.equal("kind" in answer && answer.kind, "ScheduleRefused");
   }
 
@@ -194,11 +236,9 @@ test("a replacement whose ring does not start fails its caller and leaves the ea
   await scheduled({ ...key, timing: { kind: "At", at }, work: work("kept") });
   await assert.rejects(
     async () =>
-      reader.REFUSING_CLOCK.schedule({
-        ...key,
-        timing: { kind: "At", at: "2030-01-01T00:00:00Z" },
-        work: work("unstarted"),
-      }),
+      reader.REFUSING_CLOCK.schedule(
+        asked({ ...key, timing: { kind: "At", at: "2030-01-01T00:00:00Z" }, work: work("unstarted") }),
+      ),
     /did not start: internal error \(10001\)/,
   );
   assert.deepEqual((await firstMessageOf("kept")).message, {

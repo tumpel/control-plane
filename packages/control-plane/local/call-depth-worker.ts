@@ -1,4 +1,3 @@
-import { nextCronMoment } from "../src/cron.ts";
 import { HostChannel as LiveHostChannel, Tenant as LiveTenant } from "../src/index.ts";
 import type { Clock, WorkMessage } from "../src/work.ts";
 
@@ -17,7 +16,7 @@ let passed = 0;
 Date.now = () => wallClock() + passed;
 
 type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Clock";
-type Told = { name: string; at?: string; cron?: string; work?: WorkMessage["work"] };
+type Told = { name: string; dueAt?: string; cron?: string; work?: WorkMessage["work"] };
 type Step = "Lookup" | "Fleet" | "Wake";
 type Reset = { messageType: string; when: "Before" | "After" };
 
@@ -154,11 +153,10 @@ export class Tenant extends LiveTenant {
     });
     const CLOCK: Clock = {
       schedule: async (input) => {
-        const { tenantId, name, timing, work } = input;
-        tell({ name, work, ...(timing.kind === "At" ? { at: timing.at } : { cron: timing.expression }) });
+        const { tenantId, name, timing, work, dueAt } = input;
+        tell({ name, work, dueAt, ...(timing.kind === "At" ? {} : { cron: timing.expression }) });
         if (this.ringsForReal) return env.CLOCK.schedule(input);
-        const nextAt = timing.kind === "At" ? timing.at : nextCronMoment(timing, Date.now());
-        return { tenantId, name, timing, nextAt };
+        return { tenantId, name, timing, nextAt: dueAt };
       },
       cancel: async (key) => {
         tell({ name: key.name });

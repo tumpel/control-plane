@@ -22,6 +22,7 @@ export const clockSchedules = sqliteTable(
     work: text("work").notNull(),
     ringId: text("ring_id").notNull(),
     nextAt: text("next_at").notNull(),
+    change: text("change").notNull().default(sql`''`),
   },
   (table) => [primaryKey({ columns: [table.tenantId, table.name] })],
 );
