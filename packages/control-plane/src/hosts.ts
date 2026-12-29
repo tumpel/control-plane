@@ -329,7 +329,7 @@ export const markHostRevoked = async (
   await centralDb(database)
     .update(hostsTable)
     .set({ state: "Revoked", updatedAt: laterThan(now) })
-    .where(and(eq(hostsTable.hostId, hostId), eq(hostsTable.tenantId, tenantId), ne(hostsTable.state, "Revoked")));
+    .where(and(eq(hostsTable.hostId, hostId), eq(hostsTable.tenantId, tenantId)));
 };
 
 export const revokeHost = async (

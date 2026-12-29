@@ -618,7 +618,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     this.refusedTurns.delete(hostId);
     const { kv } = this.ctx.storage;
     const key = `${RELEASED}${hostId}`;
-    if (this.roomWaits().length > 0 && kv.get(key) === undefined) kv.put<ReleaseCode>(key, code);
+    if (kv.get(key) === undefined && this.records.hasRoomWait()) kv.put<ReleaseCode>(key, code);
   }
 
   protected async hostAdmissionRaised(tenantId: string, hostId: string): Promise<void> {

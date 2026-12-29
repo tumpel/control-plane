@@ -102,10 +102,10 @@ export class HostLine {
       .map(({ asked, ...question }) => ({ ...question, boxId: JSON.parse(asked).boxId ?? undefined }));
   }
 
-  async prompts(hostId: string, turnIds: string[]): Promise<TurnReady["waiting"] | null> {
+  async prompts(hostId: string, turnIds: string[], since = Date.now()): Promise<TurnReady["waiting"] | null> {
     const read = { type: "LineRead" as const, turnIds: turnIds.slice(0, TURNS_PER_ORDER) };
-    const answer = await this.order(hostId, read, Date.now());
-    return answer.type === "LineTurns" ? answer.waiting : null;
+    const answer = await this.order(hostId, read, since);
+    return answer.type === "LineTurns" ? answer.waiting.filter(({ turnId }) => read.turnIds.includes(turnId)) : null;
   }
 
   take(turnIds: string[]): void {
@@ -114,10 +114,6 @@ export class HostLine {
 
   leave(turns: LineTurn[], since: number): void {
     this.take(turns.map(({ turnId }) => turnId));
-    this.tell(turns, since);
-  }
-
-  tell(turns: Pick<LineTurn, "turnId" | "hostId">[], since: number): void {
     this.left.push(...turns.map(({ turnId, hostId }) => ({ turnId, hostId, since })));
   }
 
@@ -160,7 +156,7 @@ export class HostLine {
   }
 
   async tellHosts(
-    storePrompts: (waiting: Extract<OrderAnswer, { type: "LineTurns" }>["waiting"]) => Promise<void>,
+    storePrompts: (waiting: TurnReady["waiting"]) => Promise<void>,
     only: string | undefined,
   ): Promise<void> {
     const left = this.left.filter(({ hostId }) => only === undefined || hostId === only);
@@ -171,9 +167,9 @@ export class HostLine {
         const turns = left.filter((turn) => turn.hostId === hostId && turn.since === since);
         for (let start = 0; start < turns.length; start += TURNS_PER_ORDER) {
           const turnIds = turns.slice(start, start + TURNS_PER_ORDER).map(({ turnId }) => turnId);
-          const read = await this.order(hostId, { type: "LineRead", turnIds }, since);
-          if (read.type !== "LineTurns") return;
-          await storePrompts(read.waiting);
+          const waiting = await this.prompts(hostId, turnIds, since);
+          if (waiting === null) return;
+          await storePrompts(waiting);
           await this.order(hostId, { type: "TurnStop", turnIds }, Date.now());
         }
       }),
