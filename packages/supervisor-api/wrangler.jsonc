@@ -5,7 +5,7 @@
   "compatibility_date": "2026-10-01",
   "workers_dev": true,
   "observability": { "enabled": true },
-  "vars": { "SIGNED_HOSTS": ["echo-proof"] },
+  "vars": { "SIGNED_HOSTS": ["echo-proof", "prodesk"] },
   "d1_databases": [
     {
       "binding": "DB",
@@ -26,7 +26,7 @@
   "ratelimits": [{ "name": "EDGE_GUARD", "namespace_id": "1005", "simple": { "limit": 30000, "period": 60 } }],
   "env": {
     "dev": {
-      "vars": { "SIGNED_HOSTS": ["echo-proof"] },
+      "vars": { "SIGNED_HOSTS": ["echo-proof", "prodesk"] },
       "d1_databases": [
         {
           "binding": "DB",
