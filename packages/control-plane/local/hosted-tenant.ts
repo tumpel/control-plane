@@ -6,7 +6,7 @@ import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
-import { type Channel, dial, type HostMessage } from "../../control-plane-test/test/channel.ts";
+import { type Channel, dial, type HostLine, type HostMessage } from "../../control-plane-test/test/channel.ts";
 import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
 import { keyStoreOf } from "../src/key-store.ts";
 import { personaFileKey } from "../src/persona-files.ts";
@@ -51,12 +51,18 @@ type Turn = {
   boxMemory?: { reservedMib: number; usedMib?: number };
 };
 
-export type Address = { origin?: string; headers?: Record<string, string> };
+export type Address = {
+  origin?: string;
+  headers?: Record<string, string>;
+  line?: HostLine;
+  protocolVersion?: number;
+};
 
 type Session = { sessionId: string; state: string; boxMemoryMib: number };
 
 export type Created = { kind: string; subscription?: { subscriptionId: string } };
 
+export const SETTINGS_DIGEST = "0".repeat(64);
 export const HOUR = 3_600_000;
 export const QUEUED = 16;
 export const RESULT = JSON.stringify({ type: "result", subtype: "success", is_error: false });
@@ -274,10 +280,10 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
   await store(
     "INSERT INTO persona_secret_sets (persona_id, secret_set_id) SELECT 'persona', secret_set_id FROM secret_sets",
   );
-  await env.STORE.put(personaFileKey(tenantId, "settings"), JSON.stringify({ model: "haiku" }));
+  await env.STORE.put(personaFileKey(tenantId, SETTINGS_DIGEST), JSON.stringify({ model: "haiku" }));
   await store(
     `INSERT INTO persona_files (persona_id, path, digest, size_bytes, created_at, updated_at)
-     VALUES ('persona', '.claude/settings.json', 'settings', 1, 1, 1)`,
+     VALUES ('persona', '.claude/settings.json', '${SETTINGS_DIGEST}', 1, 1, 1)`,
   );
   for (const hostId of hostIds) {
     await env.DB.prepare(

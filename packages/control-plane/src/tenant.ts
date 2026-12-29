@@ -32,6 +32,7 @@ import {
 import { z } from "zod";
 import { backoff, errorOf } from "./backoff.ts";
 import { turnFailureDetail } from "./bounded-detail.ts";
+import type { TurnReady } from "./channel/protocol.ts";
 import {
   idOf,
   type LimitClient,
@@ -613,7 +614,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
           take,
         );
       };
-      if (refused.kind === "Unplaced") return record(unplaced(refused.hosts, "send the turn again").problem);
+      if (refused.kind === "Unplaced")
+        return record(unplaced(refused.hosts, "send the turn again", refused.refusal).problem);
       if (!("hostId" in launch))
         throw new Error(`stranded send of session ${session.session_id} came without its host`);
       record(stranded({ sessionId: session.session_id, hostId: launch.hostId }, hosts, refused.missingTurnIds).problem);
@@ -863,9 +865,16 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
     await this.serveWork("hostDoor", async () => this.work.setDoor(hostId, door));
   }
 
+  async turnReady(hostId: string, ready: TurnReady): Promise<void> {
+    await this.serveWork("turnReady", async () => {
+      await this.turnReadyOn(this.tenantName(), hostId, ready);
+      await this.finish();
+    });
+  }
+
   async wakeSubscription({ subscriptionId }: WakeSubscription): Promise<void> {
     await this.serveWork("wakeSubscription", async () => {
-      this.wakeQueued(subscriptionId, Date.now());
+      await this.wakeQueued(this.tenantName(), subscriptionId, Date.now());
       await this.finish();
     });
   }
@@ -900,6 +909,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
 
   protected override async finish(): Promise<void> {
     const tenantId = this.tenantName();
+    await this.tellHosts();
+    await this.answerReadies(tenantId);
     await this.advanceDrains(tenantId, Date.now());
     await this.offerDue(tenantId);
     const subscriptionDirty = this.takeSubscriptionAlarmDirty();
@@ -1131,8 +1142,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
       sent: await this.steerTurn(tenantId, turnId, steer.prompt, now),
     }),
     listSteers: (input) => this.listSteers(input),
-    cancelTurn: ({ tenantId, turnId, cancelledBy, now }) => ({
-      cancelled: this.cancelTurn(tenantId, turnId, cancelledBy, now),
+    cancelTurn: async ({ tenantId, turnId, cancelledBy, now }) => ({
+      cancelled: await this.cancelTurn(tenantId, turnId, cancelledBy, now),
     }),
     archiveSession: async ({ tenantId, sessionId, now }) => ({
       archived: await this.archiveSession(tenantId, sessionId, now),
