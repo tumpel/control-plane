@@ -102,7 +102,7 @@ flowchart TB
 
 ### The control plane API
 
-This API serves the dashboard, the CLI, the MCP server and the sessions themselves. It checks who calls, has the tenant object make the change, and answers. People who watch a session get its events and transcript lines live. The API also takes the webhooks that GitHub and connectors send. Each one that matches a trigger gives a session a turn.
+This API serves the dashboard, the CLI and the sessions themselves. It checks who calls, has the tenant object make the change, and answers. The MCP server does the same at an endpoint of its own, with its own budget. People who watch a session get its events and transcript lines live. The API also takes the webhooks that GitHub and connectors send. Each one that matches a trigger gives a session a turn.
 
 Every request is finished when its answer goes out. A failure gives one message, and the person decides what comes next (tenet 1).
 
