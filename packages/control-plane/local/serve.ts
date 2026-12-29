@@ -89,6 +89,7 @@ const vars = {
   ACCESS_AUD: edge.audience,
   ACCESS_PROOF_COMMON_NAME: edge.clientId,
   API_ORIGIN: edge.origin,
+  SUPERVISOR_API_ORIGIN: supervisorApi.origin,
   DASHBOARD_ORIGIN: "http://dashboard.localhost",
   R2_STUB_ORIGIN: blockStore,
   GITHUB_API_ORIGIN: gitHub.origin,

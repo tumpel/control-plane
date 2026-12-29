@@ -45,6 +45,7 @@
     ]
   },
   "vars": {
+    "SUPERVISOR_API_ORIGIN": "https://tumpel-supervisor-api.matthijs-f49.workers.dev",
     "R2_BUCKET_NAME": "tumpel-sessions",
     "RELEASES_BUCKET_NAME": "tumpel-releases",
     "SESSION_ARCHIVE_QUEUE": "tumpel-session-archive-prod",
@@ -137,6 +138,7 @@
         ]
       },
       "vars": {
+        "SUPERVISOR_API_ORIGIN": "https://tumpel-supervisor-api-dev.matthijs-f49.workers.dev",
         "R2_BUCKET_NAME": "tumpel-sessions-dev",
         "RELEASES_BUCKET_NAME": "tumpel-releases-dev",
         "SESSION_ARCHIVE_QUEUE": "tumpel-session-archive-dev",

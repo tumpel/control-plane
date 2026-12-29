@@ -350,6 +350,7 @@ export interface Env extends SignerEnv, MetricSinkEnv {
   ISSUER_HOSTNAME: string;
   DASHBOARD_ORIGIN: string;
   API_ORIGIN: string;
+  SUPERVISOR_API_ORIGIN: string;
   DEPLOYED_COMMIT: string;
   GITHUB_API_ORIGIN: string;
   GITHUB_WEB_ORIGIN: string;
@@ -1554,7 +1555,8 @@ const handleMint = async (request: Request, url: URL, env: Env): Promise<Respons
   if (caller instanceof Response) return caller;
   const body = await parseBody(request, EnrolmentTokenMintSchema, "mint");
   if (!body.ok) return body.response;
-  return json(await mintEnrolmentToken(env.DB, caller, body.value.expiresInSeconds, url.origin, Date.now()));
+  const origins = { api: url.origin, supervisorApi: env.SUPERVISOR_API_ORIGIN };
+  return json(await mintEnrolmentToken(env.DB, caller, body.value.expiresInSeconds, origins, Date.now()));
 };
 
 const handleListEnrolmentTokens = async (request: Request, url: URL, env: Env): Promise<Response> => {
