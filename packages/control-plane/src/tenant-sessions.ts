@@ -5115,7 +5115,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const turnIds = waiting.map(({ turnId }) => turnId);
     await this.line.stored(turnIds);
     this.storePrompts(waiting);
-    const [turnId] = turnIds;
+    const rows = turnIds.map((each) => this.turnRow(each));
+    const given = rows.find((row) => row !== null && this.awaitsClaim(row, hostId, row.box_id));
+    const turnId = given?.turn_id ?? turnIds[0];
     if (turnId === undefined) throw new Error(`host ${hostId} asked for no turn of session ${sessionId}`);
     if (this.line.turn(turnId)?.hostId === hostId && !(await this.takeFromLine(tenantId, hostId, turnId, ready))) {
       if (this.sessionBusy(sessionId)) this.unansweredReadies.set(sessionId, { hostId, ready });

@@ -111,6 +111,7 @@ const SIGNED_HOSTS = [
   "restarted",
   "switches",
   "resteered",
+  "overtaken",
   "snapping",
   "signs",
   ...REVOKED_HOSTS,
