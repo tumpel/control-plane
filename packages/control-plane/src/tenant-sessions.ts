@@ -5171,14 +5171,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected async turnReadyOn(tenantId: string, hostId: string, ready: TurnReady): Promise<void> {
-    const { sessionId, waiting } = ready;
+    const { sessionId } = ready;
     this.unansweredReadies.delete(sessionId);
+    const { ofOthers } = await this.misaskedTurns(hostId, ready);
+    const waiting = ready.waiting.filter(({ turnId }) => !ofOthers.includes(turnId));
     const turnIds = waiting.map(({ turnId }) => turnId);
-    await this.line.stored(turnIds);
     await this.storePrompts(waiting);
-    const [turnId] = turnIds;
+    const rows = turnIds.map((each) => this.turnRow(each));
+    const given = rows.find((row) => row !== null && this.awaitsClaim(row, hostId, row.box_id));
+    const turnId = given?.turn_id ?? turnIds[0];
     if (turnId === undefined) throw new Error(`host ${hostId} asked for no turn of session ${sessionId}`);
-    if (this.line.turn(turnId)?.hostId === hostId && !(await this.takeFromLine(tenantId, hostId, turnId, ready))) {
+    const own = { ...ready, waiting };
+    if (this.line.turn(turnId)?.hostId === hostId && !(await this.takeFromLine(tenantId, hostId, turnId, own))) {
       if (this.sessionBusy(sessionId)) this.unansweredReadies.set(sessionId, { hostId, ready });
       return;
     }
@@ -5793,7 +5797,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         this.line.of(turn.sessionId).filter((each) => each.turnId === turnId),
         now,
       );
-      if (turn.promptFile !== undefined) this.dropPrompts([turn.promptFile]);
       db.delete(queuedStartSends).where(eq(queuedStartSends.turnId, turnId)).run();
       const latest = db
         .select({ createdAt: max(queuedStartSends.createdAt) })
@@ -5805,7 +5808,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .run();
     }
     const cancelled = { ...turn, state: "Failed", reason: "Cancelled", detail, failedAt: iso(now), updatedAt: now };
-    return { kind: "Cancelled", turn: { ...TurnSchema.parse(cancelled), promptFile: turn.promptFile } };
+    return { kind: "Cancelled", turn: TurnSchema.parse(cancelled) };
   }
 
   protected async stopSession(

@@ -63,7 +63,7 @@ const deletionsOf = async (store: Store): Promise<string[]> => {
 
 const wakeSubscriptions = async (tenant: Awaited<ReturnType<typeof openJudged>>["tenant"]): Promise<void> => {
   for (const message of await tenant().takeQueued())
-    if (message.work.type === "WakeSubscription") await env.WORK.send(message);
+    if (message.work.type === "WakeSubscription") await tenant().wakeSubscription(message.work);
 };
 
 const filesOf = async (tenantId: string): Promise<string[]> =>
@@ -210,15 +210,9 @@ const queuedInFiles = async (t: TestContext, id: string) => {
   await runTurn("full", id, 16_000);
   t.after((await connect(id, ["full"])).close);
   const { sessionId } = await start({ prompt: "first" }, 10);
-  const [{ turnId } = assert.fail("nothing is queued")] = (await store(
-    "SELECT turn_id AS turnId FROM queued_starts",
-  )) as { turnId: string }[];
-  const send = { prompt: "second" };
-  const { sent } = (await call("sendTurn", { sessionId, send, caller: PERSON, hosts: [], now: 20 })) as {
-    sent: { turn: { turnId: string } };
-  };
+  await call("sendTurn", { sessionId, send: { prompt: "second" }, caller: PERSON, hosts: [], now: 20 });
   await moveToFiles(id, store);
-  return { call, store, sessionId, turnId, sentId: sent.turn.turnId };
+  return { call, sessionId };
 };
 
 const ENDINGS = {
@@ -236,19 +230,6 @@ for (const [ending, lastTurnOf] of Object.entries(ENDINGS)) {
     assert.deepEqual(await call("getSession", { sessionId }), { session: null });
   });
 }
-
-test("a cancelled turn of a queued start answers with the prompt in its file", async (t) => {
-  const { call, store, turnId, sentId } = await queuedInFiles(t, "cancels");
-  const cancel = async (each: string) => {
-    const answer = await call("cancelTurn", { turnId: each, cancelledBy: "a person", now: 30 });
-    return (answer as { cancelled: { turn: { prompt: string } } }).cancelled.turn.prompt;
-  };
-  assert.deepEqual([await cancel(sentId), await cancel(turnId)], ["second", "first"]);
-  assert.deepEqual(
-    await deletionsOf(store),
-    [sentId, turnId].map((each) => turnPromptKey("cancels", each)),
-  );
-});
 
 test("a waiting delivery holds the plan that its subscription has in a file, also after it is cancelled", async (t) => {
   const id = "planned";
@@ -269,28 +250,6 @@ test("a waiting delivery holds the plan that its subscription has in a file, als
     now: await tenant().pass(0),
   })) as { cancelled: { turn: { prompt: string } } };
   assert.equal(cancelled.turn.prompt, "The plan");
-});
-
-test("a session that is stopped while its wake is queued stays stopped until the next event", async (t) => {
-  const id = "halts";
-  const crew = await openJudged(t, id);
-  const { tenant, call, store, foreman, startJob, fail, turnsOf, sessionOf, channel, claimOffer } = crew;
-  const [first, second] = [await startJob(), await startJob()];
-  await moveToFiles(id, store);
-  await tenant().takeQueued();
-  await fail(first, new Date(await tenant().pass(0)).toISOString());
-  const turns = await turnsOf(foreman);
-  await call("stopSession", { sessionId: foreman, cancelledBy: "a person", now: await tenant().pass(0) });
-  await wakeSubscriptions(tenant);
-  assert.deepEqual([await turnsOf(foreman), (await sessionOf(foreman)).state], [turns, "Stopping"]);
-
-  const { boxId } = await channel().next("BoxTeardown");
-  await channel().send({ type: "BoxGone", boxId, sessionId: foreman });
-  await fail(second, new Date(await tenant().pass(0)).toISOString());
-  await wakeSubscriptions(tenant);
-  const heard = await claimOffer();
-  assert.equal(heard.sessionId, foreman);
-  for (const { turnId } of [first, second]) assert.ok(heard.prompt.includes(turnId));
 });
 
 test("a stop whose answer cannot be read has told the host", async (t) => {

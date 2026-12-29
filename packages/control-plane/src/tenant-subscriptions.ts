@@ -931,35 +931,27 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const inFile = row.prompt === "";
     if (!inFile && !this.usesQueue(aboutSessionId ?? row.sessionId))
       return this.deliverIfDue(subscriptionId, row.prompt, now);
-    if (!this.hasDelivery(row)) return null;
-    if (this.records.presentSession(row.sessionId).details.stoppedByPerson)
-      this.records.updateSession(row.sessionId, { details: { stoppedByPerson: false } });
-    this.work.add(`${subscriptionId}/${this.records.lastEventId()}`, { type: "WakeSubscription", subscriptionId });
+    if (this.hasDelivery(row))
+      this.work.add(`${subscriptionId}/${this.records.lastEventId()}`, { type: "WakeSubscription", subscriptionId });
     return null;
   }
 
   protected async wakeQueued(tenantId: string, subscriptionId: string, now: number): Promise<void> {
     const row = this.records.subscription(subscriptionId);
-    if (row === null || !this.owesDelivery(subscriptionId)) return;
+    if (row === null || !this.hasDelivery(row)) return;
     const session = toSessionRow(this.records.presentSession(row.sessionId));
     const { prompt } = await this.planOf(row);
     const line = await this.lineOf(tenantId, session, session);
-    const deliver = (): void =>
-      this.records.transaction(() => {
-        if (this.owesDelivery(subscriptionId)) this.deliverIfDue(subscriptionId, prompt, now);
-      });
-    if (line === null) return deliver();
+    if (line === null) {
+      this.records.transaction(() => this.deliverIfDue(subscriptionId, prompt, now));
+      return;
+    }
     const sender = { kind: "Subscription" as const, subscriptionId };
     const sent = await this.sendToLine(tenantId, line, session, { prompt }, sender, now, () => {
-      return this.owesDelivery(subscriptionId) ? null : { kind: "NotFound" };
+      const current = this.records.subscription(subscriptionId);
+      return current !== null && this.hasDelivery(current) ? null : { kind: "NotFound" };
     });
-    if (sent.kind === "Unplaced") deliver();
-  }
-
-  private owesDelivery(subscriptionId: string): boolean {
-    const row = this.records.subscription(subscriptionId);
-    if (row === null || !this.hasDelivery(row)) return false;
-    return !this.records.presentSession(row.sessionId).details.stoppedByPerson;
+    if (sent.kind === "Unplaced") this.records.transaction(() => this.deliverIfDue(subscriptionId, prompt, now));
   }
 
   private hasDelivery(row: SubscriptionRecord): boolean {
