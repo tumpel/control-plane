@@ -968,7 +968,11 @@ type QueuedAttempt = { session: SessionRow; start: QueuedStart; take: () => bool
 
 type QueuedSendRow = { turn_id: string; send: string; caller: string; created_at: number };
 
+type LostSend = TurnSend & { failure?: { reason: TurnFailureReason; detail: string; failedAt: string } };
+
 type QueuedRead = { session: Session; turns: Turn[] };
+
+const lostSend = ({ send }: QueuedSendRow): LostSend => JSON.parse(send);
 
 const startRow = (
   sessionId: string,
@@ -2363,7 +2367,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (failed === undefined) return;
       this.startEnded(failed.session_id, "SessionFailed", now);
       this.forgetFailedTries(turnId);
-      for (const failedId of [turnId, ...this.queuedSends(failed.session_id).map((send) => send.turn_id)]) {
+      const sends = this.queuedSends(failed.session_id).filter((send) => lostSend(send).failure === undefined);
+      for (const failedId of [turnId, ...sends.map((send) => send.turn_id)]) {
         this.appendTurnFailed(failed.session_id, failedId, reason, fullDetail, now, reasonAdvancesStreak(reason));
       }
     });
@@ -3164,7 +3169,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
     if (holds !== null) {
       await this.host(hostId).welcome(holds, await this.welcomeOrders(hostId, holds));
-      const steered = this.inFlightOn(hostId).filter((turn) => turn.state === "Running" && turn.takes_steers);
+      const steered = this.inFlightOn(hostId).filter(
+        (turn) => turn.state === "Running" && (turn.takes_steers || this.speaksLine(hostId)),
+      );
       await this.pushSteers(
         hostId,
         steered.map((turn) => turn.turn_id),
@@ -4531,7 +4538,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const row = this.queuedStartRow("session_id", sessionId);
     if (row === null) return null;
     const { input, tags, boxRetention, boxId, issue } = row.start;
-    const queuedTurn = (turnId: string, sender: SentBy, { prompt, goal }: TurnSend, createdAt: number): Turn =>
+    const startFailure =
+      row.failed_at === null
+        ? undefined
+        : { reason: row.failure_reason, detail: row.failure_detail, failedAt: row.failed_at };
+    const queuedTurn = (
+      turnId: string,
+      sender: SentBy,
+      { prompt, goal, failure = startFailure }: Omit<LostSend, "failure"> & { failure?: typeof startFailure },
+      createdAt: number,
+    ): Turn =>
       TurnSchema.parse({
         turnId,
         tenantId,
@@ -4543,16 +4559,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
         lineCount: 0,
         createdAt,
         updatedAt: createdAt,
-        ...(row.failed_at === null
-          ? { state: "Offered" }
-          : { state: "Failed", reason: row.failure_reason, detail: row.failure_detail, failedAt: row.failed_at }),
+        ...(failure === undefined ? { state: "Offered" } : { state: "Failed", ...failure }),
       });
     const first = queuedTurn(row.turn_id, input.startedBy, { prompt: input.start.prompt }, row.created_at);
     const queuedSends = this.queuedSends(sessionId);
     const sends = queuedSends.map((send) =>
-      queuedTurn(send.turn_id, JSON.parse(send.caller), JSON.parse(send.send), send.created_at),
+      queuedTurn(send.turn_id, JSON.parse(send.caller), lostSend(send), send.created_at),
     );
-    const turns = row.lined ? this.linedTurns(tenantId, sessionId, stale) : [first, ...sends];
+    const waiting = row.lined ? this.linedTurns(tenantId, sessionId, stale) : [first];
+    const turns = [...waiting, ...sends].sort((one, other) => one.createdAt - other.createdAt);
     const lastTurn = turns.at(-1) ?? first;
     const session = SessionSchema.parse({
       sessionId,
@@ -4857,8 +4872,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const waiting = this.line.on(hostId);
     if (waiting.length === 0) return;
     const kept = this.speaksLine(hostId) ? await this.line.kept(hostId, waiting) : [];
-    const lost = waiting.filter(({ turnId }) => !kept.includes(turnId) && this.line.turn(turnId) !== null);
+    if (kept === null)
+      return this.host(hostId).disconnect("the host did not say which turns wait in its line; it can connect again");
     const detail = `host ${await this.hostName(tenantId, hostId)} came back without this turn in its line, so the turn never ran; send it again`;
+    const lost = waiting.filter(({ turnId }) => !kept.includes(turnId) && this.line.turn(turnId) !== null);
     this.endLine(lost, "HostDropped", detail, Date.now());
   }
 
@@ -5062,6 +5079,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         this.fold(session.harness, this.presentTurnRow(turnId), true, rest);
       } else {
         const subscriptions = this.records.queuedSubscriptions(sessionId);
+        const sends = this.queuedSends(sessionId);
         const { queuedStarts } = tenantSchema;
         durableDb(this.ctx.storage, tenantSchema).delete(queuedStarts).where(eq(queuedStarts.turnId, turnId)).run();
         this.line.take([turnId]);
@@ -5069,6 +5087,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
         const prompted = { ...start.start, input: { ...input, start: { ...input.start, prompt: head.prompt } } };
         this.insertStart({ ...moved, ...runs }, turnId, prompted);
         this.fold(session.harness, this.markOffered(turnId), true, rest);
+        const started = this.records.presentSession(sessionId);
+        for (const lost of sends) {
+          const { failure, ...send } = lostSend(lost);
+          if (failure === undefined) continue;
+          const sender = JSON.parse(lost.caller);
+          this.newTurn(started, hostId, moved.box_id, send, lost.created_at, sender, lost.turn_id);
+          this.writeTurnFailure(lost.turn_id, failure.reason, failure.detail, failure.failedAt, 0, now);
+        }
         this.startPlaced(sessionId, subscriptions, now);
       }
       return warm || isCold(session.state) ? null : session;
@@ -5111,10 +5137,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         this.restartStep(sessionId, now);
       }
       for (const turn of turns.toReversed()) {
-        if (this.records.session(turn.sessionId) !== null) continue;
-        if (this.queuedStartRow("session_id", turn.sessionId)?.lined)
-          this.appendTurnFailed(turn.sessionId, turn.turnId, reason, detail, now, false);
-        else this.failLinedStart(turn, reason, detail, now);
+        if (this.records.session(turn.sessionId) === null) this.failLinedStart(turn, reason, detail, now);
       }
     });
   }
@@ -5133,10 +5156,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.failQueued(turnId, reason, detail, now);
       return;
     }
-    const send = JSON.stringify({ prompt: PROMPT_ON_HOST });
+    const failure = { reason, detail: turnFailureDetail(detail), failedAt: iso(now) };
+    const send = JSON.stringify({ prompt: PROMPT_ON_HOST, failure });
     db.insert(queuedStartSends)
       .values({ turnId, sessionId, send, caller: JSON.stringify(sender), createdAt })
       .run();
+    this.appendTurnFailed(sessionId, turnId, reason, detail, now, false);
   }
 
   private storePrompts(waiting: TurnReady["waiting"]): void {
@@ -5380,7 +5405,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async pushSteers(hostId: string, turnIds: string[]): Promise<void> {
-    if (turnIds.length === 0 || this.keepsLine(hostId)) return;
+    if (turnIds.length === 0) return;
     const { turnSteers: steers } = tenantSchema;
     const pending = durableDb(this.ctx.storage, tenantSchema)
       .select({ turnId: steers.turnId, steerId: steers.steerId, prompt: steers.prompt })
@@ -5482,7 +5507,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const queued = this.queuedRead(tenantId, turn.sessionId);
     if (queued === null) throw new Error(`queued start ${turn.sessionId} vanished while turn ${turnId} was cancelled`);
     const cancelsStart = queued.turns[0]?.turnId === turnId;
-    const ended = cancelsStart ? queued.turns : [turn];
+    const ended = cancelsStart ? queued.turns.filter(({ state }) => state === "Offered") : [turn];
     for (const each of ended) this.appendTurnFailed(each.sessionId, each.turnId, "Cancelled", detail, now, false);
     const { queuedStarts, queuedStartSends } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
@@ -5519,11 +5544,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const [inLine] = this.line.of(sessionId);
     if (cancelledBy === null && inLine !== undefined) return { kind: "InFlight", turnId: inLine.turnId };
     const runs = this.records.runningTurn(this.records.presentSession(sessionId));
-    const ordered = cancelledBy !== null && runs !== null && this.keepsLine(runs.hostId);
-    if (ordered) {
+    let stopTaken = false;
+    if (cancelledBy !== null && runs !== null && this.keepsLine(runs.hostId)) {
       const answer = await this.line.order(runs.hostId, { type: "TurnStop", turnIds: [runs.turnId] }, now);
       if (answer.type === "OrderUnanswered")
         return { kind: "CancelUnspoken", turnId: runs.turnId, host: await this.hostName(tenantId, runs.hostId) };
+      stopTaken = answer.type === "OrderTaken";
     }
     const stopped = `${cancelledBy} stopped the session and cancelled the turn while it waited`;
     this.endLine(this.line.of(sessionId), "Cancelled", stopped, now);
@@ -5593,7 +5619,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       });
       const detail = `${cancelledBy} stopped the session and cancelled the turn while it was ${turn.state}`;
       await this.failTurn(tenantId, running, "Cancelled", detail, iso(now), "Stopping");
-      if (turn.state === "Running" && !ordered) {
+      if (turn.state === "Running" && !stopTaken) {
         await this.host(session.host_id).send({ type: "TurnCancel", turnId: running });
       }
     }

@@ -344,11 +344,13 @@ export const PagedPrebuildConfigurationListQuerySchema = PrebuildConfigurationLi
 const ListPrebuildsInput = ListPrebuildsInputSchema.extend({ after: listAfter });
 export const PagedSessionStatusQuerySchema = SessionStatusQuerySchema.extend({ after: listAfter });
 const UnplacedSchema = StartUnplacedSchema.extend({ refusal: OrderRefusedSchema.shape.detail.optional() });
+const [startedSession, startDraining, , ...startRefusals] = StartSessionResultSchema.shape.started.options;
 const StartSessionPlacedSchema = z.object({
-  started: z.union([UnplacedSchema, ...StartSessionResultSchema.shape.started.options]),
+  started: z.union([startedSession, startDraining, UnplacedSchema, ...startRefusals]),
 });
+const [startedFromIssue] = StartSessionFromIssueResultSchema.shape.started.options;
 const StartSessionFromIssuePlacedSchema = z.object({
-  started: z.union([UnplacedSchema, ...StartSessionFromIssueResultSchema.shape.started.options]),
+  started: z.union([startedFromIssue, startDraining, UnplacedSchema, ...startRefusals]),
 });
 const StartSessionInput = StartSessionInputSchema;
 const StartSessionFromIssueInput = StartSessionFromIssueInputSchema;

@@ -323,8 +323,12 @@ test("a waiting turn that its host reports failed ends with the host's reason", 
   await channel().send(failure(second.turnId, "StorageFailed"));
   assert.deepEqual(
     (await turnsOf(sessionId)).map(({ turnId, state }) => [turnId, state]),
-    [[first.turnId, "Offered"]],
+    [
+      [second.turnId, "Failed"],
+      [first.turnId, "Offered"],
+    ],
   );
+  assert.equal((await turnOf(second.turnId)).reason, "StorageFailed");
   for (const turnId of [turn.turnId, first.turnId, first.turnId])
     await channel().send(failure(turnId, "StorageFailed"));
   assert.equal((await turnOf(turn.turnId)).reason, "StorageFailed");
@@ -451,4 +455,74 @@ test("a stop ends within three seconds when its host goes silent halfway", async
   assert.ok(Date.now() - asked < ANSWER_MS + LATE_MS);
   await silent;
   assert.equal((await turnOf(turn.turnId)).reason, "Cancelled");
+});
+
+test("a follow-up that is lost before its session starts still reads failed once the session runs", async (t) => {
+  const { channel, line, startNow, send, turnOf, turnsOf, disconnect, reconnect } = await openLine(t, "follow");
+  const { sessionId } = await startNow();
+  const { turn: lost } = await send(sessionId, "lost");
+  const { turn: kept } = await send(sessionId, "kept");
+  const received = channel().received();
+  await disconnect();
+  line.turns.delete(lost.turnId);
+  const back = await reconnect([], received);
+  const failed = await turnOf(lost.turnId);
+  assert.deepEqual([failed.state, failed.reason], ["Failed", "HostDropped"]);
+  assert.equal((await turnOf(kept.turnId)).prompt, "kept");
+  assert.match((await goTurn(back, sessionId)).prompt, /prompt[\s\S]*kept/);
+  const ended = await turnOf(lost.turnId);
+  assert.deepEqual([ended.state, ended.reason, ended.detail], [failed.state, failed.reason, failed.detail]);
+  assert.equal((await turnsOf(sessionId)).length, 3);
+});
+
+test("a host that doesn't say which turns wait in its line loses its connection, and the next one compares", async (t) => {
+  const { channel, line, startNow, send, turnOf, disconnect, reconnect } = await openLine(t, "mute");
+  const { sessionId } = await startNow();
+  const leading = await goTurn(channel(), sessionId);
+  const { turn } = await send(sessionId, "lost");
+  const received = channel().received();
+  await disconnect();
+  line.turns.clear();
+  line.answers = false;
+  const mute = await reconnect([leading.turnId], received);
+  assert.match((await mute.closed).reason, /did not say which turns wait/);
+  line.answers = true;
+  await reconnect([leading.turnId], received);
+  assert.equal((await turnOf(turn.turnId)).reason, "HostDropped");
+  assert.equal((await turnOf(leading.turnId)).state, "Running");
+});
+
+test("a stop out of time doesn't take the time of another stop on its host", async (t) => {
+  const { call, channel, line, startNow, send, turnOf } = await openLine(t, "apart");
+  const { sessionId } = await startNow();
+  await goTurn(channel(), sessionId);
+  const { turn: late } = await send(sessionId, "late");
+  const { turn: timely } = await send(sessionId, "timely");
+  const cancel = (turnId: string, now: number) => call("cancelTurn", { turnId, cancelledBy: "a person", now });
+  await Promise.all([cancel(late.turnId, Date.now() - 2 * ANSWER_MS), cancel(timely.turnId, Date.now())]);
+  await channel().next("TurnStop");
+  assert.deepEqual([...line.turns.keys()], [late.turnId]);
+  assert.equal((await turnOf(timely.turnId)).prompt, "timely");
+});
+
+test("a stop that the host refuses still sends the host the cancel of the turn", async (t) => {
+  const { call, channel, line, startNow, turnOf } = await openLine(t, "refusing");
+  const { sessionId } = await startNow();
+  const { turnId } = await goTurn(channel(), sessionId);
+  line.refusesStops = true;
+  await call("stopSession", { sessionId, cancelledBy: "a person", now: Date.now() });
+  assert.equal((await channel().next("TurnCancel")).turnId, turnId);
+  assert.equal((await turnOf(turnId)).reason, "Cancelled");
+});
+
+test("a steer that a host took but never delivered goes out again when the host reconnects", async (t) => {
+  const { call, channel, startNow, disconnect, reconnect } = await openLine(t, "again");
+  const { sessionId } = await startNow();
+  const { turnId } = await goTurn(channel(), sessionId);
+  await call("steerTurn", { turnId, steer: { prompt: "left" }, now: Date.now() });
+  const { steerId } = await channel().next("TurnSteer");
+  await disconnect();
+  const back = await reconnect([turnId]);
+  const again = await back.next("TurnSteer");
+  assert.deepEqual([again.turnId, again.steerId, again.prompt], [turnId, steerId, "left"]);
 });

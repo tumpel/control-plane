@@ -252,6 +252,11 @@ export class HostChannel extends DurableObject<Env> implements HostOrders {
       .finally(() => this.orders.delete(orderId));
   }
 
+  disconnect(reason: string): void {
+    const socket = this.openSocket();
+    if (socket !== undefined) control.close(this.port(socket), CloseCode.HeartbeatDeadline, reason);
+  }
+
   private answersOrder(socket: WebSocket, message: string | ArrayBuffer): boolean {
     if (this.orders.size === 0 || typeof message !== "string") return false;
     if (this.attachment(socket).connection.phase !== "Open") return false;
