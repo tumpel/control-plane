@@ -21,7 +21,7 @@ Behind one endpoint, both kinds share one budget, one sign-in and one release. A
 ## Principles
 
 - **P-1 One API does one thing.** The control plane API serves people, and the supervisor API serves hosts. Each has its own contract, its own capacity and its own releases. So neither can starve or break the other, and each changes on its own.
-- **P-2 Budgets belong to the endpoint.** Each endpoint has its own budget, and each caller has a share within it. A host that passes its share waits, while people and other hosts go on. The [rate limiting RFC](RFC-Rate-Limiting.md) holds the rules and the numbers.
+- **P-2 Each client has its own budget.** A client, such as a host, has a budget at each endpoint it uses. A host that passes its budget waits, while people and other hosts go on. Each tenant also has one limit, for what its people and agents send. Hosts don't count for it. The [rate limiting RFC](RFC-Rate-Limiting.md) holds the rules and the numbers.
 - **P-3 The contract says who can call.** Each API has one way to sign in. Its TypeSpec declares that sign-in, and what a caller can do. The endpoint checks both, and everything behind it treats each request alike.
 - **P-4 What comes in is answered, stored or queued.** Every request gets its reply, is stored durably, or goes on a durable queue as an event to handle later. When none of the three has happened, the call fails (tenet 1). Each piece of later work is retried and monitored on its own, while the host already has its answer. Work for a later moment goes through the clock.
 
@@ -49,7 +49,7 @@ BR-1, BR-2 and BR-3 come before the others, in this order.
 
 ## Non-functional requirements
 
-- NFR-1. Each request counts against the budget of its endpoint, and against the share of its sender.
+- NFR-1. Each request counts against the budget that its sender has at that endpoint. The requests of a host don't count for the tenant's limit.
 - NFR-2. Each API has its own release, and the other one keeps running meanwhile.
 - NFR-3. The contract declares the sign-in, what a host can do and every refusal, in TypeSpec (tenet 5).
 - NFR-4. The sign-in of hosts and the sign-in of people have separate code.
@@ -71,7 +71,7 @@ BR-1, BR-2 and BR-3 come before the others, in this order.
 
 ## Design
 
-A host sends facts and gets orders. The supervisor API checks which host sent a fact and whether its share of the budget has room. It has the fact stored and answers. The work that follows runs from the queue. (NFR-1)
+A host sends facts and gets orders. The supervisor API checks which host sent a fact and whether that host's budget has room. It has the fact stored and answers. The work that follows runs from the queue. (NFR-1)
 
 ```mermaid
 %%{init: {"flowchart": {"nodeSpacing": 16, "rankSpacing": 28, "padding": 8}}}%%
