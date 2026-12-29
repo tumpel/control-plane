@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { after, test } from "node:test";
+import { after, beforeEach, test } from "node:test";
 import { apiUrl, must } from "@tumpel/control-plane-seed/client";
 import { profile, seed } from "@tumpel/control-plane-seed/seed";
 import type { components, paths } from "@tumpel/openapi/paths";
@@ -15,6 +15,7 @@ const { personas, secretSets } = await seed(run, profile("session"));
 const channel = (await enrolTestHost(run, "Open")).dial();
 after(() => channel.close());
 await channel.welcome;
+beforeEach(() => channel.beat({ sessionIds: [], turnIds: [] }));
 
 const statusesOf = async () =>
   must(
@@ -45,10 +46,8 @@ test("a session runs its turn on the test host, snapshots its box and ends archi
   run.ledger.record("Session", sessionId);
   const session = { params: { path: { sessionId } } };
 
-  const offer = await channel.next("TurnOffer");
+  const offer = await claimTurn(channel);
   assert.deepEqual({ sessionId: offer.sessionId, turnId: offer.turnId }, { sessionId, turnId: started.turn.turnId });
-  await channel.send({ type: "TurnClaim", turnId: offer.turnId, boxId: offer.boxId });
-  await channel.next("TurnClaimed");
   const lines = [
     JSON.stringify({ type: "user", text: "Say hello" }),
     JSON.stringify({ type: "assistant", text: "Hello" }),
@@ -150,6 +149,7 @@ test("turns that wait behind another each run on the model they were sent with",
   const { sessionId } = started.session;
   run.ledger.record("Session", sessionId);
   const session = { params: { path: { sessionId } } };
+  const first = await claimTurn(channel);
   for (const body of [
     { prompt: "Second", model: "sonnet" },
     { prompt: "Third" },
@@ -182,12 +182,11 @@ test("turns that wait behind another each run on the model they were sent with",
   );
   assert.deepEqual([uncounted.items[0]?.sessionId, uncounted.total], [sessionId, undefined]);
 
-  const first = await claimTurn(channel);
   const status = await statusOf(sessionId);
   const running = must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET /v1/sessions/{sessionId}");
   assert.deepEqual(
     [status.label, status.state, status.lastTurn.turnId, status.lastTurn.state, status.waitingTurns],
-    [running.name, "Running", running.lastTurn.turnId, "Offered", 3],
+    [running.name, "Running", running.lastTurn.turnId, "Running", 3],
   );
   await finishTurn(first, channel);
   const second = await runTurn(channel);
@@ -203,10 +202,11 @@ test("turns that wait behind another each run on the model they were sent with",
     await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt: "Fifth" } }),
     "POST /v1/sessions/{sessionId}/turns",
   );
+  const fifth = await claimTurn(channel);
   const resumed = await statusOf(sessionId);
   assert.deepEqual([idle.state, resumed.state, resumed.waitingTurns], ["Idle", "Running", 0]);
   assert.ok(Date.parse(resumed.enteredAt) > Date.parse(idle.enteredAt));
-  await runTurn(channel);
+  await finishTurn(fifth, channel);
 
   must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
   await channel.next("BoxDiscard");
@@ -241,6 +241,7 @@ test("a turn sent without a model runs the persona's model until a send names on
   ).session;
   run.ledger.record("Session", started.sessionId);
   const session = { params: { path: { sessionId: started.sessionId } } };
+  const first = await claimTurn(channel);
   must(
     await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt: "Second" } }),
     "POST /v1/sessions/{sessionId}/turns",
@@ -263,7 +264,7 @@ test("a turn sent without a model runs the persona's model until a send names on
     }),
     "PUT /v1/personas/{personaId}",
   );
-  const first = await runTurn(channel);
+  await finishTurn(first, channel);
   const second = await runTurn(channel);
   must(
     await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt: "Third", model: "haiku" } }),
