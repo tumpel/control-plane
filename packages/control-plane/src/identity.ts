@@ -14,7 +14,7 @@ import { type CentralDb, centralDb } from "./db/client.ts";
 import { boundValue, singleRow } from "./db/values.ts";
 import { derivedId, newId } from "./id.ts";
 import type { TenantTier } from "./limits.ts";
-import { verifyTurnToken } from "./turn-token.ts";
+import { type TurnClaims, verifyTurnToken } from "./turn-token.ts";
 
 export type Whoami = z.infer<typeof WhoamiSchema>;
 export type Membership = z.infer<typeof MembershipSchema>;
@@ -209,11 +209,11 @@ export const callerForTurnToken = async (
   key: CryptoKey,
   token: string,
   now: number,
-  readTurn: (tenantId: string, turnId: string) => Promise<{ sessionId: string; state: string } | null>,
+  readTurn: (claims: TurnClaims) => Promise<{ sessionId: string; state: string } | null>,
 ): Promise<SignedInCaller | null> => {
   const claims = await verifyTurnToken(key, token, now);
   if (claims === null) return null;
-  const turn = await readTurn(claims.tenantId, claims.turnId);
+  const turn = await readTurn(claims);
   if (turn?.state !== "Running" || turn.sessionId !== claims.sessionId) return null;
   const membership = await membershipRole(centralDb(db), claims.tenantId, claims.principalId);
   if (membership === undefined) return null;

@@ -129,7 +129,7 @@ import {
   pagedQuery,
   textMatches,
 } from "./paging.ts";
-import { admitDelivery, guardAddress, guardEdge, nameCall, nameOpenCall, nameSender } from "./rate-limit.ts";
+import { admitDelivery, guardAddress, guardWebhook, nameCall, nameOpenCall, nameSender } from "./rate-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
 import { fireTriggers } from "./triggers.ts";
 
@@ -984,6 +984,7 @@ const pushed = async (
 
 const handleTriggerEvent = async (
   env: Env,
+  tenantId: string | null,
   event: string,
   deliveryId: string | null,
   payload: unknown,
@@ -1000,7 +1001,6 @@ const handleTriggerEvent = async (
       fix: `Send ${event} events as GitHub does, with an X-GitHub-Delivery header, an installation and a repository`,
     });
   }
-  const tenantId = await tenantOfInstallation(env.DB, delivery.data.installation.id);
   if (tenantId === null) return noContent;
   nameSender(env, { tenantId });
   await admitDelivery(env, tenantId, `GitHub installation ${delivery.data.installation.id}`, event);
@@ -1114,15 +1114,17 @@ export const handleGitHubWebhook = async (request: Request, url: URL, env: Env):
   }
   const payload = parseJson(new TextDecoder().decode(body));
   const delivered = InstallationDeliverySchema.safeParse(payload);
-  await (delivered.success
-    ? guardEdge(env, `installation ${delivered.data.installation.id}`)
-    : guardAddress(env, request));
+  const installationId = delivered.success ? delivered.data.installation.id : null;
+  const tenantId = installationId === null ? null : await tenantOfInstallation(env.DB, installationId);
+  await (installationId === null
+    ? guardAddress(env, request)
+    : guardWebhook(env, tenantId ?? undefined, `GitHub installation ${installationId}`));
   const noContent = new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
   const event = request.headers.get("x-github-event");
   const triggered = GitHubTriggerEventSchema.safeParse(event);
   if (triggered.success) {
     const deliveryId = request.headers.get("x-github-delivery");
-    return handleTriggerEvent(env, triggered.data, deliveryId, payload, noContent);
+    return handleTriggerEvent(env, tenantId, triggered.data, deliveryId, payload, noContent);
   }
   if (event === "workflow_run") return handleWorkflowRun(env, url, payload, noContent);
   if (event !== "installation") return noContent;

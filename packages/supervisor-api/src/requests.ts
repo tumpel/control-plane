@@ -1,5 +1,7 @@
+import { addressOf } from "../../control-plane/src/budgets.ts";
 import { readStreamWithin } from "../../control-plane/src/read-stream.ts";
 import { within } from "../../control-plane/src/within.ts";
+import { overBudget } from "./budget.ts";
 import { type LinesEnv, storeTurnLines } from "./lines.ts";
 import { problem } from "./problem.ts";
 import { type SignedHost, type SignInEnv, signIn } from "./sign-in.ts";
@@ -63,7 +65,10 @@ export const answerHost = async (
 ): Promise<Response> => {
   const declared = Number(request.headers.get("content-length"));
   const bytes = declared > BODY_BYTES ? null : await readStreamWithin(request.body ?? new Blob().stream(), BODY_BYTES);
-  if (bytes === null) return invalid(`The body is over ${BODY_BYTES} bytes`);
+  if (bytes === null) {
+    const refused = await overBudget(env.ADDRESS_BUDGET, addressOf(request));
+    return refused ?? invalid(`The body is over ${BODY_BYTES} bytes`);
+  }
   const text = new TextDecoder().decode(bytes);
   const signed = await signIn(env, request, hostId, text);
   if (!signed.ok) return signed.refusal;

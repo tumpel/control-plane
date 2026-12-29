@@ -7,6 +7,7 @@ import type {
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import { type Buckets, FULL_BUCKETS, fullAt, take } from "./bucket.ts";
+import { CLIENT_NAMES } from "./budgets.ts";
 import type { RateLimit, RateLimitKind } from "./limits.ts";
 
 export type LimitClient = z.infer<typeof LimitClientSchema>;
@@ -46,14 +47,6 @@ const COUNTED: Record<RateLimitKind, string> = {
   Reads: "reads",
   WebhookDeliveries: "deliveries",
   HostFrames: "frames",
-};
-
-const CLIENT_NAMES: Record<LimitClient["kind"], string> = {
-  Session: "Session",
-  Device: "Device",
-  SignIn: "Sign-in",
-  Webhook: "Webhook source",
-  Host: "Host",
 };
 
 export const passedHard = (

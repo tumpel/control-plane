@@ -13,7 +13,7 @@ const TurnClaimsSchema = z.object({
   turnId: z.string().min(1),
   expiresAt: z.number().int(),
 });
-type TurnClaims = z.infer<typeof TurnClaimsSchema>;
+export type TurnClaims = z.infer<typeof TurnClaimsSchema>;
 
 export const mintTurnToken = async (key: CryptoKey, claims: TurnClaims): Promise<string> =>
   `${PREFIX}${await signState(key, claims)}`;

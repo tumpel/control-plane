@@ -27,7 +27,10 @@
     ]
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["HostOrders"] }],
-  "ratelimits": [{ "name": "EDGE_GUARD", "namespace_id": "1005", "simple": { "limit": 30000, "period": 60 } }],
+  "ratelimits": [
+    { "name": "ADDRESS_BUDGET", "namespace_id": "1005", "simple": { "limit": 300, "period": 60 } },
+    { "name": "HOST_BUDGET", "namespace_id": "1011", "simple": { "limit": 500, "period": 60 } }
+  ],
   "env": {
     "dev": {
       "vars": { "SIGNED_HOSTS": ["echo-proof", "prodesk", "tumpel-host"] },
@@ -51,7 +54,10 @@
           { "name": "HOST_ORDERS", "class_name": "HostOrders" }
         ]
       },
-      "ratelimits": [{ "name": "EDGE_GUARD", "namespace_id": "2005", "simple": { "limit": 30000, "period": 60 } }]
+      "ratelimits": [
+        { "name": "ADDRESS_BUDGET", "namespace_id": "2005", "simple": { "limit": 300, "period": 60 } },
+        { "name": "HOST_BUDGET", "namespace_id": "2011", "simple": { "limit": 500, "period": 60 } }
+      ]
     }
   }
 }

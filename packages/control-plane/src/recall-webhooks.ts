@@ -15,7 +15,7 @@ import * as tenantSchema from "./db/tenant-schema.ts";
 import { fromBase64, toBase64 } from "./envelope.ts";
 import { noContent, problem, withTimeout } from "./http.ts";
 import type { Env } from "./index.ts";
-import { type AdmissionRefused, guardEdge, nameCall, rateRefused } from "./rate-limit.ts";
+import { type AdmissionRefused, guardWebhook, nameCall, rateRefused } from "./rate-limit.ts";
 import { sendFailure } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
 import {
@@ -49,7 +49,6 @@ export const handleRecallWebhook = async (request: Request, url: URL, env: Env):
   const route = RECALL_WEBHOOK_ROUTE.exec(url.pathname);
   if (route === null) return null;
   nameCall(env, request, route);
-  await guardEdge(env, `webhook ${url.pathname}`);
   const path = RecallWebhookPathSchema.safeParse({ tenantId: route[1], connectorId: route[2] });
   if (!path.success) return signatureRefused();
   const { tenantId, connectorId } = path.data;
@@ -65,6 +64,7 @@ export const handleRecallWebhook = async (request: Request, url: URL, env: Env):
     signature: request.headers.get("webhook-signature"),
   });
   if (!headers.success) return signatureRefused();
+  await guardWebhook(env, tenantId, `connector ${connectorId}`);
   const body = toBase64(new Uint8Array(await request.arrayBuffer()));
   const { accepted, refused } = await tenantApi(env.TENANT, tenantId).call("connectorDelivered", {
     tenantId,
