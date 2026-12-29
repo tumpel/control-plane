@@ -58,7 +58,7 @@ const moveToFiles = async (tenantId: string, store: Store): Promise<void> => {
 
 const wakeSubscriptions = async (tenant: Awaited<ReturnType<typeof openJudged>>["tenant"]): Promise<void> => {
   for (const message of await tenant().takeQueued())
-    if (message.work.type === "WakeSubscription") await env.WORK.send(message);
+    if (message.work.type === "WakeSubscription") await tenant().wakeSubscription(message.work);
 };
 
 const filesOf = async (tenantId: string): Promise<string[]> =>
@@ -210,15 +210,9 @@ const queuedInFiles = async (t: TestContext, id: string) => {
   await runTurn("full", id, 16_000);
   t.after((await connect(id, ["full"])).close);
   const { sessionId } = await start({ prompt: "first" }, 10);
-  const [{ turnId } = assert.fail("nothing is queued")] = (await store(
-    "SELECT turn_id AS turnId FROM queued_starts",
-  )) as { turnId: string }[];
-  const send = { prompt: "second" };
-  const { sent } = (await call("sendTurn", { sessionId, send, caller: PERSON, hosts: [], now: 20 })) as {
-    sent: { turn: { turnId: string } };
-  };
+  await call("sendTurn", { sessionId, send: { prompt: "second" }, caller: PERSON, hosts: [], now: 20 });
   await moveToFiles(id, store);
-  return { call, sessionId, turnId, sentId: sent.turn.turnId };
+  return { call, sessionId };
 };
 
 const ENDINGS = {
@@ -236,15 +230,6 @@ for (const [ending, lastTurnOf] of Object.entries(ENDINGS)) {
     assert.deepEqual(await call("getSession", { sessionId }), { session: null });
   });
 }
-
-test("a cancelled turn of a queued start answers with the prompt in its file", async (t) => {
-  const { call, turnId, sentId } = await queuedInFiles(t, "cancels");
-  const cancel = async (each: string) => {
-    const answer = await call("cancelTurn", { turnId: each, cancelledBy: "a person", now: 30 });
-    return (answer as { cancelled: { turn: { prompt: string } } }).cancelled.turn.prompt;
-  };
-  assert.deepEqual([await cancel(sentId), await cancel(turnId)], ["second", "first"]);
-});
 
 test("a waiting delivery holds the plan that its subscription has in a file, also after it is cancelled", async (t) => {
   const id = "planned";

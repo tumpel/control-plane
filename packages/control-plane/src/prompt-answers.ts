@@ -20,7 +20,7 @@ const heldBy = ({ started, session, turn, subscription, trigger }: Answer): Held
   trigger,
 ];
 
-export const PROMPTS_OF: { [O in TenantOperation]?: (result: TenantResult<O>) => Held[] } = {
+const PROMPTS_OF: { [O in TenantOperation]?: (result: TenantResult<O>) => Held[] } = {
   listConfigResources: ({ triggers }) => triggers,
   applyConfig: ({ applied }) => (applied.kind === "Applied" ? applied.projectedTriggers : []),
   startSession: ({ started }) => heldBy(started),

@@ -5733,7 +5733,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .run();
     }
     const cancelled = { ...turn, state: "Failed", reason: "Cancelled", detail, failedAt: iso(now), updatedAt: now };
-    return { kind: "Cancelled", turn: { ...TurnSchema.parse(cancelled), promptFile: turn.promptFile } };
+    return { kind: "Cancelled", turn: TurnSchema.parse(cancelled) };
   }
 
   protected async stopSession(
