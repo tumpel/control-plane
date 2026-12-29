@@ -1,4 +1,4 @@
-import type { SessionDetails, TenantRecords } from "./tenant-records.ts";
+import type { SessionDetails, SessionRecord, TenantRecords } from "./tenant-records.ts";
 
 export type RateLimitWaker = { sessionId: string; turnId: string; action: string };
 
@@ -26,9 +26,8 @@ export const storeWake = (
 
 const dueAtOf = ({ dueAt, wakeAt }: DueWake): string => dueAt ?? wakeAt;
 
-export const dueWakes = (records: TenantRecords, now: string): DueWake[] =>
-  records
-    .openSessions()
+export const dueWakes = (sessions: SessionRecord[], now: string): DueWake[] =>
+  sessions
     .flatMap(({ sessionId, principalId, details }) =>
       details.rateLimitWakes.map((wake) => ({ ...wake, sessionId, principalId })),
     )

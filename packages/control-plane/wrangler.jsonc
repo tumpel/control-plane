@@ -20,6 +20,8 @@
     { "binding": "RELEASES", "bucket_name": "tumpel-releases" }
   ],
   "analytics_engine_datasets": [{ "binding": "METRICS", "dataset": "tumpel_metrics" }],
+  "version_metadata": { "binding": "CF_VERSION_METADATA" },
+  "services": [{ "binding": "CLOCK", "service": "tumpel-clock", "entrypoint": "Clock" }],
   "queues": {
     "producers": [
       { "binding": "SESSION_ARCHIVE", "queue": "tumpel-session-archive-prod" },
@@ -109,6 +111,8 @@
         { "binding": "RELEASES", "bucket_name": "tumpel-releases-dev" }
       ],
       "analytics_engine_datasets": [{ "binding": "METRICS", "dataset": "tumpel_metrics_dev" }],
+      "version_metadata": { "binding": "CF_VERSION_METADATA" },
+      "services": [{ "binding": "CLOCK", "service": "tumpel-clock-dev", "entrypoint": "Clock" }],
       "queues": {
         "producers": [
           { "binding": "SESSION_ARCHIVE", "queue": "tumpel-session-archive-dev" },

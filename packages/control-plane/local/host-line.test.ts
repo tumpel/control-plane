@@ -257,7 +257,7 @@ test("a stop that the host refuses still sends the host the cancel of the turn",
 
 const openRunning = async (t: TestContext, id: string) => {
   const opened = await openLine(t, id);
-  const { tenant, channel, start, turnsOf, sessionOf } = opened;
+  const { tenant, channel, start, turnOf, turnsOf, sessionOf } = opened;
   const now = await tenant().pass(0);
   const { sessionId } = await start({}, now);
   const first = await goTurn(channel(), sessionId);
@@ -265,8 +265,13 @@ const openRunning = async (t: TestContext, id: string) => {
   const sentAfterMinute = async (ended: string[][]): Promise<string> => {
     await tenant().pass(MINUTE);
     await channel().beat({ sessionIds: [sessionId], turnIds: [] });
-    await tenant().ring();
+    const told = (await tenant().takeTold()).find(({ work }) =>
+      ["LimitWakeDue", "ResendDue"].includes(work?.type ?? ""),
+    );
+    assert.ok(told?.work && told.dueAt);
+    await tenant().due(told.work, told.dueAt, false);
     const { turnId, prompt } = await channel().next("TurnStart");
+    assert.equal((await turnOf(turnId)).sender, undefined);
     const turns = (await turnsOf(sessionId)).map((turn) => [turn.turnId, turn.state]);
     assert.deepEqual(turns, [[turnId, "Offered"], ...ended]);
     assert.equal((await sessionOf(sessionId)).state, "Idle");

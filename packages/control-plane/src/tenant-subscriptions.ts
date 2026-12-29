@@ -27,6 +27,7 @@ import { carries, placeOn, pressureOn } from "./placement.ts";
 import { subscriptionSettingsOf } from "./subscription-settings.ts";
 import { epochMillis } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
+import { changedDues } from "./tenant-due.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";
 import type { LineTurn } from "./tenant-line.ts";
 import {
@@ -170,7 +171,7 @@ const withRoomWait = (
 const iso = (epochMs: number): string => new Date(epochMs).toISOString();
 
 export abstract class TenantSubscriptions extends TenantSessions {
-  private due: Set<string> | null = null;
+  private offersDue: Set<string> | null = null;
   private released = new Map<string, ReleaseCode>();
   private subscriptionAlarmDirty = false;
 
@@ -270,6 +271,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
         startRefusalsInARow: 0,
       },
     });
+    this.noteExpiry(this.subscriptionRow(subscriptionId));
     this.subscriptionAlarmDirty = true;
     return { kind: "Created", subscription: this.presentSubscription(tenantId, subscriptionId) };
   }
@@ -344,6 +346,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       for (const { turnId } of this.deliveriesOf(row))
         this.records.updateTurn(turnId, { details: { subscription: undefined } });
       this.records.deleteSubscription(subscriptionId);
+      this.cancelExpiry(row);
       this.lastActiveGone(row, now);
     });
     return true;
@@ -360,11 +363,17 @@ export abstract class TenantSubscriptions extends TenantSessions {
       .map(({ subscriptionId }) => subscriptionId);
   }
 
-  protected expireSubscriptions(now: number): void {
+  protected expireSubscriptions(now: number, only?: string): void {
     const due = durableDb(this.ctx.storage, tenantSchema)
       .select({ subscriptionId: subscriptionRecords.subscriptionId })
       .from(subscriptionRecords)
-      .where(and(sql`${subscriptionRecords.state} != 'Ended'`, lte(epochMillis(subscriptionRecords.expiresAt), now)))
+      .where(
+        and(
+          sql`${subscriptionRecords.state} != 'Ended'`,
+          lte(epochMillis(subscriptionRecords.expiresAt), now),
+          only === undefined ? undefined : eq(subscriptionRecords.subscriptionId, only),
+        ),
+      )
       .all();
     for (const { subscriptionId } of due)
       this.records.transaction(() => this.end(this.subscriptionRow(subscriptionId), "Expired", now));
@@ -372,6 +381,26 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   protected expireQueuedSubscriptions(now: number): void {
     this.records.transaction(() => this.endExpired(this.openQueued(), now));
+  }
+
+  protected sessionStored(before: SessionRecord | null, session: SessionRecord): void {
+    const { sessionId, hostId } = session;
+    const moved = before?.hostId !== hostId;
+    if (!this.work.takesFrom(hostId)) {
+      this.subscriptionAlarmDirty ||= moved && before !== null;
+      return;
+    }
+    for (const { work, at } of changedDues(moved ? null : before, session, Date.now())) this.clock.scheduleAt(work, at);
+    if (moved) for (const row of this.records.openSubscriptions(sessionId)) this.noteExpiry(row);
+  }
+
+  private noteExpiry({ subscriptionId, sessionId, expiresAt }: SubscriptionRecord): void {
+    if (this.usesQueue(sessionId))
+      this.clock.scheduleAt({ type: "SubscriptionDue", subscriptionId }, Date.parse(expiresAt));
+  }
+
+  private cancelExpiry({ subscriptionId, sessionId }: SubscriptionRecord): void {
+    if (this.usesQueue(sessionId)) this.clock.cancel({ type: "SubscriptionDue", subscriptionId });
   }
 
   private endExpired(open: SubscriptionRecord[], now: number): void {
@@ -413,8 +442,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   protected async offerDue(tenantId: string): Promise<void> {
     await this.releaseRooms(tenantId);
-    const due = this.due;
-    this.due = new Set();
+    const due = this.offersDue;
+    this.offersDue = new Set();
     if (due === null || due.size > 0) await this.offerHeld(tenantId, due === null ? null : [...due]);
   }
 
@@ -805,7 +834,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
   protected override startPlaced(sessionId: string, subscriptions: SubscriptionRecord[], now: number): void {
     if (subscriptions.length === 0) return;
     const activeSinceEventId = this.records.lastEventId();
-    for (const subscription of subscriptions) this.records.insertSubscription({ ...subscription, activeSinceEventId });
+    for (const subscription of subscriptions) {
+      this.records.insertSubscription({ ...subscription, activeSinceEventId });
+      this.noteExpiry(subscription);
+    }
     this.endExpired(this.records.openSubscriptions(sessionId), now);
     const oldest = this.oldestEventId();
     for (const row of this.activeSubscriptions(sessionId))
@@ -869,7 +901,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       kind: "Subscription",
       subscriptionId,
     });
-    this.due?.add(row.sessionId);
+    this.offersDue?.add(row.sessionId);
     return turn.turn_id;
   }
 
@@ -922,6 +954,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
         failedDeliveryTurnId: undefined,
       },
     });
+    this.cancelExpiry(row);
     this.lastActiveGone(row, now);
     this.appendEvent({ event: "SubscriptionEnded", subscriptionId, sessionId, reason }, now);
   }

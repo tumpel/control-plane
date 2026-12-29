@@ -30,12 +30,14 @@
       {
         "queue": "tumpel-work-prod",
         "max_batch_size": 1,
+        "max_batch_timeout": 0,
         "max_retries": 9,
         "dead_letter_queue": "tumpel-work-prod-dlq"
       },
       {
         "queue": "tumpel-calls-prod",
         "max_batch_size": 1,
+        "max_batch_timeout": 0,
         "max_retries": 9,
         "dead_letter_queue": "tumpel-calls-prod-dlq"
       }
@@ -68,12 +70,14 @@
           {
             "queue": "tumpel-work-dev",
             "max_batch_size": 1,
+            "max_batch_timeout": 0,
             "max_retries": 9,
             "dead_letter_queue": "tumpel-work-dev-dlq"
           },
           {
             "queue": "tumpel-calls-dev",
             "max_batch_size": 1,
+            "max_batch_timeout": 0,
             "max_retries": 9,
             "dead_letter_queue": "tumpel-calls-dev-dlq"
           }

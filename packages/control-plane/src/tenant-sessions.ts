@@ -270,6 +270,7 @@ import { storageFailed } from "./storage.ts";
 import { clearSupersededFailure, forgetSupervisorUpdates, type SupervisorUpdateMessage } from "./supervisor-updates";
 import { armTenantAlarm, ringTenantAlarm } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult, Unprocessed } from "./tenant-api.ts";
+import { ClockNotes } from "./tenant-due.ts";
 import { type NewTenantEvent, storedPayload } from "./tenant-events.ts";
 import { type HostLink, online, requestSignedAt, SignedHost } from "./tenant-hosts.ts";
 import { type Given, HostLine, type LineTurn, PROMPT_ON_HOST } from "./tenant-line.ts";
@@ -1115,10 +1116,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected readonly records = new TenantRecords(
     () => this.ctx.storage,
     (sessionIds) => this.settleRest(sessionIds),
+    (before, session) => this.sessionStored(before, session),
   );
+  protected readonly clock = new ClockNotes(() => this.ctx.storage);
   protected readonly refusedTurns = new Map<string, Set<string>>();
 
   protected abstract settleRest(sessionIds: string[]): void;
+
+  protected abstract sessionStored(before: SessionRecord | null, session: SessionRecord): void;
 
   protected abstract prepareClaudeSetup(
     tenantId: string,
@@ -1172,7 +1177,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected sessionDueTimes(sendingTurnId?: string): number[] {
     const awaiting = this.awaitingSessions();
-    return this.records.openSessions().flatMap((session) => {
+    return this.sessionsOfRing().flatMap((session) => {
       const { resend, rateLimitWakes } = session.details;
       const step = this.dueStep(session, awaiting);
       return [
@@ -1181,6 +1186,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
         ...(step === null ? [] : [step.dueAt]),
       ];
     });
+  }
+
+  protected sessionsOfRing(only?: string): SessionRecord[] {
+    const sessions = only === undefined ? this.records.openSessions() : this.records.sessions([only]);
+    return sessions.filter(({ hostId }) => this.work.takesFrom(hostId) === (only !== undefined));
   }
 
   private sessionRow(sessionId: string): SessionRow | null {
@@ -3571,6 +3581,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
           set: { revokeAt: query`MIN(${hostDrains.revokeAt}, excluded.revoke_at)` },
         })
         .run();
+      this.noteDrain(hostId);
     };
     const marked = alreadyRevoked ? Promise.resolve() : markHostRevoked(this.env.DB, tenantId, hostId, now);
     const recorded = marked.then(record);
@@ -3623,19 +3634,32 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .set({ revokeAt: now })
         .where(and(eq(hostDrains.hostId, hostId), gt(hostDrains.revokeAt, now)))
         .run();
+      this.noteDrain(hostId);
       due = true;
     }
     for (const hostId of touched) this.drainsTouched.delete(hostId);
     if (due) await this.armAlarm();
   }
 
-  protected async revokeDue(tenantId: string, now: number): Promise<void> {
+  protected noteDrain(hostId: string): void {
+    const { hostDrains } = tenantSchema;
+    if (!this.work.takesFrom(hostId)) return;
+    const drain = durableDb(this.ctx.storage, tenantSchema)
+      .select({ revokeAt: hostDrains.revokeAt })
+      .from(hostDrains)
+      .where(eq(hostDrains.hostId, hostId))
+      .get();
+    if (drain !== undefined) this.clock.scheduleAt({ type: "HostDrainDue", hostId }, drain.revokeAt);
+  }
+
+  protected async revokeDue(tenantId: string, now: number, only?: string): Promise<void> {
     const { hostDrains } = tenantSchema;
     const due = durableDb(this.ctx.storage, tenantSchema)
       .select({ hostId: hostDrains.hostId })
       .from(hostDrains)
-      .where(lte(hostDrains.revokeAt, now))
-      .all();
+      .where(and(lte(hostDrains.revokeAt, now), only === undefined ? undefined : eq(hostDrains.hostId, only)))
+      .all()
+      .filter(({ hostId }) => this.work.takesFrom(hostId) === (only !== undefined));
     for (const { hostId } of due) await this.finishRevoke(tenantId, hostId, now);
   }
 
@@ -3781,6 +3805,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.failTurn(tenantId, turnId, reason, detail, iso(now), "Failed");
     }
     db.delete(hostDrains).where(eq(hostDrains.hostId, hostId)).run();
+    if (this.work.takesFrom(hostId)) this.clock.cancel({ type: "HostDrainDue", hostId });
     await this.offerHeld(tenantId, null);
   }
 
@@ -5788,10 +5813,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };
   }
 
-  protected async takeDueSteps(tenantId: string, now: number): Promise<void> {
+  protected async takeDueSteps(tenantId: string, now: number, only?: string): Promise<void> {
     const awaiting = this.awaitingSessions();
-    const due = this.records
-      .openSessions()
+    const due = this.sessionsOfRing(only)
       .flatMap((session) => {
         const next = this.dueStep(session, awaiting);
         return next === null || next.dueAt > now ? [] : [{ sessionId: session.sessionId, ...next }];

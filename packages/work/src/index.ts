@@ -47,12 +47,16 @@ const judgeTurn = async (env: Env, tenantId: string, work: JudgeTurn, lastTry: b
   }
 };
 
-const perform = async (env: Env, tenantId: string, work: Work, lastTry: boolean): Promise<void> => {
+const perform = async (env: Env, tenantId: string, workId: string, work: Work, lastTry: boolean): Promise<void> => {
   if (work.type === "JudgeTurn") return judgeTurn(env, tenantId, work, lastTry);
   const tenant = env.TENANT.getByName(tenantId);
   if (work.type === "WakeSubscription") return within(TENANT_TIMEOUT_MS, "the tenant", tenant.wakeSubscription(work));
   if (work.type !== "CallWebhook" && work.type !== "SendPush")
-    throw new Error(`nothing does ${work.type} from the queue`);
+    return within(
+      TENANT_TIMEOUT_MS,
+      "the tenant",
+      tenant.due(work, workId.slice(workId.lastIndexOf("/") + 1), lastTry),
+    );
   const call = await within(TENANT_TIMEOUT_MS, "the tenant", tenant.outsideCall(work));
   if (call.kind === "NothingToDo") return;
   const end = await post(call);
@@ -65,7 +69,7 @@ export default {
     for (const message of messages) {
       const { workId, tenantId, work } = WorkMessageSchema.parse(message.body);
       try {
-        await perform(env, tenantId, work, message.attempts >= env.TRIES);
+        await perform(env, tenantId, workId, work, message.attempts >= env.TRIES);
         message.ack();
       } catch (error: unknown) {
         console.error(
