@@ -31,7 +31,7 @@ test("a batch splits into parts that each fit a queue message, and keeps the dec
     Array.from({ length: 32 }, (_, at) => [`${at}`.padEnd(256, "k"), "\u0001".repeat(256)]),
   );
   const point = { at: "2026-11-16T10:00:00Z", value: 1, turnId: "turn", sessionId: "session" };
-  const plain = { ...point, metric: declared.metric, dimensions: {} };
+  const plain = { ...point, metric: declared.metric, dimensions: {} as Record<string, string> };
   const partsOf = (turns: (typeof plain)[]) => {
     const parts = metricBatches({ instruments, samples: [], turns }, METRICS_LIMITS);
     for (const part of parts) assert.ok(Buffer.byteLength(JSON.stringify(part)) <= METRICS_LIMITS.bytesPerRecord);

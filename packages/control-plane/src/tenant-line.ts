@@ -1,6 +1,6 @@
 import { and, asc, count, eq, ne } from "drizzle-orm";
 import { errorOf } from "./backoff.ts";
-import type { HostOrder, OrderAnswer } from "./channel/protocol.ts";
+import type { HostOrder, OrderAnswer, TurnReady } from "./channel/protocol.ts";
 import { type DurableStorage, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { inJsonList, rowId } from "./db/values.ts";
@@ -17,8 +17,6 @@ export const PROMPT_ON_HOST = "The host of this turn holds its prompt and has no
 export type LineTurn = Omit<typeof lineTurns.$inferSelect, "sender" | "asked"> & { sender: SentBy };
 
 export type Question = { hostId: string; sessionId: string; boxId?: string; turnIds: string[] };
-
-type WaitingTurns = Extract<OrderAnswer, { type: "LineTurns" }>["waiting"];
 
 export type Given<Stored> =
   | { kind: "Taken"; stored: Stored }
@@ -110,7 +108,7 @@ export class HostLine {
     });
   }
 
-  async prompts({ hostId, turnIds }: Question): Promise<WaitingTurns> {
+  async prompts({ hostId, turnIds }: Question): Promise<TurnReady["waiting"]> {
     const read = { type: "LineRead" as const, turnIds: turnIds.slice(0, TURNS_PER_ORDER) };
     const answer = await this.order(hostId, read, Date.now());
     return answer.type === "LineTurns" ? answer.waiting : [];
@@ -163,7 +161,9 @@ export class HostLine {
     return kept;
   }
 
-  async tellHosts(storePrompts: (waiting: WaitingTurns) => void): Promise<void> {
+  async tellHosts(
+    storePrompts: (waiting: Extract<OrderAnswer, { type: "LineTurns" }>["waiting"]) => void,
+  ): Promise<void> {
     const left = this.left.splice(0);
     const calls = new Map(left.map(({ hostId, since }) => [`${hostId}/${since}`, { hostId, since }]));
     await Promise.all(

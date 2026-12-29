@@ -163,6 +163,7 @@ import {
 import { type Ring, tryAgainLater } from "./tenant-due.ts";
 import { eventCursor, type ListEventsInput, type Listed, latestSignals, listEvents } from "./tenant-events.ts";
 import { openOrdersOf, serveHost, storeHostMessage } from "./tenant-hosts.ts";
+import type { Question } from "./tenant-line.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import {
   memberRows,
