@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { promptKey, turnPromptKey } from "../src/prompts.ts";
+import { PROMPT_IN_FILE, promptKey, turnPromptKey } from "../src/prompts.ts";
 import { MINUTE, openJudged, PERSON } from "./foreman-crew.ts";
 import { arbiter, env, harness } from "./hosted-tenant.ts";
 
@@ -97,10 +97,13 @@ test("a prompt that is in a file runs, folds, is judged, is sent again and goes 
   const { tagged } = (await call("patchSessionTags", { sessionId, patch: { add: ["a"], remove: [] }, now })) as {
     tagged: Answer;
   };
-  const answers = [session, ...sessions, tagged.session];
+  const { results } = (await call("setBulkSessionTags", { sessionIds: [sessionId], tags: ["crew:x"], now })) as {
+    results: { tagged: Answer }[];
+  };
+  const answers = [session, ...sessions, tagged.session, ...results.map((each) => each.tagged.session)];
   assert.deepEqual(
     answers.map(({ lastTurn }) => lastTurn.prompt),
-    ["one", "one", "one"],
+    ["one", "one", "one", "one"],
   );
   await fail(both, new Date((await tenant().pass(0)) + MINUTE).toISOString());
   await crew.passMinute([foreman, job.sessionId]);
@@ -170,4 +173,26 @@ test("the prompt of a trigger in a file fires and reads back, and a new text dro
     ),
     [later, triggerId].map((owner) => promptKey(id, owner, PROMPT_ID)),
   );
+});
+
+test("a prompt that says it is in its file is a prompt like any other", async (t) => {
+  const { start, call, claimOffer, complete } = await openJudged(t, "quoted");
+  const { sessionId } = await start({ prompt: PROMPT_IN_FILE });
+  await complete(await claimOffer());
+  const { session } = (await call("getSession", { sessionId })) as Answer;
+  assert.equal(session.lastTurn.prompt, PROMPT_IN_FILE);
+});
+
+test("a stop whose answer cannot be read has told the host", async (t) => {
+  const id = "unread";
+  const { tenant, call, store, startJob, complete, channel, sessionOf } = await openJudged(t, id);
+  const job = await startJob();
+  await complete(job);
+  await moveToFiles(id, store);
+  await tenant().failNext("Read", 1);
+  await assert.rejects(
+    call("stopSession", { sessionId: job.sessionId, cancelledBy: null, now: await tenant().pass(0) }),
+  );
+  assert.equal((await channel().next("BoxTeardown")).sessionId, job.sessionId);
+  assert.equal((await sessionOf(job.sessionId)).state, "Stopping");
 });

@@ -258,7 +258,7 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
   };
 
   const start = async (
-    own: { boxMemoryMib?: number; tags?: string[] } = {},
+    own: { boxMemoryMib?: number; tags?: string[]; prompt?: string } = {},
     now = 10,
     startedBy: object = { kind: "Person", principalId: "principal" },
   ): Promise<Session> => {

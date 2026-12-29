@@ -23,3 +23,18 @@ export const promptText = async (store: R2Bucket, storageKey: string, column: Pr
   if (text === undefined) throw new Error(`prompt file ${storageKey} is missing from the store`);
   return PromptTextSchema.parse(JSON.parse(text));
 };
+
+export type Unread = {
+  prompt: string;
+  turnId?: string;
+  triggerId?: string;
+  subscriptionId?: string;
+  promptId?: string;
+};
+
+export const unreadIn = (answer: unknown): Unread[] => {
+  if (typeof answer !== "object" || answer === null) return [];
+  const { prompt } = answer as Unread;
+  const unread = prompt === "" || prompt === PROMPT_IN_FILE ? [answer as Unread] : [];
+  return [...unread, ...Object.values(answer).flatMap(unreadIn)];
+};

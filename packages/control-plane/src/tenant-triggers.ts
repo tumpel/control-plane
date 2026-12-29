@@ -614,13 +614,13 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return durableDb(this.ctx.storage, tenantSchema);
   }
 
-  protected async createTrigger(
+  protected createTrigger(
     tenantId: string,
     create: TriggerCreate,
     principalId: string,
     now: number,
     caller: TenantInput<"createTrigger">["caller"],
-  ): Promise<Created> {
+  ): Created {
     if (!this.personaHeld(create.personaId)) return { kind: "PersonaNotFound" };
     const { sessionId, handover } = create;
     if (handover !== undefined) {
@@ -641,7 +641,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       this.insertWake(triggerId, wokenId, create, { principalId, armedBySessionId }, now);
       if (sessionId !== undefined) wakeAccepted(this.records, sessionId, create.name);
     }
-    return { kind: "Created", trigger: await this.shownTrigger(this.presentTrigger(tenantId, triggerId)) };
+    return { kind: "Created", trigger: this.presentTrigger(tenantId, triggerId) };
   }
 
   private insertWake(
@@ -815,13 +815,13 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return refusal;
   }
 
-  protected async updateTrigger(
+  protected updateTrigger(
     tenantId: string,
     triggerId: string,
     patch: TriggerPatch,
     principalId: string,
     now: number,
-  ): Promise<Updated> {
+  ): Updated {
     const current = this.getTrigger(tenantId, triggerId);
     if (current === null) return { kind: "NotFound" };
     if (current.sessionId !== undefined || current.handover !== undefined) return { kind: "Targeted" };
@@ -839,7 +839,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
         writtenAt,
       ),
     );
-    return { kind: "Updated", trigger: await this.shownTrigger(this.presentTrigger(tenantId, triggerId)) };
+    return { kind: "Updated", trigger: this.presentTrigger(tenantId, triggerId) };
   }
 
   protected deleteTrigger(triggerId: string): boolean {
