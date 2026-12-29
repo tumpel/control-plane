@@ -359,14 +359,6 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     });
   }
 
-  protected handOverPushes(): void {
-    const db = durableDb(this.ctx.storage, tenantSchema);
-    this.records.transaction(() => {
-      const waiting = [db.delete(pushDeliveries).returning().all(), db.delete(pushEventDeliveries).returning().all()];
-      for (const { eventId, pushSubscriptionId } of waiting.flat()) this.addPush(pushSubscriptionId, eventId);
-    });
-  }
-
   private async preparePush(
     tenantId: string,
     row: PushWakeRow,
@@ -483,11 +475,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     const session = this.sessionOrStart(event.sessionId);
     if (session === null) return;
     for (const { pushSubscriptionId } of this.pushTargets(event.event, session.principal_id))
-      this.addPush(pushSubscriptionId, eventId);
-  }
-
-  private addPush(pushSubscriptionId: string, eventId: number): void {
-    this.work.add(`${pushSubscriptionId}/${eventId}`, { type: "SendPush", pushSubscriptionId, eventId });
+      this.work.add(`${pushSubscriptionId}/${eventId}`, { type: "SendPush", pushSubscriptionId, eventId });
   }
 
   private pushRow({ pushSubscriptionId, eventId }: SendPush): PushWakeRow | null {

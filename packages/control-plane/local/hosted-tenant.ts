@@ -28,11 +28,6 @@ export type Told = { name: string; dueAt?: string; cron?: string; work?: DueWork
 
 type LocalEnv = {
   DB: D1Database;
-  WEBHOOKS: {
-    getByName(name: string): {
-      wake(from: { tenantId: string; webhookEndpointId: string; cursorEventId: number }): Promise<void>;
-    };
-  };
   TENANT: {
     getByName(name: string): TenantWork &
       Pick<TenantHosts, "hostListens"> &
@@ -59,8 +54,6 @@ type LocalEnv = {
         ringDue(): Promise<void>;
         takeDeletionDelays(): Promise<(number | undefined)[]>;
         alarmAt(): Promise<number | null>;
-        runReleaseBefore(): Promise<void>;
-        webhooksTakenOverBy(): Promise<string | undefined>;
         resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
         hold(step: "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row"): Promise<void>;
         reached(): Promise<void>;

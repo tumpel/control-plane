@@ -39,10 +39,6 @@ export class WebhookSender extends DurableObject<Env> {
     this.ctx.waitUntil(this.deliver());
   }
 
-  async sentUpTo(): Promise<number | null> {
-    return (await this.ctx.storage.get<SenderState>("state"))?.cursorEventId ?? null;
-  }
-
   async stop(): Promise<void> {
     await this.delivering;
     await this.ctx.storage.deleteAll();

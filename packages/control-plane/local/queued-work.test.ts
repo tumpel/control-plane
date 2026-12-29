@@ -72,39 +72,6 @@ const completed = async (channel: Channel): Promise<HostMessage> => {
   return { type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) };
 };
 
-test("events that a receiver refused from the old sender go to the queue after each run of the release before", async (t) => {
-  const id = "taken-over";
-  const { tenant, call, channel, webhookEndpointId } = await openListeners(t, id);
-  const statusIs = async (delivery: string): Promise<boolean> => {
-    const { endpoint } = (await call("getWebhookEndpoint", { webhookEndpointId })) as {
-      endpoint: { status: { delivery: string } };
-    };
-    return endpoint.status.delivery === delivery;
-  };
-  refusing.add(`/webhook/${id}`);
-  await channel.send(await failed());
-  await env.WEBHOOKS.getByName(`${id}/${webhookEndpointId}`).wake({
-    tenantId: id,
-    webhookEndpointId,
-    cursorEventId: 0,
-  });
-  await until(() => statusIs("Failing"));
-  await tenant().takeQueued();
-  const takenBy = async (release: string) => {
-    await assert.rejects(tenant().reset(release));
-    await until(async () => (await tenant().webhooksTakenOverBy()) === release);
-    await call("getWebhookEndpoint", { webhookEndpointId });
-    return (await tenant().takeQueued()).filter(({ work }) => work.type === "CallWebhook").length;
-  };
-  await tenant().runReleaseBefore();
-  const forward = [await takenBy("one"), await takenBy("two")];
-  await tenant().runReleaseBefore();
-  const forwardAgain = await takenBy("three");
-  await call("setWebhookEndpointStatus", { webhookEndpointId, status: { delivery: "Delivering" } });
-  await tenant().runReleaseBefore();
-  assert.deepEqual([...forward, forwardAgain, await takenBy("four")], [1, 0, 1, 0]);
-});
-
 for (const [state, ended, kinds] of [
   ["Completed", completed, ["CallWebhook", "SendPush", "WakeSubscription"]],
   ["Failed", failed, ["CallWebhook", "WakeSubscription"]],

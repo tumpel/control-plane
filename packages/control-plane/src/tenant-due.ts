@@ -72,8 +72,8 @@ export class ClockNotes {
     this.storage = storage;
   }
 
-  handedOverBy(): string | undefined {
-    return this.storage().kv.get<string>(HANDED_OVER_BY);
+  handedOverBy(versionId: string): boolean {
+    return this.storage().kv.get<string>(HANDED_OVER_BY) === versionId;
   }
 
   handOverBy(versionId: string): void {
