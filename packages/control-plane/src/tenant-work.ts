@@ -33,7 +33,8 @@ export class CollectedWork {
   }
 
   add(workId: string, work: Work): void {
-    this.addTo(work.type === "WakeSubscription" ? "WORK" : "CALLS", workId, work);
+    const isOurs = work.type === "WakeSubscription" || work.type === "SessionStepDue";
+    this.addTo(isOurs ? "WORK" : "CALLS", workId, work);
   }
 
   addCopy(workId: string, work: CopyWork): void {

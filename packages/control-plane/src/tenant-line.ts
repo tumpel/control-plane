@@ -157,8 +157,10 @@ export class HostLine {
 
   async tellHosts(
     storePrompts: (waiting: Extract<OrderAnswer, { type: "LineTurns" }>["waiting"]) => Promise<void>,
+    only: string | undefined,
   ): Promise<void> {
-    const left = this.left.splice(0);
+    const left = this.left.filter(({ hostId }) => only === undefined || hostId === only);
+    this.left = this.left.filter((turn) => !left.includes(turn));
     const calls = new Map(left.map(({ hostId, since }) => [`${hostId}/${since}`, { hostId, since }]));
     await Promise.all(
       [...calls.values()].map(async ({ hostId, since }) => {

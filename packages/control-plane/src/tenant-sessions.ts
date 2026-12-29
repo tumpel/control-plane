@@ -2100,14 +2100,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.reportRefusesOffer(session.host_id) ?? this.sendOffer(tenantId, turn.turn_id, session.host_id, offer);
   }
 
-  private async dispatchOffer(tenantId: string, turnId: string, hostId: string, offer: StoredTurnOffer): Promise<void> {
-    const sent = await this.sendOffer(tenantId, turnId, hostId, offer);
-    const placed = { session_id: offer.sessionId, host_id: hostId, box_id: offer.boxId };
-    if (sent !== "Offline" && sent !== "Unsent") return this.offerSettled(tenantId, turnId, placed, sent);
-    this.requeue(turnId, placed, "Stopped");
-    await this.wakeHosts(tenantId);
-  }
-
   private async sendOffer(
     tenantId: string,
     turnId: string,
@@ -2326,10 +2318,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return null;
     }
     return next;
-  }
-
-  protected async startWaiting(tenantId: string, sessionId: string, turnId: string): Promise<void> {
-    if (this.sessionRow(sessionId)?.state !== "Stopping") return this.runQueued(tenantId, turnId);
   }
 
   protected cancelWaiting(
@@ -2720,20 +2708,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
   }
 
-  private async evictionSettled(tenantId: string, sessionId: string): Promise<void> {
-    const settled = this.sessionRow(sessionId);
-    if (settled?.state === "Stopping") return;
-    const freed = settled?.state === "Stopped" || settled?.state === "Suspended";
-    const next = freed ? null : this.nextQueued(sessionId);
-    if (next !== null) await this.runQueued(tenantId, next);
-    if (settled === null) return;
-    await this.roomAvailable(tenantId, settled.host_id, freed, false);
+  private queueOffers(sessionId: string): void {
+    this.work.add(`session-step/${sessionId}/${iso(Date.now())}`, { type: "SessionStepDue", sessionId });
   }
 
-  protected async roomAvailable(tenantId: string, hostId: string, held: boolean, evicts = true): Promise<void> {
+  protected async offerAfterStep(tenantId: string, sessionId: string): Promise<void> {
+    const session = this.sessionRow(sessionId);
+    if (session !== null && session.state !== "Stopping") await this.roomAvailable(tenantId, session.host_id, false);
+  }
+
+  protected async roomAvailable(tenantId: string, hostId: string, evicts = true): Promise<void> {
     await this.offerRoomed(tenantId, hostId, "Wait");
     await this.offerRoomedSetup(tenantId, hostId, "Wait");
-    if (held) await this.offerHeld(tenantId, null, { ...newDrain(), evicts });
+    await this.offerHeld(tenantId, null, { ...newDrain(), evicts });
   }
 
   protected async offerHeld(tenantId: string, sessionIds: string[] | null, drain: Drain = newDrain()): Promise<void> {
@@ -3671,7 +3658,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { idle, suspended };
     });
     for (const session of idle) await this.stopBox(tenantId, session);
-    if (suspended.length > 0) await this.offerHeld(tenantId, suspended);
+    for (const sessionId of suspended) this.queueOffers(sessionId);
   }
 
   private releaseDisk(sessionId: string): void {
@@ -5309,17 +5296,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
   }
 
-  protected tellHosts(): Promise<void> {
-    return this.line.tellHosts((waiting) => this.storePrompts(waiting));
+  protected tellHosts(only?: string): Promise<void> {
+    return this.line.tellHosts((waiting) => this.storePrompts(waiting), only);
   }
 
   private async offerElsewhere(tenantId: string, session: SessionRow, turn: TurnRow): Promise<void> {
-    const handoff = await this.placeElsewhere(tenantId, session, turn);
-    if (handoff === null) return;
-    await this.dispatchOffer(tenantId, turn.turn_id, handoff.hostId, handoff.offer);
+    const moved = await this.placeElsewhere(tenantId, session, turn);
+    if (moved !== null && this.requeue(turn.turn_id, moved, "Stopped")) this.queueOffers(session.session_id);
   }
 
-  private async placeElsewhere(tenantId: string, session: SessionRow, turn: TurnRow): Promise<Handoff | null> {
+  private async placeElsewhere(tenantId: string, session: SessionRow, turn: TurnRow): Promise<SessionRow | null> {
     const now = Date.now();
     const movable = this.unsnapshottedTurns(session.session_id).length === 0;
     const image = await this.imageAvailability(session.harness, this.bootEntry(session.harness).harnessVersion, now);
@@ -5366,9 +5352,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.discardLeftDisk(session.session_id, hostId);
     await this.discardBox(session.session_id, session.host_id, session.box_id);
     if (placement.evict.length > 0) return this.evictFirst(tenantId, moved, turn, placement.evict);
-    const offer = await this.armOffer(tenantId, moved, turn);
-    if (offer === null) return null;
-    return { hostId, offer };
+    return (await this.armOffer(tenantId, moved, turn)) === null ? null : moved;
   }
 
   private keptDisk(sessionId: string): { hostId: string; boxId: string } | undefined {
@@ -6042,7 +6026,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const latest = this.lastRanTurn(session.session_id);
     if (latest === null) {
       this.setSessionState(session.session_id, "Stopped", Date.now());
-      return this.evictionSettled(tenantId, session.session_id);
+      return this.queueOffers(session.session_id);
     }
     const order = this.snapshotOrTeardown(session.session_id, session.box_id, latest);
     if (order === null) return;
@@ -6063,7 +6047,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     if (session.state === "Archived") return null;
     if (session.state === "Suspended") {
-      await this.evictionSettled(tenantId, session.session_id);
+      this.queueOffers(session.session_id);
       return null;
     }
     if (session.state !== "Idle" && session.state !== "Stopping") {
@@ -6080,7 +6064,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       });
       this.setSessionState(session.session_id, "Suspended", now);
     });
-    await this.evictionSettled(tenantId, session.session_id);
+    this.queueOffers(session.session_id);
     return null;
   }
 
@@ -6107,7 +6091,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.releaseDisk(session.session_id);
       this.setSessionState(session.session_id, "Stopped", now);
     });
-    await this.evictionSettled(tenantId, session.session_id);
+    this.queueOffers(session.session_id);
     return null;
   }
 
@@ -6134,11 +6118,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         )
         .returning({ sessionId: boxDiscards.sessionId })
         .all().length > 0;
-    if (discarded) {
-      if (this.records.session(message.sessionId)?.details.suspendedBox?.boxId === message.boxId)
-        this.releaseDisk(message.sessionId);
-      await this.offerHeld(tenantId, [message.sessionId]);
-    }
+    if (discarded && this.records.session(message.sessionId)?.details.suspendedBox?.boxId === message.boxId)
+      this.releaseDisk(message.sessionId);
     const session = this.sessionRow(message.sessionId);
     const asked =
       session !== null &&
@@ -6158,12 +6139,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (message.type === "BoxGone") {
       const held = ["Starting", "Running", "Idle", "Stopping", "Suspended"].includes(session.state);
       if (held && session.box_id === message.boxId) await this.boxGone(tenantId, hostId, session);
-      else await this.roomAvailable(tenantId, hostId, true, false);
+      else this.queueOffers(session.session_id);
       return null;
     }
     if (session.box_id !== message.boxId || session.state !== "Stopping") return null;
     this.recordStopFailure(session.session_id, message.reason, message.detail, message.failedAt);
-    await this.returnToIdle(tenantId, session.session_id);
+    this.returnToIdle(session.session_id);
     return null;
   }
 
@@ -6210,7 +6191,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return reoffered.length > 0;
     });
     if (requeued) await this.wakeDiskShort(tenantId, [current.box_disk_mib]);
-    await this.evictionSettled(tenantId, session.session_id);
+    this.queueOffers(session.session_id);
   }
 
   private async snapshotsGone(
@@ -6225,8 +6206,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.snapshotNotStored(tenantId, request, detail, sessionState);
       const session = this.sessionRow(request.sessionId);
       if (session === null) continue;
-      if (session.state === "Stopping" && sessionState === "Idle")
-        await this.returnToIdle(tenantId, session.session_id);
+      if (session.state === "Stopping" && sessionState === "Idle") this.returnToIdle(session.session_id);
     }
   }
 
@@ -6245,14 +6225,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     this.records.updateSession(sessionId, { details: { stopFailures: [...stopFailures, failure] } });
   }
 
-  private async returnToIdle(tenantId: string, sessionId: string): Promise<void> {
+  private returnToIdle(sessionId: string): void {
     this.records.transaction(() => {
       const retained = this.records.presentSession(sessionId).details.suspendedBox !== undefined;
       this.setSessionState(sessionId, retained ? "Suspended" : "Idle", Date.now());
       this.records.updateSession(sessionId, { details: { due: undefined } });
     });
-    await this.host(this.records.presentSession(sessionId).hostId).raiseWake();
-    await this.evictionSettled(tenantId, sessionId);
+    this.queueOffers(sessionId);
   }
 
   protected async readSession(tenantId: string, sessionId: string): Promise<Session | null> {
@@ -7752,7 +7731,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const { next, request } = advanced;
     this.runningTails.delete(turn.turn_id);
     if (request !== null) return this.sendSnapshotRequest(turn.host_id, request);
-    if (next !== null) await this.startWaiting(tenantId, turn.session_id, next);
+    if (next !== null) this.queueOffers(turn.session_id);
   }
 
   private async appendLines(
@@ -8068,10 +8047,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (boxless) {
         if (this.sessionRow(session.session_id)?.state === "Stopping")
           this.setSessionState(session.session_id, "Stopped", Date.now());
-        await this.evictionSettled(tenantId, session.session_id);
+        this.queueOffers(session.session_id);
       }
-      if (session.state === "Stopping" && message.reason !== "BoxNotFound")
-        await this.returnToIdle(tenantId, session.session_id);
+      if (session.state === "Stopping" && message.reason !== "BoxNotFound") this.returnToIdle(session.session_id);
       return null;
     }
     const outcome = await this.snapshotOutcome(tenantId, hostId, request, message);
@@ -8080,11 +8058,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (!this.recordSnapshotFailure(request, "UploadRejected", outcome.detail, iso(Date.now()))) return answered();
       this.failBuild(session.session_id, outcome.detail, "Host");
       await this.snapshotNotStored(tenantId, request, outcome.detail);
-      if (session.state === "Stopping") await this.returnToIdle(tenantId, session.session_id);
+      if (session.state === "Stopping") this.returnToIdle(session.session_id);
       return notStored("Rejected");
     }
     const { now, next } = outcome;
-    if (next !== null) await this.startWaiting(tenantId, request.sessionId, next);
+    if (next !== null) this.queueOffers(request.sessionId);
     if (this.sessionRow(session.session_id)?.state === "Stopping") {
       await this.stopBox(tenantId, session);
     }

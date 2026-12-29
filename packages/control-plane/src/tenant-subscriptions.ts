@@ -622,10 +622,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
   protected async hostAdmissionRaised(tenantId: string, hostId: string): Promise<void> {
     this.releaseRoom(hostId, "PoolExhausted");
     await this.releaseRooms(tenantId);
-    await this.roomAvailable(tenantId, hostId, true);
+    await this.roomAvailable(tenantId, hostId);
   }
 
-  private async releaseRooms(tenantId: string): Promise<void> {
+  protected async releaseRooms(tenantId: string): Promise<void> {
     const released = this.released;
     this.released = new Map();
     if (released.size === 0) return;

@@ -266,6 +266,8 @@ test("a wake that its host took too late runs in the warm box, though an older t
   await completeTurn(first, host);
   await storeSnapshot(host);
 
+  while ((await host.next("TurnStart")).prompt === "prompt");
+  await host.next("TurnStart");
   const woken = await goTurn(host, sessionId, first.boxId);
   assert.match(woken.prompt, new RegExp(crew.turnId));
   assert.equal(woken.boxId, first.boxId);

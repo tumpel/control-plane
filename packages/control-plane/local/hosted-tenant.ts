@@ -63,6 +63,7 @@ type LocalEnv = {
         ring(): Promise<void>;
       };
   };
+  EVENTS: { getByName(name: string): { holdLines(): Promise<void> } };
   WORK: { send(message: WorkMessage): Promise<unknown> };
   CALLS: { send(message: WorkMessage): Promise<unknown> };
   RELEASES: { put(key: string, value: Uint8Array): Promise<unknown>; delete(key: string): Promise<unknown> };

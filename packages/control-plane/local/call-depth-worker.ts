@@ -1,4 +1,9 @@
-import live, { type Env, HostChannel as LiveHostChannel, Tenant as LiveTenant } from "../src/index.ts";
+import live, {
+  type Env,
+  EventChannel as LiveEventChannel,
+  HostChannel as LiveHostChannel,
+  Tenant as LiveTenant,
+} from "../src/index.ts";
 import type { CopyTurn } from "../src/old-transcripts.ts";
 import type { Clock, WorkMessage } from "../src/work.ts";
 import { heldClock } from "./held-clock.ts";
@@ -172,6 +177,19 @@ export class HostChannel extends LiveHostChannel {
   }
 }
 
+export class EventChannel extends LiveEventChannel {
+  private held: Promise<void> | null = null;
+
+  holdLines(): void {
+    this.held = new Promise(() => undefined);
+  }
+
+  override async lines(...input: Parameters<LiveEventChannel["lines"]>): Promise<void> {
+    await this.held;
+    return super.lines(...input);
+  }
+}
+
 export class Tenant extends LiveTenant {
   private readonly requests = new OpenRequests();
   private readonly handling = new Set<Promise<unknown>>();
@@ -226,8 +244,8 @@ export class Tenant extends LiveTenant {
         if (judged.length > 0) await env.CALLS.sendBatch(judged);
         const wakes = messages.filter(({ body }) => body.work.type === "WakeSubscription");
         if (wakes.length > 0 && wakingTenants.has(String(ctx.id.name))) await env.WORK.sendBatch(wakes);
-        const measured = messages.filter(({ body }) => body.work.type === "RecordMetrics");
-        if (measured.length > 0) await env.WORK.sendBatch(measured);
+        const direct = messages.filter(({ body }) => ["RecordMetrics", "SessionStepDue"].includes(body.work.type));
+        if (direct.length > 0) await env.WORK.sendBatch(direct);
       },
     });
     const tell = (told: Told): void => {

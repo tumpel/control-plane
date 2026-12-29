@@ -1,3 +1,4 @@
+import { waitUntil } from "cloudflare:workers";
 import { LineBatchSchema } from "@tumpel/internal";
 import type { components } from "@tumpel/supervisor-api/paths";
 import { z } from "zod";
@@ -34,6 +35,6 @@ export const storeTurnLines = async (
     return `host ${hostId} sent TurnLines for turn ${turnId}, which is not offered to it`;
   if (stored.kind === "Gap")
     return `the lines of turn ${turnId} from lineSeq ${firstLineSeq} do not follow on line ${row.lastLineSeq}, the last one stored`;
-  if (stored.kind === "Stored") await tellFollowers(env.EVENTS.getByName(tenantId), row.harness, stored.read);
+  if (stored.kind === "Stored") waitUntil(tellFollowers(env.EVENTS.getByName(tenantId), row.harness, stored.read));
   return { type: "MessageStored" };
 };
