@@ -4872,8 +4872,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const waiting = this.line.on(hostId);
     if (waiting.length === 0) return;
     const kept = this.speaksLine(hostId) ? await this.line.kept(hostId, waiting) : [];
-    if (kept === null)
-      return this.host(hostId).disconnect("the host did not say which turns wait in its line; it can connect again");
     const detail = `host ${await this.hostName(tenantId, hostId)} came back without this turn in its line, so the turn never ran; send it again`;
     const lost = waiting.filter(({ turnId }) => !kept.includes(turnId) && this.line.turn(turnId) !== null);
     this.endLine(lost, "HostDropped", detail, Date.now());

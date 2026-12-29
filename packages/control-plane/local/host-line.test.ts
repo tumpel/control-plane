@@ -475,8 +475,8 @@ test("a follow-up that is lost before its session starts still reads failed once
   assert.equal((await turnsOf(sessionId)).length, 3);
 });
 
-test("a host that doesn't say which turns wait in its line loses its connection, and the next one compares", async (t) => {
-  const { channel, line, startNow, send, turnOf, disconnect, reconnect } = await openLine(t, "mute");
+test("a host that doesn't say which turns wait in its line keeps its connection, and its next connect compares", async (t) => {
+  const { channel, line, startNow, send, complete, turnOf, disconnect, reconnect } = await openLine(t, "mute");
   const { sessionId } = await startNow();
   const leading = await goTurn(channel(), sessionId);
   const { turn } = await send(sessionId, "lost");
@@ -485,11 +485,14 @@ test("a host that doesn't say which turns wait in its line loses its connection,
   line.turns.clear();
   line.answers = false;
   const mute = await reconnect([leading.turnId], received);
-  assert.match((await mute.closed).reason, /did not say which turns wait/);
+  await complete(leading);
+  assert.equal((await turnOf(leading.turnId)).state, "Completed");
+  assert.equal((await turnOf(turn.turnId)).state, "Unknown");
   line.answers = true;
-  await reconnect([leading.turnId], received);
+  const heard = mute.received();
+  await disconnect();
+  await reconnect([], heard);
   assert.equal((await turnOf(turn.turnId)).reason, "HostDropped");
-  assert.equal((await turnOf(leading.turnId)).state, "Running");
 });
 
 test("a stop out of time doesn't take the time of another stop on its host", async (t) => {

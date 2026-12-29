@@ -114,13 +114,12 @@ export class HostLine {
     await Promise.allSettled(ids.map((id) => this.storing.get(id)));
   }
 
-  async kept(hostId: string, waiting: LineTurn[]): Promise<string[] | null> {
+  async kept(hostId: string, waiting: LineTurn[]): Promise<string[]> {
     const kept: string[] = [];
     for (let start = 0; start < waiting.length; start += TURNS_PER_ORDER) {
       const turnIds = waiting.slice(start, start + TURNS_PER_ORDER).map(({ turnId }) => turnId);
       const read = await this.order(hostId, { type: "LineRead", turnIds }, Date.now());
-      if (read.type !== "LineTurns") return null;
-      kept.push(...read.waiting.map(({ turnId }) => turnId));
+      kept.push(...(read.type === "LineTurns" ? read.waiting.map(({ turnId }) => turnId) : turnIds));
     }
     return kept;
   }
@@ -129,10 +128,18 @@ export class HostLine {
     storePrompts: (waiting: Extract<OrderAnswer, { type: "LineTurns" }>["waiting"]) => void,
   ): Promise<void> {
     const left = this.left.splice(0);
-    const calls = new Map(left.map(({ hostId, since }) => [`${hostId}/${since}`, { hostId, since }]));
+    const calls = new Map<string, typeof left>();
+    for (const turn of left) {
+      const call = `${turn.hostId}/${turn.since}`;
+      const turns = calls.get(call);
+      if (turns === undefined) calls.set(call, [turn]);
+      else turns.push(turn);
+    }
     await Promise.all(
-      [...calls.values()].map(async ({ hostId, since }) => {
-        const turns = left.filter((turn) => turn.hostId === hostId && turn.since === since);
+      [...calls.values()].map(async (turns) => {
+        const [first] = turns;
+        if (first === undefined) return;
+        const { hostId, since } = first;
         for (let start = 0; start < turns.length; start += TURNS_PER_ORDER) {
           const turnIds = turns.slice(start, start + TURNS_PER_ORDER).map(({ turnId }) => turnId);
           const read = await this.order(hostId, { type: "LineRead", turnIds }, since);

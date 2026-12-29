@@ -235,7 +235,7 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
   const connect = async (hostId: string, turnIds: string[], received = 0, address: Address = {}): Promise<Channel> => {
     const channel = dial({ origin, hostId, key: keys.privateKey, boxCapacity: QUEUED, received, ...address });
     await channel.welcome;
-    await Promise.race([channel.beat({ sessionIds: turnIds, turnIds }), channel.closed]);
+    await channel.beat({ sessionIds: turnIds, turnIds });
     return channel;
   };
 
