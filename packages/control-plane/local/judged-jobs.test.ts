@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { atRest, eventsIn, holdArbiter, namesIn, openJudged, PERSON } from "./foreman-crew.ts";
-import { arbiter, harness, turnRequests } from "./hosted-tenant.ts";
+import { arbiter, harness, QUEUE_TRIES, turnRequests } from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
@@ -67,7 +67,7 @@ for (const [fault, detail] of [
   ["never answers", /^The arbiter gave no answer within 2 seconds\.$/],
   ["is unsure", /^The arbiter leaned to no, but it was only 71 percent sure\.$/],
   ["is deleted", /^The arbiter of this condition was deleted\.$/],
-  ["has no transcript to read", /subrequest depth/],
+  ["fails at every try of the queue", /^the tenant is away$/],
 ] as const) {
   test(`a foreman hears in one turn that its job stopped when its judge ${fault}`, async (t) => {
     const crew = await openJudged(t, `judged-${fault.replaceAll(" ", "-")}`);
@@ -76,7 +76,7 @@ for (const [fault, detail] of [
     if (fault !== "never answers") held.answer({ choice: "No", probability: 0.71 });
     const job = await startOwn([goalMet]);
     if (fault === "is deleted") await call("deleteArbiter", { arbiterId });
-    if (fault === "has no transcript to read") await tenant().failNext("Read");
+    if (fault === "fails at every try of the queue") await tenant().failNext("Judge", QUEUE_TRIES);
     await complete(job, "done");
     const wake = await claimOffer();
     assert.equal(wake.sessionId, foreman);

@@ -36,8 +36,8 @@ export default {
 const lost = () => Promise.reject(new Error("D1_ERROR: Network connection lost."));
 const lostStatement: object = { bind: () => lostStatement, run: lost, all: lost, raw: lost, first: lost };
 
-type Failure = "Depth" | "Read" | "Write" | "Lookup" | "Queue" | "Table" | "Next";
-type Step = "Lookup" | "Fleet" | "Wake" | "Revoked" | "Write";
+type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Table" | "Next" | "Judge";
+type Step = "Lookup" | "Fleet" | "Wake" | "Revoked" | "Publish";
 type Reset = { messageType: string; when: "Before" | "After" };
 
 type Request = { callDepth: number };
@@ -147,13 +147,6 @@ export class Tenant extends LiveTenant {
     const STORE = new Proxy(listing(env.STORE), {
       get: (store, name) => {
         if (name === "get" && this.fails("Read")) return () => Promise.reject(new Error(READ_DEPTH_REACHED));
-        if (name === "put") {
-          if (this.fails("Write")) return () => Promise.reject(new Error("the store is away"));
-          return async (...input: Parameters<R2Bucket["put"]>) => {
-            await this.reach("Write");
-            return store.put(...input);
-          };
-        }
         return Reflect.get(store, name).bind(store);
       },
     });
@@ -164,6 +157,8 @@ export class Tenant extends LiveTenant {
       get: () => async (messages: { body: WorkMessage }[]) => {
         if (this.fails("Queue")) throw new Error("the queue is full");
         this.queued.push(...messages.map(({ body }) => body));
+        const judged = messages.filter(({ body }) => body.work.type === "JudgeTurn");
+        if (judged.length > 0) await env.CALLS.sendBatch(judged);
       },
     });
     this.env = { ...env, DB, STORE, HOST, WORK: queue, CALLS: queue };
@@ -252,6 +247,16 @@ export class Tenant extends LiveTenant {
     await Promise.allSettled(this.handling);
   }
 
+  override async judgement(...input: Parameters<LiveTenant["judgement"]>): ReturnType<LiveTenant["judgement"]> {
+    if (this.fails("Judge")) throw new Error("the tenant is away");
+    return super.judgement(...input);
+  }
+
+  override async judgingFailed(...input: Parameters<LiveTenant["judgingFailed"]>): Promise<void> {
+    if (this.fails("Judge")) throw new Error("the tenant is away");
+    return super.judgingFailed(...input);
+  }
+
   pass(ms: number): number {
     passed += ms;
     return Date.now();
@@ -277,6 +282,7 @@ export class Tenant extends LiveTenant {
   override handle(...input: Parameters<LiveTenant["handle"]>): ReturnType<LiveTenant["handle"]> {
     const handled = this.requests.run(input, async (...own) => {
       const request = JSON.stringify(own);
+      if (request.includes('"publishRuling"')) await this.reach("Publish");
       if (request.includes('"TurnLines"') && this.fails("Depth")) throw new Error(DEPTH_REACHED);
       const { resets } = this;
       if (resets === null || !request.includes(`"${resets.messageType}"`)) return super.handle(...own);

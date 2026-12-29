@@ -1,9 +1,10 @@
-import { readStreamWithin } from "../../control-plane/src/http.ts";
+import { readStreamWithin } from "../../control-plane/src/read-stream.ts";
 import { within } from "../../control-plane/src/within.ts";
+import { type LinesEnv, storeTurnLines } from "./lines.ts";
 import { problem } from "./problem.ts";
 import { type SignedHost, type SignInEnv, signIn } from "./sign-in.ts";
 
-export interface RequestsEnv extends SignInEnv {
+export interface RequestsEnv extends SignInEnv, LinesEnv {
   CONTROL_PLANE: Fetcher;
 }
 
@@ -36,7 +37,10 @@ const report = async (env: RequestsEnv, { hostId, tenantId }: SignedHost, body: 
   return taken.kind === "Refused" ? taken.detail : { ...(taken.standing as object), releaseVersion: version };
 };
 
-const store = async (env: RequestsEnv, { hostId, tenantId, signedAt }: SignedHost, body: unknown): Answered => {
+const store = async (env: RequestsEnv, host: SignedHost, body: unknown): Answered => {
+  const lines = await storeTurnLines(env, host, body);
+  if (lines !== null) return lines;
+  const { hostId, tenantId, signedAt } = host;
   const sent = env.TENANT.getByName(tenantId).hostSent(hostId, signedAt, body);
   const taken = await within(TENANT_MS, "the tenant", sent);
   if (taken.kind === "Refused") return taken.detail;

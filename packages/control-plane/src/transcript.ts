@@ -371,13 +371,11 @@ export const transcriptBatchFrame = (
     sessionId,
     turnId,
     after,
-    sessionState,
     lastLineSeq,
   }: {
     sessionId: string;
     turnId: string;
     after: number;
-    sessionState: TranscriptCursor["sessionState"];
     lastLineSeq: number;
   },
 ): z.infer<typeof TranscriptAppendedSchema> => {
@@ -391,6 +389,6 @@ export const transcriptBatchFrame = (
     sessionId,
     turnId,
     after,
-    page: transcriptPage(page, compact, { sessionState, lastLineSeq, inFlight: true }, sessionId),
+    page: transcriptPage(page, compact, { sessionState: "Running", lastLineSeq, inFlight: true }, sessionId),
   };
 };

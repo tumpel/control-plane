@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { eventsIn, holdArbiter, namesIn, openJudged, PERSON } from "./foreman-crew.ts";
-import { arbiter, env, harness, turnRequests } from "./hosted-tenant.ts";
+import { setTimeout } from "node:timers/promises";
+import { eventsIn, holdArbiter, MINUTE, namesIn, openJudged, PERSON } from "./foreman-crew.ts";
+import { arbiter, env, harness, isDead, QUEUE_TRIES, turnRequests } from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
-test("a foreman hears in one turn that its job stopped when the tenant restarts while the arbiter decides", async (t) => {
-  const crew = await openJudged(t, "judged-twice");
-  const { tenant, foreman, goalMet, startOwn, complete, claimOffer, judgedOf, passMinute } = crew;
+test("a verdict still reaches the foreman when the tenant restarts while the arbiter decides", async (t) => {
+  const crew = await openJudged(t, "judged-restarted");
+  const { tenant, goalMet, startOwn, complete, claimOffer, judgedOf } = crew;
   const held = holdArbiter();
   const job = await startOwn([goalMet]);
   await complete(job, "done");
@@ -15,12 +16,49 @@ test("a foreman hears in one turn that its job stopped when the tenant restarts 
   await tenant()
     .reset()
     .catch(() => undefined);
-  await passMinute([foreman, job.sessionId]);
+  held.answer({ choice: "No", probability: 1 });
   const wake = await claimOffer();
   assert.deepEqual(namesIn(wake), ["TurnJudged", "SessionAtRest"]);
-  assert.match(eventsIn(wake)[0]?.verdicts[0]?.detail ?? "", /restarted/);
-  held.answer({ choice: "No", probability: 1 });
+  assert.equal(eventsIn(wake)[0]?.verdicts[0]?.verdict, "No");
   assert.equal((await judgedOf(job)).length, 1);
+});
+
+test("a turn is judged once: asking again gives the same judgement, and only the first verdicts count", async (t) => {
+  const crew = await openJudged(t, "judged-twice");
+  const { tenant, goalMet, startOwn, complete, claimOffer, judgedOf } = crew;
+  const held = holdArbiter();
+  const job = await startOwn([goalMet]);
+  await complete(job, "done");
+  await held.asked;
+  const { turnId } = job;
+  const judgement = async () => JSON.stringify(await tenant().judgement({ type: "JudgeTurn", turnId }));
+  const first = await judgement();
+  assert.match(first, /^{"kind":"Judgement"/);
+  assert.equal(await judgement(), first);
+  await tenant().judged({ turnId, verdicts: [{ verdict: "Yes", condition: goalMet }] });
+  const wake = await claimOffer();
+  held.answer({ choice: "No", probability: 1 });
+  await tenant().judgingFailed({ turnId, detail: "too late" });
+  await complete(wake);
+  assert.deepEqual(
+    (await judgedOf(job)).map(({ verdicts }) => verdicts.map(({ verdict }) => verdict)),
+    [["Yes"]],
+  );
+  assert.equal(await judgement(), '{"kind":"NothingToDo"}');
+});
+
+test("a judgement that the queue gave up on is asked again when the tenant's alarm rings later", async (t) => {
+  const crew = await openJudged(t, "judged-lost");
+  const { tenant, foreman, goalMet, startOwn, complete, passMinute, judgedOf } = crew;
+  arbiter.rule = () => ({ choice: "Yes", probability: 1 });
+  await tenant().failNext("Judge", QUEUE_TRIES + 1);
+  const job = await startOwn([goalMet]);
+  await complete(job, "done");
+  while (!(await isDead(`judge/${job.turnId}`))) await setTimeout(100);
+  await tenant().pass(10 * MINUTE);
+  await passMinute([foreman, job.sessionId]);
+  while ((await judgedOf(job)).length === 0) await setTimeout(100);
+  assert.equal((await judgedOf(job))[0]?.verdicts[0]?.verdict, "Yes");
 });
 
 test("archiving a job while its judge decides tells its foreman at once that it stopped", async (t) => {
@@ -115,32 +153,18 @@ test("a ruling that arrives after its job is deleted leaves nothing behind", asy
   assert.deepEqual(await store("SELECT ruling_id AS rulingId FROM rulings"), [{ rulingId }]);
 });
 
-test("a ruling whose document could not be written shows nowhere, and deleting its job deletes it", async (t) => {
-  const crew = await openJudged(t, "judged-unwritten");
-  const { tenant, call, store, goalMet, startOwn, complete, claimOffer } = crew;
-  const held = holdArbiter();
-  const job = await startOwn([goalMet]);
-  await complete(job, "done");
-  await held.asked;
-  await tenant().failNext("Write");
-  held.answer({ choice: "Yes", probability: 1 });
-  assert.match(eventsIn(await claimOffer())[0]?.verdicts[0]?.detail ?? "", /the store is away/);
-  assert.equal((await store("SELECT ruling_id FROM rulings")).length, 1);
-  assert.deepEqual(((await call("listRulings", { filter: {} })) as { rulings: object[] }).rulings, []);
-  await call("deleteSession", { sessionId: job.sessionId });
-  assert.deepEqual(await store("SELECT ruling_id FROM rulings"), []);
-});
-
-test("deleting a job while its ruling is written leaves no document behind", async (t) => {
+test("a ruling shows nowhere before it is marked ready, and nothing is left when its job is deleted by then", async (t) => {
   const crew = await openJudged(t, "judged-writing");
   const { tenant, call, store, goalMet, startOwn, complete } = crew;
   const held = holdArbiter();
   const job = await startOwn([goalMet]);
   await complete(job, "done");
   await held.asked;
-  await tenant().hold("Write");
+  await tenant().hold("Publish");
   held.answer({ choice: "Yes", probability: 1 });
   await tenant().reached();
+  assert.equal((await rulingDocuments("judged-writing")).length, 1);
+  assert.deepEqual(((await call("listRulings", { filter: {} })) as { rulings: object[] }).rulings, []);
   await call("deleteSession", { sessionId: job.sessionId });
   await tenant().release();
   assert.deepEqual(await rulingDocuments("judged-writing"), []);
