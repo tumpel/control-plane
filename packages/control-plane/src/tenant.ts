@@ -907,7 +907,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       const { supervisorVersion, protocolVersion, channelProtocolOldest, guestProtocol } = report;
       const versions = { supervisorVersion, protocolVersion, channelProtocolOldest, guestProtocol };
       const greeting = JSON.stringify([boxCapacity, versions]);
-      if (this.greetings.get(hostId) !== greeting || !this.hostPresent(hostId)) {
+      const greeted = this.signsRequests(hostId) && this.hostPresent(hostId);
+      if (!greeted || this.greetings.get(hostId) !== greeting) {
         await storeHostVersions(this.env.DB, hostId, versions, now);
         await itself.call("hostHello", heard);
         this.greetings.set(hostId, greeting);

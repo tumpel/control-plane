@@ -1934,7 +1934,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.env.HOST.getByName(hostId);
   }
 
-  private signsRequests(hostId: string): boolean {
+  protected signsRequests(hostId: string): boolean {
     return (this.hostHeadroom(hostId)?.channel_protocol ?? 0) >= SIGNED_CHANNEL_PROTOCOL;
   }
 

@@ -27,7 +27,7 @@ before(async () => {
   harness = createTestHarness({
     root: fileURLToPath(new URL("..", import.meta.url)),
     workers: [
-      { configPath: "wrangler.jsonc", env: "dev" },
+      { configPath: "wrangler.jsonc", env: "dev", vars: { SIGNED_HOSTS: ["host", "revoked"] } },
       {
         configPath: "../control-plane/wrangler.jsonc",
         env: "dev",
@@ -53,6 +53,7 @@ before(async () => {
   for (const [hostId, state] of [
     ["host", "Enrolled"],
     ["revoked", "Revoked"],
+    ["waits", "Enrolled"],
   ]) {
     await DB.prepare(
       "INSERT INTO hosts (host_id, tenant_id, name, state, architecture, cpu_count, memory_bytes, public_key, supervisor_version, created_at, updated_at) VALUES (?1, 't', ?1, ?2, 'Amd64', 1, 1, ?3, 'v', 1, 1)",
@@ -114,6 +115,7 @@ test("only a fresh signature by the key of a host that still counts opens its or
   assert.deepEqual(await refusalOf("host", () => ({})), [401, "ClockSkew"]);
   assert.deepEqual(await refusalOf("revoked", (path) => signed("GET", path)), [403, "HostRevoked"]);
   assert.deepEqual(await refusalOf("unknown", (path) => signed("GET", path)), [404, "NotFound"]);
+  assert.deepEqual(await refusalOf("waits", () => ({})), [404, "NotFound"]);
 });
 
 test("an order goes to the newest connection once and gets the host's answer, or none in time", async () => {

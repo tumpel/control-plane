@@ -138,3 +138,12 @@ test("a revoked host still signs in until its last turn has ended", async () => 
   assert.equal(await stateOf(sessionId), "Stopped");
   await assert.rejects(host.beat({ sessionIds: [], turnIds: [] }), /heartbeat got 403.*HostRevoked/);
 });
+
+test("a host that goes back to its channel and signs again gets each start where it is", async () => {
+  const { dial, connect, startNow } = await openSigned("switches");
+  for (const open of [dial, () => connect("switches", []), dial]) {
+    const host = await open();
+    const { sessionId } = await startNow();
+    assert.equal((await goTurn(host, sessionId)).sessionId, sessionId);
+  }
+});

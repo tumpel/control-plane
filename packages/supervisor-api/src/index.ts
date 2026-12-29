@@ -25,7 +25,7 @@ const targetOf = (request: Request, path: string, env: Env): Pick<Fetcher, "fetc
 };
 
 const openOrders = async (request: Request, env: Env, hostId: string): Promise<Response> => {
-  const signed = await signIn(env.DB, request, hostId, "");
+  const signed = await signIn(env, request, hostId, "");
   return signed.ok ? env.HOST_ORDERS.getByName(hostId).fetch(request) : signed.refusal;
 };
 

@@ -68,6 +68,7 @@ export type Created = { kind: string; subscription?: { subscriptionId: string } 
 export const SETTINGS_DIGEST = "0".repeat(64);
 export const HOUR = 3_600_000;
 export const QUEUED = 16;
+const SIGNED_HOSTS = ["twice", "mine", "other", "dropped", "waited", "revoked", "switches"];
 export const RESULT = JSON.stringify({ type: "result", subtype: "success", is_error: false });
 const SECRETS_KEK = randomBytes(32).toString("base64");
 type Question = { state: string; questions: { ruling: { instructions: string } } };
@@ -128,7 +129,7 @@ export const harness = createTestHarness({
         ...vapidSecrets,
       },
     },
-    supervisorApiAt(SUPERVISOR_API_HOST),
+    { ...supervisorApiAt(SUPERVISOR_API_HOST), vars: { SIGNED_HOSTS } },
     {
       config: {
         ...work,

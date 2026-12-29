@@ -1,10 +1,9 @@
 import { within } from "../../control-plane/src/within.ts";
 import type { TenantHosts } from "../../control-plane/src/work.ts";
 import { problem } from "./problem.ts";
-import { type SignedHost, signIn } from "./sign-in.ts";
+import { type SignedHost, type SignInEnv, signIn } from "./sign-in.ts";
 
-export interface RequestsEnv {
-  DB: D1Database;
+export interface RequestsEnv extends SignInEnv {
   TENANT: { getByName(tenantId: string): TenantHosts };
   CONTROL_PLANE: Fetcher;
 }
@@ -62,7 +61,7 @@ export const answerHost = async (
   answer: (typeof REQUESTS)[keyof typeof REQUESTS],
 ): Promise<Response> => {
   const text = await request.text();
-  const signed = await signIn(env.DB, request, hostId, text);
+  const signed = await signIn(env, request, hostId, text);
   if (!signed.ok) return signed.refusal;
   if (text.length > BODY_CHARACTERS) return invalid(`The body is over ${BODY_CHARACTERS} characters`);
   const read = parsed(text);
