@@ -106,6 +106,7 @@ export const openWorker = async (budget: number, vars: Record<string, unknown> =
         },
       },
       { config: withBudgets(supervisorApiAt("localhost").config, budget, others) },
+      { configPath: "../work/wrangler.jsonc" },
     ],
   });
   const worker = harness.getWorker();

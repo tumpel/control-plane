@@ -52,6 +52,7 @@ export const harness = createTestHarness({
       },
     },
     supervisorApiAt("localhost"),
+    { configPath: "../work/wrangler.jsonc" },
   ],
 });
 
