@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import type { HostMessage } from "../../control-plane-test/test/channel.ts";
-import { goTurn } from "../../control-plane-test/test/turns.ts";
+import { completeTurn, goTurn } from "../../control-plane-test/test/turns.ts";
 import { env, harness, openTenant, RESULT, supervisorApi } from "./hosted-tenant.ts";
 
 after(() => harness.close());
@@ -41,24 +41,29 @@ test("a turn's end that the tenant fails to store gets a 500 and counts once whe
   );
 });
 
-test("a snapshot that failed ends its turn when its message is sent again after a fault between the two", async () => {
+test("a failed snapshot is stored together with the end of its turn, so its message sent again after a fault ends the turn", async () => {
   const { connect, start, store, turnOf } = await openTenant("unsettled", ["unsettled"]);
   const host = await connect("unsettled", [], 0, { origin: supervisorApi, signed: true });
-  const { turnId } = await goTurn(host, (await start({}, Date.now())).sessionId);
-  const at = new Date().toISOString();
-  await host.send({ type: "TurnLines", turnId, firstLineSeq: 1, lines: [RESULT] });
-  await host.send({ type: "TurnComplete", turnId, lastLineSeq: 1, completedAt: at });
+  const offer = await goTurn(host, (await start({}, Date.now())).sessionId);
+  await completeTurn(offer, host);
   const { snapshotId } = await host.next("SnapshotRequest");
-  const failed = { type: "SnapshotFailed", snapshotId, reason: "BoxNotFound", detail: "gone", failedAt: at } as const;
+  const failedAt = new Date().toISOString();
+  const failed = { type: "SnapshotFailed", snapshotId, reason: "BoxNotFound", detail: "gone", failedAt } as const;
+  const stored = () =>
+    store(
+      `SELECT turn_records.state, json_extract(turn_records.details, '$.snapshotRequests[0].snapshotId') AS asked,
+         json_extract(session_records.details, '$.snapshotFailures[0].snapshotId') AS failed
+       FROM turn_records JOIN session_records USING (session_id)`,
+    );
   await store(
     "CREATE TRIGGER refuses_ends BEFORE UPDATE ON turn_records WHEN NEW.state = 'Failed' BEGIN SELECT RAISE(ABORT, 'an unknown fault'); END",
   );
   await assert.rejects(host.send(failed), /messages got 500/);
-  const stored = "SELECT json_array_length(details, '$.snapshotFailures') AS failures FROM session_records";
-  assert.deepEqual([(await turnOf(turnId)).state, await store(stored)], ["Running", [{ failures: 1 }]]);
+  assert.deepEqual(await stored(), [{ state: "Running", asked: snapshotId, failed: null }]);
   await store("DROP TRIGGER refuses_ends");
 
   await host.send(failed);
-  const { state, reason } = await turnOf(turnId);
-  assert.deepEqual([state, reason, await store(stored)], ["Failed", "SnapshotNotStored", [{ failures: 1 }]]);
+  const { state, reason } = await turnOf(offer.turnId);
+  assert.deepEqual([state, reason], ["Failed", "SnapshotNotStored"]);
+  assert.partialDeepStrictEqual(await stored(), [{ state: "Failed", failed: snapshotId }]);
 });

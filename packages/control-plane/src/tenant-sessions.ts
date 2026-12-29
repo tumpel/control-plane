@@ -7675,6 +7675,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     request: SnapshotRequest,
     detail: string,
     sessionState: "Idle" | "Stopped" = "Idle",
+    onSettled?: () => void,
   ): Promise<void> {
     await this.failTurn(
       tenantId,
@@ -7683,6 +7684,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       `${detail}; send the turn again`,
       iso(Date.now()),
       sessionState,
+      undefined,
+      undefined,
+      false,
+      onSettled,
     );
   }
 
@@ -8046,12 +8051,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .openSessions()
         .flatMap((session) => this.openRequests(session))
         .find(isAnswered);
-    const unsettledFailure = () =>
-      this.records
-        .openSessions()
-        .flatMap(({ sessionId, details }) => details.snapshotFailures.map((failure) => ({ ...failure, sessionId })))
-        .filter(isAnswered)
-        .find(({ turnId }) => this.records.turn(turnId)?.state === "Running" && !this.snapshotAsked(turnId));
     const answered = async (): Promise<null> => {
       const stored = storedSnapshot();
       if (stored === undefined) return notStored("RequestNotPending");
@@ -8064,7 +8063,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (!Array.isArray(orders)) return orders;
       request = openRequest() ?? orders.find(isAnswered);
     }
-    if (request === undefined && message.type === "SnapshotFailed") request = unsettledFailure();
     if (request === undefined) {
       if (message.type === "SnapshotFailed") return null;
       return answered();
@@ -8076,11 +8074,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
     }
     if (message.type === "SnapshotFailed") {
-      this.recordSnapshotFailure(request, message.reason, message.detail, message.failedAt);
+      const record = () => this.recordSnapshotFailure(request, message.reason, message.detail, message.failedAt);
+      this.adopt(request);
       const detail = `snapshot ${request.snapshotId} failed ${message.reason}: ${message.detail}`;
       await this.failBuild(session.session_id, detail, layerFault(message.reason, message.detail));
       const boxless = session.state === "Stopping" && message.reason === "BoxNotFound";
-      await this.snapshotNotStored(tenantId, request, detail, boxless ? "Stopped" : "Idle");
+      await this.snapshotNotStored(tenantId, request, detail, boxless ? "Stopped" : "Idle", record);
+      record();
       if (boxless) {
         if (this.sessionRow(session.session_id)?.state === "Stopping")
           this.setSessionState(session.session_id, "Stopped", Date.now());
