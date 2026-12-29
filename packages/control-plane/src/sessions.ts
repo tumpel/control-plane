@@ -285,6 +285,7 @@ export const startRefusal = (
 export const unplaced = (
   tenantRefusals: Parameters<typeof placementRefusals>[0],
   retry: string,
+  refusal?: string,
 ): Refused<PlacementRefusalCode> => {
   const hosts = placementRefusals(tenantRefusals);
   if (hosts.length === 0) return neverPlaceableProblem({ reason: "NoHost" }, retry);
@@ -297,6 +298,22 @@ export const unplaced = (
     return neverPlaceableProblem({ reason: "NotReleased", image: first.image }, retry);
   }
   const detail = hosts.map(why).join(", ");
+  if (first !== undefined && refusal !== undefined) {
+    return refuse(409, {
+      code: "HostDegraded",
+      title: "Host refused the prompt",
+      detail: `host ${first.host.name} did not take the prompt, so it does not run: ${refusal}`,
+      fix: `Fix what the host reports, then ${retry}`,
+    });
+  }
+  if (hosts.length === 1 && first?.reason === "NotOnline" && first.host.state === "Online") {
+    return refuse(409, {
+      code: "HostDegraded",
+      title: "Host gave no answer",
+      detail: `host ${first.host.name} did not take the prompt within 3 seconds, so it does not run`,
+      fix: `Check that tumpel-supervisor runs on that host and reaches the control plane, then ${retry}`,
+    });
+  }
   if (degradedOnly(hosts)) {
     return refuse(409, {
       code: "HostDegraded",
@@ -515,7 +532,7 @@ export const placed = <T>(
   started:
     | SessionStarted<T>
     | SecretSetUnionRefused
-    | { kind: "Unplaced"; hosts: Parameters<typeof placementRefusals>[0] }
+    | { kind: "Unplaced"; hosts: Parameters<typeof placementRefusals>[0]; refusal?: string }
     | z.infer<typeof TurnCredentialRefusedSchema>,
   harness: string,
 ): StartReply<T> => {
@@ -533,7 +550,8 @@ export const placed = <T>(
       ...credentialRefused(ExpiredCredentialRefusalSchema.parse(started.refusal), owner, harness, "start again"),
     };
   }
-  if (started.kind === "Unplaced") return { kind: started.kind, ...unplaced(started.hosts, "start again") };
+  if (started.kind === "Unplaced")
+    return { kind: started.kind, ...unplaced(started.hosts, "start again", started.refusal) };
   if (started.kind === "NeverPlaceable")
     return { kind: started.kind, ...neverPlaceableProblem(started.cause, "start again") };
   if (started.kind === "ConnectorDisconnected") {
@@ -891,7 +909,8 @@ export const sendFailure = (
       throw new Error(`session ${sessionId} is queued on no host, and its send was stranded`);
     return { kind: sent.kind, ...stranded(session, hosts, sent.missingTurnIds) };
   }
-  if (sent.kind === "Unplaced") return { kind: sent.kind, ...unplaced(sent.hosts, "send the turn again") };
+  if (sent.kind === "Unplaced")
+    return { kind: sent.kind, ...unplaced(sent.hosts, "send the turn again", sent.refusal) };
   if (sent.kind === "Draining") return { kind: sent.kind, ...refuse(503, deployInProgress("send the turn again")) };
   if (sent.kind === "ReleaseUnreadable") {
     return { kind: sent.kind, ...refuse(422, releaseUnreadable(sent.detail, "send the turn again")) };
@@ -925,6 +944,14 @@ export const sendFailure = (
   };
 };
 
+const hostSilent = (host: string, outcome: string, retry: string): Refused =>
+  refuse(409, {
+    code: "HostOffline",
+    title: "Host gave no answer",
+    detail: `host ${host} gave no answer within 3 seconds, so ${outcome}`,
+    fix: `Check that tumpel-supervisor runs on that host and reaches the control plane, then ${retry}`,
+  });
+
 export const stopSession = async (
   env: Env,
   caller: Caller,
@@ -945,6 +972,8 @@ export const stopSession = async (
   if (stopped.kind === "Stopping") return ok(stopped.session);
   if (stopped.kind === "NotFound") return sessionNotFound(sessionId);
   if (stopped.kind === "Archived") return sessionArchived(sessionId, "stop");
+  if (stopped.kind === "CancelUnspoken")
+    return hostSilent(stopped.host, `turn ${stopped.turnId} may still run`, "stop the session again");
   return refuse(409, {
     code: "TurnInFlight",
     title: "A turn is running",
@@ -1200,6 +1229,7 @@ export const steerTurn = async (
       fix: "Send the prompt as the session's next turn instead",
     });
   }
+  if (sent.kind === "HostSilent") return hostSilent(sent.host, `turn ${turnId} may not get this steer`, "steer again");
   return refuse(409, {
     code: "SteerUnsupported",
     title: "Turn takes no steer",
