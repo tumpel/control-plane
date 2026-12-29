@@ -1,5 +1,5 @@
 import { SessionStatusSchema } from "@tumpel/schemas";
-import { and, desc, eq, exists, inArray, lt, ne, notExists, type SQL, sql } from "drizzle-orm";
+import { and, count, desc, eq, exists, inArray, lt, ne, notExists, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
 import type { DurableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
@@ -13,7 +13,7 @@ type TenantDb = DurableDb<typeof tenantSchema>;
 
 export type ListedStatus = { createdAt: number; status: SessionStatus };
 
-const { prebuildRecords, queuedStarts, sessionRecords, sessionRecordTags, turnRecords } = tenantSchema;
+const { lineTurns, prebuildRecords, queuedStarts, sessionRecords, sessionRecordTags, turnRecords } = tenantSchema;
 const listed = SessionDetailsSchema.pick({ tags: true, openTurnIds: true }).shape;
 
 const iso = (at: number): string => new Date(at).toISOString();
@@ -90,7 +90,12 @@ const selectTurns = (db: TenantDb, { openTurnIds, lastTurnId, lastTurnState }: O
 type TurnRow = ReturnType<typeof selectTurns>[number];
 type Shown = { state: string; at: string };
 
-const statusOf = (row: OpenRow, turns: readonly TurnRow[], silentSince: ReadonlyMap<string, number>): SessionStatus => {
+const statusOf = (
+  row: OpenRow,
+  turns: readonly TurnRow[],
+  lined: number,
+  silentSince: ReadonlyMap<string, number>,
+): SessionStatus => {
   const shown = (state: string, at: number, onHost: string | null): Shown => {
     const heardAt = onHost === null ? undefined : silentSince.get(onHost);
     return heardAt === undefined ? { state, at: iso(at) } : { state: "Unknown", at: iso(Math.max(at, heardAt)) };
@@ -111,11 +116,14 @@ const statusOf = (row: OpenRow, turns: readonly TurnRow[], silentSince: Readonly
     repository,
     tags,
     lastTurn: { turnId: lastTurnId, state: lastTurn.state, changedAt: lastTurn.at, reason: last?.reason },
-    waitingTurns: behindFirst(turns),
+    waitingTurns: behindFirst(turns) + lined,
   });
 };
 
 const behindFirst = (turns: readonly { state: string }[]): number => turns.filter(inFlight).slice(1).length;
+
+const countLined = (db: TenantDb, sessionId: string): number =>
+  db.select({ turns: count() }).from(lineTurns).where(eq(lineTurns.sessionId, sessionId)).get()?.turns ?? 0;
 
 export const placedStatuses = (
   db: TenantDb,
@@ -125,7 +133,7 @@ export const placedStatuses = (
   const rows = selectOpen(db, filter);
   return rows.map((row) => ({
     createdAt: row.createdAt,
-    status: statusOf(row, selectTurns(db, row), silentSince),
+    status: statusOf(row, selectTurns(db, row), countLined(db, row.sessionId), silentSince),
   }));
 };
 

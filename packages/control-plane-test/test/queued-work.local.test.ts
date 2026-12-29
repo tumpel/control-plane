@@ -7,7 +7,7 @@ import { profile, seed } from "@tumpel/control-plane-seed/seed";
 import { startOwnTenantRun } from "./own-tenant.ts";
 import { listenReceiver, type Received } from "./receiver.ts";
 import { enrolTestHost } from "./test-host.ts";
-import { claimTurn, completeTurn, finishTurn, runTurn, storeSnapshot } from "./turns.ts";
+import { completeTurn, finishTurn, goTurn, storeSnapshot } from "./turns.ts";
 
 const REFUSALS = 1;
 
@@ -52,7 +52,8 @@ test("behind the supervisor API a turn's end wakes its listener, calls a webhook
   };
   const crewTag = `${run.prefix}crew`;
   const foremanId = await start("Lead", []);
-  await runTurn(channel);
+  const lead = await goTurn(channel, foremanId);
+  await finishTurn(lead, channel);
   must(
     await run.api.POST("/v1/subscriptions", {
       body: {
@@ -87,13 +88,14 @@ test("behind the supervisor API a turn's end wakes its listener, calls a webhook
   const [pushed, taken] = [once(received, "push"), once(received, "webhook")];
 
   crewId = await start("Build", [crewTag]);
-  const crewTurn = await claimTurn(channel);
-  assert.equal(crewTurn.sessionId, crewId);
+  const crewTurn = await goTurn(channel, crewId);
+  await channel.next("TurnStart");
+  await channel.next("TurnStart");
   await completeTurn(crewTurn, channel);
   await storeSnapshot(channel);
 
-  const wake = await claimTurn(channel);
-  assert.equal(wake.sessionId, foremanId);
+  assert.equal((await channel.next("TurnStart")).sessionId, foremanId);
+  const wake = await goTurn(channel, foremanId, lead.boxId);
   assert.ok(wake.prompt.includes(crewTurn.turnId));
 
   const [push] = (await pushed) as [Received];

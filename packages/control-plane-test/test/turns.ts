@@ -17,6 +17,11 @@ export const storeSnapshot = async (on: Channel, content = "ct snapshot"): Promi
 
 export type TurnOffer = Extract<ControlMessage, { type: "TurnOffer" }>;
 
+export const goTurn = async (on: Channel, sessionId: string, boxId?: string): Promise<TurnOffer> => {
+  await on.ready(sessionId, boxId);
+  return (await on.next("TurnGo")).offer;
+};
+
 export const claimTurn = async (on: Channel): Promise<TurnOffer> => {
   const offer = await on.next("TurnOffer");
   await on.send({ type: "TurnClaim", turnId: offer.turnId, boxId: offer.boxId });

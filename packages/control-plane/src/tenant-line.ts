@@ -1,0 +1,145 @@
+import { type and, asc, count, eq } from "drizzle-orm";
+import { errorOf } from "./backoff.ts";
+import type { HostOrder, OrderAnswer } from "./channel/protocol.ts";
+import { type DurableStorage, durableDb } from "./db/client.ts";
+import * as tenantSchema from "./db/tenant-schema.ts";
+import { inJsonList, rowId } from "./db/values.ts";
+import type { SentBy } from "./tenant-sessions.ts";
+import { within } from "./within.ts";
+import type { HostOrders, OrderUnanswered } from "./work.ts";
+
+const ORDER_SECONDS = 3;
+const TURNS_PER_ORDER = 100;
+const { lineTurns } = tenantSchema;
+
+export const PROMPT_ON_HOST = "The host of this turn holds its prompt and has not sent it yet";
+
+export type LineTurn = Omit<typeof lineTurns.$inferSelect, "sender"> & { sender: SentBy };
+
+export type Given<Stored> =
+  | { kind: "Taken"; stored: Stored }
+  | { kind: "Unanswered"; answer: Exclude<OrderAnswer, { type: "OrderTaken" }> | OrderUnanswered };
+
+const toLineTurn = (row: typeof lineTurns.$inferSelect): LineTurn => ({ ...row, sender: JSON.parse(row.sender) });
+
+export class HostLine {
+  private readonly storage: () => DurableStorage;
+  private readonly host: (hostId: string) => HostOrders;
+  private readonly storing = new Map<string, Promise<unknown>>();
+  private left: { turnId: string; hostId: string; since: number }[] = [];
+
+  constructor(storage: () => DurableStorage, host: (hostId: string) => HostOrders) {
+    this.storage = storage;
+    this.host = host;
+  }
+
+  private db() {
+    return durableDb(this.storage(), tenantSchema);
+  }
+
+  turn(turnId: string): LineTurn | null {
+    const row = this.db().select().from(lineTurns).where(eq(lineTurns.turnId, turnId)).get();
+    return row === undefined ? null : toLineTurn(row);
+  }
+
+  of(sessionId: string): LineTurn[] {
+    return this.waiting(eq(lineTurns.sessionId, sessionId));
+  }
+
+  on(hostId: string): LineTurn[] {
+    return this.waiting(eq(lineTurns.hostId, hostId));
+  }
+
+  private waiting(where: ReturnType<typeof and>): LineTurn[] {
+    const order = [asc(lineTurns.createdAt), asc(rowId(lineTurns))];
+    return this.db()
+      .select()
+      .from(lineTurns)
+      .where(where)
+      .orderBy(...order)
+      .all()
+      .map(toLineTurn);
+  }
+
+  lengths(): Map<string, number> {
+    const rows = this.db()
+      .select({ hostId: lineTurns.hostId, turns: count() })
+      .from(lineTurns)
+      .groupBy(lineTurns.hostId)
+      .all();
+    return new Map(rows.map(({ hostId, turns }) => [hostId, turns]));
+  }
+
+  add({ sender, ...turn }: LineTurn): void {
+    this.db()
+      .insert(lineTurns)
+      .values({ ...turn, sender: JSON.stringify(sender) })
+      .run();
+  }
+
+  take(turnIds: string[]): void {
+    this.db().delete(lineTurns).where(inJsonList(lineTurns.turnId, turnIds)).run();
+  }
+
+  leave(turns: LineTurn[], since: number): void {
+    this.take(turns.map(({ turnId }) => turnId));
+    this.left.push(...turns.map(({ turnId, hostId }) => ({ turnId, hostId, since })));
+  }
+
+  async order(hostId: string, order: HostOrder, since: number): Promise<OrderAnswer | OrderUnanswered> {
+    const answerBy = since + ORDER_SECONDS * 1000;
+    return within(
+      Math.max(0, answerBy - Date.now()),
+      "the host",
+      this.host(hostId).order(hostId, order, new Date(answerBy).toISOString()),
+    ).catch((error: unknown) => ({ type: "OrderUnanswered", detail: errorOf(error).message }));
+  }
+
+  async give<Stored>(
+    id: string,
+    hostId: string,
+    order: HostOrder,
+    since: number,
+    store: () => Stored,
+  ): Promise<Given<Stored>> {
+    const stored = this.order(hostId, order, since).then(
+      (answer): Given<Stored> =>
+        answer.type === "OrderTaken" ? { kind: "Taken", stored: store() } : { kind: "Unanswered", answer },
+    );
+    this.storing.set(id, stored);
+    return stored.finally(() => this.storing.delete(id));
+  }
+
+  async stored(ids: string[]): Promise<void> {
+    await Promise.allSettled(ids.map((id) => this.storing.get(id)));
+  }
+
+  async kept(hostId: string, waiting: LineTurn[]): Promise<string[]> {
+    const kept: string[] = [];
+    for (let start = 0; start < waiting.length; start += TURNS_PER_ORDER) {
+      const turnIds = waiting.slice(start, start + TURNS_PER_ORDER).map(({ turnId }) => turnId);
+      const read = await this.order(hostId, { type: "LineRead", turnIds }, Date.now());
+      kept.push(...(read.type === "LineTurns" ? read.waiting.map(({ turnId }) => turnId) : turnIds));
+    }
+    return kept;
+  }
+
+  async tellHosts(
+    storePrompts: (waiting: Extract<OrderAnswer, { type: "LineTurns" }>["waiting"]) => void,
+  ): Promise<void> {
+    const left = this.left.splice(0);
+    const calls = new Map(left.map(({ hostId, since }) => [`${hostId}/${since}`, { hostId, since }]));
+    await Promise.all(
+      [...calls.values()].map(async ({ hostId, since }) => {
+        const turns = left.filter((turn) => turn.hostId === hostId && turn.since === since);
+        for (let start = 0; start < turns.length; start += TURNS_PER_ORDER) {
+          const turnIds = turns.slice(start, start + TURNS_PER_ORDER).map(({ turnId }) => turnId);
+          const read = await this.order(hostId, { type: "LineRead", turnIds }, since);
+          if (read.type !== "LineTurns") return;
+          storePrompts(read.waiting);
+          await this.order(hostId, { type: "TurnStop", turnIds }, since);
+        }
+      }),
+    );
+  }
+}

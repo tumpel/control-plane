@@ -322,6 +322,22 @@ export const judgementsDue = sqliteTable("judgements_due", {
   dueAt: integer("due_at").notNull(),
 });
 
+export const lineTurns = sqliteTable(
+  "line_turns",
+  {
+    turnId: text("turn_id").notNull().primaryKey(),
+    sessionId: text("session_id").notNull(),
+    hostId: text("host_id").notNull(),
+    sender: text("sender").notNull(),
+    model: text("model").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    index("line_turns_host").on(table.hostId),
+    index("line_turns_session").on(table.sessionId, table.createdAt),
+  ],
+);
+
 export const mistralSignInCompletions = sqliteTable("mistral_sign_in_completions", {
   mistralSignInId: text("mistral_sign_in_id")
     .primaryKey()

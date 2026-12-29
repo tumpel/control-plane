@@ -1,10 +1,11 @@
 import { generateKeyPairSync, type KeyObject } from "node:crypto";
 import { apiUrl, must } from "@tumpel/control-plane-seed/client";
 import type { Run } from "@tumpel/control-plane-seed/run";
-import { type Channel, dial, type GuestRange } from "./channel.ts";
+import { type Channel, dial, type GuestRange, type HostLine, newLine } from "./channel.ts";
 
 export type TestHost = {
   hostId: string;
+  line: HostLine;
   dial(key?: KeyObject, guest?: GuestRange, received?: number, origin?: string): Channel;
 };
 
@@ -42,9 +43,11 @@ export const enrolTestHost = async (
       "PATCH /v1/hosts/{hostId}",
     );
   }
+  const line = newLine();
   return {
     hostId,
+    line,
     dial: (key = keys.privateKey, guestProtocol, received, targetOrigin = origin) =>
-      dial({ origin: targetOrigin, hostId, key, guestProtocol, received }),
+      dial({ origin: targetOrigin, hostId, key, guestProtocol, received, line }),
   };
 };

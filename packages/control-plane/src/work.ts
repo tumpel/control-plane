@@ -2,6 +2,7 @@ import type {
   DueWorkSchema,
   HostDoorSchema,
   NothingToDoSchema,
+  OrderUnansweredSchema,
   OutsideCallEndSchema,
   OutsideCallSchema,
   OutsideWorkSchema,
@@ -13,6 +14,7 @@ import type {
   WorkMessageSchema,
 } from "@tumpel/internal";
 import type { z } from "zod";
+import type { HostOrder, OrderAnswer, TurnReady } from "./channel/protocol.ts";
 
 export type WorkMessage = z.infer<typeof WorkMessageSchema>;
 export type Work = WorkMessage["work"];
@@ -26,9 +28,15 @@ export type OutsideCallEnd = z.infer<typeof OutsideCallEndSchema>;
 export type CallEnd = OutsideCallEnd["end"];
 export type NothingToDo = z.infer<typeof NothingToDoSchema>;
 export type HostDoor = z.infer<typeof HostDoorSchema>;
+export type OrderUnanswered = z.infer<typeof OrderUnansweredSchema>;
+
+export interface HostOrders {
+  order(hostId: string, order: HostOrder, answerBy: string): Promise<OrderAnswer | OrderUnanswered>;
+}
 
 export interface TenantWork {
   hostDoor(hostId: string, door?: HostDoor): Promise<void>;
+  turnReady(hostId: string, ready: TurnReady): Promise<void>;
   wakeSubscription(work: WakeSubscription): Promise<void>;
   outsideCall(work: OutsideWork): Promise<OutsideCall | NothingToDo>;
   outsideCallEnded(ended: OutsideCallEnd): Promise<void>;
