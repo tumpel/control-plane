@@ -181,7 +181,7 @@ test("a person's call is answered while the queue refuses its work, and the next
   );
 });
 
-test("a host that goes back to the old address puts nothing on the queue any more", async (t) => {
+test("a host that goes back to the old address puts only the wake of a plan in a file on the queue", async (t) => {
   const { tenant, store, channel, reconnect } = await openListeners(t, "returned");
   const doorOf = async () => (await store("SELECT behind_supervisor_api AS door FROM host_reports"))[0];
   assert.deepEqual(await doorOf(), { door: 1 });
@@ -190,7 +190,7 @@ test("a host that goes back to the old address puts nothing on the queue any mor
   assert.deepEqual(await doorOf(), { door: 0 });
   await tenant().takeQueued();
   await channel().send(await completed(channel()));
-  assert.deepEqual(await tenant().takeQueued(), []);
+  assert.deepEqual([...new Set((await tenant().takeQueued()).map(({ work }) => work.type))], ["WakeSubscription"]);
 });
 
 test("a push is a failure after its last try, and a device the push service forgot gets no more", async (t) => {

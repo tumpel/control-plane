@@ -272,11 +272,11 @@ test("a waiting delivery holds the plan that its subscription has in a file, als
 });
 
 test("a session that is stopped while its wake is queued stays stopped until the next event", async (t) => {
-  const { tenant, call, foreman, startJob, fail, turnsOf, sessionOf, channel, claimOffer } = await openJudged(
-    t,
-    "halts",
-  );
+  const id = "halts";
+  const crew = await openJudged(t, id);
+  const { tenant, call, store, foreman, startJob, fail, turnsOf, sessionOf, channel, claimOffer } = crew;
   const [first, second] = [await startJob(), await startJob()];
+  await moveToFiles(id, store);
   await tenant().takeQueued();
   await fail(first, new Date(await tenant().pass(0)).toISOString());
   const turns = await turnsOf(foreman);

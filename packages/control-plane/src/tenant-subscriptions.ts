@@ -263,10 +263,12 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   protected async createSubscription(tenantId: string, create: SubscriptionCreate, now: number): Promise<Created> {
     const subscriptionId = newId();
-    const plan = await this.writePrompt(subscriptionId, create);
+    const { prompt, goal, sessionId } = create;
+    const inColumn = { prompt, goal, promptId: "" };
+    const plan = this.usesQueue(sessionId) ? await this.writePrompt(subscriptionId, { prompt, goal }) : inColumn;
     const refused = this.addSubscription(subscriptionId, create, plan, now);
     if (refused === null) return { kind: "Created", subscription: this.presentSubscription(tenantId, subscriptionId) };
-    await this.deleteObjects([this.planKey({ subscriptionId, promptId: plan.promptId })]);
+    if (plan.promptId !== "") await this.deleteObjects([this.planKey({ subscriptionId, promptId: plan.promptId })]);
     return refused;
   }
 
