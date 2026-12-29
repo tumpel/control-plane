@@ -43,14 +43,15 @@ const proofApprover = (): Approver => ({
   },
 });
 
-export const signIn = async (deviceName: string, approver = proofApprover()): Promise<Api> => {
+export const signIn = async (deviceName: string, approver = proofApprover(), baseUrl = apiUrl): Promise<Api> => {
   const { tenantId, headers } = approver;
+  const client = createClient<paths>({ baseUrl });
   const started = must(
-    await api.POST("/v1/device/code", { body: { device_name: deviceName } }),
+    await client.POST("/v1/device/code", { body: { device_name: deviceName } }),
     "POST /v1/device/code",
   );
   done(
-    await api.POST("/v1/device/approve", {
+    await client.POST("/v1/device/approve", {
       body: { userCode: started.user_code, tenantId },
       headers,
     }),
@@ -58,10 +59,10 @@ export const signIn = async (deviceName: string, approver = proofApprover()): Pr
   );
   await setTimeout(started.interval * 1000);
   const token = must(
-    await api.POST("/v1/device/token", {
+    await client.POST("/v1/device/token", {
       body: { grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: started.device_code },
     }),
     "POST /v1/device/token",
   );
-  return createClient<paths>({ baseUrl: apiUrl, headers: { authorization: `Bearer ${token.access_token}` } });
+  return createClient<paths>({ baseUrl, headers: { authorization: `Bearer ${token.access_token}` } });
 };
