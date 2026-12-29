@@ -24,7 +24,7 @@ import type { HostRecord } from "./hosts";
 import { newId } from "./id.ts";
 import { keyset, orderedBy, PAGE_LIMIT, pageOf, searched, TIMESTAMP_ORDER } from "./paging.ts";
 import { carries, placeOn, pressureOn } from "./placement.ts";
-import { PROMPT_IN_FILE, type PromptText, promptKey, promptText, type StoredPrompt, type Texts } from "./prompts.ts";
+import { type PromptText, promptKey, promptText, type StoredPrompt, shownText, type Texts } from "./prompts.ts";
 import { subscriptionSettingsOf } from "./subscription-settings.ts";
 import { epochMillis } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
@@ -87,15 +87,14 @@ const RefusedForSchema = z.object({
 
 const JudgedSchema = TurnJudgedEventSchema.pick({ foremanSessionId: true, atRest: true, verdicts: true });
 
-const PLAN_IN_FILE = "This turn carries the plan and the events of its subscription";
-
-const toSubscription = (tenantId: string, record: SubscriptionRecord): Subscription & { promptId: string } => {
+const toSubscription = (tenantId: string, record: SubscriptionRecord): Subscription => {
   const { details, state, crewId, promptId, ...columns } = record;
   const { events, crewTags, spineItem, crewFailuresInARow, deliveryFailuresInARow, pause, end } = details;
+  const text = shownText(columns.prompt, promptKey(tenantId, columns.subscriptionId, promptId));
   const shown = SubscriptionSchema.parse({
     ...columns,
-    prompt: columns.prompt || PROMPT_IN_FILE,
-    goal: columns.goal || PROMPT_IN_FILE,
+    ...text,
+    goal: text.promptFile ?? columns.goal,
     tenantId,
     crewId: crewId ?? undefined,
     spineItem,
@@ -107,7 +106,7 @@ const toSubscription = (tenantId: string, record: SubscriptionRecord): Subscript
     ...(state === "Paused" ? pause : {}),
     ...(state === "Ended" ? end : {}),
   });
-  return { ...shown, promptId };
+  return { ...shown, ...text };
 };
 
 export const carriesTags = ({ details: { crewTags } }: SubscriptionRecord, tags: readonly string[]): boolean =>
@@ -194,13 +193,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   private planOf({ subscriptionId, promptId, prompt, goal }: SubscriptionRecord): Promise<PromptText> {
     return promptText(this.env.STORE, this.planKey({ subscriptionId, promptId }), { prompt, goal });
-  }
-
-  protected override async textOf(turn: TurnRecord): Promise<PromptText> {
-    const { subscription } = turn.details;
-    if (subscription === undefined || subscription.composed) return super.textOf(turn);
-    const { prompt } = await this.planOf(this.subscriptionRow(subscription.subscriptionId));
-    return { prompt };
   }
 
   protected override async textsOf(sessionId: string): Promise<Map<string, PromptText>> {
@@ -934,28 +926,38 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   private wake(subscriptionId: string, now: number, aboutSessionId?: string): string | null {
     const row = this.subscriptionRow(subscriptionId);
-    if (!this.usesQueue(aboutSessionId ?? row.sessionId)) return this.deliverIfDue(subscriptionId, now);
-    if (this.hasDelivery(row))
-      this.work.add(`${subscriptionId}/${this.records.lastEventId()}`, { type: "WakeSubscription", subscriptionId });
+    const inFile = row.prompt === "";
+    if (!inFile && !this.usesQueue(aboutSessionId ?? row.sessionId))
+      return this.deliverIfDue(subscriptionId, row.prompt, now);
+    if (!this.hasDelivery(row)) return null;
+    if (this.records.presentSession(row.sessionId).details.stoppedByPerson)
+      this.records.updateSession(row.sessionId, { details: { stoppedByPerson: false } });
+    this.work.add(`${subscriptionId}/${this.records.lastEventId()}`, { type: "WakeSubscription", subscriptionId });
     return null;
   }
 
   protected async wakeQueued(tenantId: string, subscriptionId: string, now: number): Promise<void> {
     const row = this.records.subscription(subscriptionId);
-    if (row === null || !this.hasDelivery(row)) return;
+    if (row === null || !this.owesDelivery(subscriptionId)) return;
     const session = toSessionRow(this.records.presentSession(row.sessionId));
-    const line = await this.lineOf(tenantId, session, session);
-    if (line === null) {
-      this.records.transaction(() => this.deliverIfDue(subscriptionId, now));
-      return;
-    }
-    const sender = { kind: "Subscription" as const, subscriptionId };
     const { prompt } = await this.planOf(row);
+    const line = await this.lineOf(tenantId, session, session);
+    const deliver = (): void =>
+      this.records.transaction(() => {
+        if (this.owesDelivery(subscriptionId)) this.deliverIfDue(subscriptionId, prompt, now);
+      });
+    if (line === null) return deliver();
+    const sender = { kind: "Subscription" as const, subscriptionId };
     const sent = await this.sendToLine(tenantId, line, session, { prompt }, sender, now, () => {
-      const current = this.records.subscription(subscriptionId);
-      return current !== null && this.hasDelivery(current) ? null : { kind: "NotFound" };
+      return this.owesDelivery(subscriptionId) ? null : { kind: "NotFound" };
     });
-    if (sent.kind === "Unplaced") this.records.transaction(() => this.deliverIfDue(subscriptionId, now));
+    if (sent.kind === "Unplaced") deliver();
+  }
+
+  private owesDelivery(subscriptionId: string): boolean {
+    const row = this.records.subscription(subscriptionId);
+    if (row === null || !this.hasDelivery(row)) return false;
+    return !this.records.presentSession(row.sessionId).details.stoppedByPerson;
   }
 
   private hasDelivery(row: SubscriptionRecord): boolean {
@@ -967,11 +969,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return this.records.hasEventAfter(row.cursorEventId, listened(row), (event) => this.reaches(row, event, active));
   }
 
-  private deliverIfDue(subscriptionId: string, now: number): string | null {
+  private deliverIfDue(subscriptionId: string, prompt: string, now: number): string | null {
     const row = this.subscriptionRow(subscriptionId);
     if (!this.hasDelivery(row)) return null;
     const session = this.records.presentSession(row.sessionId);
-    const prompt = row.prompt || PLAN_IN_FILE;
     const turn = this.newTurn(session, session.hostId, session.boxId, { prompt }, now, {
       kind: "Subscription",
       subscriptionId,

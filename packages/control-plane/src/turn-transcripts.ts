@@ -42,7 +42,7 @@ export type ReadLine = { line: TranscriptLine; parts: CompactPart[] };
 const CALL_MS = 10_000;
 const ROWS = 100;
 
-const rowsOf = <Answer>(query: PromiseLike<Answer>): Promise<Answer> =>
+export const rowsOf = <Answer>(query: PromiseLike<Answer>): Promise<Answer> =>
   within(CALL_MS, "the table of transcripts", Promise.resolve(query));
 
 export const fromStore = <Answer>(answer: Promise<Answer>): Promise<Answer> =>
@@ -148,17 +148,18 @@ export const newestTranscripts = async (
 export const sessionFiles = async (
   db: D1Database,
   owner: TranscriptOwner,
-): Promise<{ lineCount: number; storageKeys: string[] }> => {
-  const { turnId, tenantId, firstLineSeq, lastLineSeq, fileCount } = turnTranscripts;
+): Promise<{ lineCount: number; hasOldFiles: boolean; storageKeys: string[] }> => {
+  const { turnId, tenantId, firstLineSeq, lastLineSeq, fileCount, isCopied } = turnTranscripts;
   const rows = await rowsOf(
     centralDb(db)
-      .select({ turnId, tenantId, firstLineSeq, lastLineSeq, fileCount })
+      .select({ turnId, tenantId, firstLineSeq, lastLineSeq, fileCount, isCopied })
       .from(turnTranscripts)
       .where(ofSession(owner))
       .all(),
   );
   return {
     lineCount: rows.reduce((sum, row) => sum + row.lastLineSeq - row.firstLineSeq + 1, 0),
+    hasOldFiles: rows.some((row) => row.isCopied === 1),
     storageKeys: rows.flatMap((row) => Array.from({ length: row.fileCount + 1 }, (_, at) => linesKey(row, at + 1))),
   };
 };

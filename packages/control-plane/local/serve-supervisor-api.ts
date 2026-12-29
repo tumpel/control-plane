@@ -23,6 +23,6 @@ const databaseOf = (db: LocalEnv["DB"]) => ({
 });
 
 export default {
-  fetch: (request: Handled[0], env: LocalEnv): Promise<Response> =>
-    supervisorApi.fetch(request, { ...env, DB: databaseOf(env.DB) as unknown as D1Database }),
+  fetch: (request: Handled[0], env: LocalEnv, ctx: Handled[2]): Promise<Response> =>
+    supervisorApi.fetch(request, { ...env, DB: databaseOf(env.DB) as unknown as D1Database }, ctx),
 };

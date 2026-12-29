@@ -26,7 +26,7 @@ import { newId } from "./id.ts";
 import type { LimitsProfile } from "./limits.ts";
 import { absentKey, keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { SettingsUnreadError, UNNAMED_MODEL } from "./persona-model.ts";
-import { promptKey, promptText, type StoredPrompt } from "./prompts.ts";
+import { promptKey, readPrompt, type StoredPrompt, shownText } from "./prompts.ts";
 import { forgetRefusedWakes, wakeAccepted } from "./refused-wakes.ts";
 import { placed, sendFailure, sessionNotFound } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
@@ -80,7 +80,7 @@ const SESSION_VIEW_LIMIT = 20;
 
 const pageWith = <Item>(items: Item[] | null, nextCursor: string | null) => ({ items: items ?? [], nextCursor });
 
-const summaryOf = ({ prompt: _prompt, promptId: _promptId, ...summary }: StoredTrigger, lastRunAt: number | null) =>
+const summaryOf = ({ prompt: _prompt, promptFile: _promptFile, ...summary }: StoredTrigger, lastRunAt: number | null) =>
   TriggerSummarySchema.parse({ ...summary, lastRunAt: lastRunAt ?? undefined });
 
 const wakeOf = (
@@ -263,6 +263,7 @@ const eventSource = (row: TriggerRow, conditionRows: readonly ConditionRow[]) =>
 };
 
 const toTrigger = (tenantId: string, row: TriggerRow, conditionRows: readonly ConditionRow[]): StoredTrigger => {
+  const text = shownText(row.prompt, promptKey(tenantId, row.triggerId, row.promptId));
   if (row.source === "Schedule") {
     return StoredTriggerSchema.parse({
       triggerId: row.triggerId,
@@ -277,8 +278,7 @@ const toTrigger = (tenantId: string, row: TriggerRow, conditionRows: readonly Co
       },
       personaId: row.personaId,
       model: row.modelNamed === 1 ? row.model : undefined,
-      prompt: row.prompt,
-      promptId: row.promptId,
+      ...text,
       principalId: row.principalId,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
@@ -291,8 +291,7 @@ const toTrigger = (tenantId: string, row: TriggerRow, conditionRows: readonly Co
     source: eventSource(row, conditionRows),
     personaId: row.personaId,
     model: row.modelNamed === 1 ? row.model : undefined,
-    prompt: row.prompt,
-    promptId: row.promptId,
+    ...text,
     principalId: row.principalId,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -349,12 +348,6 @@ export abstract class TenantTriggers extends TenantWebhooks {
   private retireTargets(sessionId: string): void {
     this.removeWakes(eq(wakeTriggers.sessionId, sessionId), and(eq(wakeSchedules.sessionId, sessionId), wakesSession));
     forgetRefusedWakes(this.records, sessionId);
-  }
-
-  protected async shownTrigger({ promptId, ...trigger }: StoredTrigger): Promise<Trigger> {
-    const { tenantId, triggerId } = trigger;
-    const { prompt } = await promptText(this.env.STORE, promptKey(tenantId, triggerId, promptId), trigger);
-    return { ...trigger, prompt };
   }
 
   private filesOf(rows: { triggerId: string; promptId: string | null }[]): string[] {
@@ -693,11 +686,12 @@ export abstract class TenantTriggers extends TenantWebhooks {
   private async wakesWithText(sessionId: string, wakeName: string): Promise<WakeTrigger[]> {
     const held = this.heldWakes().filter((wake) => wake.sessionId === sessionId && wake.wakeName === wakeName);
     const wakes = held.flatMap(({ triggerId }) => wakeTrigger(this.db(), triggerId) ?? []);
-    const shown = wakes.map(async (wake) => {
-      const { prompt } = await this.shownTrigger(triggerOfWake(this.tenantName(), wake));
-      return { ...wake, details: { ...wake.details, prompt } };
+    const texts = wakes.map(async (wake) => {
+      const shown = triggerOfWake(this.tenantName(), wake);
+      await readPrompt(this.env.STORE, shown);
+      return { ...wake, details: { ...wake.details, prompt: shown.prompt } };
     });
-    return Promise.all(shown);
+    return Promise.all(texts);
   }
 
   protected async setWakeTriggers(input: TenantInput<"setWakeTriggers">): Promise<WakeSet> {
@@ -1044,8 +1038,8 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (trigger.sessionId === undefined && source.repository === undefined) {
       throw new Error(`schedule trigger ${trigger.triggerId} starts a session without a repository`);
     }
-    const { prompt } = await this.shownTrigger(trigger);
-    const fired = this.dispatch(trigger, deliveryId, prompt, source.repository, now, check, ring);
+    await readPrompt(this.env.STORE, trigger);
+    const fired = this.dispatch(trigger, deliveryId, trigger.prompt, source.repository, now, check, ring);
     return fired.catch((error: unknown) => {
       if (!(error instanceof SettingsUnreadError)) throw error;
       const origin = { kind: "Trigger" as const, triggerId: trigger.triggerId, deliveryId };
