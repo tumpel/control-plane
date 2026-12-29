@@ -1,7 +1,6 @@
 import type { D1Database, R2Bucket } from "@cloudflare/workers-types/index.ts";
 import { and, asc, desc, eq, gt, lte } from "drizzle-orm";
 import { z } from "zod";
-import { errorOf } from "./backoff.ts";
 import {
   addCost,
   type CompactPart,
@@ -36,17 +35,8 @@ export type ReadLine = { line: TranscriptLine; parts: CompactPart[] };
 const CALL_MS = 10_000;
 const ROWS = 100;
 
-export class TranscriptRowsFailed extends Error {}
-
-export const transcriptUnprocessed = (error: unknown): { unprocessed: string } => {
-  if (error instanceof TranscriptRowsFailed) return { unprocessed: error.message };
-  throw error;
-};
-
 const rowsOf = <Answer>(query: PromiseLike<Answer>): Promise<Answer> =>
-  within(CALL_MS, "the table of transcripts", Promise.resolve(query)).catch((error: unknown) => {
-    throw new TranscriptRowsFailed(errorOf(error).message, { cause: error });
-  });
+  within(CALL_MS, "the table of transcripts", Promise.resolve(query));
 
 export const fromStore = <Answer>(answer: Promise<Answer>): Promise<Answer> =>
   within(CALL_MS, "the transcript store", answer);
@@ -153,6 +143,32 @@ export const forgetTranscripts = async (db: D1Database, owner: TranscriptOwner):
 export const encodeLines = (lines: readonly TranscriptLine[]): Uint8Array =>
   new TextEncoder().encode(lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
 
+export const textIn = async (store: R2Bucket, storageKey: string): Promise<{ text: string; size: number }> => {
+  const object = await fromStore(store.get(storageKey));
+  if (object === null) throw new Error(`transcript file ${storageKey} is missing from the store`);
+  return { text: await fromStore(object.text()), size: object.size };
+};
+
+const printedIn = (lines: readonly TranscriptLine[]): string =>
+  JSON.stringify(lines.map(({ lineSeq, text }) => [lineSeq, text]));
+
+const putOnce = async (
+  store: R2Bucket,
+  storageKey: string,
+  lines: TranscriptLine[],
+  customMetadata: Record<string, string>,
+): Promise<TranscriptLine[] | null> => {
+  const onlyIf = { etagDoesNotMatch: "*" };
+  const put = await fromStore(store.put(storageKey, encodeLines(lines), { customMetadata, onlyIf }));
+  if (put !== null) return lines;
+  const { text } = await textIn(store, storageKey);
+  const kept: TranscriptLine[] = text
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  return printedIn(kept) === printedIn(lines) ? kept : null;
+};
+
 const lastResult = (harness: Harness, values: readonly unknown[]): HarnessResult | undefined => {
   const readResult = harnessResultOf(harness);
   if (readResult === null) return undefined;
@@ -198,7 +214,7 @@ export const fitted = (
   return { kind: "Fits", lines };
 };
 
-export type StoredLines = Unfit | { kind: "Closed" } | { kind: "Stored"; read: ReadLine[] };
+export type StoredLines = Unfit | { kind: "Closed" } | { kind: "Differs" } | { kind: "Stored"; read: ReadLine[] };
 
 export const storeLines = async (
   { DB, STORE }: TranscriptStores,
@@ -208,13 +224,13 @@ export const storeLines = async (
   if (row.isOpen === 0) return { kind: "Closed" };
   const fits = fitted(row, sent);
   if (fits.kind !== "Fits") return fits;
-  const { lines } = fits;
   const { turnId, hostId, fileCount } = row;
   const firstLineSeq = row.lastLineSeq + 1;
-  const lastLineSeq = row.lastLineSeq + lines.length;
-  const { read, outcome } = readLines(row.harness, lines);
+  const lastLineSeq = row.lastLineSeq + fits.lines.length;
   const customMetadata = { firstLineSeq: String(firstLineSeq), lastLineSeq: String(lastLineSeq) };
-  await fromStore(STORE.put(linesKey(row, fileCount + 1), encodeLines(lines), { customMetadata }));
+  const lines = await putOnce(STORE, linesKey(row, fileCount + 1), fits.lines, customMetadata);
+  if (lines === null) return { kind: "Differs" };
+  const { read, outcome } = readLines(row.harness, lines);
   const counted = await rowsOf(
     centralDb(DB)
       .update(turnTranscripts)

@@ -1215,8 +1215,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.runningTails.get(turn.turn_id) ?? this.rememberTail(turn.turn_id, this.listRunningTail(tenantId, turn));
   }
 
-  private closedTail(tenantId: string, turn: TurnRow): Promise<RunningTail> {
-    return this.runningTail(tenantId, turn, (db, turnId) => closeTranscript(db, turnId, Date.now()));
+  private async closedTail(tenantId: string, turn: TurnRow): Promise<RunningTail> {
+    const tail = await this.runningTail(tenantId, turn, (db, turnId) => closeTranscript(db, turnId, Date.now()));
+    return tail.row === null ? tail : this.rememberTail(turn.turn_id, Promise.resolve(tail));
   }
 
   private async listRunningTail(tenantId: string, turn: TurnRow): Promise<RunningTail> {
@@ -7667,12 +7668,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
         ? await this.storeListed(tenantId, session, turn, last, sent)
         : await storeLines(this.env, row, sent);
     if (stored.kind === "Held" || stored.kind === "Closed") return;
-    if (stored.kind === "Gap") {
+    if (stored.kind === "Gap" || stored.kind === "Differs") {
+      const lost =
+        stored.kind === "Gap"
+          ? "the lines in between were lost on the channel"
+          : "it holds other lines under the next numbers";
       return this.failTurn(
         tenantId,
         turn.turn_id,
         "TranscriptGap",
-        `the turn sent lines from lineSeq ${firstLineSeq}, but the control plane holds lines up to ${last}; the lines in between were lost on the channel, so the control plane stopped the turn; send the turn again to continue from the work it did`,
+        `the turn sent lines from lineSeq ${firstLineSeq}, but the control plane holds lines up to ${last}; ${lost}, so the control plane stopped the turn; send the turn again to continue from the work it did`,
         iso(now),
         "Idle",
         undefined,

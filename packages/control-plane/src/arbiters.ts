@@ -196,7 +196,6 @@ export const askArbiter = async (
   const rulingId = newId();
   const document = JSON.stringify({ state, choices, probabilities: answer.probabilities, answer: answer.answer });
   const documentKey = `${documentPrefix}${rulingId}.json`;
-  await env.STORE.put(documentKey, document);
   const metadata = {
     rulingId,
     arbiterId,
@@ -222,6 +221,7 @@ export const askArbiter = async (
       size: new TextEncoder().encode(document).byteLength,
     },
   });
+  if (recorded) await env.STORE.put(documentKey, document);
   const ruling: Ruling = {
     ...metadata,
     tenantId,
@@ -251,11 +251,7 @@ export const askArbiter = async (
       dimensions: { ...dimensions, tokenKind: "Output" },
     },
   ]);
-  if (!recorded) {
-    await env.STORE.delete(documentKey);
-    return { kind: "NotFound" };
-  }
-  return { kind: "Ruled", ruling };
+  return recorded ? { kind: "Ruled", ruling } : { kind: "NotFound" };
 };
 
 const rule = async (request: Request, env: Env, caller: Caller, arbiterId: string): Promise<Response> => {

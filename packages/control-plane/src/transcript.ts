@@ -27,6 +27,7 @@ import {
   type TranscriptStores,
   type TurnOutcome,
   type TurnTranscript,
+  textIn,
   transcriptsBetween,
 } from "./turn-transcripts.ts";
 
@@ -57,6 +58,7 @@ export type ResultChunk = {
   firstLineSeq: number;
   lastLineSeq: number;
   turnId: string;
+  size: number;
   result: HarnessResult | undefined;
   cost: ReportedCost;
 };
@@ -68,7 +70,7 @@ export const resultMetadata = ({ result, cost }: TurnOutcome): Record<string, st
 
 const STORED_CHUNK = /^(\d+)-(\d+)-(.+)\.jsonl$/;
 
-const storedChunk = (prefix: string, { key: storageKey, customMetadata }: R2Object): ResultChunk => {
+const storedChunk = (prefix: string, { key: storageKey, size, customMetadata }: R2Object): ResultChunk => {
   const match = STORED_CHUNK.exec(storageKey.slice(prefix.length));
   if (match === null || match[3] === undefined)
     throw new Error(`transcript object ${storageKey} is not named <lastLineSeq>-<firstLineSeq>-<turnId>.jsonl`);
@@ -77,6 +79,7 @@ const storedChunk = (prefix: string, { key: storageKey, customMetadata }: R2Obje
     lastLineSeq: Number(match[1]),
     firstLineSeq: Number(match[2]),
     turnId: match[3],
+    size,
     result: HarnessResultSchema.optional().parse(customMetadata?.harnessResult),
     cost: ReportedCostSchema.parse(customMetadata?.cost ?? "Unknown"),
   };
@@ -89,6 +92,19 @@ export async function* chunksAfter(store: R2Bucket, prefix: string, after: numbe
     const last = listed.objects.at(-1);
     if (!listed.truncated || last === undefined) return;
     startAfter = last.key;
+  }
+}
+
+async function* chunksBetween(
+  store: R2Bucket,
+  { tenantId, sessionId }: TranscriptOwner,
+  from: number,
+  to: number,
+): AsyncGenerator<ResultChunk> {
+  if (from >= to) return;
+  for await (const chunk of chunksAfter(store, transcriptPrefix(tenantId, sessionId), from)) {
+    if (chunk.firstLineSeq > to) return;
+    yield chunk;
   }
 }
 
@@ -122,18 +138,22 @@ export const emptyPage = (after: number): Page => ({ lines: [], cursor: after, b
 type StoredFile = { lines: TranscriptLine[]; size: number };
 
 const readFile = async (store: R2Bucket, storageKey: string): Promise<StoredFile> => {
-  const object = await fromStore(store.get(storageKey));
-  if (object === null) throw new Error(`transcript file ${storageKey} is missing from the store`);
-  return { lines: decodeLines(await fromStore(object.text())), size: object.size };
+  const { text, size } = await textIn(store, storageKey);
+  return { lines: decodeLines(text), size };
+};
+
+type FileHead = { storageKey: string; firstLineSeq: number; size: number };
+
+const headOf = async (store: R2Bucket, row: TurnTranscript, file: number): Promise<FileHead> => {
+  const storageKey = linesKey(row, file);
+  const head = await fromStore(store.head(storageKey));
+  if (head === null) throw new Error(`transcript file ${storageKey} is missing from the store`);
+  return { storageKey, firstLineSeq: Number(head.customMetadata?.firstLineSeq), size: head.size };
 };
 
 const fileHolding = async (store: R2Bucket, row: TurnTranscript, lineSeq: number): Promise<number> => {
   if (lineSeq <= row.firstLineSeq) return 1;
-  const startsBy = async (file: number): Promise<boolean> => {
-    const head = await fromStore(store.head(linesKey(row, file)));
-    if (head === null) throw new Error(`transcript file ${linesKey(row, file)} is missing from the store`);
-    return Number(head.customMetadata?.firstLineSeq) <= lineSeq;
-  };
+  const startsBy = async (file: number): Promise<boolean> => (await headOf(store, row, file)).firstLineSeq <= lineSeq;
   let [holding, beyond] = (await startsBy(row.fileCount)) ? [row.fileCount, row.fileCount + 1] : [1, row.fileCount];
   while (beyond - holding > 1) {
     const middle = Math.floor((holding + beyond) / 2);
@@ -150,22 +170,25 @@ export async function* filesAfter(
   after: number,
   last: number,
 ): AsyncGenerator<StoredFile> {
-  const prefix = transcriptPrefix(owner.tenantId, owner.sessionId);
-  async function* listed(from: number, to: number): AsyncGenerator<StoredFile> {
-    if (from >= to) return;
-    for await (const chunk of chunksAfter(STORE, prefix, from)) {
-      if (chunk.firstLineSeq > to || (turnId !== null && chunk.turnId !== turnId)) return;
-      yield readFile(STORE, chunk.storageKey);
+  let at = after;
+  const unread = async (storageKey: string): Promise<StoredFile> => {
+    const { lines, size } = await readFile(STORE, storageKey);
+    const own = lines.filter(({ lineSeq }) => lineSeq > at && lineSeq <= last);
+    at = own.at(-1)?.lineSeq ?? at;
+    return { lines: own, size };
+  };
+  async function* listed(to: number): AsyncGenerator<StoredFile> {
+    for await (const chunk of chunksBetween(STORE, owner, at, to)) {
+      if (turnId !== null && chunk.turnId !== turnId) return;
+      yield unread(chunk.storageKey);
     }
   }
-  let at = after;
   for await (const row of transcriptsBetween(DB, owner, turnId, after, last)) {
-    yield* listed(at, row.firstLineSeq - 1);
-    for (let file = await fileHolding(STORE, row, at + 1); file <= row.fileCount; file += 1)
-      yield readFile(STORE, linesKey(row, file));
-    at = row.lastLineSeq;
+    yield* listed(row.firstLineSeq - 1);
+    for (let file = await fileHolding(STORE, row, at + 1); file <= row.fileCount && at < last; file += 1)
+      yield unread(linesKey(row, file));
   }
-  yield* listed(at, last);
+  yield* listed(last);
 }
 
 const END_BYTES = 800_000;
@@ -203,40 +226,50 @@ export const endOf = (lines: readonly TranscriptLine[], compact: Compactor | nul
   };
 };
 
-export const readEnd = async (
+async function* newestFiles(
   { DB, STORE }: TranscriptStores,
+  owner: TranscriptOwner,
+  oldest: number,
+  last: number,
+): AsyncGenerator<FileHead> {
+  async function* listed(from: number, to: number): AsyncGenerator<FileHead> {
+    const chunks: FileHead[] = [];
+    for await (const chunk of chunksBetween(STORE, owner, from, to)) chunks.push(chunk);
+    yield* chunks.toReversed();
+  }
+  let at = last;
+  for (const row of await newestTranscripts(DB, owner, oldest, last)) {
+    yield* listed(row.lastLineSeq, at);
+    for (let file = row.fileCount; file > 0; file -= FILES_AT_ONCE) {
+      const files = Array.from({ length: Math.min(file, FILES_AT_ONCE) }, (_, back) => file - back);
+      yield* await Promise.all(files.map((each) => headOf(STORE, row, each)));
+    }
+    at = row.firstLineSeq - 1;
+  }
+  yield* listed(oldest, at);
+}
+
+export const readEnd = async (
+  stores: TranscriptStores,
   owner: TranscriptOwner,
   compact: Compactor | null,
   { turnId, lastLineSeq }: { turnId: string; lastLineSeq: number },
 ): Promise<TranscriptEnd> => {
   const oldest = Math.max(0, lastLineSeq - END_LINES);
-  const files: StoredFile[] = [];
-  let at = lastLineSeq;
+  const newestFirst: string[] = [];
   let bytes = 0;
-  const wantsMore = (): boolean => at > oldest && bytes < END_BYTES;
-  const readBack = async (newestFirst: readonly string[]): Promise<void> => {
-    for (let next = 0; next < newestFirst.length && wantsMore(); next += FILES_AT_ONCE) {
-      const read = newestFirst.slice(next, next + FILES_AT_ONCE).map((storageKey) => readFile(STORE, storageKey));
-      for (const file of await Promise.all(read)) {
-        if (!wantsMore()) return;
-        files.push(file);
-        bytes += file.size;
-        at = (file.lines[0]?.lineSeq ?? at + 1) - 1;
-      }
-    }
-  };
-  for (const row of await newestTranscripts(DB, owner, oldest, lastLineSeq)) {
-    if (row.lastLineSeq < at || !wantsMore()) break;
-    await readBack(Array.from({ length: row.fileCount }, (_, back) => linesKey(row, row.fileCount - back)));
+  for await (const { storageKey, firstLineSeq, size } of newestFiles(stores, owner, oldest, lastLineSeq)) {
+    bytes += size;
+    if (newestFirst.length > 0 && bytes > END_BYTES) break;
+    newestFirst.push(storageKey);
+    if (firstLineSeq <= oldest + 1) break;
   }
-  if (wantsMore()) {
-    const listed: string[] = [];
-    for await (const chunk of chunksAfter(STORE, transcriptPrefix(owner.tenantId, owner.sessionId), oldest))
-      if (chunk.lastLineSeq <= at) listed.push(chunk.storageKey);
-    await readBack(listed.toReversed());
-  }
-  const lines = files.toReversed().flatMap((file) => file.lines);
-  return endOf(lines, compact, turnId);
+  const files = await Promise.all(newestFirst.toReversed().map((storageKey) => readFile(stores.STORE, storageKey)));
+  return endOf(
+    files.flatMap(({ lines }) => lines),
+    compact,
+    turnId,
+  );
 };
 
 const PARTS_PER_LINE = 1000;

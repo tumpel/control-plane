@@ -1294,8 +1294,7 @@ export const readTranscript = async (
   let page = emptyPage(start);
   let left = compact ? maxBytes * COMPACT_READ_RAW_BYTES_PER_PAGE_BYTE : Number.POSITIVE_INFINITY;
   for await (const { lines, size } of filesAfter(env, { tenantId, sessionId }, turnId, start, lastLineSeq)) {
-    const unread = lines.filter((line) => line.lineSeq > page.cursor);
-    page = pageOf(page, unread, compactor, limit, maxBytes, withParts);
+    page = pageOf(page, lines, compactor, limit, maxBytes, withParts);
     left -= size;
     if (page.full || left <= 0) break;
   }

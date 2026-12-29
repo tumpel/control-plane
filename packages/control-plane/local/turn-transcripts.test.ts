@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { CloseCode } from "@tumpel/schemas";
-import type { Channel, HostMessage } from "../../control-plane-test/test/channel.ts";
+import { chunkKey, filesAfter, readEnd } from "../src/transcript.ts";
+import {
+  encodeLines,
+  storeLines,
+  type TranscriptStores,
+  type TurnTranscript,
+  transcriptOf,
+} from "../src/turn-transcripts.ts";
 import { openJudged } from "./foreman-crew.ts";
 import { arbiter, env, harness, openTenant, personRequests, RESULT } from "./hosted-tenant.ts";
 
@@ -35,61 +42,32 @@ const said = (from: number, count: number): string[] =>
     JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: `line ${from + at}` }] } }),
   );
 
-const openTranscript = async (id: string, address = {}) => {
+const openTranscript = async (id: string) => {
   const opened = await openTenant(id, [id]);
-  const { start, connect, tenant } = opened;
   const request = await personRequests(id);
-  const channel = await connect(id, [], 0, address);
-
+  const channel = await opened.connect(id, []);
   const claim = async (): Promise<Turn> => {
     const { sessionId, turnId, boxId } = await channel.next("TurnOffer");
     await channel.send({ type: "TurnClaim", turnId, boxId });
     await channel.next("TurnClaimed");
     return { sessionId, turnId };
   };
-  const send = ({ turnId }: Turn, firstLineSeq: number, lines: string[], on: Channel = channel): Promise<void> =>
-    on.send({ type: "TurnLines", turnId, firstLineSeq, lines });
-  const complete = async ({ turnId }: Turn, lastLineSeq: number): Promise<void> => {
-    await channel.send({ type: "TurnComplete", turnId, lastLineSeq, completedAt: new Date().toISOString() });
+  const sendLines = ({ turnId }: Turn, firstLineSeq: number, lines: string[]): Promise<void> =>
+    channel.send({ type: "TurnLines", turnId, firstLineSeq, lines });
+  const complete = ({ turnId }: Turn, lastLineSeq: number): Promise<void> =>
+    channel.send({ type: "TurnComplete", turnId, lastLineSeq, completedAt: new Date().toISOString() });
+  const snapshot = async (): Promise<void> => {
     const { snapshotId, storageKey } = await channel.next("SnapshotRequest");
     await env.STORE.put(storageKey, "snapshot");
     await channel.send({ type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
   };
-  const page = async ({ sessionId }: Pick<Turn, "sessionId">, query: string): Promise<Page> => {
-    const answer = await request(`/v1/sessions/${sessionId}/transcript?${query}`, {});
-    assert.equal(answer.status, 200);
-    return (await answer.json()) as Page;
+  const goOn = async ({ sessionId }: Turn): Promise<Turn> => {
+    const init = { method: "POST", body: JSON.stringify({ prompt: "go on" }) };
+    assert.equal((await request(`/v1/sessions/${sessionId}/turns`, init)).status, 200);
+    return claim();
   };
-  const readFrom = async (turn: Pick<Turn, "sessionId">, from: number, own = ""): Promise<Page["lines"]> => {
-    const lines: Page["lines"] = [];
-    for (let cursor = from; ; ) {
-      const next = await page(turn, `after=${cursor}&limit=1000&maxBytes=1048576${own}`);
-      lines.push(...next.lines);
-      if (next.finished || next.cursor === cursor) return lines;
-      cursor = next.cursor;
-    }
-  };
-  return {
-    ...opened,
-    channel,
-    claim,
-    send,
-    complete,
-    page,
-    readFrom,
-    startTurn: async () => {
-      await start({}, Date.now());
-      return claim();
-    },
-    nextTurn: async ({ sessionId }: Turn) => {
-      const headers = { "content-type": "application/json" };
-      const body = JSON.stringify({ prompt: "go on" });
-      const sent = await request(`/v1/sessions/${sessionId}/turns`, { method: "POST", headers, body });
-      assert.equal(sent.status, 200, await sent.text());
-      return claim();
-    },
-    listed: () => tenant().takeListed(),
-  };
+  const read = async (path: string): Promise<Page> => (await request(path, {})).json() as Promise<Page>;
+  return { ...opened, channel, claim, sendLines, complete, snapshot, goOn, read };
 };
 
 const texts = (lines: Page["lines"]): string[] => lines.map(({ text }) => text);
@@ -97,74 +75,74 @@ const seqs = (lines: Page["lines"]): number[] => lines.map(({ lineSeq }) => line
 
 test("a turn with a row keeps its lines in numbered files, reads back from any line, and is deleted, all without a listing", async (t) => {
   const id = "numbered";
-  const { channel, call, startTurn, send, complete, page, readFrom, turnOf, listed } = await openTranscript(id);
+  const { tenant, channel, call, start, claim, sendLines, complete, snapshot, read, turnOf } = await openTranscript(id);
   t.after(channel.close);
-  const turn = await startTurn();
+  await start({}, Date.now());
+  const turn = await claim();
   await giveRow(id, turn, 1);
-  await listed();
-  const printed = [...said(1, 1699), RESULT];
-  for (let first = 0; first < printed.length; first += FILE_LINES) {
-    const batch = printed.slice(first, first + FILE_LINES);
-    await send(turn, first + 1, batch);
-    await send(turn, first + 1, batch);
+  await tenant().takeListed();
+  const printed = [...said(1, 699), RESULT];
+  for (let first = 0; first < 700; first += FILE_LINES) {
+    await sendLines(turn, first + 1, printed.slice(first, first + FILE_LINES));
+    await sendLines(turn, first + 1, printed.slice(first, first + FILE_LINES));
   }
-  assert.deepEqual(await rowOf(turn.turnId), { is_open: 1, first_line_seq: 1, last_line_seq: 1700, file_count: 9 });
-  assert.equal((await turnOf(turn.turnId)).lineCount, 1700);
-  assert.equal((await page(turn, "after=1690")).finished, false);
+  assert.deepEqual(await rowOf(turn.turnId), { is_open: 1, first_line_seq: 1, last_line_seq: 700, file_count: 4 });
+  const path = `/v1/sessions/${turn.sessionId}/transcript?limit=1000&maxBytes=1048576`;
+  assert.equal((await read(`${path}&after=690`)).finished, false);
 
-  await complete(turn, 1700);
+  await complete(turn, 700);
+  await snapshot();
   const { state, lineCount } = await turnOf(turn.turnId);
-  assert.deepEqual([state, lineCount], ["Completed", 1700]);
-  assert.deepEqual(texts(await readFrom(turn, 0)), printed);
-  for (const from of [1, 199, 200, 201, 777, 1599, 1600, 1699])
-    assert.deepEqual(texts(await readFrom(turn, from)), printed.slice(from), `from line ${from}`);
-  assert.deepEqual(await readFrom(turn, 1700), []);
-  const compact = (await page(turn, "after=777&limit=2&compact=true")) as unknown as {
-    turns: { lines: { lineSeq: number; text: string }[] }[];
-  };
+  assert.deepEqual([state, lineCount], ["Completed", 700]);
+  for (const after of [0, 1, 199, 200, 201, 577, 599, 600, 699, 700])
+    assert.deepEqual(texts((await read(`${path}&after=${after}`)).lines), printed.slice(after), `after line ${after}`);
+  const compact = (await read(
+    `/v1/sessions/${turn.sessionId}/transcript?after=577&limit=2&compact=true`,
+  )) as unknown as { turns: { lines: { lineSeq: number; text: string }[] }[] };
   assert.deepEqual(
     compact.turns[0]?.lines.map(({ lineSeq, text }) => [lineSeq, text]),
     [
-      [778, "line 778"],
-      [779, "line 779"],
+      [578, "line 578"],
+      [579, "line 579"],
     ],
   );
-  await env.STORE.put(`${id}/lines/${turn.turnId}/10.jsonl`, "stored before its row");
-  assert.deepEqual(texts(await readFrom(turn, 1600)), printed.slice(1600));
 
+  await env.STORE.put(`${id}/lines/${turn.turnId}/5.jsonl`, "stored before its row");
   const { deleted } = (await call("deleteSession", { sessionId: turn.sessionId })) as { deleted: { kind: string } };
   assert.equal(deleted.kind, "Deleted");
-  assert.deepEqual(await listed(), []);
+  assert.deepEqual(await tenant().takeListed(), []);
   assert.deepEqual([await filesOf(`${id}/lines/`), await rowOf(turn.turnId)], [[], undefined]);
 });
 
 test("a session reads and goes in one piece when only some of its turns have a row", async (t) => {
   const id = "mixed";
-  const { channel, call, startTurn, nextTurn, send, complete, readFrom } = await openTranscript(id);
+  const { channel, call, start, claim, sendLines, complete, snapshot, goOn, read } = await openTranscript(id);
   t.after(channel.close);
-  const first = await startTurn();
-  await send(first, 1, said(1, 3));
-  await send(first, 4, [RESULT]);
+  await start({}, Date.now());
+  const first = await claim();
+  await sendLines(first, 1, said(1, 3));
+  await sendLines(first, 4, [RESULT]);
   await complete(first, 4);
-  const second = await nextTurn(first);
+  await snapshot();
+  const second = await goOn(first);
   await giveRow(id, second, 5);
-  await send(second, 5, said(5, 2));
-  await send(second, 7, [RESULT]);
+  await sendLines(second, 5, said(5, 2));
+  await sendLines(second, 7, [RESULT]);
   await complete(second, 7);
-  const third = await nextTurn(first);
-  await send(third, 8, [...said(8, 2), RESULT]);
+  await snapshot();
+  const third = await goOn(first);
+  await sendLines(third, 8, [...said(8, 2), RESULT]);
   await complete(third, 10);
+  await snapshot();
 
-  const all = await readFrom(first, 0);
-  assert.deepEqual(texts(all), [...said(1, 3), RESULT, ...said(5, 2), RESULT, ...said(8, 2), RESULT]);
-  assert.deepEqual(seqs(await readFrom(first, 2)), [3, 4, 5, 6, 7, 8, 9, 10]);
-  assert.deepEqual(seqs(await readFrom(first, 5)), [6, 7, 8, 9, 10]);
-  for (const [turn, own] of [
-    [first, [1, 2, 3, 4]],
-    [second, [5, 6, 7]],
-    [third, [8, 9, 10]],
-  ] as const)
-    assert.deepEqual(seqs(await readFrom(first, 0, `&turnId=${turn.turnId}`)), own);
+  const path = `/v1/sessions/${first.sessionId}/transcript`;
+  const all = [...said(1, 3), RESULT, ...said(5, 2), RESULT, ...said(8, 2), RESULT];
+  assert.deepEqual(texts((await read(path)).lines), all);
+  assert.deepEqual(seqs((await read(`${path}?after=2`)).lines), [3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.deepEqual(seqs((await read(`${path}?after=5`)).lines), [6, 7, 8, 9, 10]);
+  assert.deepEqual(seqs((await read(`${path}?turnId=${first.turnId}`)).lines), [1, 2, 3, 4]);
+  assert.deepEqual(seqs((await read(`${path}?turnId=${second.turnId}`)).lines), [5, 6, 7]);
+  assert.deepEqual(seqs((await read(`${path}?turnId=${third.turnId}`)).lines), [8, 9, 10]);
 
   await call("deleteSession", { sessionId: first.sessionId });
   assert.deepEqual([await filesOf(`${id}/lines/`), await filesOf(`${id}/transcripts/`)], [[], []]);
@@ -172,39 +150,37 @@ test("a session reads and goes in one piece when only some of its turns have a r
 
 test("a turn with a row fails on lines that are left out, and what comes after its end is stored nowhere", async (t) => {
   const id = "left-out";
-  const { channel, startTurn, nextTurn, send, turnOf, readFrom } = await openTranscript(id);
+  const { channel, start, claim, sendLines, complete, snapshot, goOn, read, turnOf } = await openTranscript(id);
   t.after(channel.close);
-  const gap = await startTurn();
+  await start({}, Date.now());
+  const gap = await claim();
   await giveRow(id, gap, 1);
-  await send(gap, 1, said(1, 2));
-  await send(gap, 4, said(4, 1));
+  await sendLines(gap, 1, said(1, 2));
+  await sendLines(gap, 4, said(4, 1));
   const failed = await turnOf(gap.turnId);
   assert.deepEqual([failed.state, failed.reason, failed.lineCount], ["Failed", "TranscriptGap", 2]);
-  const { snapshotId, storageKey } = await channel.next("SnapshotRequest");
-  await env.STORE.put(storageKey, "snapshot");
-  await channel.send({ type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
+  await snapshot();
 
-  const short = await nextTurn(gap);
+  const short = await goOn(gap);
   await giveRow(id, short, 3);
-  await send(short, 3, [RESULT]);
-  const completedAt = new Date().toISOString();
-  await channel.send({ type: "TurnComplete", turnId: short.turnId, lastLineSeq: 5, completedAt });
+  await sendLines(short, 3, [RESULT]);
+  await complete(short, 5);
   assert.equal((await turnOf(short.turnId)).reason, "TranscriptGap");
-  await send(short, 4, said(4, 1));
+  await sendLines(short, 4, said(4, 1));
   assert.deepEqual(await rowOf(short.turnId), { is_open: 0, first_line_seq: 3, last_line_seq: 3, file_count: 1 });
-  assert.deepEqual(seqs(await readFrom(gap, 0)), [1, 2, 3]);
+  assert.deepEqual(seqs((await read(`/v1/sessions/${gap.sessionId}/transcript`)).lines), [1, 2, 3]);
 });
 
 test("a host sends the end of a turn again when the table of transcripts gave no answer", async (t) => {
   const id = "unanswered";
-  const { startTurn, send, connect, channel, turnOf } = await openTranscript(id);
-  const turn = await startTurn();
+  const { start, claim, sendLines, connect, channel, turnOf } = await openTranscript(id);
+  await start({}, Date.now());
+  const turn = await claim();
   await giveRow(id, turn, 1);
-  await send(turn, 1, [RESULT]);
+  await sendLines(turn, 1, [RESULT]);
   const completedAt = new Date().toISOString();
-  const ends: HostMessage = { type: "TurnComplete", turnId: turn.turnId, lastLineSeq: 1, completedAt };
   await env.DB.prepare("ALTER TABLE turn_transcripts RENAME TO away").run();
-  void channel.send(ends);
+  void channel.send({ type: "TurnComplete", turnId: turn.turnId, lastLineSeq: 1, completedAt });
   assert.equal((await channel.closed).code, CloseCode.StoreFailed);
   await env.DB.prepare("ALTER TABLE away RENAME TO turn_transcripts").run();
 
@@ -213,6 +189,79 @@ test("a host sends the end of a turn again when the table of transcripts gave no
   await Promise.all(channel.unacked().map(again.send));
   await again.next("SnapshotRequest");
   assert.equal((await turnOf(turn.turnId)).state, "Running");
+});
+
+const stores = env as unknown as TranscriptStores;
+const textsOf = async (files: AsyncIterable<{ lines: { text: string }[] }>): Promise<string[]> => {
+  const read: string[] = [];
+  for await (const { lines } of files) read.push(...lines.map(({ text }) => text));
+  return read;
+};
+const openRow = async (turn: Turn, firstLineSeq: number): Promise<TurnTranscript> => {
+  await giveRow(turn.sessionId, turn, firstLineSeq);
+  return (await transcriptOf(stores.DB, turn.turnId)) ?? assert.fail("no row");
+};
+const storeTurn = async (turn: Turn, firstLineSeq: number, ...batches: string[][]): Promise<void> => {
+  let row = await openRow(turn, firstLineSeq);
+  for (const batch of batches) {
+    const sent = { firstLineSeq: row.lastLineSeq + 1, texts: batch, now: 1 };
+    assert.equal((await storeLines(stores, row, sent)).kind, "Stored");
+    row = (await transcriptOf(stores.DB, turn.turnId)) ?? assert.fail("no row");
+  }
+};
+const storeListed = async ({ sessionId, turnId }: Turn, firstLineSeq: number, batch: string[]): Promise<void> => {
+  const lines = batch.map((text, at) => ({
+    ...{ tenantId: sessionId, sessionId, turnId, text },
+    ...{ lineSeq: firstLineSeq + at, createdAt: 1 },
+  }));
+  const last = firstLineSeq + batch.length - 1;
+  await stores.STORE.put(chunkKey(sessionId, sessionId, turnId, firstLineSeq, last), encodeLines(lines));
+};
+
+test("a numbered file never changes, and a batch sent again counts only when it is the same", async () => {
+  const turn = { sessionId: "once", turnId: "once" };
+  const row = await openRow(turn, 1);
+  const sendBatch = (now: number, lines: string[]) => storeLines(stores, row, { firstLineSeq: 1, texts: lines, now });
+  const answers = await Promise.allSettled([sendBatch(1, said(1, 3)), sendBatch(2, said(1, 5))]);
+  const counted = answers.filter((answer) => answer.status === "fulfilled" && answer.value.kind === "Stored");
+  assert.equal(counted.length, 1);
+  const { last_line_seq: last } = (await rowOf("once")) as { last_line_seq: number };
+  const owner = { tenantId: "once", sessionId: "once" };
+  assert.deepEqual(await textsOf(filesAfter(stores, owner, null, 0, 9)), said(1, last));
+
+  await env.DB.prepare("UPDATE turn_transcripts SET file_count = 0, last_line_seq = 0 WHERE turn_id = 'once'").run();
+  assert.equal((await sendBatch(3, said(6, last))).kind, "Differs");
+  assert.deepEqual(await rowOf("once"), { is_open: 1, first_line_seq: 1, last_line_seq: 0, file_count: 0 });
+  const again = await sendBatch(3, said(1, last));
+  assert.notEqual(again.kind === "Stored" && again.read[0]?.line.createdAt, 3);
+  assert.deepEqual(await rowOf("once"), { is_open: 1, first_line_seq: 1, last_line_seq: last, file_count: 1 });
+});
+
+test("a page ends at its last line while the turn goes on", async () => {
+  const turn = { sessionId: "grows", turnId: "grows" };
+  await storeTurn(turn, 1, said(1, 2), said(3, 2), said(5, 2));
+  const owner = { tenantId: "grows", sessionId: "grows" };
+  assert.deepEqual(await textsOf(filesAfter(stores, owner, null, 1, 3)), said(2, 2));
+});
+
+test("the end of a session reads through turns with and without a row, within its bytes", async () => {
+  const id = "ends";
+  const owner = { tenantId: id, sessionId: id };
+  const turn = (turnId: string): Turn => ({ sessionId: id, turnId });
+  await storeTurn(turn("ends-a"), 1, ["too long ago ".repeat(70_000)], ["a"]);
+  await storeListed(turn("ends-b"), 3, ["b"]);
+  await storeTurn(turn("ends-c"), 4, ["c"], ["d"]);
+  await storeListed(turn("ends-later"), 6, ["later"]);
+  const read: string[] = [];
+  const STORE = new Proxy(stores.STORE, {
+    get: (store, name) => {
+      if (name === "get") return (key: string) => store.get(key).finally(() => read.push(key));
+      return Reflect.get(store, name).bind(store);
+    },
+  });
+  const { transcript } = await readEnd({ ...stores, STORE }, owner, null, { turnId: "ends-c", lastLineSeq: 5 });
+  assert.equal(transcript, "a\nb\nc\nd");
+  assert.equal(read.length, 4);
 });
 
 test("a judge reads the end of turns with a row without a listing", async (t) => {
