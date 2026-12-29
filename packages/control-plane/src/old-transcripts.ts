@@ -33,8 +33,15 @@ const OldTurnSchema = z.object({
 });
 export type OldTurn = z.infer<typeof OldTurnSchema>;
 
-const CopyTurnSchema = z.object({ type: z.literal("CopyTurn"), run: z.string(), turn: OldTurnSchema.nullable() });
+const CopyTurnSchema = z.object({
+  type: z.literal("CopyTurn"),
+  run: z.string(),
+  turn: OldTurnSchema.nullable(),
+  others: z.array(OldTurnSchema).optional(),
+});
 export type CopyTurn = z.infer<typeof CopyTurnSchema>;
+
+export const turnsOf = ({ turn, others = [] }: CopyTurn): OldTurn[] => (turn === null ? [] : [turn, ...others]);
 
 const DiscardCopySchema = z.object({ type: z.literal("DiscardCopy"), turn: OldTurnSchema });
 export type CopyWork = CopyTurn | z.infer<typeof DiscardCopySchema>;
@@ -50,6 +57,14 @@ export interface OldTurns {
   oldTurnCopied(copy: CopyTurn, givesUp: boolean): Promise<void>;
 }
 
+export interface CopyLane {
+  copy(turns: OldTurn[], attempt: number): Promise<void>;
+}
+
+export const TURNS_PER_COPY = 150;
+const LANES = 12;
+const LANE_MS = 600_000;
+const LINES_A_TURN_COSTS = 15;
 const TURNS_PER_READ = 1000;
 const TENANT_MS = 30_000;
 const TRIES = 8;
@@ -84,17 +99,19 @@ const withRow = async (db: D1Database, tenantId: string, after: string, last: st
   return new Set((await rowsOf(rows)).map((row) => row.turnId));
 };
 
-export const oldTurnAfter = async (
+export const oldTurnsAfter = async (
   storage: DurableStorage,
   records: TenantRecords,
   db: D1Database | null,
   tenantId: string,
   after: string,
-): Promise<OldTurn | null> => {
+  limit: number,
+): Promise<OldTurn[]> => {
+  const turns: OldTurn[] = [];
   for (let at = after; ; ) {
     const ended = endedAfter(storage, at, TURNS_PER_READ);
     const last = ended.at(-1);
-    if (last === undefined) return null;
+    if (last === undefined) return turns;
     const stored = db === null ? new Set<string>() : await withRow(db, tenantId, at, last);
     for (const each of ended) {
       const turn = stored.has(each) ? null : records.turn(each);
@@ -103,7 +120,8 @@ export const oldTurnAfter = async (
       const harness = HarnessSchema.parse(records.presentSession(sessionId).harness);
       const before = records.linesBefore(turn);
       const lines = { firstLineSeq: before + 1, lastLineSeq: before + lineCount };
-      return { tenantId, sessionId, turnId, hostId, harness, ...lines, endedAt };
+      turns.push({ tenantId, sessionId, turnId, hostId, harness, ...lines, endedAt });
+      if (turns.length === limit) return turns;
     }
     at = last;
   }
@@ -207,20 +225,41 @@ const discardCopy = async ({ DB, STORE }: TranscriptStores, turn: OldTurn): Prom
     await fromStore(STORE.delete(written.slice(at, at + KEYS_PER_DELETE)));
 };
 
+export const copyTranscripts = async (
+  stores: TranscriptStores,
+  turns: readonly OldTurn[],
+  attempt: number,
+): Promise<void> => {
+  for (const turn of turns)
+    await copyTranscript(stores, turn).catch((error: unknown) => {
+      if (attempt <= TRIES) throw error;
+      console.error(
+        `TranscriptNotCopied: turn ${turn.turnId} of tenant ${turn.tenantId} failed ${attempt} times and stays with today's reader: ${errorOf(error).message}`,
+      );
+    });
+};
+
+const linesOf = ({ firstLineSeq, lastLineSeq }: OldTurn): number => lastLineSeq - firstLineSeq + 1;
+
+export const inLanes = (turns: readonly OldTurn[]): OldTurn[][] => {
+  const lanes = Array.from({ length: Math.min(LANES, turns.length) }, () => ({ cost: 0, turns: [] as OldTurn[] }));
+  for (const turn of turns.toSorted((one, other) => linesOf(other) - linesOf(one))) {
+    const lane = lanes.reduce((least, each) => (each.cost < least.cost ? each : least));
+    lane.turns.push(turn);
+    lane.cost += LINES_A_TURN_COSTS + linesOf(turn);
+  }
+  return lanes.map((lane) => lane.turns);
+};
+
 export const takeCopyWork = async (
   env: TranscriptStores & { TENANT: { getByName(tenantId: string): OldTurns } },
+  copier: CopyLane,
   { tenantId, work }: CopyMessage,
   attempt: number,
 ): Promise<void> => {
-  const { turn } = work;
   if (work.type === "DiscardCopy") return discardCopy(env, work.turn);
-  const givesUp = attempt > TRIES;
-  if (turn !== null)
-    await copyTranscript(env, turn).catch((error: unknown) => {
-      if (!givesUp) throw error;
-      console.error(
-        `TranscriptNotCopied: turn ${turn.turnId} of tenant ${tenantId} failed ${attempt} times and stays with today's reader: ${errorOf(error).message}`,
-      );
-    });
-  await within(TENANT_MS, "the tenant", env.TENANT.getByName(tenantId).oldTurnCopied(work, givesUp));
+  const lanes = inLanes(turnsOf(work)).map((turns) => within(LANE_MS, "a copy lane", copier.copy(turns, attempt)));
+  const failed = (await Promise.allSettled(lanes)).find((lane) => lane.status === "rejected");
+  if (failed) throw failed.reason;
+  await within(TENANT_MS, "the tenant", env.TENANT.getByName(tenantId).oldTurnCopied(work, attempt > TRIES));
 };

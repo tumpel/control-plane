@@ -81,7 +81,15 @@ import {
 } from "./limits.ts";
 import { meteredState } from "./metered-state.ts";
 import { writeRateRefused } from "./metrics-sink.ts";
-import { type CopyTurn, endedAfter, type OldTurn, type OldTurns, oldTurnAfter } from "./old-transcripts.ts";
+import {
+  type CopyTurn,
+  endedAfter,
+  type OldTurn,
+  type OldTurns,
+  oldTurnsAfter,
+  TURNS_PER_COPY,
+  turnsOf,
+} from "./old-transcripts.ts";
 import { labelRows, reportingRows } from "./operation-rows.ts";
 import { absentKey, keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
@@ -1099,11 +1107,11 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
 
   private startCopy(): void {
     const copy = this.copying();
-    if (copy || endedAfter(this.ctx.storage, "", 1).length > 0) this.queueCopy(copy?.turn ?? null);
+    if (copy || endedAfter(this.ctx.storage, "", 1).length > 0) this.queueCopy(copy ? turnsOf(copy) : []);
   }
 
-  private queueCopy(turn: OldTurn | null): void {
-    const copy: CopyTurn = { type: "CopyTurn", run: this.env.CF_VERSION_METADATA.id, turn };
+  private queueCopy([turn = null, ...others]: OldTurn[]): void {
+    const copy: CopyTurn = { type: "CopyTurn", run: this.env.CF_VERSION_METADATA.id, turn, others };
     this.ctx.storage.kv.put<CopyTurn>(COPYING_KEY, copy);
     this.work.addCopy(`${copy.run}/${turn?.turnId ?? ""}`, copy);
   }
@@ -1111,13 +1119,13 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   async oldTurnCopied(copy: CopyTurn, givesUp: boolean): Promise<void> {
     await this.serveWork("oldTurnCopied", async () => {
       const tenantId = this.tenantName();
-      const { turn } = copy;
-      if (turn !== null) await this.settleCopy(turn, givesUp);
+      const turns = turnsOf(copy);
+      for (const turn of turns) await this.settleCopy(turn, givesUp);
       if (this.isNewest(copy)) {
-        const after = (turnId: string): Promise<OldTurn | null> =>
-          oldTurnAfter(this.ctx.storage, this.records, givesUp ? null : this.env.DB, tenantId, turnId);
-        const next = await after(turn?.turnId ?? "");
-        const left = next ?? (await after(""));
+        const after = (turnId: string, limit: number): Promise<OldTurn[]> =>
+          oldTurnsAfter(this.ctx.storage, this.records, givesUp ? null : this.env.DB, tenantId, turnId, limit);
+        const next = await after(turns.at(-1)?.turnId ?? "", TURNS_PER_COPY);
+        const [left] = next.length > 0 ? next : await after("", 1);
         if (this.isNewest(copy)) this.goOnCopying(tenantId, next, left);
       }
       await this.work.sendCopy(this.env, tenantId);
@@ -1151,14 +1159,14 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     return deleted;
   }
 
-  private goOnCopying(tenantId: string, next: OldTurn | null, left: OldTurn | null): void {
-    if (next !== null) {
+  private goOnCopying(tenantId: string, next: OldTurn[], left: OldTurn | undefined): void {
+    if (next.length > 0) {
       this.queueCopy(next);
       return;
     }
     this.ctx.storage.kv.delete(COPYING_KEY);
     console.log(
-      left === null
+      left === undefined
         ? `TranscriptsCopied: every turn of tenant ${tenantId} that ended has its row`
         : `TranscriptsLeft: tenant ${tenantId} may have turns without a row, from turn ${left.turnId} on, and the next release tries again`,
     );

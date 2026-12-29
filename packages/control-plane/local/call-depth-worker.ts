@@ -1,4 +1,10 @@
-import live, { type Env, HostChannel as LiveHostChannel, Tenant as LiveTenant } from "../src/index.ts";
+import live, {
+  type Env,
+  HostChannel as LiveHostChannel,
+  Tenant as LiveTenant,
+  TurnCopier as LiveTurnCopier,
+} from "../src/index.ts";
+import { CopyMessageSchema, turnsOf } from "../src/old-transcripts.ts";
 import type { Clock, WorkMessage } from "../src/work.ts";
 
 export * from "../src/index.ts";
@@ -31,7 +37,7 @@ const listing = (store: R2Bucket): R2Bucket =>
     },
   });
 
-type CopyStep = "Free" | "Hold" | "Held" | "Fail" | "RefuseSecondFile";
+type CopyStep = "Free" | "Hold" | "Held" | "Fail" | "RefuseSecondFile" | "ReadAsBefore";
 let copyStep: CopyStep = "Free";
 let refusedDeletes = 0;
 
@@ -57,11 +63,18 @@ const holding = (store: R2Bucket): R2Bucket =>
     },
   });
 
+const asReadBefore = (body: unknown): unknown => {
+  const copy = CopyMessageSchema.safeParse(body).data;
+  if (copyStep !== "ReadAsBefore" || copy?.work.type !== "CopyTurn") return body;
+  const { type, run, turn } = copy.work;
+  return { ...copy, work: { type, run, turn } };
+};
+
 const retriedAtOnce = (batch: MessageBatch): MessageBatch => {
   const messages = batch.messages.map((message) => ({
     id: message.id,
     timestamp: message.timestamp,
-    body: message.body,
+    body: asReadBefore(message.body),
     attempts: message.attempts,
     ack: () => message.ack(),
     retry: () => message.retry(),
@@ -78,8 +91,14 @@ const retriedAtOnce = (batch: MessageBatch): MessageBatch => {
 export default {
   ...live,
   fetch: (request, env) => live.fetch(request, { ...env, STORE: listing(env.STORE) }),
-  queue: (batch, env) => live.queue(retriedAtOnce(batch), { ...env, STORE: holding(listing(env.STORE)) }),
+  queue: (batch, env, ctx) => live.queue(retriedAtOnce(batch), { ...env, STORE: holding(listing(env.STORE)) }, ctx),
 } satisfies ExportedHandler<Env>;
+
+export class TurnCopier extends LiveTurnCopier {
+  constructor(ctx: ExecutionContext, env: Env) {
+    super(ctx, { ...env, STORE: holding(listing(env.STORE)) });
+  }
+}
 
 type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Archive" | "Clock" | "Table" | "Judge";
 type Told = { name: string; dueAt?: string; cron?: string; work?: WorkMessage["work"] };
@@ -354,7 +373,7 @@ export class Tenant extends LiveTenant {
 
   override async oldTurnCopied(...input: Parameters<LiveTenant["oldTurnCopied"]>): Promise<void> {
     await super.oldTurnCopied(...input);
-    if (input[0].turn !== null) this.copies += 1;
+    this.copies += turnsOf(input[0]).length;
   }
 
   copiesEnded(): number {
