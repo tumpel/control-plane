@@ -171,13 +171,7 @@ test("batches of different sizes that arrive at once leave every line in its pla
   const sendFirst = (count: number) =>
     host.send({ type: "TurnLines", turnId, firstLineSeq: 1, lines: printed.slice(0, count) });
   await Promise.allSettled([3, 9, 5, 7, 1, 8].map(sendFirst));
-  while (true) {
-    const sent = await sendFirst(10).then(
-      () => true,
-      () => false,
-    );
-    if (sent) break;
-  }
+  await sendFirst(10);
   await host.send({ type: "TurnComplete", turnId, lastLineSeq: 10, completedAt: new Date().toISOString() });
   await storeSnapshot(host);
   assert.equal((await turnOf(turnId)).state, "Completed");
