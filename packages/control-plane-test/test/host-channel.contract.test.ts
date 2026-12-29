@@ -20,6 +20,10 @@ test("the channel closes on a Hello signed with another key than the one the hos
 for (const origin of supervisorApiUrl === undefined ? [apiUrl] : [apiUrl, supervisorApiUrl]) {
   test(`a host whose Hello verifies at ${origin} comes online, and revoking it closes its channel`, async () => {
     const host = await enrolTestHost(run, "Paused", "host", origin);
+    if (origin === supervisorApiUrl) {
+      assert.ok(host.installCommand.startsWith(`curl -fL ${new URL(apiUrl).origin}/v1/releases/supervisor/Amd64 `));
+      assert.ok(host.installCommand.endsWith(` install --endpoint ${origin} --token-file -`));
+    }
     const path = { params: { path: { hostId: host.hostId } } };
     const channel = host.dial();
     assert.equal((await channel.welcome).protocolVersion, CHANNEL_VERSION);

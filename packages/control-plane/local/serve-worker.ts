@@ -4,6 +4,8 @@ import type { Env } from "../src/index.ts";
 export * from "../src/index.ts";
 export { default } from "../src/index.ts";
 
+export type BatchedStatement = { query: string; values: unknown[] };
+
 class Statement extends RpcTarget {
   private readonly statement: D1PreparedStatement;
 
@@ -24,6 +26,19 @@ class Statement extends RpcTarget {
 export class CentralDatabase extends WorkerEntrypoint<Env> {
   prepare(query: string): Statement {
     return new Statement(this.env.DB.prepare(query));
+  }
+
+  batch(statements: BatchedStatement[]): Promise<D1Result[]> {
+    return this.env.DB.batch(statements.map(({ query, values }) => this.env.DB.prepare(query).bind(...values)));
+  }
+}
+
+export class ReleaseStore extends WorkerEntrypoint<Env> {
+  async get(key: string): Promise<{ text: () => string } | null> {
+    const object = await this.env.RELEASES.get(key);
+    if (object === null) return null;
+    const text = await object.text();
+    return { text: () => text };
   }
 }
 

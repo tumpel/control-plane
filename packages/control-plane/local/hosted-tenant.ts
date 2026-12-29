@@ -110,6 +110,8 @@ const SIGNED_HOSTS = [
   "waited",
   "restarted",
   "switches",
+  "resteered",
+  "snapping",
   "signs",
   "writes",
   "refills",

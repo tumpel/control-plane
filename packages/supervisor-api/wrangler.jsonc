@@ -5,7 +5,7 @@
   "compatibility_date": "2026-10-01",
   "workers_dev": true,
   "observability": { "enabled": true },
-  "vars": { "SIGNED_HOSTS": ["echo-proof", "prodesk"] },
+  "vars": { "SIGNED_HOSTS": ["echo-proof", "prodesk", "tumpel-host"] },
   "d1_databases": [
     {
       "binding": "DB",
@@ -14,8 +14,10 @@
       "migrations_dir": "../control-plane/migrations"
     }
   ],
-  "r2_buckets": [{ "binding": "STORE", "bucket_name": "tumpel-sessions" }],
-  "services": [{ "binding": "CONTROL_PLANE", "service": "tumpel-control-plane" }],
+  "r2_buckets": [
+    { "binding": "STORE", "bucket_name": "tumpel-sessions" },
+    { "binding": "RELEASES", "bucket_name": "tumpel-releases" }
+  ],
   "durable_objects": {
     "bindings": [
       { "name": "HOST", "class_name": "HostChannel", "script_name": "tumpel-control-plane" },
@@ -28,7 +30,7 @@
   "ratelimits": [{ "name": "EDGE_GUARD", "namespace_id": "1005", "simple": { "limit": 30000, "period": 60 } }],
   "env": {
     "dev": {
-      "vars": { "SIGNED_HOSTS": ["echo-proof", "prodesk"] },
+      "vars": { "SIGNED_HOSTS": ["echo-proof", "prodesk", "tumpel-host"] },
       "d1_databases": [
         {
           "binding": "DB",
@@ -37,8 +39,10 @@
           "migrations_dir": "../control-plane/migrations"
         }
       ],
-      "r2_buckets": [{ "binding": "STORE", "bucket_name": "tumpel-sessions-dev" }],
-      "services": [{ "binding": "CONTROL_PLANE", "service": "tumpel-control-plane-dev" }],
+      "r2_buckets": [
+        { "binding": "STORE", "bucket_name": "tumpel-sessions-dev" },
+        { "binding": "RELEASES", "bucket_name": "tumpel-releases-dev" }
+      ],
       "durable_objects": {
         "bindings": [
           { "name": "HOST", "class_name": "HostChannel", "script_name": "tumpel-control-plane-dev" },
@@ -47,7 +51,7 @@
           { "name": "HOST_ORDERS", "class_name": "HostOrders" }
         ]
       },
-      "ratelimits": [{ "name": "EDGE_GUARD", "namespace_id": "1005", "simple": { "limit": 30000, "period": 60 } }]
+      "ratelimits": [{ "name": "EDGE_GUARD", "namespace_id": "2005", "simple": { "limit": 30000, "period": 60 } }]
     }
   }
 }
