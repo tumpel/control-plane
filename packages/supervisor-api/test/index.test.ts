@@ -117,22 +117,21 @@ test("enrolling gives the same host and the same refusals at both addresses", as
       .run();
     return token;
   };
-  const enrolling = (enrolmentToken: string, key = "A".repeat(43)): string =>
-    JSON.stringify({
-      name: "new",
-      architecture: "Amd64",
-      cpuCount: 2,
-      memoryBytes: 1024,
-      publicKey: `${key}=`,
-      supervisorVersion: "v",
-      enrolmentToken,
-    });
-  const enrolAt = (worker: string, body: string) => answersAt(worker, "/v1/hosts/enrol", body);
-
   const later = Date.now() + 10 * MINUTE_MS;
-  const [here, there] = [await mint(later), await mint(later)];
-  const hostAt = async (worker: string, token: string) => {
-    const { body, ...answer } = await enrolAt(worker, enrolling(token));
+  const [here, there, late] = [await mint(later), await mint(later), await mint(1)];
+  const enrolAt = (worker: string, body: string) => answersAt(worker, "/v1/hosts/enrol", body);
+  const request = {
+    name: "new",
+    architecture: "Amd64",
+    cpuCount: 2,
+    memoryBytes: 1024,
+    publicKey: `${"A".repeat(43)}=`,
+    supervisorVersion: "v",
+    enrolmentToken: here,
+  };
+
+  const hostAt = async (worker: string, enrolmentToken: string) => {
+    const { body, ...answer } = await enrolAt(worker, JSON.stringify({ ...request, enrolmentToken }));
     const { hostId, createdAt, updatedAt, ...host } = JSON.parse(body);
     assert.ok(hostId && createdAt && updatedAt === createdAt);
     return { ...answer, host };
@@ -143,11 +142,11 @@ test("enrolling gives the same host and the same refusals at both addresses", as
 
   const refusals = [
     ["{", 400, "InvalidRequest"],
-    [enrolling(await mint(later), "short"), 400, "InvalidRequest"],
-    [enrolling("unknown"), 404, "NotFound"],
-    [enrolling(randomBytes(32).toString("base64url")), 404, "NotFound"],
-    [enrolling(here), 410, "EnrolmentTokenSpent"],
-    [enrolling(await mint(1)), 410, "EnrolmentTokenExpired"],
+    [JSON.stringify({ ...request, publicKey: "short" }), 400, "InvalidRequest"],
+    [JSON.stringify({ ...request, enrolmentToken: "unknown" }), 404, "NotFound"],
+    [JSON.stringify({ ...request, enrolmentToken: "A".repeat(43) }), 404, "NotFound"],
+    [JSON.stringify({ ...request, enrolmentToken: here }), 410, "EnrolmentTokenSpent"],
+    [JSON.stringify({ ...request, enrolmentToken: late }), 410, "EnrolmentTokenExpired"],
     ["x".repeat(4_000_001), 413, "BodyTooLarge"],
   ] as const;
   for (const [body, status, code] of refusals) {

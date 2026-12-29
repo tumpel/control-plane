@@ -51,7 +51,7 @@
           { "name": "HOST_ORDERS", "class_name": "HostOrders" }
         ]
       },
-      "ratelimits": [{ "name": "EDGE_GUARD", "namespace_id": "1005", "simple": { "limit": 30000, "period": 60 } }]
+      "ratelimits": [{ "name": "EDGE_GUARD", "namespace_id": "2005", "simple": { "limit": 30000, "period": 60 } }]
     }
   }
 }

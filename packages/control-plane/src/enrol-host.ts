@@ -43,7 +43,7 @@ export const enrolHost = async (request: Request, env: EnrolEnv): Promise<Respon
   const now = Date.now();
   const db = centralDb(env.DB);
   const token = await db
-    .select({ tenantId: enrolmentTokens.tenantId, state: enrolmentTokens.state, expiresAt: enrolmentTokens.expiresAt })
+    .select({ state: enrolmentTokens.state, expiresAt: enrolmentTokens.expiresAt })
     .from(enrolmentTokens)
     .where(eq(enrolmentTokens.tokenSha256, tokenHash))
     .get();
