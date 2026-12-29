@@ -74,7 +74,6 @@ import { absentKey, keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import { readPrompts } from "./prompt-answers.ts";
 import type { PromptText } from "./prompts.ts";
-import { dueWakes, retryWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
 import {
   type Boot,
   closeRun,
@@ -149,15 +148,7 @@ import { eventCursor, type ListEventsInput, type Listed, listEvents } from "./te
 import { openOrdersOf, serveHost, storeHostMessage } from "./tenant-hosts.ts";
 import type { Question } from "./tenant-line.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
-import {
-  memberRows,
-  SESSION_TAG_LIMIT,
-  type SendRefusedBy,
-  type SentBy,
-  type SessionDeleted,
-  sealContext,
-  type TurnSend,
-} from "./tenant-sessions";
+import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, type SessionDeleted, sealContext } from "./tenant-sessions";
 import { TenantSmartSubscriptions } from "./tenant-smart-subscriptions.ts";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
 import { SEND_TIMEOUT_MS, WorkUnsent, workUnsent } from "./tenant-work.ts";
@@ -231,17 +222,8 @@ type SealedMember = { member: MemberUpdate; sealed: string; kept?: { updatedAt: 
 
 const DEFAULT_PERSONA = { name: "Default", harness: "ClaudeCode" } as const;
 const DEFAULT_SECRET_SET = "Default";
-const DUE_SEND_RETRIES = 10;
-const DUE_SEND_RETRY_BASE_MS = 30_000;
-
-type DueSend = {
-  sender: SentBy;
-  attempts: number;
-  ring: Ring | undefined;
-  take: () => boolean;
-  retry: (at: string) => void;
-  sendFailed?: (error: unknown) => void;
-};
+const RESEND_RETRIES = 10;
+const RESEND_RETRY_BASE_MS = 30_000;
 
 type PersonaRow = typeof tenantSchema.personas.$inferSelect & { maxIdleSeconds: number | null };
 
@@ -328,7 +310,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     await this.takeDueSteps(tenantId, now);
     await this.revokeDue(tenantId, now);
     await this.resendDue(tenantId, now);
-    await this.wakeDue(tenantId, now);
     this.expireSubscriptions(now);
     this.expireQueuedSubscriptions(now);
     if (!this.clock.keepsHostless()) {
@@ -394,91 +375,45 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     ring: Ring | undefined,
   ): Promise<void> {
     const { turn, attempts } = resend;
+    const { sessionId } = turn;
     const { sender, caller } = this.resentBy(turn);
-    await this.sendDue(tenantId, turn.sessionId, send, caller, hosts, now, {
-      sender,
-      attempts,
-      ring,
-      take: () => takeResend(this.records, turn),
-      retry: (at) => retryResend(this.records, resend, at),
-      sendFailed,
-    });
-  }
-
-  private async wakeDue(tenantId: string, now: number, ring?: Ring): Promise<void> {
-    const due = dueWakes(this.sessionsOfRing(ring?.only), new Date(now).toISOString());
-    if (due.length === 0) return;
-    const hosts = await this.hostRecords(tenantId);
-    for (const wake of due) {
-      const caller = { kind: "Person" as const, principalId: wake.principalId };
-      const send = { prompt: wakePrompt(wake) };
-      await this.sendDue(tenantId, wake.sessionId, send, caller, hosts, now, {
-        sender: { kind: "ControlPlane" },
-        attempts: wake.attempts,
-        ring,
-        take: () => takeWake(this.records, wake),
-        retry: (at) => retryWake(this.records, wake, at),
-      });
-    }
-  }
-
-  private async sendDue(
-    tenantId: string,
-    sessionId: string,
-    send: TurnSend,
-    caller: TenantInput<"sendTurn">["caller"],
-    hosts: TenantInput<"sendTurn">["hosts"],
-    now: number,
-    due: DueSend,
-  ): Promise<void> {
-    const record = this.sendRefused(caller, hosts, now, due.take);
-    const sendFailed = due.sendFailed;
+    const take = (): boolean => takeResend(this.records, turn);
+    const record = this.sendRefused(caller, hosts, now, take);
     let recording = false;
-    const attempting = this.sendTurn(
+    const sent = await this.sendTurn(
       tenantId,
       sessionId,
       send,
-      due.sender,
+      sender,
       hosts,
       now,
-      () => (due.take() ? null : { kind: "NotFound" }),
+      () => (take() ? null : { kind: "NotFound" }),
       (launch, session, refusal) => {
-        tryAgainLater(due.ring, refusal);
+        tryAgainLater(ring, refusal);
         recording = true;
         record(launch, session, refusal);
       },
-    );
-    const sent =
-      sendFailed === undefined
-        ? await attempting
-        : await attempting.catch((error: unknown) => {
-            if (!recording) sendFailed(error);
-            throw error;
-          });
+    ).catch((error: unknown) => {
+      if (!recording) sendFailed(error);
+      throw error;
+    });
     if (sent.kind === "Sent" || sent.kind === "Stranded" || sent.kind === "Unplaced") return;
-    tryAgainLater(due.ring, sent);
-    if (sent.kind === "Draining" && due.ring === undefined && due.attempts < DUE_SEND_RETRIES) {
-      due.retry(new Date(now + backoff(DUE_SEND_RETRY_BASE_MS, due.attempts)).toISOString());
+    tryAgainLater(ring, sent);
+    if (sent.kind === "Draining" && ring === undefined && attempts < RESEND_RETRIES) {
+      const resendAt = new Date(now + backoff(RESEND_RETRY_BASE_MS, attempts)).toISOString();
+      retryResend(this.records, resend, resendAt);
       await this.armAlarm();
       return;
     }
     const session = await this.readSession(tenantId, sessionId);
     if (session === null) {
-      due.take();
+      take();
       return;
     }
     const failure = sendFailure(sent, sessionId, session, hosts);
     const code = refusalCode(failure) ?? "ImageNotReleased";
-    await this.recordSendRefusal(
-      {
-        tenantId,
-        caller,
-        sessionId,
-        now,
-        refusal: startRefusal(code, failure.problem.detail),
-      },
-      due.take,
-    );
+    const refusal = startRefusal(code, failure.problem.detail);
+    await this.recordSendRefusal({ tenantId, caller, sessionId, now, refusal }, take);
   }
 
   private countWakeRefused(
@@ -710,10 +645,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   }
 
   private async runOperation(request: TenantRequest): Promise<TenantResponse> {
-    const admits = request.operation === "admit";
-    if (!admits) this.expireSubscriptions(Date.now());
+    this.expireSubscriptions(Date.now());
     const response = await serveTenantRequest(request, this.operations, () => this.resetOntoDeployedCode());
-    if (admits) return response;
     try {
       await this.finish();
     } catch (error: unknown) {
@@ -786,7 +719,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       case "ResendDue":
         return this.resendDue(tenantId, now, { only: work.sessionId, dueAt, lastTry });
       case "LimitWakeDue":
-        return this.wakeDue(tenantId, now, { only: work.sessionId, dueAt, lastTry });
+        return this.clock.cancel(work);
       case "SubscriptionDue":
         return this.expireSubscriptions(now, work.subscriptionId);
       case "HostDrainDue":
@@ -1470,8 +1403,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     runningTurnsByHost: () => ({ running: this.runningTurnsByHost() }),
     listHostUsage: (input) => this.pageHostUsage(input),
     readHostUsage: ({ tenantId, hostIds }) => ({ usage: this.readHostUsage(tenantId, hostIds) }),
-    admit: () => ({ kind: "Admitted" }),
-    recordSoftLimitPass: () => ({}),
     prepareOffer: async ({ tenantId, turnId, hostId, boxId, now }) => ({
       prepared: await this.prepareOffer(tenantId, turnId, hostId, boxId, now),
     }),

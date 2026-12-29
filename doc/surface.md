@@ -191,10 +191,6 @@ MCP only: tenant operations with an MCP tool and no CLI command:
 
 Allowlist: operations that are not tenant operations, with no tool or command:
 
-- `Limits_get`: removed: the control plane no longer serves it, and the next protocol release leaves it out.
-- `Limits_set`: removed: the control plane no longer serves it, and the next protocol release leaves it out.
-- `DeploymentLimitsOperations_get`: removed: the control plane no longer serves it, and the next protocol release leaves it out.
-- `DeploymentLimitsOperations_update`: removed: the control plane no longer serves it, and the next protocol release leaves it out.
 - `DeviceFlow_approve`: browser-only page behind the identity-aware proxy, signed in by its assertion.
 - `DeviceFlow_deny`: browser-only page behind the identity-aware proxy, signed in by its assertion.
 - `Invitations_accept`: browser-only page behind the identity-aware proxy, signed in by its assertion.

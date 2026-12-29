@@ -1197,11 +1197,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected sessionDueTimes(sendingTurnId?: string): number[] {
     const awaiting = this.awaitingSessions();
     return this.sessionsOfRing().flatMap((session) => {
-      const { resend, rateLimitWakes } = session.details;
+      const { resend } = session.details;
       const step = this.dueStep(session, awaiting);
       return [
         ...(resend === undefined || resend.turnId === sendingTurnId ? [] : [Date.parse(resend.resendAt)]),
-        ...rateLimitWakes.map(({ dueAt, wakeAt }) => Date.parse(dueAt ?? wakeAt)),
         ...(step === null ? [] : [step.dueAt]),
       ];
     });
@@ -5876,9 +5875,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected retireSession(sessionId: string, _by: "Stop" | "Archive"): void {
     this.records.transaction(() => {
-      const { resend, rateLimitWakes } = this.records.presentSession(sessionId).details;
-      if (resend === undefined && rateLimitWakes.length === 0) return;
-      this.records.updateSession(sessionId, { details: { resend: undefined, rateLimitWakes: [] } });
+      if (this.records.presentSession(sessionId).details.resend === undefined) return;
+      this.records.updateSession(sessionId, { details: { resend: undefined } });
       this.records.mayRest(sessionId);
     });
   }
