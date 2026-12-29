@@ -431,6 +431,18 @@ const laterThan = (now: number) => sql<number>`MAX(${now}, ${hostsTable.updatedA
 
 export const HOST_DRAIN_MS = 4 * 60 * 60 * 1000;
 
+export const markHostRevoked = async (
+  database: D1Database,
+  tenantId: string,
+  hostId: string,
+  now: number,
+): Promise<void> => {
+  await centralDb(database)
+    .update(hostsTable)
+    .set({ state: "Revoked", updatedAt: laterThan(now) })
+    .where(and(eq(hostsTable.hostId, hostId), eq(hostsTable.tenantId, tenantId)));
+};
+
 export const revokeHost = async (
   env: Env,
   tenantId: string,
@@ -442,23 +454,16 @@ export const revokeHost = async (
   if (entry === null) return hostNotFound(hostId);
   const [host] = await hostRecords(env, tenantId, [entry]);
   if (host === undefined) throw new Error(`host ${hostId} was read and then lost its record`);
-  const alreadyRevoked = entry.state === "Revoked";
-  const drainUntil = now + drainMs;
-  if (!alreadyRevoked) await env.TENANT.getByName(tenantId).recordDrain(hostId, entry.name, drainUntil);
-  const revoked = await centralDb(env.DB)
-    .update(hostsTable)
-    .set({ state: "Revoked", updatedAt: laterThan(now) })
-    .where(and(eq(hostsTable.hostId, hostId), eq(hostsTable.tenantId, tenantId)))
-    .returning({ updatedAt: hostsTable.updatedAt, name: hostsTable.name })
-    .get();
-  if (revoked === undefined) return hostNotFound(hostId);
   await tenantApi(env.TENANT, tenantId).call("revokeHost", {
     tenantId,
     hostId,
-    hostName: revoked.name,
-    drainUntil,
-    alreadyRevoked,
+    hostName: entry.name,
+    drainUntil: now + drainMs,
+    alreadyRevoked: entry.state === "Revoked",
   });
+  const revoked = await hostOf(env.DB, tenantId, hostId);
+  if (revoked === null) return hostNotFound(hostId);
+  if (revoked.state !== "Revoked") throw new Error(`the tenant did not mark host ${hostId} Revoked`);
   return {
     ok: true,
     value: {

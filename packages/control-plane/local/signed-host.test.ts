@@ -157,6 +157,25 @@ test("a revoked host signs in while its tenant has a time for it to finish on re
   await assert.rejects(lost.host.beat(none), /heartbeat got 403.*HostRevoked/);
 });
 
+test("a revoke and a delete that the central database refuses leave the host at work", async () => {
+  const [, , id = ""] = REVOKED_HOSTS;
+  const { dial, startNow, turnOf, store } = await openSigned(id);
+  const host = await dial();
+  const first = await goTurn(host, (await startNow()).sessionId);
+  await env.DB.prepare(
+    `CREATE TRIGGER refuses BEFORE UPDATE OF state ON hosts WHEN NEW.host_id = '${id}' BEGIN SELECT RAISE(ABORT, 'refused'); END`,
+  ).run();
+  const request = await personRequests(id);
+  assert.equal((await request(`/v1/hosts/${id}/revoke`, { method: "POST" })).status, 500);
+  assert.equal((await request(`/v1/hosts/${id}`, { method: "DELETE" })).status, 500);
+  assert.deepEqual(await store("SELECT * FROM host_drains"), []);
+  await completeTurn(first, host);
+  await storeSnapshot(host);
+  const second = await goTurn(host, (await startNow()).sessionId);
+  const states = [(await turnOf(first.turnId)).state, (await turnOf(second.turnId)).state];
+  assert.deepEqual(states, ["Completed", "Running"]);
+});
+
 test("a snapshot that still waits on the disk of a host that restarts is stored, and only a lost one fails", async () => {
   const { dial, startNow, turnOf, stateOf } = await openSigned("restarted");
   const endedAfter = async (answersFirst: boolean) => {

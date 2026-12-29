@@ -148,6 +148,7 @@ import {
   type HostRecord,
   hostOf,
   listHosts,
+  markHostRevoked,
   type OfferSent,
   supportsAntigravityGuest,
   takesPrebuildGuest,
@@ -1125,6 +1126,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private readonly dispatchingOffers = new Map<string, DispatchingOffer>();
   private readonly offeringTurns = new Set<string>();
   protected readonly work = new CollectedWork(() => this.ctx.storage);
+  protected readonly revoking = new Map<string, Promise<void>>();
   private readonly unansweredReadies = new Map<string, { hostId: string; ready: TurnReady }>();
   protected readonly line = new HostLine(
     () => this.ctx.storage,
@@ -3574,32 +3576,30 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .where(eq(hostDrains.hostId, hostId))
       .get();
     const gone = alreadyRevoked && draining === undefined;
-    db.insert(hostDrains)
-      .values({
-        hostId,
-        hostName: host,
-        revokeAt: gone ? now : drainUntil,
-        settlesAs: gone ? "Failed" : "Stopped",
-      })
-      .onConflictDoUpdate({
-        target: hostDrains.hostId,
-        set: { revokeAt: query`MIN(${hostDrains.revokeAt}, excluded.revoke_at)` },
-      })
-      .run();
+    const record = (): void => {
+      db.insert(hostDrains)
+        .values({
+          hostId,
+          hostName: host,
+          revokeAt: gone ? now : drainUntil,
+          settlesAs: gone ? "Failed" : "Stopped",
+        })
+        .onConflictDoUpdate({
+          target: hostDrains.hostId,
+          set: { revokeAt: query`MIN(${hostDrains.revokeAt}, excluded.revoke_at)` },
+        })
+        .run();
+    };
+    const marked = alreadyRevoked ? Promise.resolve() : markHostRevoked(this.env.DB, tenantId, hostId, now);
+    const recorded = marked.then(record);
+    this.revoking.set(hostId, recorded);
+    await recorded.finally(() => this.revoking.delete(hostId));
     await this.armAlarm();
     const lined = `host ${host} was revoked while the turn waited in its line, so the turn never ran; send it again`;
     this.endLine(this.line.on(hostId), "HostRevoked", lined, now);
     await this.tellHosts();
     if (!gone) await this.moveDrained(tenantId, hostId, now);
     if (gone || this.drainDue(hostId, now)) return this.finishRevoke(tenantId, hostId, now);
-  }
-
-  protected storeDrain(hostId: string, hostName: string, revokeAt: number): void {
-    durableDb(this.ctx.storage, tenantSchema)
-      .insert(tenantSchema.hostDrains)
-      .values({ hostId, hostName, revokeAt, settlesAs: "Stopped" })
-      .onConflictDoNothing()
-      .run();
   }
 
   protected finishesUntil(hostId: string): number {

@@ -119,6 +119,16 @@ test("only a fresh signature by the key of a host that still counts opens its or
   assert.deepEqual(await refusalOf("waits", () => ({})), [404, "NotFound"]);
 });
 
+test("a body over the limit is refused, with or without its length", async () => {
+  const over = "x".repeat(4_000_001);
+  for (const body of [over, new Blob([over]).stream()]) {
+    const sent: RequestInit & { duplex: "half" } = { method: "POST", body, duplex: "half" };
+    const answer = await fetch(new URL("/v1/hosts/host/messages", origin), sent);
+    const { detail }: { detail: string } = JSON.parse(await answer.text());
+    assert.deepEqual([answer.status, detail], [422, "The body is over 4000000 bytes"]);
+  }
+});
+
 test("an order goes to the newest connection once and gets the host's answer, or none in time", async () => {
   const give = async (milliseconds: number): Promise<string> => {
     const answerBy = new Date(Date.now() + milliseconds).toISOString();

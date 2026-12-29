@@ -69,7 +69,11 @@ export type Created = { kind: string; subscription?: { subscriptionId: string } 
 export const SETTINGS_DIGEST = "0".repeat(64);
 export const HOUR = 3_600_000;
 export const QUEUED = 16;
-export const REVOKED_HOSTS = ["0e1a7c52-6a53-4c1e-9d0b-3f4f5b1c2d01", "0e1a7c52-6a53-4c1e-9d0b-3f4f5b1c2d02"];
+export const REVOKED_HOSTS = [
+  "0e1a7c52-6a53-4c1e-9d0b-3f4f5b1c2d01",
+  "0e1a7c52-6a53-4c1e-9d0b-3f4f5b1c2d02",
+  "0e1a7c52-6a53-4c1e-9d0b-3f4f5b1c2d03",
+];
 const SIGNED_HOSTS = ["twice", "mine", "other", "dropped", "waited", "restarted", "switches", ...REVOKED_HOSTS];
 export const RESULT = JSON.stringify({ type: "result", subtype: "success", is_error: false });
 const SECRETS_KEK = randomBytes(32).toString("base64");

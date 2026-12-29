@@ -1,7 +1,7 @@
+import { readStreamWithin } from "../../control-plane/src/http.ts";
 import { within } from "../../control-plane/src/within.ts";
 import { problem } from "./problem.ts";
 import { type SignedHost, type SignInEnv, signIn } from "./sign-in.ts";
-import { textWithin } from "./text-within.ts";
 
 export interface RequestsEnv extends SignInEnv {
   CONTROL_PLANE: Fetcher;
@@ -59,8 +59,10 @@ export const answerHost = async (
   hostId: string,
   answer: (typeof REQUESTS)[keyof typeof REQUESTS],
 ): Promise<Response> => {
-  const text = await textWithin(BODY_BYTES, request);
-  if (text === null) return invalid(`The body is over ${BODY_BYTES} bytes`);
+  const declared = Number(request.headers.get("content-length"));
+  const bytes = declared > BODY_BYTES ? null : await readStreamWithin(request.body ?? new Blob().stream(), BODY_BYTES);
+  if (bytes === null) return invalid(`The body is over ${BODY_BYTES} bytes`);
+  const text = new TextDecoder().decode(bytes);
   const signed = await signIn(env, request, hostId, text);
   if (!signed.ok) return signed.refusal;
   const read = parsed(text);

@@ -884,12 +884,9 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     });
   }
 
-  async recordDrain(hostId: string, hostName: string, revokeAt: number): Promise<void> {
-    await this.serveWork("recordDrain", async () => this.storeDrain(hostId, hostName, revokeAt));
-  }
-
   async hostFinishes(hostId: string): Promise<boolean> {
     await this.opened;
+    await this.revoking.get(hostId);
     return this.finishesUntil(hostId) > Date.now();
   }
 
