@@ -227,7 +227,6 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
           placement: columnDefault("placement", hostsTable.placement),
           runtime: columnDefault("runtime", hostsTable.runtime),
           weight: columnDefault("weight", hostsTable.weight),
-          isDraining: columnDefault("isDraining", hostsTable.isDraining),
         })
         .from(enrolmentTokens)
         .where(unusedTokens(byHash, now)),
@@ -310,10 +309,6 @@ export const storeHostVersions = async (
             ),
           }),
   ]);
-};
-
-export const hostRevokeFinished = async (database: D1Database, hostId: string): Promise<void> => {
-  await centralDb(database).update(hostsTable).set({ isDraining: 0 }).where(eq(hostsTable.hostId, hostId));
 };
 
 export const listHosts = async (env: Pick<Env, "DB">, tenantId: string) => {
@@ -447,13 +442,12 @@ export const revokeHost = async (
   if (entry === null) return hostNotFound(hostId);
   const [host] = await hostRecords(env, tenantId, [entry]);
   if (host === undefined) throw new Error(`host ${hostId} was read and then lost its record`);
+  const alreadyRevoked = entry.state === "Revoked";
+  const drainUntil = now + drainMs;
+  if (!alreadyRevoked) await env.TENANT.getByName(tenantId).recordDrain(hostId, entry.name, drainUntil);
   const revoked = await centralDb(env.DB)
     .update(hostsTable)
-    .set({
-      state: "Revoked",
-      isDraining: sql`iif(${hostsTable.state} = 'Revoked', ${hostsTable.isDraining}, 1)`,
-      updatedAt: laterThan(now),
-    })
+    .set({ state: "Revoked", updatedAt: laterThan(now) })
     .where(and(eq(hostsTable.hostId, hostId), eq(hostsTable.tenantId, tenantId)))
     .returning({ updatedAt: hostsTable.updatedAt, name: hostsTable.name })
     .get();
@@ -462,8 +456,8 @@ export const revokeHost = async (
     tenantId,
     hostId,
     hostName: revoked.name,
-    drainUntil: now + drainMs,
-    alreadyRevoked: entry.state === "Revoked",
+    drainUntil,
+    alreadyRevoked,
   });
   return {
     ok: true,

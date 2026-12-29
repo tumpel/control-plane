@@ -4,6 +4,7 @@ import { hosts } from "../../control-plane/src/db/central-schema.ts";
 import { centralDb } from "../../control-plane/src/db/client.ts";
 import { fromBase64 } from "../../control-plane/src/envelope.ts";
 import { within } from "../../control-plane/src/within.ts";
+import type { TenantHosts } from "../../control-plane/src/work.ts";
 import { problem } from "./problem.ts";
 
 export interface SignedHost {
@@ -14,6 +15,7 @@ export interface SignedHost {
 
 export interface SignInEnv {
   DB: D1Database;
+  TENANT: { getByName(tenantId: string): TenantHosts };
   SIGNED_HOSTS: string[];
 }
 
@@ -21,7 +23,7 @@ type SignedIn = { ok: true; host: SignedHost } | { ok: false; refusal: Response 
 
 const CONTEXT = "tumpel-host-request-v1";
 const CLOCK_SKEW_MS = 5 * 60 * 1000;
-const HOST_READ_MS = 10_000;
+const READ_MS = 10_000;
 const SIGNATURE = /^[A-Za-z0-9+/]{86}==$/;
 
 const refuse = (...refusal: Parameters<typeof problem>): SignedIn => ({ ok: false, refusal: problem(...refusal) });
@@ -36,7 +38,7 @@ export const signIn = async (env: SignInEnv, request: Request, hostId: string, b
   const { pathname } = new URL(request.url);
   const [host, digest] = await Promise.all([
     within(
-      HOST_READ_MS,
+      READ_MS,
       "the hosts table",
       centralDb(env.DB)
         .select({
@@ -44,7 +46,6 @@ export const signIn = async (env: SignInEnv, request: Request, hostId: string, b
           tenantId: hosts.tenantId,
           publicKey: hosts.publicKey,
           state: hosts.state,
-          isDraining: hosts.isDraining,
         })
         .from(hosts)
         .where(eq(hosts.hostId, hostId))
@@ -79,7 +80,8 @@ export const signIn = async (env: SignInEnv, request: Request, hostId: string, b
       fix: "Enrol the host again with tumpel-supervisor enrol",
     });
   }
-  if (host.state === "Revoked" && host.isDraining === 0) {
+  const finishes = () => within(READ_MS, "the tenant", env.TENANT.getByName(host.tenantId).hostFinishes(hostId));
+  if (host.state === "Revoked" && !(await finishes())) {
     return refuse(403, {
       code: "HostRevoked",
       title: "Host revoked",

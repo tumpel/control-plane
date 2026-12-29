@@ -1,16 +1,15 @@
 import { within } from "../../control-plane/src/within.ts";
-import type { TenantHosts } from "../../control-plane/src/work.ts";
 import { problem } from "./problem.ts";
 import { type SignedHost, type SignInEnv, signIn } from "./sign-in.ts";
+import { textWithin } from "./text-within.ts";
 
 export interface RequestsEnv extends SignInEnv {
-  TENANT: { getByName(tenantId: string): TenantHosts };
   CONTROL_PLANE: Fetcher;
 }
 
 type Answered = Promise<object | string>;
 
-const BODY_CHARACTERS = 4_000_000;
+const BODY_BYTES = 4_000_000;
 const TENANT_MS = 25_000;
 const RELEASE_MS = 10_000;
 
@@ -60,10 +59,10 @@ export const answerHost = async (
   hostId: string,
   answer: (typeof REQUESTS)[keyof typeof REQUESTS],
 ): Promise<Response> => {
-  const text = await request.text();
+  const text = await textWithin(BODY_BYTES, request);
+  if (text === null) return invalid(`The body is over ${BODY_BYTES} bytes`);
   const signed = await signIn(env, request, hostId, text);
   if (!signed.ok) return signed.refusal;
-  if (text.length > BODY_CHARACTERS) return invalid(`The body is over ${BODY_CHARACTERS} characters`);
   const read = parsed(text);
   if (read === null) return invalid("The body is not JSON");
   const answered = await answer(env, signed.host, read.body);

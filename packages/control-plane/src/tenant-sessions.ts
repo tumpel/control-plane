@@ -147,7 +147,6 @@ import {
   type HostEntry,
   type HostRecord,
   hostOf,
-  hostRevokeFinished,
   listHosts,
   type OfferSent,
   supportsAntigravityGuest,
@@ -3331,11 +3330,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return request === undefined ? undefined : this.snapshotOrder(request, request.createdAt);
   }
 
-  protected readyElsewhere(hostId: string, { waiting }: TurnReady): boolean {
-    return waiting.some(({ turnId }) => {
-      const on = this.line.turn(turnId)?.hostId ?? this.records.turn(turnId)?.hostId;
-      return on !== undefined && on !== hostId;
-    });
+  protected async misaskedTurns(
+    hostId: string,
+    { sessionId, waiting }: TurnReady,
+  ): Promise<{ ofOthers: string[]; elsewhere: string[] }> {
+    const turnIds = waiting.map(({ turnId }) => turnId);
+    await this.line.stored(turnIds);
+    const differs = (found: string | undefined, named: string): boolean => found !== undefined && found !== named;
+    const sessionOf = (turnId: string) => this.queuedOwner(turnId) ?? this.records.turn(turnId)?.sessionId;
+    const placeOf = (turnId: string) => this.line.turn(turnId)?.hostId ?? this.records.turn(turnId)?.hostId;
+    return {
+      ofOthers: turnIds.filter((turnId) => differs(sessionOf(turnId), sessionId)),
+      elsewhere: turnIds.filter((turnId) => differs(placeOf(turnId), hostId)),
+    };
   }
 
   private async loseBoxes(tenantId: string, hostId: string, turnIds: string[], now: number): Promise<void> {
@@ -3499,7 +3506,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
   ): Promise<void> {
     const open = this.records.openSessions(hostId);
-    const onHost = open.filter(({ sessionId }) => !heldSessionIds.includes(sessionId));
+    const signs = this.signsRequests(hostId);
+    const onHost = open.filter(
+      (session) => !heldSessionIds.includes(session.sessionId) && !(signs && this.openRequests(session).length > 0),
+    );
     this.records.transaction(() => {
       for (const session of onHost) {
         const kept = session.details.suspendedBox !== undefined;
@@ -3582,6 +3592,24 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.tellHosts();
     if (!gone) await this.moveDrained(tenantId, hostId, now);
     if (gone || this.drainDue(hostId, now)) return this.finishRevoke(tenantId, hostId, now);
+  }
+
+  protected storeDrain(hostId: string, hostName: string, revokeAt: number): void {
+    durableDb(this.ctx.storage, tenantSchema)
+      .insert(tenantSchema.hostDrains)
+      .values({ hostId, hostName, revokeAt, settlesAs: "Stopped" })
+      .onConflictDoNothing()
+      .run();
+  }
+
+  protected finishesUntil(hostId: string): number {
+    const { hostDrains } = tenantSchema;
+    const drain = durableDb(this.ctx.storage, tenantSchema)
+      .select({ revokeAt: hostDrains.revokeAt })
+      .from(hostDrains)
+      .where(eq(hostDrains.hostId, hostId))
+      .get();
+    return drain?.revokeAt ?? 0;
   }
 
   private touchDrain(sessionId: string): void {
@@ -3716,7 +3744,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const drain = db.select().from(hostDrains).where(eq(hostDrains.hostId, hostId)).get();
     if (drain === undefined) return;
     await this.channel(hostId).revoke("the tenant revoked this host");
-    await hostRevokeFinished(this.env.DB, hostId);
     await this.adoptOrdersOut(hostId);
     const host = drain.hostName;
     const turnDetail = `host ${host} was revoked before this turn finished, so the session failed; start a new session to go on`;

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import type { Channel, HostMessage } from "../../control-plane-test/test/channel.ts";
 import { completeTurn, goTurn } from "../../control-plane-test/test/turns.ts";
-import { env, harness, openTenant, RESULT, supervisorApi } from "./hosted-tenant.ts";
+import { env, harness, openTenant, personRequests, RESULT, REVOKED_HOSTS, supervisorApi } from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
@@ -69,6 +69,9 @@ test("a message about what is on another host is refused and changes nothing", a
   const [{ host_id }] = (await store("SELECT host_id FROM line_turns")) as [{ host_id: string }];
   const [host, stranger] = host_id === "mine" ? [mine, other] : [other, mine];
   const { turnId, boxId, prompt } = await goTurn(host, sessionId);
+  await startNow();
+  const [own] = (await store("SELECT turn_id, host_id FROM line_turns")) as [{ turn_id: string; host_id: string }];
+  const pulls = { type: "TurnReady" as const, sessionId, waiting: [{ turnId: own.turn_id, prompt }] };
   const everything = () => store("SELECT * FROM turn_records JOIN session_records USING (session_id)");
   const before = await everything();
   const now = new Date().toISOString();
@@ -76,12 +79,14 @@ test("a message about what is on another host is refused and changes nothing", a
     { type: "TurnLines", turnId, firstLineSeq: 1, lines: [RESULT] },
     { type: "TurnComplete", turnId, lastLineSeq: 0, completedAt: now },
     { type: "TurnFailed", turnId, reason: "HarnessExited", detail: "ended", failedAt: now },
-    { type: "TurnReady", sessionId, waiting: [{ turnId, prompt }] },
     { type: "RestoreChunks", turnId, part: 0, chunks: [] },
     { type: "BoxGone", sessionId, boxId },
   ];
   for (const message of messages)
     await assert.rejects(stranger.send(message), /messages got 422.*InvalidRequest/, message.type);
+  await assert.rejects((own.host_id === "mine" ? mine : other).send(pulls), /messages got 422.*InvalidRequest/);
+  await stranger.send({ type: "TurnReady", sessionId, waiting: [{ turnId, prompt: "changed" }] });
+  assert.deepEqual((await stranger.next("TurnNotWanted")).turnIds, [turnId]);
   assert.deepEqual(await everything(), before);
 });
 
@@ -123,20 +128,56 @@ test("a start that waited for a host goes to its line, and a host is online for 
   assert.equal(await present(), true);
 });
 
-test("a revoked host still signs in until its last turn has ended", async () => {
-  const { dial, startNow, call, stateOf } = await openSigned("revoked");
-  const host = await dial();
-  const { sessionId } = await startNow();
-  const offer = await goTurn(host, sessionId);
-  const drainUntil = Date.now() + MINUTE_MS;
-  await env.DB.prepare(`UPDATE hosts SET state = 'Revoked', is_draining = 1`).run();
-  await call("revokeHost", { hostId: "revoked", hostName: "revoked", drainUntil, alreadyRevoked: false });
+test("a revoked host signs in while its tenant has a time for it to finish on record, and never after", async () => {
+  const [finishes = "", loses = ""] = REVOKED_HOSTS;
+  const revoked = async (id: string) => {
+    const opened = await openSigned(id);
+    const host = await opened.dial();
+    const { sessionId } = await opened.startNow();
+    const offer = await goTurn(host, sessionId);
+    const request = await personRequests(id);
+    const answer = await request(`/v1/hosts/${id}/revoke`, { method: "POST" });
+    assert.equal(answer.status, 200, await answer.text());
+    await host.beat({ sessionIds: [sessionId], turnIds: [offer.turnId] });
+    return { ...opened, host, sessionId, offer };
+  };
+  const none = { sessionIds: [], turnIds: [] };
+
+  const { host, sessionId, offer, stateOf, turnOf } = await revoked(finishes);
   await completeTurn(offer, host);
   await storeSnapshot(host);
   await host.beat({ sessionIds: [sessionId], turnIds: [] });
-  await host.send({ type: "BoxGone", sessionId, boxId: (await host.next("BoxTeardown")).boxId });
-  assert.equal(await stateOf(sessionId), "Stopped");
-  await assert.rejects(host.beat({ sessionIds: [], turnIds: [] }), /heartbeat got 403.*HostRevoked/);
+  const { boxId } = await host.next("BoxTeardown");
+  await assert.rejects(host.send({ type: "BoxGone", sessionId, boxId }), /messages got 403.*HostRevoked/);
+  assert.deepEqual([(await turnOf(offer.turnId)).state, await stateOf(sessionId)], ["Completed", "Stopped"]);
+  await assert.rejects(host.beat(none), /heartbeat got 403.*HostRevoked/);
+
+  const lost = await revoked(loses);
+  await lost.store("DELETE FROM host_drains");
+  await assert.rejects(lost.host.beat(none), /heartbeat got 403.*HostRevoked/);
+});
+
+test("a snapshot that still waits on the disk of a host that restarts is stored, and only a lost one fails", async () => {
+  const { dial, startNow, turnOf, stateOf } = await openSigned("restarted");
+  const endedAfter = async (answersFirst: boolean) => {
+    const host = await dial();
+    const { sessionId } = await startNow();
+    const offer = await goTurn(host, sessionId);
+    await completeTurn(offer, host);
+    const { snapshotId, storageKey } = await host.next("SnapshotRequest");
+    await env.STORE.put(storageKey, "snapshot");
+    await host.beat({ sessionIds: [], turnIds: [] });
+    assert.deepEqual(
+      host.standing?.().holds.map(({ boxId }) => boxId),
+      [offer.boxId],
+    );
+    if (answersFirst) await host.send({ type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
+    await host.send({ type: "BoxGone", sessionId, boxId: offer.boxId });
+    const { state, reason } = await turnOf(offer.turnId);
+    return [state, reason, await stateOf(sessionId)];
+  };
+  assert.deepEqual(await endedAfter(true), ["Completed", undefined, "Stopped"]);
+  assert.deepEqual(await endedAfter(false), ["Failed", "SnapshotNotStored", "Stopped"]);
 });
 
 test("a host that goes back to its channel and signs again gets each start where it is", async () => {

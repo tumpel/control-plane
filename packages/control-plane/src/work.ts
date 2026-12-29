@@ -33,6 +33,7 @@ export interface HostOrders {
 }
 
 export interface TenantHosts {
+  hostFinishes(hostId: string): Promise<boolean>;
   hostReported(hostId: string, report: unknown): Promise<HostReportResult>;
   hostSent(hostId: string, signedAt: string, message: unknown): Promise<HostMessageResult>;
 }

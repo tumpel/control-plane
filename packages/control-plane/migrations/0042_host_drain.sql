@@ -1,1 +1,0 @@
-ALTER TABLE hosts ADD COLUMN is_draining INTEGER NOT NULL DEFAULT 0 CHECK (is_draining IN (0, 1));

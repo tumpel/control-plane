@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, generateKeyPairSync, type KeyObject, sign } from "node:crypto";
+import { createHash, generateKeyPairSync, type KeyObject, randomBytes, sign } from "node:crypto";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createTestHarness, type TestHarness } from "wrangler";
@@ -32,6 +32,7 @@ before(async () => {
         configPath: "../control-plane/wrangler.jsonc",
         env: "dev",
         vars: { DASHBOARD_ORIGIN: "http://dashboard.localhost" },
+        secrets: { SECRETS_KEK: randomBytes(32).toString("base64") },
       },
       {
         config: {

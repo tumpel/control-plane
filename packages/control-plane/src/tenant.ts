@@ -884,6 +884,15 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     });
   }
 
+  async recordDrain(hostId: string, hostName: string, revokeAt: number): Promise<void> {
+    await this.serveWork("recordDrain", async () => this.storeDrain(hostId, hostName, revokeAt));
+  }
+
+  async hostFinishes(hostId: string): Promise<boolean> {
+    await this.opened;
+    return this.finishesUntil(hostId) > Date.now();
+  }
+
   async hostReported(hostId: string, sent: unknown): Promise<HostReportResult> {
     const read = HostReportSchema.safeParse(sent);
     if (!read.success) return { kind: "Refused", detail: z.prettifyError(read.error) };
@@ -936,8 +945,12 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     if (!read.success) return { kind: "Refused", detail: z.prettifyError(read.error) };
     const message = read.data;
     await this.opened;
-    if (message.type === "TurnReady" && this.readyElsewhere(hostId, message))
-      return { kind: "Refused", detail: `host ${hostId} asked for a turn that waits on another host` };
+    if (message.type === "TurnReady") {
+      const { ofOthers, elsewhere } = await this.misaskedTurns(hostId, message);
+      if (ofOthers.length > 0)
+        return { kind: "Refused", detail: `turns ${ofOthers} are not of session ${message.sessionId}` };
+      if (elsewhere.length > 0) return { kind: "TakenWithReply", reply: { type: "TurnNotWanted", turnIds: elsewhere } };
+    }
     const { answer, next } = await serveHost(hostId, signedAt, async () => {
       const stored = await storeHostMessage({ getByName: () => this }, this.tenantName(), hostId, message).catch(
         (failure: unknown) => {

@@ -8,6 +8,7 @@ import { TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { type Channel, dial, type HostLine, type HostMessage } from "../../control-plane-test/test/channel.ts";
 import { dialSigned } from "../../control-plane-test/test/signed-host.ts";
+import { sha256Hex } from "../src/crypto.ts";
 import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
 import { keyStoreOf } from "../src/key-store.ts";
 import { personaFileKey } from "../src/persona-files.ts";
@@ -68,7 +69,8 @@ export type Created = { kind: string; subscription?: { subscriptionId: string } 
 export const SETTINGS_DIGEST = "0".repeat(64);
 export const HOUR = 3_600_000;
 export const QUEUED = 16;
-const SIGNED_HOSTS = ["twice", "mine", "other", "dropped", "waited", "revoked", "switches"];
+export const REVOKED_HOSTS = ["0e1a7c52-6a53-4c1e-9d0b-3f4f5b1c2d01", "0e1a7c52-6a53-4c1e-9d0b-3f4f5b1c2d02"];
+const SIGNED_HOSTS = ["twice", "mine", "other", "dropped", "waited", "restarted", "switches", ...REVOKED_HOSTS];
 export const RESULT = JSON.stringify({ type: "result", subtype: "success", is_error: false });
 const SECRETS_KEK = randomBytes(32).toString("base64");
 type Question = { state: string; questions: { ruling: { instructions: string } } };
@@ -325,17 +327,36 @@ export const publish = (release: object | string): Promise<unknown> =>
 
 await publish(localRelease());
 
-export const turnRequests = async (tenantId: string, id: string, now: number, turnId = id) => {
+const joinTenant = async (tenantId: string): Promise<string> => {
   const principalId = `person-${tenantId}`;
   for (const statement of [
     `INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES ('${principalId}', '${tenantId}@localhost', 1, 1)`,
     `INSERT INTO memberships (tenant_id, principal_id, role, created_at) VALUES ('${tenantId}', '${principalId}', 'Member', 1)`,
   ])
     await env.DB.prepare(statement).run();
+  return principalId;
+};
+
+const requestsWith =
+  (token: string) =>
+  (path: string, init: RequestInit): Promise<Response> =>
+    fetch(new URL(path, origin), { ...init, headers: { authorization: `Bearer ${token}` } });
+
+export const personRequests = async (tenantId: string) => {
+  const principalId = await joinTenant(tenantId);
+  const token = randomBytes(32).toString("base64url");
+  await env.DB.prepare(
+    `INSERT INTO devices (device_id, token_sha256, tenant_id, principal_id, name, created_at, last_used_at)
+     VALUES ('device-${tenantId}', '${await sha256Hex(token)}', '${tenantId}', '${principalId}', 'laptop', 1, 1)`,
+  ).run();
+  return requestsWith(token);
+};
+
+export const turnRequests = async (tenantId: string, id: string, now: number, turnId = id) => {
+  const principalId = await joinTenant(tenantId);
   const key = await keyStoreOf({ SECRETS_KEK }).signingKey(TURN_TOKEN_SIGNING_PURPOSE);
   const token = await mintTurnToken(key, { tenantId, principalId, sessionId: id, turnId, expiresAt: now + HOUR });
-  return (path: string, init: RequestInit): Promise<Response> =>
-    fetch(new URL(path, origin), { ...init, headers: { authorization: `Bearer ${token}` } });
+  return requestsWith(token);
 };
 
 export const boxGone = (id: string): HostMessage => ({ type: "BoxGone", sessionId: id, boxId: id });
