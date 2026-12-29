@@ -11,14 +11,6 @@ const { TUMPEL_SUPERVISOR_API_URL: supervisorApiUrl } = process.env;
 const run = await startRun(import.meta.filename);
 after(() => run.ledger.clear(run.api));
 
-if (supervisorApiUrl !== undefined) {
-  test("the install command enrols at the supervisor API", async () => {
-    const body = { expiresInSeconds: 60 };
-    const { installCommand } = must(await run.api.POST("/v1/enrolment-tokens", { body }), "POST /v1/enrolment-tokens");
-    assert.ok(installCommand.endsWith(` install --endpoint ${supervisorApiUrl} --token-file -`), installCommand);
-  });
-}
-
 test("the channel closes on a Hello signed with another key than the one the host enrolled", async () => {
   const host = await enrolTestHost(run, "Paused");
   const channel = host.dial(generateKeyPairSync("ed25519").privateKey);
@@ -28,6 +20,10 @@ test("the channel closes on a Hello signed with another key than the one the hos
 for (const origin of supervisorApiUrl === undefined ? [apiUrl] : [apiUrl, supervisorApiUrl]) {
   test(`a host whose Hello verifies at ${origin} comes online, and revoking it closes its channel`, async () => {
     const host = await enrolTestHost(run, "Paused", "host", origin);
+    if (origin === supervisorApiUrl) {
+      assert.ok(host.installCommand.startsWith(`curl -fL ${new URL(apiUrl).origin}/v1/releases/supervisor/Amd64 `));
+      assert.ok(host.installCommand.endsWith(` install --endpoint ${origin} --token-file -`));
+    }
     const path = { params: { path: { hostId: host.hostId } } };
     const channel = host.dial();
     assert.equal((await channel.welcome).protocolVersion, CHANNEL_VERSION);
