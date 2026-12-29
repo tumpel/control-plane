@@ -2665,7 +2665,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   protected async applyConfig(tenantId: string, writes: ConfigWrite[], now: number): Promise<ConfigApplied> {
     const texts = await this.writeConfigTexts(writes);
     const applied = await this.applyWrites(tenantId, writes, texts, now);
-    if (applied.kind !== "Applied") this.dropConfigTexts(texts);
+    if (applied.kind !== "Applied") await this.deleteConfigTexts(texts);
     return applied;
   }
 

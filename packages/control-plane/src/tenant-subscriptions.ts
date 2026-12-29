@@ -276,7 +276,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const refused = this.addSubscription(subscriptionId, create, plan, now);
     if (refused === null)
       return { kind: "Created", subscription: await this.presentSubscription(tenantId, subscriptionId) };
-    this.dropPrompts([this.planKey({ subscriptionId, promptId: plan.promptId })]);
+    await this.deleteObjects([this.planKey({ subscriptionId, promptId: plan.promptId })]);
     return refused;
   }
 

@@ -5269,7 +5269,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }
       return warm || isCold(session.state) ? null : session;
     });
-    this.dropUnowned(waiting);
+    await this.deleteUnowned(waiting);
     if (left === false) return false;
     if (this.records.session(sessionId) !== null) await this.discardLeftDisk(sessionId, hostId);
     if (left !== null) await this.discardBox(sessionId, left.host_id, left.box_id);
@@ -5375,11 +5375,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { ...text, ...column, promptId };
   }
 
-  private dropUnowned(waiting: TurnReady["waiting"]): void {
+  private async deleteUnowned(waiting: TurnReady["waiting"]): Promise<void> {
     const unowned = waiting.filter(
       ({ turnId }) => this.records.turn(turnId) === null && this.queuedOwner(turnId) === null,
     );
-    this.dropPrompts(unowned.map(({ turnId }) => turnPromptKey(this.tenantName(), turnId)));
+    await this.deleteObjects(unowned.map(({ turnId }) => turnPromptKey(this.tenantName(), turnId)));
   }
 
   private promptOwed(turnId: string): boolean {
@@ -5394,7 +5394,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const written = await Promise.all(
       ended.map(async (each) => ({ ...each, ...(await this.putTurn(each.turnId, each)) })),
     );
-    this.dropUnowned(ended);
+    await this.deleteUnowned(ended);
     this.records.transaction(() => {
       for (const { turnId, prompt, goal } of written) {
         if (this.records.turn(turnId) !== null) this.records.updateTurn(turnId, { prompt, details: { goal } });
@@ -5604,7 +5604,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         this.storeSteer(turnId, steerId, column.prompt, now),
       );
       if (given.kind === "Taken") return { kind: "Sent", steer: { ...given.stored, prompt } };
-      this.dropPrompts([storageKey]);
+      await this.deleteObjects([storageKey]);
       if (given.answer.type === "OrderRefused" && given.answer.reason === "NotRunning")
         return { kind: "NotRunning", state: "Running" };
       if (given.answer.type === "OrderRefused") return { kind: "Unsupported", detail: given.answer.detail };

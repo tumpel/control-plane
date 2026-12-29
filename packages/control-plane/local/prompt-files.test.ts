@@ -256,7 +256,7 @@ test("a host at the new address runs long prompts that are in no row, and each r
   const dropped = await tenant().takeDeletionDelays();
   for (const sessionId of [foreman, job.sessionId]) await remove(crew, sessionId);
   const waitForQueue = (await filesOf(id)).map((key) => key.split("/")[2]);
-  assert.deepEqual([waitForQueue.length, dropped.length], [3, 3]);
+  assert.deepEqual([waitForQueue.length, dropped.length], [2, 2]);
   for (const owner of [created.trigger.triggerId, subscriptionId]) assert.ok(waitForQueue.includes(owner));
   assert.deepEqual(await tenant().takeListed(), []);
 });

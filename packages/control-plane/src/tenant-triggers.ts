@@ -86,10 +86,7 @@ const summaryOf = ({ prompt: _prompt, promptId: _promptId, ...summary }: StoredT
 const wakeOf = (
   held: Pick<WakeTrigger, "sessionId" | "wakeName" | "name">,
   source: WakeDraft["source"],
-  shared: Pick<
-    WakeTrigger["details"],
-    "prompt" | "promptId" | "principalId" | "personaId" | "model" | "armedBySessionId"
-  >,
+  shared: Pick<WakeTrigger["details"], "prompt" | "principalId" | "personaId" | "model" | "armedBySessionId">,
   now: number,
 ): Omit<WakeTrigger, "triggerId"> => ({
   ...held,
@@ -104,15 +101,14 @@ const wakeOf = (
   },
 });
 
-const contentOf = (
-  { name, source, event, details }: Omit<WakeTrigger, "triggerId">,
-  prompt: string | undefined = details.prompt,
-): string => {
+const contentOf = ({ name, source, event, details }: WakeTrigger): string => {
   const { promptId: _promptId, ...content } = WakeTriggerDetailsSchema.parse(details);
-  return JSON.stringify([name, source, event, { ...content, prompt }]);
+  return JSON.stringify([name, source, event, content]);
 };
 
-type WantedWake = TenantInput<"setWakeTriggers">["triggers"][number] & { stored: StoredPrompt };
+const repeatedOf = (present: WakeTrigger[], wake: WakeTrigger): WakeTrigger | undefined =>
+  present.find((stored) => contentOf(stored) === contentOf(wake));
+
 type ConfigText = StoredPrompt & { triggerId: string };
 export type ConfigTexts = ReadonlyMap<ConfigWrite, ConfigText>;
 
@@ -633,7 +629,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const refused = this.addTrigger(triggerId, { ...create, ...text }, principalId, now, caller);
     if (refused === null)
       return { kind: "Created", trigger: await this.shownTrigger(this.presentTrigger(tenantId, triggerId)) };
-    this.dropPrompts(this.filesOf([{ triggerId, promptId: text.promptId }]));
+    await this.deleteObjects(this.filesOf([{ triggerId, promptId: text.promptId }]));
     return refused;
   }
 
@@ -695,29 +691,52 @@ export abstract class TenantTriggers extends TenantWebhooks {
     this.storeWakes(sessionId, held, [...held, wake], now, () => insertWakeTrigger(this.db(), { ...wake, triggerId }));
   }
 
-  private async wakeTexts(sessionId: string, wakeName: string): Promise<Map<string, string>> {
+  private async wakesWithText(sessionId: string, wakeName: string): Promise<WakeTrigger[]> {
     const held = this.heldWakes().filter((wake) => wake.sessionId === sessionId && wake.wakeName === wakeName);
     const wakes = held.flatMap(({ triggerId }) => wakeTrigger(this.db(), triggerId) ?? []);
-    const shown = await Promise.all(wakes.map((wake) => this.shownTrigger(triggerOfWake(this.tenantName(), wake))));
-    return new Map(shown.map(({ triggerId, prompt }) => [triggerId, prompt]));
+    const shown = wakes.map(async (wake) => {
+      const { prompt } = await this.shownTrigger(triggerOfWake(this.tenantName(), wake));
+      return { ...wake, details: { ...wake.details, prompt } };
+    });
+    return Promise.all(shown);
   }
 
   protected async setWakeTriggers(input: TenantInput<"setWakeTriggers">): Promise<WakeSet> {
+    const { sessionId, wakeName, triggers: wanted, principalId, caller, now } = input;
+    const present = await this.wakesWithText(sessionId, wakeName);
+    const session = this.records.session(sessionId);
+    if (session === null) return { kind: "NotFound" };
+    const armedBySessionId = caller.kind === "Turn" ? caller.sessionId : undefined;
+    const { personaId } = session;
+    const wakes = wanted.map(({ triggerId, source, prompt }, index) => ({
+      ...wakeOf(
+        { sessionId, wakeName, name: `wake-${sessionId}-${wakeName}-${index + 1}` },
+        source,
+        { principalId, armedBySessionId, prompt, personaId, model: undefined },
+        now,
+      ),
+      triggerId,
+    }));
     const written = await Promise.all(
-      input.triggers.map(async ({ triggerId, source, prompt }) => {
-        const stored = await this.writePrompt(triggerId, { prompt });
-        return { triggerId, source, prompt, stored, promptId: stored.promptId };
-      }),
+      wakes
+        .filter((wake) => repeatedOf(present, wake) === undefined)
+        .map(async ({ triggerId, details: { prompt } }) => ({
+          triggerId,
+          ...(await this.writePrompt(triggerId, { prompt })),
+        })),
     );
-    const set = this.placeWakes(input, written, await this.wakeTexts(input.sessionId, input.wakeName));
-    this.dropPrompts(this.filesOf(written.filter(({ triggerId }) => wakeTrigger(this.db(), triggerId) === null)));
+    const set = this.placeWakes(input, wakes, present, written);
+    await this.deleteObjects(
+      this.filesOf(written.filter(({ triggerId }) => wakeTrigger(this.db(), triggerId) === null)),
+    );
     return set;
   }
 
   private placeWakes(
-    { tenantId, sessionId, wakeName, principalId, caller, now }: TenantInput<"setWakeTriggers">,
-    wanted: WantedWake[],
-    texts: ReadonlyMap<string, string>,
+    { tenantId, sessionId, wakeName, triggers: wanted, caller, now }: TenantInput<"setWakeTriggers">,
+    wakes: WakeTrigger[],
+    present: WakeTrigger[],
+    written: (StoredPrompt & { triggerId: string })[],
   ): WakeSet {
     const session = this.records.session(sessionId);
     if (session === null) return { kind: "NotFound" };
@@ -738,18 +757,6 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (untargeted?.kind === "LimitReached" && caller.kind === "Turn") this.wakeRefused(caller, wakeName);
     if (untargeted !== null) return untargeted;
 
-    const armedBySessionId = caller.kind === "Turn" ? caller.sessionId : undefined;
-    const { personaId } = session;
-    const asked = new Map(wanted.map(({ triggerId, prompt }) => [triggerId, prompt]));
-    const wakes = wanted.map(({ triggerId, source, stored: { prompt, promptId } }, index) => ({
-      ...wakeOf(
-        { sessionId, wakeName, name: `wake-${sessionId}-${wakeName}-${index + 1}` },
-        source,
-        { principalId, armedBySessionId, prompt, promptId, personaId, model: undefined },
-        now,
-      ),
-      triggerId,
-    }));
     const listed = this.listedTriggers();
     const named = db
       .select({ triggerId: listed.triggerId, name: listed.name, lastRunAt: listed.lastRunAt })
@@ -766,13 +773,14 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const refused = wakes.findIndex((wake) => taken.includes(wake.name));
     if (refused !== -1) return { kind: "NameTaken", place: refused + 1 };
 
-    const current = replaced.flatMap((id) => wakeTrigger(db, id) ?? []);
-    const set = wakes.map(
-      (wake) =>
-        current.find(
-          (stored) => contentOf(stored, texts.get(stored.triggerId)) === contentOf(wake, asked.get(wake.triggerId)),
-        ) ?? wake,
-    );
+    const kept = present.filter(({ triggerId }) => replaced.includes(triggerId));
+    const set = wakes.map((wake) => {
+      const { prompt, promptId } = {
+        ...wake.details,
+        ...written.find(({ triggerId }) => triggerId === wake.triggerId),
+      };
+      return repeatedOf(kept, wake) ?? { ...wake, details: { ...wake.details, prompt, promptId } };
+    });
     const removedTriggerIds = replaced.filter((id) => set.every((wake) => wake.triggerId !== id));
     this.storeWakes(sessionId, held, [...others, ...set], now, () => {
       if (removedTriggerIds.length > 0) {
@@ -859,7 +867,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const refused = this.changeTrigger(tenantId, triggerId, patch, text, principalId, now);
     if (refused === null)
       return { kind: "Updated", trigger: await this.shownTrigger(this.presentTrigger(tenantId, triggerId)) };
-    if (text !== null) this.dropPrompts(this.filesOf([{ triggerId, promptId: text.promptId }]));
+    if (text !== null) await this.deleteObjects(this.filesOf([{ triggerId, promptId: text.promptId }]));
     return refused;
   }
 
@@ -920,8 +928,8 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return new Map(await Promise.all(texts));
   }
 
-  protected dropConfigTexts(texts: ConfigTexts): void {
-    this.dropPrompts(this.filesOf([...texts.values()]));
+  protected deleteConfigTexts(texts: ConfigTexts): Promise<void> {
+    return this.deleteObjects(this.filesOf([...texts.values()]));
   }
 
   protected writeConfigTrigger(
