@@ -4,7 +4,9 @@ type Due = { work: DueWork; dueAt: string };
 
 const held = new Map<string, Map<string, Due>>();
 
-export const heldClock = (tenantId: string): Clock & { takeDue(): Due[] } => {
+export const heldClock = (
+  tenantId: string,
+): Clock & { ringDue(take: (work: DueWork, dueAt: string) => Promise<void>): Promise<void> } => {
   const waiting = held.get(tenantId) ?? new Map<string, Due>();
   held.set(tenantId, waiting);
   return {
@@ -15,10 +17,11 @@ export const heldClock = (tenantId: string): Clock & { takeDue(): Due[] } => {
     cancel: async ({ name }) => {
       waiting.delete(name);
     },
-    takeDue: () => {
-      const due = [...waiting].filter(([, { dueAt }]) => Date.parse(dueAt) <= Date.now());
-      for (const [name] of due) waiting.delete(name);
-      return due.map(([, each]) => each);
+    ringDue: async (take) => {
+      for (const [name, due] of [...waiting].filter(([, { dueAt }]) => Date.parse(dueAt) <= Date.now())) {
+        await take(due.work, due.dueAt);
+        if (waiting.get(name) === due) waiting.delete(name);
+      }
     },
   };
 };

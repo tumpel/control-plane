@@ -18,6 +18,7 @@ import {
   type ReleaseBaseImage,
   rootfsKey,
 } from "../src/releases.ts";
+import type { TenantWork } from "../src/work.ts";
 import { type Bucket, listenBlockStore } from "./block-store.ts";
 import { listenGitHubStub } from "./github-stub.ts";
 import { localBaseManifest, localRelease } from "./release.ts";
@@ -33,6 +34,7 @@ type LocalEnv = {
     getByName(name: string): {
       handle(request: object): Promise<object>;
       ring(): Promise<void>;
+      due: TenantWork["due"];
       armedAt(): Promise<number | null>;
       restart(): Promise<void>;
       holdDrop(): Promise<void>;

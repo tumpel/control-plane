@@ -333,8 +333,8 @@ export class Tenant extends LiveTenant {
     wakingTenants.add(String(this.ctx.id.name));
   }
 
-  async ringDue(): Promise<void> {
-    for (const { work, dueAt } of this.clockOfTest.takeDue()) await this.due(work, dueAt, false);
+  ringDue(): Promise<void> {
+    return this.clockOfTest.ringDue((work, dueAt) => this.due(work, dueAt, false));
   }
 
   ringForReal(): void {

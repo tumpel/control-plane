@@ -51,7 +51,7 @@ const suspend = async (offer: TurnOffer): Promise<void> => {
   await finishTurn(offer, host);
   await store(`UPDATE session_records SET details = json_set(details, '$.due.dueAt', 1)
     WHERE session_id = '${offer.sessionId}'`);
-  await env.TENANT.getByName("tenant").ring();
+  await tenant().due({ type: "SessionStepDue", sessionId: offer.sessionId }, new Date(NOW).toISOString(), false);
   const { sessionId, boxId } = await host.next("BoxSuspend");
   await host.send({ type: "BoxSuspended", sessionId, boxId, diskBytes: 1 });
 };
@@ -122,10 +122,8 @@ test("a layer keeps its bytes when its setup session is stopped and archived, an
 
 const wake = async (offer: TurnOffer): Promise<TurnOffer> => {
   await call("sendTurn", { sessionId: offer.sessionId, send: { prompt: "Next" }, hosts: [], caller });
-  const woken = await host.next("TurnOffer");
+  const woken = await claimTurn(host);
   assert.equal(woken.sessionId, offer.sessionId);
-  await host.send({ type: "TurnClaim", turnId: woken.turnId, boxId: woken.boxId, retainedDisk: true });
-  await host.next("TurnClaimed");
   await host.send({ type: "TurnRepositoryReady", turnId: woken.turnId });
   await finishTurn(woken, host);
   return woken;

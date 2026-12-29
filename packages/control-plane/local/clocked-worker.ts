@@ -128,7 +128,7 @@ export class Tenant extends LiveTenant {
   }
 
   async ring(): Promise<void> {
-    for (const { work, dueAt } of this.clockOfTest.takeDue()) await this.due(work, dueAt, false);
+    await this.clockOfTest.ringDue((work, dueAt) => this.due(work, dueAt, false));
     if ((await this.ctx.storage.getAlarm()) === null) return;
     await this.ctx.storage.deleteAlarm();
     await this.alarm();
