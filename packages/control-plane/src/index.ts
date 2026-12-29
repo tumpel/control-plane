@@ -297,6 +297,7 @@ import { handleSmartSubscriptions } from "./smart-subscriptions.ts";
 import { handleSubscriptions } from "./subscriptions.ts";
 import type { PersonaPatch, PersonaWrite, Tenant } from "./tenant";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
+import type { SignedHostTenant } from "./tenant-hosts.ts";
 import type { TenantMetrics } from "./tenant-metrics";
 import { handleTriggers } from "./triggers.ts";
 import { TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
@@ -323,6 +324,7 @@ export interface Env extends SignerEnv, MetricSinkEnv {
   EVENTS: DurableObjectNamespace<EventChannel>;
   WEBHOOKS: DurableObjectNamespace<WebhookSender>;
   HOST: DurableObjectNamespace<HostChannel>;
+  HOST_ORDERS: { getByName(hostId: string): SignedHostTenant["orders"] };
   TENANT_METRICS: DurableObjectNamespace<TenantMetrics>;
   METRICS: AnalyticsEngineDataset;
   METRICS_DATASET: string;

@@ -219,7 +219,7 @@ export const prepare = async (stored: StoredControlMessage, context: ControlCont
   return preparedOffer(stored, await context.prepareOffer(stored));
 };
 
-const spokenAt = (
+export const spokenAt = (
   message: PreparedMessage,
   connection: OpenConnection | Extract<ControlConnection, { phase: "Welcoming" }>,
 ): SpokenMessage => {
@@ -461,7 +461,7 @@ const replayUnacked = async (
   });
 };
 
-const holdsAt = (holds: BoxHold[], protocolVersion: number): BoxHold[] =>
+export const holdsAt = (holds: BoxHold[], protocolVersion: number): BoxHold[] =>
   protocolVersion < LIFECYCLE_CHANNEL_PROTOCOL
     ? holds
     : holds.map(({ boxRetention: _retention, idleSeconds: _idle, ...hold }) => hold);

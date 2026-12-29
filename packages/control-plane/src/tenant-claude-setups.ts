@@ -3,6 +3,7 @@ import type {
   BootImage,
   HostMessage,
   PreparedClaudeSetup,
+  SpokenMessage,
   StoredClaudeSetupCode,
   StoredClaudeSetupOffer,
 } from "./channel/protocol.ts";
@@ -634,7 +635,25 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     return bootImage(signer, boot, seconds, seconds, now);
   }
 
-  protected async prepareClaudeSetup(
+  protected async openSetupOrders(tenantId: string, hostId: string, now: number): Promise<SpokenMessage[]> {
+    const waits = this.setupDb().select({ claudeSetupId: claudeSetupWaits.claudeSetupId }).from(claudeSetupWaits);
+    const open = this.selectClaudeSetups()
+      .where(
+        and(
+          eq(claudeSetups.hostId, hostId),
+          inArray(claudeSetups.state, ["Starting", "Minting"]),
+          not(inArray(claudeSetups.claudeSetupId, waits)),
+        ),
+      )
+      .all();
+    const orders = open.map(async ({ claude_setup_id: claudeSetupId, box_id: boxId, state }) => {
+      const type = state === "Starting" ? "ClaudeSetupBoxOffer" : "ClaudeSetupBoxCode";
+      return (await this.prepareClaudeSetup(tenantId, { type, claudeSetupId, boxId }, hostId, now)).message;
+    });
+    return Promise.all(orders);
+  }
+
+  protected override async prepareClaudeSetup(
     tenantId: string,
     stored: StoredClaudeSetupOffer | StoredClaudeSetupCode,
     hostId: string,

@@ -191,6 +191,7 @@ import tenant0184 from "../migrations/tenant/0184_smart_subscriptions.sql";
 import tenant0185 from "../migrations/tenant/0185_subscription_active_since.sql";
 import tenant0186 from "../migrations/tenant/0186_queued_work.sql";
 import tenant0187 from "../migrations/tenant/0187_line_turns.sql";
+import tenant0188 from "../migrations/tenant/0188_turn_ready.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -387,4 +388,5 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0185_subscription_active_since", sql: tenant0185 },
   { name: "0186_queued_work", sql: tenant0186 },
   { name: "0187_line_turns", sql: tenant0187 },
+  { name: "0188_turn_ready", sql: tenant0188 },
 ];

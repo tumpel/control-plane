@@ -1126,6 +1126,7 @@ export class TenantRecords {
         phase: "Waiting",
         phaseAt: turn.createdAt,
         unheldHeartbeats: 0,
+        readyAt: 0,
         lineCount: 0,
         costBasis: "NotReported",
         costMicroUsd: 0,

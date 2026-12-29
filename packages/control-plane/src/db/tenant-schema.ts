@@ -1295,6 +1295,7 @@ export const turnRecords = sqliteTable("turn_records", {
   boot: text("boot").notNull().default(sql`'{}'`),
   takesSteers: integer("takes_steers").notNull().default(sql`0`),
   boxMemory: text("box_memory").notNull().default(sql`'{}'`),
+  readyAt: integer("ready_at").notNull().default(sql`0`),
 });
 
 export const turnSteers = sqliteTable(

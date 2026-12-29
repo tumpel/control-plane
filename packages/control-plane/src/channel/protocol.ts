@@ -10,6 +10,7 @@ import {
   HostHeartbeatSchema,
   type HostOrderSchema,
   type HostReportedHealthSchema,
+  type HostReportSchema,
   type HostUsageSchema,
   LineTurnsSchema,
   type MetricBatchSchema,
@@ -36,6 +37,7 @@ export const UNNAMED_MODEL_CHANNEL_PROTOCOL = 60;
 export const RETAINED_DISK_CHANNEL_PROTOCOL = 61;
 export const STEER_CHANNEL_PROTOCOL = 63;
 export const LINE_CHANNEL_PROTOCOL = 64;
+export const SIGNED_CHANNEL_PROTOCOL = 65;
 export const ANTIGRAVITY_GUEST_PROTOCOL = 17;
 export const PREBUILD_GUEST_PROTOCOL = 22;
 export const UNNAMED_MODEL_GUEST_PROTOCOL = 23;
@@ -63,7 +65,7 @@ export type HostHeartbeat = Extract<HostEnvelope, { type: "Heartbeat" }>;
 export type ReportedUsage = z.infer<typeof HostUsageSchema>;
 export type HostDiskFree = z.infer<typeof HostDiskFreeSchema>;
 
-export const diskFreeOf = (report: Hello | HostHeartbeat): HostDiskFree =>
+export const diskFreeOf = (report: Hello | HostHeartbeat | SignedReport): HostDiskFree =>
   "diskAvailableMib" in report
     ? { state: "Reported", diskAvailableMib: report.diskAvailableMib, diskFloorMib: report.diskFloorMib }
     : { state: "NotReported" };
@@ -77,6 +79,7 @@ export type BoxOrder = Extract<
   ControlMessage,
   { type: "SnapshotRequest" | "TurnCancel" | "BoxTeardown" | "BoxSuspend" | "BoxDiscard" }
 >;
+export type SignedReport = z.infer<typeof HostReportSchema>;
 export type TurnReady = Extract<HostMessage, { type: "TurnReady" }>;
 export type TurnLines = Extract<HostMessage, { type: "TurnLines" }>;
 export type TurnOffer = Extract<ControlMessage, { type: "TurnOffer" }>;

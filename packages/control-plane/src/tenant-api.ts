@@ -924,7 +924,7 @@ export const serveTenantRequest = async (
   return run(handlers, operation, input, tenantApiVersion);
 };
 
-type TenantStub = { handle(request: TenantRequest): Promise<TenantResponse> };
+export type TenantStub = { handle(request: TenantRequest): Promise<TenantResponse> };
 export type TenantNamespace = { getByName(name: string): TenantStub };
 
 const refused = (tenantId: string, operation: string, refusal: TenantRefusal): Error => {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, generateKeyPairSync, type KeyObject, sign } from "node:crypto";
+import { createHash, generateKeyPairSync, type KeyObject, randomBytes, sign } from "node:crypto";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createTestHarness, type TestHarness } from "wrangler";
@@ -32,6 +32,7 @@ before(async () => {
         configPath: "../control-plane/wrangler.jsonc",
         env: "dev",
         vars: { DASHBOARD_ORIGIN: "http://dashboard.localhost" },
+        secrets: { SECRETS_KEK: randomBytes(32).toString("base64") },
       },
       {
         config: {
@@ -116,6 +117,16 @@ test("only a fresh signature by the key of a host that still counts opens its or
   assert.deepEqual(await refusalOf("revoked", (path) => signed("GET", path)), [403, "HostRevoked"]);
   assert.deepEqual(await refusalOf("unknown", (path) => signed("GET", path)), [404, "NotFound"]);
   assert.deepEqual(await refusalOf("waits", () => ({})), [404, "NotFound"]);
+});
+
+test("a body over the limit is refused, with or without its length", async () => {
+  const over = "x".repeat(4_000_001);
+  for (const body of [over, new Blob([over]).stream()]) {
+    const sent: RequestInit & { duplex: "half" } = { method: "POST", body, duplex: "half" };
+    const answer = await fetch(new URL("/v1/hosts/host/messages", origin), sent);
+    const { detail }: { detail: string } = JSON.parse(await answer.text());
+    assert.deepEqual([answer.status, detail], [422, "The body is over 4000000 bytes"]);
+  }
 });
 
 test("an order goes to the newest connection once and gets the host's answer, or none in time", async () => {

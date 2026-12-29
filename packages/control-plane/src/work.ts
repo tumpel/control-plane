@@ -1,5 +1,7 @@
 import type {
   HostDoorSchema,
+  HostMessageResultSchema,
+  HostReportResultSchema,
   NothingToDoSchema,
   OrderUnansweredSchema,
   OutsideCallEndSchema,
@@ -22,10 +24,18 @@ export type OutsideCallEnd = z.infer<typeof OutsideCallEndSchema>;
 export type CallEnd = OutsideCallEnd["end"];
 export type NothingToDo = z.infer<typeof NothingToDoSchema>;
 export type HostDoor = z.infer<typeof HostDoorSchema>;
+export type HostReportResult = z.infer<typeof HostReportResultSchema>;
+export type HostMessageResult = z.infer<typeof HostMessageResultSchema>;
 export type OrderUnanswered = z.infer<typeof OrderUnansweredSchema>;
 
 export interface HostOrders {
   order(hostId: string, order: HostOrder, answerBy: string): Promise<OrderAnswer | OrderUnanswered>;
+}
+
+export interface TenantHosts {
+  hostFinishes(hostId: string): Promise<boolean>;
+  hostReported(hostId: string, report: unknown): Promise<HostReportResult>;
+  hostSent(hostId: string, signedAt: string, message: unknown): Promise<HostMessageResult>;
 }
 
 export interface TenantWork {

@@ -3,7 +3,8 @@ import { generateKeyPairSync } from "node:crypto";
 import { after, test } from "node:test";
 import { apiUrl, must } from "@tumpel/control-plane-seed/client";
 import { startRun } from "@tumpel/control-plane-seed/run";
-import { ChannelProtocol, CloseCode } from "@tumpel/schemas";
+import { CloseCode } from "@tumpel/schemas";
+import { CHANNEL_VERSION } from "./channel.ts";
 import { enrolTestHost } from "./test-host.ts";
 
 const { TUMPEL_SUPERVISOR_API_URL: supervisorApiUrl } = process.env;
@@ -21,7 +22,7 @@ for (const origin of supervisorApiUrl === undefined ? [apiUrl] : [apiUrl, superv
     const host = await enrolTestHost(run, "Paused", "host", origin);
     const path = { params: { path: { hostId: host.hostId } } };
     const channel = host.dial();
-    assert.equal((await channel.welcome).protocolVersion, ChannelProtocol.Version);
+    assert.equal((await channel.welcome).protocolVersion, CHANNEL_VERSION);
     channel.beat({ sessionIds: [], turnIds: [] });
 
     const online = must(await run.api.GET("/v1/hosts/{hostId}", path), "GET /v1/hosts/{hostId}");
