@@ -150,6 +150,18 @@ test("the clock hears the stored moment of a cron trigger, also when it has pass
   assert.ok((due as { dueAt: string }).dueAt > dueAt);
 });
 
+test("a cron trigger starts a session when its moment rings, and stays armed", async (t) => {
+  const { tenant, store, told, ring, schedule, claimOffer } = await openClocked(t, "minutely");
+  const minutely = await schedule("minutely", { ...NIGHTLY, expression: "* * * * *" });
+  const armed = (await told()).get(`trigger/${minutely}`);
+  assert.ok(armed?.dueAt);
+  await tenant().pass(MINUTE);
+  await ring(armed);
+  assert.equal((await claimOffer()).prompt, "look");
+  const [due] = await store("SELECT due_at AS dueAt FROM trigger_schedule_dues");
+  assert.ok((due as { dueAt: string }).dueAt > armed.dueAt);
+});
+
 test("the end of one subscription leaves another that is over too to its own ring", async (t) => {
   const { tenant, store, told, ring, foreman, subscriptionId, plan } = await openClocked(t, "expiry");
   const other = await plan(foreman);
