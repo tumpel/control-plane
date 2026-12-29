@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CHANNEL_PROTOCOL_NEWEST } from "../packages/control-plane/src/host-protocol.ts";
+import { SIGNED_CHANNEL_PROTOCOL } from "../packages/control-plane/src/host-protocol.ts";
 import { CHANNEL_WINDOW, checkedPins, supervisorRefusal } from "./release-download.mjs";
 
 const CHANNEL = { Oldest: 18, Version: 19 };
@@ -48,8 +48,8 @@ test("a pinned supervisor whose window misses this commit's channel or guest pro
   );
 });
 
-test("a pinned supervisor whose channel minimum is above the newest version the control plane negotiates is refused", () => {
-  const above = CHANNEL_PROTOCOL_NEWEST + 1;
+test("a pinned supervisor whose channel minimum is above the version the control plane speaks is refused", () => {
+  const above = SIGNED_CHANNEL_PROTOCOL + 1;
   assert.match(
     supervisorRefusal(
       { ...RELEASE, channelProtocolOldest: above, channelProtocolVersion: above },

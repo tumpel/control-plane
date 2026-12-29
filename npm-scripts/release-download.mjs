@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ChannelProtocol, ReleaseManifestSchema, SupervisorReleaseSchema } from "@tumpel/schemas";
-import { CHANNEL_PROTOCOL_NEWEST } from "../packages/control-plane/src/host-protocol.ts";
+import { SIGNED_CHANNEL_PROTOCOL } from "../packages/control-plane/src/host-protocol.ts";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 export const PINS_PATH = join(ROOT, "release-pins.json");
@@ -110,7 +110,7 @@ export const supervisorRelease = async (version) => {
   return release;
 };
 
-export const CHANNEL_WINDOW = { Oldest: ChannelProtocol.Oldest, Version: CHANNEL_PROTOCOL_NEWEST };
+export const CHANNEL_WINDOW = { Oldest: ChannelProtocol.Oldest, Version: SIGNED_CHANNEL_PROTOCOL };
 
 const overlaps = (oldest, version, window) => Math.max(oldest, window.Oldest) <= Math.min(version, window.Version);
 

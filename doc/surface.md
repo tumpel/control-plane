@@ -208,7 +208,6 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `DeviceFlow_start`: device-code wire the CLI signs in with before it holds a token.
 - `DeviceFlow_token`: device-code wire the CLI signs in with before it holds a token.
 - `health`: liveness probe of the control plane, no principal.
-- `Hosts_enrol`: host channel: the supervisor trades its one-time enrolment token for the host's identity.
 - `Releases_cli`: release download the installer and the supervisor fetch without sign-in.
 - `Releases_supervisor`: release download the installer and the supervisor fetch without sign-in.
 - `Releases_install`: install script a person pipes to sh before the CLI exists.

@@ -7029,7 +7029,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     if (message.type === "TurnRepositoryCloneFailed") return this.cloneFailed(tenantId, hostId, message);
     if (message.type === "TurnFailed") return this.turnFailed(tenantId, hostId, message);
-    if (message.type === "TurnClaim" || message.type === "TurnLines")
+    if (message.type === "TurnLines")
       return refused(`host ${hostId} sent ${message.type} for turn ${message.turnId}, which the tenant does not take`);
     if (message.type === "SnapshotDone" || message.type === "SnapshotFailed") {
       return this.snapshotAnswer(tenantId, hostId, message);

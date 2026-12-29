@@ -1,3 +1,4 @@
+import { DurableObject } from "cloudflare:workers";
 import {
   alreadyApprovedPage,
   type ConsentClient,
@@ -287,6 +288,9 @@ import { personaFiles, repositoryTokenUser } from "./write-checks.ts";
 export { EventChannel } from "./event-channel.ts";
 export { Tenant } from "./tenant";
 export { TenantMetrics } from "./tenant-metrics";
+
+export class HostChannel extends DurableObject {}
+export class WebhookSender extends DurableObject {}
 
 export interface Env extends SignerEnv, MetricSinkEnv, BudgetEnv {
   R2_BUCKET_NAME: string;
