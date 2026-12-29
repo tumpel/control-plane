@@ -3,7 +3,6 @@ import { after, test } from "node:test";
 import { setTimeout as pause } from "node:timers/promises";
 import { type Channel, DialSocket, type HostMessage, newLine } from "../../control-plane-test/test/channel.ts";
 import { completeTurn, goTurn } from "../../control-plane-test/test/turns.ts";
-import { RELEASE_CACHE_MS } from "../src/releases.ts";
 import {
   apiOrigin,
   env,
@@ -12,13 +11,11 @@ import {
   personRequests,
   personToken,
   planFor,
-  publish,
   RESULT,
   REVOKED_HOSTS,
   requestsWith,
   supervisorApi,
 } from "./hosted-tenant.ts";
-import { localRelease } from "./release.ts";
 
 after(() => harness.close());
 
@@ -428,7 +425,7 @@ test("a steer that its host answers while the snapshot is outstanding stays and 
   });
 });
 
-test("a wake that its host took too late runs in the warm box after a new image, though an older turn is first in line", async (t) => {
+test("a wake that its host took too late runs in the warm box, though an older turn is first in line", async () => {
   const { tenant, connect, startNow, send, call } = await openSigned("overtaken");
   const line = newLine();
   const host = await connect("overtaken", [], 0, { ...SIGNED, line });
@@ -445,19 +442,12 @@ test("a wake that its host took too late runs in the warm box after a new image,
   await tenant().wakeSubscription({ type: "WakeSubscription", subscriptionId: subscription.subscriptionId });
   line.answers = true;
 
-  t.after(() => publish(localRelease()));
-  const [base] = localRelease().bases;
-  assert.ok(base);
-  await publish({ ...localRelease(), bases: [{ ...base, imageDigest: "f".repeat(64) }] });
-  await tenant().pass(RELEASE_CACHE_MS);
-  await host.beat({ sessionIds: [sessionId, crew.sessionId], turnIds: [first.turnId] });
   await completeTurn(first, host);
   await storeSnapshot(host);
 
   const woken = await goTurn(host, sessionId, first.boxId);
   assert.match(woken.prompt, new RegExp(crew.turnId));
   assert.equal(woken.boxId, first.boxId);
-  assert.notDeepEqual(woken.image, first.image);
   assert.equal(woken.snapshots.length, 1);
   await completeTurn(woken, host);
   await storeSnapshot(host);

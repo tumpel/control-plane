@@ -5110,16 +5110,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected async turnReadyOn(tenantId: string, hostId: string, ready: TurnReady): Promise<void> {
-    const { sessionId, waiting } = ready;
+    const { sessionId } = ready;
     this.unansweredReadies.delete(sessionId);
+    const { ofOthers } = await this.misaskedTurns(hostId, ready);
+    const waiting = ready.waiting.filter(({ turnId }) => !ofOthers.includes(turnId));
     const turnIds = waiting.map(({ turnId }) => turnId);
-    await this.line.stored(turnIds);
     this.storePrompts(waiting);
     const rows = turnIds.map((each) => this.turnRow(each));
     const given = rows.find((row) => row !== null && this.awaitsClaim(row, hostId, row.box_id));
     const turnId = given?.turn_id ?? turnIds[0];
     if (turnId === undefined) throw new Error(`host ${hostId} asked for no turn of session ${sessionId}`);
-    if (this.line.turn(turnId)?.hostId === hostId && !(await this.takeFromLine(tenantId, hostId, turnId, ready))) {
+    const own = { ...ready, waiting };
+    if (this.line.turn(turnId)?.hostId === hostId && !(await this.takeFromLine(tenantId, hostId, turnId, own))) {
       if (this.sessionBusy(sessionId)) this.unansweredReadies.set(sessionId, { hostId, ready });
       return;
     }
