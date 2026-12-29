@@ -16,11 +16,11 @@ let passed = 0;
 Date.now = () => wallClock() + passed;
 
 const listed: string[] = [];
-const listing = <Store extends Env["STORE"]>(store: Store): Store =>
+const listing = (store: R2Bucket): R2Bucket =>
   new Proxy(store, {
     get: (target, name) => {
       if (name !== "list") return Reflect.get(target, name).bind(target);
-      return (options: Parameters<Store["list"]>[0]) => {
+      return (options?: R2ListOptions) => {
         listed.push(options?.prefix ?? "");
         return target.list(options);
       };
@@ -29,7 +29,7 @@ const listing = <Store extends Env["STORE"]>(store: Store): Store =>
 
 export default {
   ...live,
-  fetch: (request, env, ctx) => live.fetch(request, { ...env, STORE: listing(env.STORE) }, ctx),
+  fetch: (request, env) => live.fetch(request, { ...env, STORE: listing(env.STORE) }),
 } satisfies ExportedHandler<Env>;
 
 type Failure = "Depth" | "Read" | "Lookup" | "Queue";

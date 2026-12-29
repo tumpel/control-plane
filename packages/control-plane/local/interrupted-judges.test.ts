@@ -65,6 +65,8 @@ test("deleting a job deletes the rulings on its turns, also one from before, and
   await complete(await claimOffer());
   const before = "judged-deleted/rulings/before.json";
   await env.STORE.put(before, "{}");
+  const [judged] = await store(`SELECT document_key FROM rulings WHERE ruling_id <> '${asked.rulingId}'`);
+  await env.STORE.delete((judged as { document_key: string }).document_key);
   await store(
     `UPDATE rulings SET document_key = '${before}', question = 'Does this condition hold at the end of the transcript? the goal is met' WHERE ruling_id <> '${asked.rulingId}'`,
   );
@@ -77,7 +79,7 @@ test("deleting a job deletes the rulings on its turns, also one from before, and
   });
   await complete(await claimOffer(), "done");
   await complete(await claimOffer());
-  assert.equal((await rulingDocuments("judged-deleted")).length, 4);
+  assert.equal((await rulingDocuments("judged-deleted")).length, 3);
 
   const { deleted } = (await call("deleteSession", { sessionId: job.sessionId })) as { deleted: { kind: string } };
   assert.equal(deleted.kind, "Deleted");

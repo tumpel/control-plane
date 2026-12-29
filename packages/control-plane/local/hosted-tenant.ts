@@ -43,6 +43,7 @@ type LocalEnv = {
   RELEASES: { put(key: string, value: Uint8Array): Promise<unknown> };
   STORE: {
     put(key: string, value: string): Promise<unknown>;
+    delete(key: string): Promise<void>;
     list(options: { prefix: string }): Promise<{ objects: { key: string }[] }>;
   };
 };
