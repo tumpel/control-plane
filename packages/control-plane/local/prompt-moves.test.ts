@@ -104,9 +104,6 @@ const openOld = async (id: string) => {
   const files = async (): Promise<string[]> =>
     (await promptFilesOf(id)).map((key) => key.slice(`${id}/prompts/`.length, -".json".length)).sort();
   const move = () => tenant().movePrompts({ afterTurnId: "" });
-  const moveAll = async (): Promise<void> => {
-    while ((await inColumns()).length > 0) await move();
-  };
   const holdMove = async () => {
     await tenant().hold("File");
     const moving = move();
@@ -116,7 +113,7 @@ const openOld = async (id: string) => {
       await moving;
     };
   };
-  return { tenant, call, store, turnTexts, texts, inColumns, files, move, moveAll, holdMove };
+  return { tenant, call, store, turnTexts, texts, inColumns, files, move, holdMove };
 };
 
 test("a release moves every old prompt to its file, and each reads back the same", async () => {
@@ -135,14 +132,16 @@ test("a release moves every old prompt to its file, and each reads back the same
 });
 
 test("a prompt whose file is refused stays in its row, and two moves at once lose nothing", async () => {
-  const { tenant, texts, inColumns, files, move, moveAll } = await openOld("refused");
+  const { tenant, texts, inColumns, files, move } = await openOld("refused");
   await tenant().refuseFiles("turn-2");
   await assert.rejects(move());
   assert.ok((await inColumns()).includes("turn-2"));
 
   await tenant().refuseFiles("none");
   assert.deepEqual(await texts(), OLD_TEXTS);
-  await Promise.all([moveAll(), moveAll()]);
+  await tenant().moveForReal();
+  await Promise.all([move(), move()]);
+  await until("the moves", async () => (await inColumns()).length === 0);
   assert.deepEqual([await files(), await texts()], [FILES, OLD_TEXTS]);
   assert.deepEqual(await tenant().takeDeletionDelays(), []);
 });

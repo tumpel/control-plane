@@ -105,6 +105,16 @@ test("a queue that took its work does not get it again when the other queue refu
   assert.deepEqual(await kindsTaken(), new Set(["WakeSubscription"]));
 });
 
+test("a host's message is taken while the queue refuses the move of old prompts", async (t) => {
+  const { tenant, channel } = await openListeners(t, "moving");
+  const end = await completed(channel);
+  await assert.rejects(tenant().reset("later"));
+  await tenant().failNext("Archive", Number.POSITIVE_INFINITY);
+  await channel.send(end);
+  const kinds = new Set((await tenant().takeQueued()).map(({ work }) => work.type));
+  assert.deepEqual(kinds, new Set(["CallWebhook", "SendPush", "WakeSubscription"]));
+});
+
 test("the Worker wakes the session, and gives up a call that keeps failing after its last try", async (t) => {
   const { tenant, call, channel, webhookEndpointId, pushSubscriptionId } = await openListeners(t, "worker");
   const [webhook, push] = ["/webhook/worker", "/push/worker"];

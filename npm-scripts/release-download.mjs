@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ChannelProtocol, ReleaseManifestSchema, SupervisorReleaseSchema } from "@tumpel/schemas";
+import { ReleaseManifestSchema, SupervisorReleaseSchema } from "@tumpel/schemas";
 import { SIGNED_CHANNEL_PROTOCOL } from "../packages/control-plane/src/host-protocol.ts";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -110,7 +110,7 @@ export const supervisorRelease = async (version) => {
   return release;
 };
 
-export const CHANNEL_WINDOW = { Oldest: ChannelProtocol.Oldest, Version: SIGNED_CHANNEL_PROTOCOL };
+export const CHANNEL_WINDOW = { Oldest: SIGNED_CHANNEL_PROTOCOL, Version: SIGNED_CHANNEL_PROTOCOL };
 
 const overlaps = (oldest, version, window) => Math.max(oldest, window.Oldest) <= Math.min(version, window.Version);
 

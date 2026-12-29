@@ -1,8 +1,8 @@
 import type { DurableObjectStorage, Queue } from "@cloudflare/workers-types/index.ts";
 import { errorOf } from "./backoff.ts";
-import type { MovePrompts, PromptMove } from "./session-archive.ts";
+import { newOrderedId } from "./id.ts";
 import { within } from "./within.ts";
-import type { Work, WorkMessage } from "./work.ts";
+import type { MovePrompts, PromptMove, Work, WorkMessage } from "./work.ts";
 
 type WorkQueues = { WORK: Queue<WorkMessage>; CALLS: Queue<WorkMessage>; SESSION_ARCHIVE: Queue<PromptMove> };
 type WorkStorage = Pick<DurableObjectStorage, "kv">;
@@ -12,7 +12,6 @@ type Sent = Omit<Unsent, "delaySeconds"> & { tenantId: string };
 
 export const SEND_TIMEOUT_MS = 10_000;
 const MESSAGES_PER_SEND = 100;
-const QUEUE_NAMES = ["WORK", "CALLS", "SESSION_ARCHIVE"] as const;
 
 export class WorkUnsent extends Error {}
 
@@ -38,7 +37,7 @@ export class CollectedWork {
   }
 
   movePrompts(afterTurnId: string, delaySeconds?: number): void {
-    this.addTo("SESSION_ARCHIVE", `move-prompts/${afterTurnId}`, { afterTurnId }, delaySeconds);
+    this.addTo("SESSION_ARCHIVE", `move-prompts/${newOrderedId()}`, { afterTurnId }, delaySeconds);
   }
 
   private addTo(name: QueueName, workId: string, work: Unsent["work"], delaySeconds?: number): void {
@@ -50,8 +49,12 @@ export class CollectedWork {
     return [...this.storage().kv.list({ prefix, limit: 1 })].length > 0;
   }
 
-  async send(queues: WorkQueues, tenantId: string): Promise<void> {
-    await Promise.all(QUEUE_NAMES.map((name) => this.handOver(name, queues[name], tenantId)));
+  async send({ WORK, CALLS }: Pick<WorkQueues, "WORK" | "CALLS">, tenantId: string): Promise<void> {
+    await Promise.all([this.handOver("WORK", WORK, tenantId), this.handOver("CALLS", CALLS, tenantId)]);
+  }
+
+  sendMoves({ SESSION_ARCHIVE }: Pick<WorkQueues, "SESSION_ARCHIVE">, tenantId: string): Promise<void> {
+    return this.handOver("SESSION_ARCHIVE", SESSION_ARCHIVE, tenantId);
   }
 
   private async handOver(name: QueueName, queue: Queue<Sent>, tenantId: string): Promise<void> {

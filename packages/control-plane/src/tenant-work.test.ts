@@ -4,6 +4,7 @@ import { CollectedWork, WorkUnsent } from "./tenant-work.ts";
 import type { WorkMessage } from "./work.ts";
 
 type Queues = Parameters<CollectedWork["send"]>[0];
+type MoveQueue = Parameters<CollectedWork["sendMoves"]>[0];
 
 const collect = (sendBatch: (workIds: string[]) => Promise<void>) => {
   const entries = new Map<string, unknown>();
@@ -17,6 +18,8 @@ const collect = (sendBatch: (workIds: string[]) => Promise<void>) => {
   return {
     add: (workId: string) => work.add(workId, { type: "WakeSubscription", subscriptionId: "subscription" }),
     send: () => work.send({ WORK: queue, CALLS: queue } as unknown as Queues, "tenant"),
+    move: () => work.movePrompts("turn"),
+    sendMoves: () => work.sendMoves({ SESSION_ARCHIVE: queue } as unknown as MoveQueue, "tenant"),
   };
 };
 
@@ -48,4 +51,20 @@ test("a call ends although new work arrives during its send", async () => {
   add("first");
   await send();
   assert.deepEqual(sent, [["first"]]);
+});
+
+test("the next move after the same turn is sent although it was added while the one before it was being sent", async () => {
+  const sent: string[][] = [];
+  const { move, sendMoves } = collect(async (workIds) => {
+    sent.push(workIds);
+    if (sent.length === 1) move();
+  });
+  move();
+  await sendMoves();
+  await sendMoves();
+  assert.deepEqual(
+    sent.map((workIds) => workIds.length),
+    [1, 1],
+  );
+  assert.equal(new Set(sent.flat()).size, 2);
 });
