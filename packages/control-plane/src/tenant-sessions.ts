@@ -5592,7 +5592,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected async deleteTexts(tenantId: string, sessionId: string): Promise<void> {
     const { DB } = this.env;
     const owner = { tenantId, sessionId };
-    await this.deleteObjects([...(await sessionFiles(DB, owner)), ...this.promptFiles(tenantId, sessionId)]);
+    await this.deleteObjects(await sessionFiles(DB, owner));
     await forgetTranscripts(DB, owner);
   }
 
@@ -5610,6 +5610,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .where(eq(wakeTriggers.sessionId, sessionId))
         .all();
       for (const turnId of this.records.session(sessionId)?.details.openTurnIds ?? []) this.forgetFailedTries(turnId);
+      this.queueDeletions(this.promptFiles(tenantId, sessionId), now);
       this.records.deleteSession(sessionId);
       return triggered;
     });

@@ -9,6 +9,7 @@ const FLEET_LOOKUP = 'where "hosts"."tenant_id" = ?';
 const HOST_UPDATE = 'update "hosts" set';
 const TRANSCRIPTS = "turn_transcripts";
 const ROW_INSERT = 'insert into "turn_transcripts"';
+const ROWS_DELETE = 'delete from "turn_transcripts"';
 const OVERLOADED = "D1_ERROR: D1 DB is overloaded. Requests queued for too long.";
 const READ_DEPTH_REACHED = "get: The request exceeded the maximum Workers subrequest depth. (10034)";
 
@@ -37,7 +38,7 @@ export default {
   queue: (batch, env) => live.queue(batch, { ...env, STORE: listing(env.STORE) }),
 } satisfies ExportedHandler<Env>;
 
-type Failure = "Read" | "Archive" | "Queue" | "Clock" | "Table" | "Judge";
+type Failure = "Read" | "Forget" | "Archive" | "Queue" | "Clock" | "Table" | "Judge";
 type Told = { name: string; dueAt?: string; cron?: string; work?: WorkMessage["work"] };
 type Step = "Fleet" | "Revoking" | "Revoked" | "Row" | "File";
 type Delivery = { metrics: unknown; stored: boolean };
@@ -86,6 +87,7 @@ export class Tenant extends LiveTenant {
         if (name !== "prepare") return Reflect.get(db, name).bind(db);
         return (query: string) => {
           if (query.includes(TRANSCRIPTS) && this.fails("Table")) throw new Error(OVERLOADED);
+          if (query.startsWith(ROWS_DELETE) && this.fails("Forget")) throw new Error(OVERLOADED);
           return this.slowed(query, db.prepare(query));
         };
       },
@@ -124,7 +126,7 @@ export class Tenant extends LiveTenant {
       get:
         (queue, name) =>
         async (messages: { body: object; delaySeconds?: number }[]): Promise<unknown> => {
-          if (messages.some(({ body }) => "afterTurnId" in body)) {
+          if (messages.some(({ body }) => "work" in body)) {
             if (this.fails("Archive")) throw new Error("the queue is full");
             if (movingTenants.has(String(ctx.id.name)))
               await env.SESSION_ARCHIVE.sendBatch(messages.map(({ body }) => ({ body: body as ArchiveMessage })));

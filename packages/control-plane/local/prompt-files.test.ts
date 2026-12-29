@@ -10,7 +10,7 @@ import {
   removeSession,
   wakeSubscriptions,
 } from "./foreman-crew.ts";
-import { arbiter, env, harness } from "./hosted-tenant.ts";
+import { arbiter, env, harness, until } from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
@@ -140,7 +140,8 @@ test("a prompt that is in a file runs, folds, is judged, is sent again and goes 
   assert.partialDeepStrictEqual(subscription, { prompt: "The plan", goal: "goal" });
   await complete(await claimOffer());
   for (const sessionId of [foreman, job.sessionId]) await removeSession(crew, sessionId);
-  assert.deepEqual([await promptFilesOf(id), await tenant().takeListed()], [[], []]);
+  await until("the deletion of the files", async () => (await promptFilesOf(id)).length === 0);
+  assert.deepEqual(await tenant().takeListed(), []);
 });
 
 test("the prompt of a trigger in a file fires and reads back, and a new text drops the file", async (t) => {

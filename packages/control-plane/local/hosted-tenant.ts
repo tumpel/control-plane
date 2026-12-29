@@ -32,7 +32,10 @@ type LocalEnv = {
     getByName(name: string): TenantWork &
       Pick<TenantHosts, "hostListens"> & {
         handle(request: object): Promise<object>;
-        failNext(failure: "Read" | "Archive" | "Queue" | "Clock" | "Table" | "Judge", failures?: number): Promise<void>;
+        failNext(
+          failure: "Read" | "Forget" | "Archive" | "Queue" | "Clock" | "Table" | "Judge",
+          failures?: number,
+        ): Promise<void>;
         takeQueued(): Promise<WorkMessage[]>;
         takeListed(): Promise<string[]>;
         refuseFiles(part: string): Promise<void>;
@@ -43,7 +46,7 @@ type LocalEnv = {
         ringForReal(): Promise<void>;
         wakeForReal(): Promise<void>;
         moveForReal(): Promise<void>;
-        movePrompts(afterTurnId: string): Promise<string | null>;
+        movePrompts(work: { afterTurnId: string }): Promise<void>;
         ringDue(): Promise<void>;
         takeDeletionDelays(): Promise<(number | undefined)[]>;
         resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;

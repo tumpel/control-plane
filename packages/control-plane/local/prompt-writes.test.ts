@@ -3,7 +3,7 @@ import { after, type TestContext, test } from "node:test";
 import { setTimeout as pause } from "node:timers/promises";
 import { newId } from "../src/id.ts";
 import { MINUTE, openCrew, PERSON, promptFilesOf, removeSession, wakeSubscriptions } from "./foreman-crew.ts";
-import { harness } from "./hosted-tenant.ts";
+import { harness, until } from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
@@ -95,9 +95,10 @@ test("a host at the new address runs long prompts that are in no row, and each r
   await call("deleteSubscription", { subscriptionId, now: await at() });
   const dropped = await tenant().takeDeletionDelays();
   for (const sessionId of [foreman, job.sessionId]) await removeSession(crew, sessionId);
-  const waitForQueue = (await promptFilesOf(id)).map((key) => key.split("/")[2]);
-  assert.deepEqual([waitForQueue.length, dropped.length], [2, 2]);
-  for (const owner of [created.trigger.triggerId, subscriptionId]) assert.ok(waitForQueue.includes(owner));
+  assert.equal(dropped.length, 2);
+  const queued = [created.trigger.triggerId, subscriptionId].sort().join();
+  const owners = async () => (await promptFilesOf(id)).map((key) => key.split("/")[2]).sort();
+  await until("the deletion of the files", async () => (await owners()).join() === queued);
   assert.deepEqual(await tenant().takeListed(), []);
 });
 

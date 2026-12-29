@@ -1,17 +1,18 @@
 import type { DurableObjectStorage, Queue } from "@cloudflare/workers-types/index.ts";
 import { errorOf } from "./backoff.ts";
+import type { MovePrompts, PromptMove } from "./session-archive.ts";
 import { within } from "./within.ts";
 import type { Work, WorkMessage } from "./work.ts";
 
-type WorkQueues = { WORK: Queue<WorkMessage>; CALLS: Queue<WorkMessage> };
+type WorkQueues = { WORK: Queue<WorkMessage>; CALLS: Queue<WorkMessage>; SESSION_ARCHIVE: Queue<PromptMove> };
 type WorkStorage = Pick<DurableObjectStorage, "kv">;
 type QueueName = keyof WorkQueues;
-type Unsent = { workId: string; work: Work };
-type Sent = Unsent & { tenantId: string };
+type Unsent = { workId: string; work: Work | MovePrompts; delaySeconds?: number };
+type Sent = Omit<Unsent, "delaySeconds"> & { tenantId: string };
 
 export const SEND_TIMEOUT_MS = 10_000;
 const MESSAGES_PER_SEND = 100;
-const QUEUE_NAMES = ["WORK", "CALLS"] as const;
+const QUEUE_NAMES = ["WORK", "CALLS", "SESSION_ARCHIVE"] as const;
 
 export class WorkUnsent extends Error {}
 
@@ -36,8 +37,12 @@ export class CollectedWork {
     this.addTo(isOurs ? "WORK" : "CALLS", workId, work);
   }
 
-  private addTo(name: QueueName, workId: string, work: Work): void {
-    this.storage().kv.put<Unsent>(`${unsentPrefix(name)}${workId}`, { workId, work });
+  movePrompts(afterTurnId: string, delaySeconds?: number): void {
+    this.addTo("SESSION_ARCHIVE", `move-prompts/${afterTurnId}`, { afterTurnId }, delaySeconds);
+  }
+
+  private addTo(name: QueueName, workId: string, work: Unsent["work"], delaySeconds?: number): void {
+    this.storage().kv.put<Unsent>(`${unsentPrefix(name)}${workId}`, { workId, work, delaySeconds });
   }
 
   wakes(subscriptionId: string): boolean {
@@ -64,7 +69,9 @@ export class CollectedWork {
   private async sendAll(queue: Queue<Sent>, unsent: [string, Unsent][], tenantId: string): Promise<void> {
     for (let start = 0; start < unsent.length; start += MESSAGES_PER_SEND) {
       const batch = unsent.slice(start, start + MESSAGES_PER_SEND);
-      await queue.sendBatch(batch.map(([, each]) => ({ body: { ...each, tenantId } })));
+      await queue.sendBatch(
+        batch.map(([, { delaySeconds, ...each }]) => ({ body: { ...each, tenantId }, delaySeconds })),
+      );
       for (const [key] of batch) this.storage().kv.delete(key);
     }
   }
