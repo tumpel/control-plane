@@ -206,6 +206,7 @@ import {
   SETUP_MODEL,
 } from "./prebuild-rules.ts";
 import { signerOf } from "./presign";
+import { PROMPT_IN_FILE, type PromptText, promptKey, promptText, type Texts, turnPromptKey } from "./prompts.ts";
 import {
   keepRefusedWake,
   noticeCompleted,
@@ -712,6 +713,13 @@ const toTurnRow = (turn: TurnRecord, offering = false): TurnRow => ({
   details: turn.details,
 });
 
+const withText = (turn: TurnRow, texts: Texts): TurnRow => {
+  if (turn.prompt !== "") return turn;
+  const text = texts.get(turn.turn_id);
+  if (text === undefined) throw new Error(`turn ${turn.turn_id} is composed before its prompt was read`);
+  return { ...turn, prompt: text.prompt, goal: text.goal ?? null };
+};
+
 const keptBox = ({ boxId, details, retainedDiskBytes }: SessionRecord): { bytes: number; retainedAt: number } | null =>
   details.suspendedBox?.boxId === boxId
     ? { bytes: retainedDiskBytes, retainedAt: details.suspendedBox.retainedAt }
@@ -915,7 +923,7 @@ const toTurn = (
     sessionId: row.session_id,
     boxId: row.box_id,
     sender: senderOf(row.details, session),
-    prompt: row.prompt,
+    prompt: row.prompt || PROMPT_IN_FILE,
     ...(row.goal === null ? {} : { goal: row.goal }),
     ...turnState(row, stale),
     lineCount: row.line_count,
@@ -1032,6 +1040,7 @@ type Drain = { reads: DrainReads | null; refused: Set<string>; evicts: boolean; 
 
 const DISPATCH_ATTEMPTS = 2;
 const OFFER_TRIES = 10;
+const PROMPT_KEPT_MS = 60_000;
 
 const newDrain = (): Drain => ({ reads: null, refused: new Set(), evicts: true, failsWaiting: true });
 
@@ -1340,15 +1349,30 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
   }
 
-  protected offeredPrompt(harness: string, turn: TurnRow): OfferedPrompt {
+  protected withFolded(turn: TurnRecord): TurnRecord[] {
+    return [turn, ...this.records.turns(turn.details.foldedTurnIds)];
+  }
+
+  protected textOf({ turnId, prompt, details: { goal } }: TurnRecord): Promise<PromptText> {
+    return promptText(this.env.STORE, turnPromptKey(this.tenantName(), turnId), { prompt, goal });
+  }
+
+  protected async textsOf(sessionId: string): Promise<Map<string, PromptText>> {
+    const session = this.records.session(sessionId);
+    const turns = session === null ? [] : this.records.openTurns(session).flatMap((turn) => this.withFolded(turn));
+    const inFiles = turns.filter(({ prompt }) => prompt === "");
+    return new Map(await Promise.all(inFiles.map(async (turn) => [turn.turnId, await this.textOf(turn)] as const)));
+  }
+
+  protected offeredPrompt(harness: string, turn: TurnRow, _texts: Texts): OfferedPrompt {
     return { kind: "Composed", prompt: offerPrompt(harness, turn) };
   }
 
-  protected fragmentPrompt(turn: TurnRow): FragmentPrompt {
+  protected fragmentPrompt(turn: TurnRow, _texts: Texts): FragmentPrompt {
     return { kind: "Composed", prompt: turn.prompt };
   }
 
-  protected lineFragment({ prompt }: Lined): FragmentPrompt & { source: string } {
+  protected lineFragment({ prompt }: Lined, _texts: Texts): FragmentPrompt & { source: string } {
     return { kind: "Composed", prompt, source: "a send" };
   }
 
@@ -1356,8 +1380,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return "a send";
   }
 
-  private foldedPrompt(harness: string, head: TurnRow, next: () => FoldCandidate | null): OfferedPrompt {
-    const own = this.offeredPrompt(harness, { ...head, goal: null });
+  private foldedPrompt(harness: string, head: TurnRow, texts: Texts, next: () => FoldCandidate | null): OfferedPrompt {
+    const own = this.offeredPrompt(harness, { ...head, goal: null }, texts);
     if (own.kind === "Uncomposable") return own;
     const limit =
       (head.goal === null ? undefined : GOAL_FOLDS.get(harness)?.limit) ?? TurnOfferSchema.shape.prompt.maxLength;
@@ -1371,11 +1395,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Composed", prompt };
   }
 
-  private fold(harness: string, head: TurnRow, waiting: boolean, lined: Lined[] = []): OfferedPrompt {
+  private fold(harness: string, turn: TurnRow, waiting: boolean, texts: Texts, lined: Lined[] = []): OfferedPrompt {
     const now = Date.now();
+    const head = withText(turn, texts);
     const detail = `This prompt was folded into turn ${head.turn_id}, which runs it with the prompts queued beside it. Read turn ${head.turn_id} for the outcome.`;
-    const recorded = this.records.turns(head.details.foldedTurnIds).map((turn) => this.turnOf(turn));
-    const behind = this.inFlightTurns(head.session_id).filter((turn) => turn.offer_sent === 0);
+    const recorded = this.records
+      .turns(head.details.foldedTurnIds)
+      .map((folded) => withText(this.turnOf(folded), texts));
+    const behind = this.inFlightTurns(head.session_id)
+      .filter(({ offer_sent }) => offer_sent === 0)
+      .map((each) => withText(each, texts));
     const join = (turnId: string, commit?: () => void): void => {
       commit?.();
       const { foldedTurnIds } = this.records.presentTurn(head.turn_id).details;
@@ -1385,7 +1414,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
     let at = 0;
     let kept = 0;
-    const prompt = this.foldedPrompt(harness, head, () => {
+    const prompt = this.foldedPrompt(harness, head, texts, () => {
       const folded = recorded[at];
       at += 1;
       if (folded !== undefined) {
@@ -1405,9 +1434,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
       const place = at - 1 - recorded.length;
       const turn = behind[place];
-      if (turn === undefined) return this.lineCandidate(head, lined[place - behind.length], join);
+      if (turn === undefined) return this.lineCandidate(head, lined[place - behind.length], texts, join);
       if (!runsAlike(turn, head)) return null;
-      const fragment = this.fragmentPrompt(turn);
+      const fragment = this.fragmentPrompt(turn, texts);
       if (fragment.kind === "Uncomposable") return null;
       return {
         fragment: {
@@ -1427,12 +1456,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private lineCandidate(
     head: TurnRow,
     lined: Lined | undefined,
+    texts: Texts,
     join: (turnId: string, commit?: () => void) => void,
   ): FoldCandidate | null {
     if (lined === undefined) return null;
     const { model, details } = this.records.presentSession(head.session_id);
     const runs = lined.model === "" ? { model, model_source: details.modelSource } : calledModelOf(lined.model);
-    const fragment = this.lineFragment(lined);
+    const fragment = this.lineFragment(lined, texts);
     if (!runsAlike(runs, head) || fragment.kind === "Uncomposable") return null;
     const { turnId, goal = null } = lined;
     return {
@@ -1947,13 +1977,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.host(session.host_id).raiseWake();
     const runs = await this.offerModel(tenantId, turn.turn_id, session, turn);
     if (runs === null) return;
+    const texts = await this.textsOf(turn.session_id);
     const offered = this.records.transaction(() => {
       const current = this.turnRow(turn.turn_id);
       if (current?.state !== "Offered" || current.offer_sent === 1) return null;
       this.offeringTurns.add(turn.turn_id);
       this.storeRun(current, runs);
       const ran = this.presentTurnRow(turn.turn_id);
-      return { turn: ran, prompt: this.fold(session.harness, ran, true) };
+      return { turn: ran, prompt: this.fold(session.harness, ran, true, texts) };
     });
     if (offered === null) return;
     const requeued = await this.sendOffered(tenantId, session, offered.turn, offered.prompt, from).finally(() => {
@@ -2629,6 +2660,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.host(hostId).raiseWake();
     const leftBox = target.kind === "Placed" && !isCold(session.state);
     const from = leftBox ? `host ${await this.hostName(tenantId, session.host_id)}` : "";
+    const texts = await this.textsOf(session.session_id);
     const committed = this.records.transaction(() => {
       if (target.kind === "Placed") {
         const [usage] = this.hostUsageWithout(tenantId, session.session_id, hostId);
@@ -2639,7 +2671,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         const subscriptions = this.records.queuedSubscriptions(session.session_id);
         if (!queued.take()) return null;
         this.insertStart({ ...moved, ...runs, updated_at: now }, turnId, queued.start);
-        const prompt = this.fold(session.harness, this.markOffered(turnId), true);
+        const prompt = this.fold(session.harness, this.markOffered(turnId), true, texts);
         for (const send of sends) {
           this.newTurn(
             this.records.presentSession(session.session_id),
@@ -2671,7 +2703,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       });
       this.records.updateTurn(turnId, { hostId, boxId, phase: "Offered", unheldHeartbeats: 0, updatedAt: now });
       this.storeRun(turn, runs);
-      const prompt = this.fold(session.harness, this.presentTurnRow(turnId), true);
+      const prompt = this.fold(session.harness, this.presentTurnRow(turnId), true, texts);
       return { prompt, turn: this.presentTurnRow(turnId) };
     });
     if (committed === null) return null;
@@ -2898,8 +2930,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     session: SessionRow,
     turn: TurnRow,
-    prompt: OfferedPrompt = this.fold(session.harness, turn, false),
+    folded?: OfferedPrompt,
   ): Promise<StoredTurnOffer | null> {
+    const prompt = folded ?? this.fold(session.harness, turn, false, await this.textsOf(turn.session_id));
     const composed = this.offerMessage(session, turn, prompt);
     if (composed.kind === "Composed") return composed.offer;
     const detail = `the turn's offer could not be composed, so it never reached a host; report this to the tumpel maintainers, then send the turn again: ${composed.cause}`;
@@ -4578,6 +4611,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     this.line.leave(this.line.of(sessionId), now);
     const queued = this.queuedStartRow("session_id", sessionId);
     if (queued !== null) this.forgetFailedTries(queued.turn_id);
+    const turns = [
+      ...(queued === null ? [] : [{ turnId: queued.turn_id, prompt: queued.start.input.start.prompt }]),
+      ...this.queuedSends(sessionId).map((send) => ({ turnId: send.turn_id, prompt: lostSend(send).prompt })),
+    ];
+    const inFiles = turns.filter(({ prompt }) => prompt === "");
+    this.dropPrompts(inFiles.map(({ turnId }) => turnPromptKey(this.tenantName(), turnId)));
     const startedBy = queued?.start.input.startedBy;
     if (startedBy?.kind === "Trigger") {
       const { triggerId, deliveryId } = startedBy;
@@ -4665,7 +4704,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         sessionId,
         boxId,
         sender: shownSender(sender),
-        prompt,
+        prompt: prompt || PROMPT_IN_FILE,
         ...(goal === undefined ? {} : { goal }),
         lineCount: 0,
         createdAt,
@@ -5161,6 +5200,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const host = await this.hostName(tenantId, hostId);
     const from =
       found.host_id === "" ? host : ((await hostOf(this.env.DB, tenantId, found.host_id))?.name ?? "removed");
+    const texts = await this.textsOf(sessionId);
     const now = Date.now();
     const left = this.records.transaction((): Placed | false | null => {
       const lined = waiting.flatMap(({ turnId: each, prompt, goal }): Lined[] => {
@@ -5193,7 +5233,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         });
         this.leaveLine(head, hostId, moved.box_id);
         this.storeRun(this.markOffered(turnId), runs);
-        this.fold(session.harness, this.presentTurnRow(turnId), true, rest);
+        this.fold(session.harness, this.presentTurnRow(turnId), true, texts, rest);
       } else {
         const subscriptions = this.records.queuedSubscriptions(sessionId);
         const sends = this.queuedSends(sessionId);
@@ -5203,7 +5243,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         const { input } = start.start;
         const prompted = { ...start.start, input: { ...input, start: { ...input.start, prompt: head.prompt } } };
         this.insertStart({ ...moved, ...runs }, turnId, prompted);
-        this.fold(session.harness, this.markOffered(turnId), true, rest);
+        this.fold(session.harness, this.markOffered(turnId), true, texts, rest);
         const started = this.records.presentSession(sessionId);
         for (const lost of sends) {
           const { failure, ...send } = lostSend(lost);
@@ -5536,7 +5576,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .orderBy(asc(steers.createdAt), asc(steers.steerId))
       .all();
     if (pending.length === 0) return;
-    await this.host(hostId).steer(pending.map((steer) => ({ type: "TurnSteer", ...steer })));
+    const tenantId = this.tenantName();
+    const orders = pending.map(async (steer) => ({
+      type: "TurnSteer" as const,
+      ...steer,
+      prompt: await this.steerText(tenantId, steer),
+    }));
+    await this.host(hostId).steer(await Promise.all(orders));
   }
 
   private steerDelivered(turnId: string, steerId: string): void {
@@ -5558,7 +5604,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return missed === undefined || missed.missedSteers === 0 ? {} : missed;
   }
 
-  protected listSteers({
+  private async steerText(tenantId: string, { turnId, steerId, prompt }: Pick<Steer, "turnId" | "steerId" | "prompt">) {
+    return (await promptText(this.env.STORE, promptKey(tenantId, turnId, steerId), { prompt })).prompt;
+  }
+
+  protected async listSteers({
     tenantId,
     turnId,
     search,
@@ -5566,7 +5616,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     limit = PAGE_LIMIT,
     after,
     state,
-  }: TenantInput<"listSteers">): TenantResult<"listSteers"> {
+  }: TenantInput<"listSteers">): Promise<TenantResult<"listSteers">> {
     const turn = this.getTurn(tenantId, turnId);
     if (turn === null) return { steers: this.queuedOwner(turnId) === null ? null : [], nextCursor: null };
     const ended = turn.state !== "Running" && turn.state !== "Offered";
@@ -5585,19 +5635,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const rows = durableDb(this.ctx.storage, tenantSchema)
       .select()
       .from(steers)
-      .where(and(eq(steers.turnId, turnId), searched(search, steers.prompt), inState, page.where))
+      .where(and(eq(steers.turnId, turnId), searched(search, steers.steerId), inState, page.where))
       .orderBy(...page.orderBy)
       .limit(limit + 1)
       .all();
     const { items, nextCursor } = pageOf(rows, limit, order, (row) => ({ id: row.steerId, key: row[field] }), steerOf);
-    return { steers: items, nextCursor };
+    const shown = items.map(async (steer) => ({ ...steer, prompt: await this.steerText(tenantId, steer) }));
+    return { steers: await Promise.all(shown), nextCursor };
   }
 
   protected async cancelTurn(tenantId: string, turnId: string, cancelledBy: string, now: number): Promise<CancelTurn> {
     const cancelled = this.cancelStored(tenantId, turnId, cancelledBy, now);
     await this.tellHosts();
-    const turn = this.getTurn(tenantId, turnId);
-    return cancelled.kind === "Cancelled" && turn !== null ? { kind: "Cancelled", turn } : cancelled;
+    if (cancelled.kind !== "Cancelled") return cancelled;
+    const turn = await this.readTurn(tenantId, turnId);
+    return turn === null ? cancelled : { kind: "Cancelled", turn };
   }
 
   private cancelStored(tenantId: string, turnId: string, cancelledBy: string, now: number): CancelTurn {
@@ -5870,11 +5922,25 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return deleted;
   }
 
+  protected promptFiles(tenantId: string, sessionId: string): string[] {
+    const { turnSteers } = tenantSchema;
+    const turnIds = this.records.turnIds(sessionId);
+    const steers = durableDb(this.ctx.storage, tenantSchema)
+      .select({ turnId: turnSteers.turnId, steerId: turnSteers.steerId })
+      .from(turnSteers)
+      .where(inJsonList(turnSteers.turnId, turnIds))
+      .all();
+    return [
+      ...turnIds.map((turnId) => turnPromptKey(tenantId, turnId)),
+      ...steers.map(({ turnId, steerId }) => promptKey(tenantId, turnId, steerId)),
+    ];
+  }
+
   protected async deleteTexts(tenantId: string, sessionId: string): Promise<void> {
     const { DB, STORE } = this.env;
     const owner = { tenantId, sessionId };
     const { lineCount, storageKeys } = await sessionFiles(DB, owner);
-    await this.deleteObjects(storageKeys);
+    await this.deleteObjects([...storageKeys, ...this.promptFiles(tenantId, sessionId)]);
     if (lineCount < (this.records.session(sessionId)?.lastLineSeq ?? 0))
       await deletePrefix(STORE, transcriptPrefix(tenantId, sessionId));
     await forgetTranscripts(DB, owner);
@@ -5936,6 +6002,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
         () => [],
         () => storageKeys,
       );
+  }
+
+  protected dropPrompts(storageKeys: readonly string[]): void {
+    if (storageKeys.length === 0) return;
+    this.queueDeletions(storageKeys, Date.now() + PROMPT_KEPT_MS);
+    this.lifecycleAlarmDirty = true;
   }
 
   private queueDeletions(storageKeys: readonly string[], now: number): void {
@@ -6560,7 +6632,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const queued = this.queuedRead(tenantId, sessionId, this.staleHosts());
       if (queued === null) return { turns: null, nextCursor: null };
       const listed = queued.turns.filter(
-        (turn) => (state === undefined || turn.state === state) && textMatches(search, turn.prompt),
+        (turn) => (state === undefined || turn.state === state) && textMatches(search, turn.turnId),
       );
       const { items, nextCursor } = pageItems(listed, { order, limit, after }, (turn) => ({
         id: turn.turnId,
@@ -6579,7 +6651,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         const shown = query<string>`CASE WHEN ${unknown} THEN 'Unknown' ELSE ${turn.state} END`;
         return and(
           state === undefined ? undefined : eq(shown, state),
-          searched(search, turn.prompt),
+          searched(search, turn.turnId),
           newestFirst ? undefined : keyset(order, turn[field], turn.turnId, after).where,
         );
       },
@@ -6601,8 +6673,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       ),
     );
     const atNewest = newestFirst ? after === undefined : nextCursor === null;
-    const lined = atNewest && search === undefined ? this.linedTurns(tenantId, sessionId, stale) : [];
-    const waiting = lined.filter((turn) => state === undefined || turn.state === state).map(turnSummary);
+    const lined = atNewest ? this.linedTurns(tenantId, sessionId, stale) : [];
+    const waiting = lined
+      .filter((turn) => (state === undefined || turn.state === state) && textMatches(search, turn.turnId))
+      .map(turnSummary);
     return { turns: newestFirst ? [...waiting.toReversed(), ...items] : [...items, ...waiting], nextCursor };
   }
 
@@ -6610,13 +6684,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const row = this.turnRow(turnId);
     if (row === null) return this.readWaiting(tenantId, turnId);
     const session = this.records.presentSession(row.session_id);
-    const read = { ...row, line_count: await this.lineCount(tenantId, row) };
-    return this.shownTurn(tenantId, read, session, this.staleHosts());
+    const [{ prompt, goal = null }, lineCount] = await Promise.all([
+      this.textOf(this.records.presentTurn(turnId)),
+      this.lineCount(tenantId, row),
+    ]);
+    return this.shownTurn(tenantId, { ...row, prompt, goal, line_count: lineCount }, session, this.staleHosts());
   }
 
   private async readWaiting(tenantId: string, turnId: string): Promise<Turn | null> {
     const turn = this.queuedTurn(tenantId, turnId);
     const lined = this.line.turn(turnId);
+    if (turn !== null && turn.prompt === PROMPT_IN_FILE)
+      return { ...turn, ...(await promptText(this.env.STORE, turnPromptKey(tenantId, turnId), { prompt: "" })) };
     if (turn === null || lined === null) return turn;
     const now = Date.now();
     const { hostId } = lined;

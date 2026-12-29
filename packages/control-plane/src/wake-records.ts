@@ -11,6 +11,7 @@ const { wakeSchedules, wakeTriggers } = tenantSchema;
 
 const wakeShape = {
   prompt: z.string(),
+  promptId: z.string().optional(),
   principalId: z.string(),
   personaId: z.string(),
   model: z.string().optional(),
@@ -41,7 +42,8 @@ export type WakeTrigger = Omit<typeof wakeTriggers.$inferSelect, "details"> & {
 export type WakeSchedule = Omit<typeof wakeSchedules.$inferSelect, "details"> & {
   details: z.infer<typeof WakeScheduleDetailsSchema>;
 };
-type Trigger = z.infer<typeof TriggerSchema>;
+export const StoredTriggerSchema = TriggerSchema.extend({ prompt: z.string(), promptId: z.string() });
+export type StoredTrigger = z.infer<typeof StoredTriggerSchema>;
 
 export const wakeTrigger = (db: TenantDb, triggerId: string): WakeTrigger | null => {
   const row = db.select().from(wakeTriggers).where(eq(wakeTriggers.triggerId, triggerId)).get();
@@ -94,13 +96,13 @@ export const wakingSessions = (db: TenantDb): Set<string> => {
 };
 
 const sharedFields = ({ triggerId, name, createdAt, updatedAt, details }: WakeTrigger | WakeSchedule) => {
-  const { personaId, model, prompt, principalId } = details;
-  return { triggerId, name, personaId, model, prompt, principalId, createdAt, updatedAt };
+  const { personaId, model, prompt, promptId = "", principalId } = details;
+  return { triggerId, name, personaId, model, prompt, promptId, principalId, createdAt, updatedAt };
 };
 
-export const triggerOfWake = (tenantId: string, wake: WakeTrigger): Trigger => {
+export const triggerOfWake = (tenantId: string, wake: WakeTrigger): StoredTrigger => {
   const { connectorId, repository, conditions } = wake.details;
-  return TriggerSchema.parse({
+  return StoredTriggerSchema.parse({
     ...sharedFields(wake),
     tenantId,
     sessionId: wake.sessionId,
@@ -113,10 +115,10 @@ export const triggerOfWake = (tenantId: string, wake: WakeTrigger): Trigger => {
   });
 };
 
-export const triggerOfSchedule = (tenantId: string, wake: WakeSchedule): Trigger => {
+export const triggerOfSchedule = (tenantId: string, wake: WakeSchedule): StoredTrigger => {
   const { sessionId, details } = wake;
   const { wakes, when, repository, pausedAt, lastRun } = details;
-  return TriggerSchema.parse({
+  return StoredTriggerSchema.parse({
     ...sharedFields(wake),
     tenantId,
     ...(wakes === "Session" ? { sessionId } : { handover: { sessionId } }),

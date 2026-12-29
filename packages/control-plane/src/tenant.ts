@@ -84,6 +84,7 @@ import { writeRateRefused } from "./metrics-sink.ts";
 import { labelRows, reportingRows } from "./operation-rows.ts";
 import { absentKey, keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
+import type { PromptText } from "./prompts.ts";
 import type { AdmissionRefused } from "./rate-limit.ts";
 import { dueWakes, retryWake, storeWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
 import {
@@ -383,8 +384,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       const sendFailed = (error: unknown): void => {
         if (ring === undefined || ring.lastTry) this.resendFailed(resend, error);
       };
-      await hosts.then(
-        (records) => this.resend(tenantId, resend, records, now, sendFailed, ring),
+      await Promise.all([hosts, this.textOf(resend.turn)]).then(
+        ([records, send]) => this.resend(tenantId, resend, send, records, now, sendFailed, ring),
         (error: unknown) => {
           sendFailed(error);
           throw error;
@@ -406,14 +407,13 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   private async resend(
     tenantId: string,
     resend: DueResend,
+    send: PromptText,
     hosts: TenantInput<"sendTurn">["hosts"],
     now: number,
     sendFailed: (error: unknown) => void,
     ring: Ring | undefined,
   ): Promise<void> {
     const { turn, attempts } = resend;
-    const { goal } = turn.details;
-    const send = { prompt: turn.prompt, ...(goal === undefined ? {} : { goal }) };
     const { sender, caller } = this.resentBy(turn);
     await this.sendDue(tenantId, turn.sessionId, send, caller, hosts, now, {
       sender,
@@ -1066,7 +1066,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   }
 
   judgement({ turnId }: JudgeTurn): Promise<Judgement | NothingToDo> {
-    return this.serveWork("judgement", async () => this.judgementOf(turnId));
+    return this.serveWork("judgement", () => this.judgementOf(turnId));
   }
 
   async judged(judged: Verdicts): Promise<void> {
@@ -1171,11 +1171,11 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     getRuling: ({ tenantId, rulingId }) => ({ found: this.getRuling(tenantId, rulingId) }),
     recordRulingOutcome: (input) => ({ recorded: this.recordRulingOutcome(input) }),
     listPersonas: (input) => this.pagePersonas(input),
-    listConfigResources: ({ tenantId }) => ({
+    listConfigResources: async ({ tenantId }) => ({
       personas: this.listPersonas(tenantId),
       arbiters: this.allArbiters(tenantId),
       crews: this.allCrews(tenantId),
-      triggers: this.allTriggers(tenantId),
+      triggers: await Promise.all(this.allTriggers(tenantId).map((trigger) => this.shownTrigger(trigger))),
       sessionLifecycle: tenantTimeouts(this.tenantDb),
       onboardedSecretSetIds: this.onboardedSecretSetIds(),
       openSessions: this.openSessions(),
@@ -1361,44 +1361,47 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       }
       return { results };
     },
-    createSubscription: ({ tenantId, subscription, now }) => ({
-      created: this.createSubscription(tenantId, subscription, now),
+    createSubscription: async ({ tenantId, subscription, now }) => ({
+      created: await this.createSubscription(tenantId, subscription, now),
     }),
     listSubscriptions: (input) => this.listSubscriptions(input),
-    getSubscription: ({ tenantId, subscriptionId }) => ({
-      subscription: this.getSubscription(tenantId, subscriptionId),
+    getSubscription: async ({ tenantId, subscriptionId }) => ({
+      subscription: await this.getSubscription(tenantId, subscriptionId),
     }),
-    pauseSubscription: (input) => ({ paused: this.pauseSubscription(input) }),
-    resumeSubscription: ({ tenantId, subscriptionId, now }) => ({
-      resumed: this.resumeSubscription(tenantId, subscriptionId, now),
+    pauseSubscription: async (input) => ({ paused: await this.pauseSubscription(input) }),
+    resumeSubscription: async ({ tenantId, subscriptionId, now }) => ({
+      resumed: await this.resumeSubscription(tenantId, subscriptionId, now),
     }),
     deleteSubscription: ({ subscriptionId, now }) => ({ deleted: this.deleteSubscription(subscriptionId, now) }),
     setSmartSubscription: (input) => ({ set: this.setSmartSubscription(input) }),
     createTrigger: async ({ tenantId, trigger, principalId, now, caller }) => {
-      const created = this.createTrigger(tenantId, trigger, principalId, now, caller);
+      const created = await this.createTrigger(tenantId, trigger, principalId, now, caller);
       if (created.kind === "Created") await this.armAlarm();
       if (created.kind === "LimitReached") this.countWakeRefused(created, caller, now);
       return { created };
     },
-    setWakeTriggers: (input) => {
-      const set = this.setWakeTriggers(input);
+    setWakeTriggers: async (input) => {
+      const set = await this.setWakeTriggers(input);
       if (set.kind === "LimitReached") this.countWakeRefused(set, input.caller, input.now);
       return { set };
     },
     listTriggers: (input) => this.listTriggers(input),
-    getTrigger: ({ tenantId, triggerId }) => ({ trigger: this.getTrigger(tenantId, triggerId) }),
+    getTrigger: async ({ tenantId, triggerId }) => {
+      const trigger = this.getTrigger(tenantId, triggerId);
+      return { trigger: trigger && (await this.shownTrigger(trigger)) };
+    },
     pauseTrigger: async ({ tenantId, triggerId, now }) => {
       const trigger = this.pauseTrigger(tenantId, triggerId, now);
       if (trigger?.source.kind === "Schedule") await this.armAlarm();
-      return { trigger };
+      return { trigger: trigger && (await this.shownTrigger(trigger)) };
     },
     resumeTrigger: async ({ tenantId, triggerId, now }) => {
       const trigger = this.resumeTrigger(tenantId, triggerId, now);
       if (trigger?.source.kind === "Schedule") await this.armAlarm();
-      return { trigger };
+      return { trigger: trigger && (await this.shownTrigger(trigger)) };
     },
     updateTrigger: async ({ tenantId, triggerId, patch, principalId, now }) => {
-      const updated = this.updateTrigger(tenantId, triggerId, patch, principalId, now);
+      const updated = await this.updateTrigger(tenantId, triggerId, patch, principalId, now);
       if (updated.kind === "Updated") await this.armAlarm();
       return { updated };
     },
@@ -1412,8 +1415,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     }),
     connectorDelivered: (input, tenantApiVersion) => this.connectorDelivered(input, tenantApiVersion),
     changeMerged: (input) => ({ merged: this.changeMerged(input) }),
-    completeSubscription: ({ tenantId, subscriptionId, now }) => ({
-      completed: this.completeSubscription(tenantId, subscriptionId, now),
+    completeSubscription: async ({ tenantId, subscriptionId, now }) => ({
+      completed: await this.completeSubscription(tenantId, subscriptionId, now),
     }),
     readSubscriptionSettings: () => ({ settings: subscriptionSettingsOf(this.tenantDb) }),
     setSubscriptionSettings: ({ settings }) => {

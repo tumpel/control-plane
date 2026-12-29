@@ -9,7 +9,7 @@ import {
   SubscriptionSummarySchema,
   TurnJudgedEventSchema,
 } from "@tumpel/schemas";
-import { and, eq, lte, sql } from "drizzle-orm";
+import { and, eq, lte, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
@@ -24,6 +24,7 @@ import type { HostRecord } from "./hosts";
 import { newId } from "./id.ts";
 import { keyset, orderedBy, PAGE_LIMIT, pageOf, searched, TIMESTAMP_ORDER } from "./paging.ts";
 import { carries, placeOn, pressureOn } from "./placement.ts";
+import { type PromptText, promptKey, promptText, type Texts } from "./prompts.ts";
 import { subscriptionSettingsOf } from "./subscription-settings.ts";
 import { epochMillis } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
@@ -86,11 +87,14 @@ const RefusedForSchema = z.object({
 
 const JudgedSchema = TurnJudgedEventSchema.pick({ foremanSessionId: true, atRest: true, verdicts: true });
 
-const toSubscription = (tenantId: string, record: SubscriptionRecord): Subscription => {
-  const { details, state, crewId, ...columns } = record;
+const PLAN_IN_FILE = "This turn carries the plan and the events of its subscription";
+
+const toSubscription = (tenantId: string, record: SubscriptionRecord, plan: PromptText): Subscription => {
+  const { details, state, crewId, promptId: _promptId, ...columns } = record;
   const { events, crewTags, spineItem, crewFailuresInARow, deliveryFailuresInARow, pause, end } = details;
   return SubscriptionSchema.parse({
     ...columns,
+    ...plan,
     tenantId,
     crewId: crewId ?? undefined,
     spineItem,
@@ -181,19 +185,58 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return dirty;
   }
 
-  protected getSubscription(tenantId: string, subscriptionId: string): Subscription | null {
+  protected async getSubscription(tenantId: string, subscriptionId: string): Promise<Subscription | null> {
     const row = this.records.subscription(subscriptionId);
-    return row === null ? null : toSubscription(tenantId, row);
+    return row === null ? null : this.shownSubscription(tenantId, row);
   }
 
-  protected listSubscriptions({
+  private async shownSubscription(tenantId: string, row: SubscriptionRecord): Promise<Subscription> {
+    return toSubscription(tenantId, row, await this.planOf(row));
+  }
+
+  private planOf({ subscriptionId, promptId, prompt, goal }: SubscriptionRecord): Promise<PromptText> {
+    return promptText(this.env.STORE, this.planKey({ subscriptionId, promptId }), { prompt, goal });
+  }
+
+  protected override async textOf(turn: TurnRecord): Promise<PromptText> {
+    const { subscription } = turn.details;
+    if (subscription === undefined || subscription.composed) return super.textOf(turn);
+    const { prompt } = await this.planOf(this.subscriptionRow(subscription.subscriptionId));
+    return { prompt };
+  }
+
+  protected override async textsOf(sessionId: string): Promise<Map<string, PromptText>> {
+    const texts = await super.textsOf(sessionId);
+    for (const row of this.records.openSubscriptions(sessionId)) {
+      const { failedDeliveryTurnId } = row.details;
+      const failed = failedDeliveryTurnId === undefined ? null : this.records.presentTurn(failedDeliveryTurnId);
+      if (failed !== null) texts.set(failed.turnId, await this.textOf(failed));
+      texts.set(row.subscriptionId, await this.planOf(row));
+    }
+    return texts;
+  }
+
+  protected override promptFiles(tenantId: string, sessionId: string): string[] {
+    const held = durableDb(this.ctx.storage, tenantSchema)
+      .select({ subscriptionId: subscriptionRecords.subscriptionId, promptId: subscriptionRecords.promptId })
+      .from(subscriptionRecords)
+      .where(and(eq(subscriptionRecords.sessionId, sessionId), ne(subscriptionRecords.promptId, "")))
+      .all();
+    return [...super.promptFiles(tenantId, sessionId), ...held.map((row) => this.planKey(row))];
+  }
+
+  private planKey({ subscriptionId, promptId }: Pick<SubscriptionRecord, "subscriptionId" | "promptId">): string {
+    return promptKey(this.tenantName(), subscriptionId, promptId);
+  }
+
+  protected async listSubscriptions({
     tenantId,
     filter,
     search,
     order = "CreatedDescending",
     limit = PAGE_LIMIT,
     after,
-  }: TenantInput<"listSubscriptions">): TenantResult<"listSubscriptions"> {
+  }: TenantInput<"listSubscriptions">): Promise<TenantResult<"listSubscriptions">> {
     const field = orderedBy(order, TIMESTAMP_ORDER);
     const db = durableDb(this.ctx.storage, tenantSchema);
     const every = everySubscription(db);
@@ -207,7 +250,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
           sessionId == null ? undefined : eq(every.sessionId, sessionId),
           state == null ? undefined : eq(every.state, state),
           crewId === undefined ? undefined : eq(every.crewId, crewId),
-          searched(search, every.prompt),
+          searched(search, every.subscriptionId),
           page.where,
         ),
       )
@@ -219,15 +262,15 @@ export abstract class TenantSubscriptions extends TenantSessions {
       limit,
       order,
       (row) => ({ id: row.subscriptionId, key: row[field] }),
-      (row) => {
-        const { prompt: _prompt, ...summary } = toSubscription(tenantId, toSubscriptionRecord(row));
+      async (row) => {
+        const { prompt: _prompt, ...summary } = await this.shownSubscription(tenantId, toSubscriptionRecord(row));
         return SubscriptionSummarySchema.parse(summary);
       },
     );
-    return { subscriptions: items, nextCursor };
+    return { subscriptions: await Promise.all(items), nextCursor };
   }
 
-  protected createSubscription(tenantId: string, create: SubscriptionCreate, now: number): Created {
+  protected async createSubscription(tenantId: string, create: SubscriptionCreate, now: number): Promise<Created> {
     const session = this.sessionOrStart(create.sessionId);
     if (session === null) return { kind: "NotFound" };
     if (session.state === "Archived") return { kind: "Archived" };
@@ -260,6 +303,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       updatedAt: now,
       prompt: create.prompt,
       goal: create.goal,
+      promptId: "",
       details: {
         events: [
           ...new Set(create.events ?? subscriptionSettingsOf(durableDb(this.ctx.storage, tenantSchema)).events),
@@ -273,32 +317,32 @@ export abstract class TenantSubscriptions extends TenantSessions {
     });
     this.noteExpiry(this.subscriptionRow(subscriptionId));
     this.subscriptionAlarmDirty = true;
-    return { kind: "Created", subscription: this.presentSubscription(tenantId, subscriptionId) };
+    return { kind: "Created", subscription: await this.presentSubscription(tenantId, subscriptionId) };
   }
 
-  protected pauseSubscription({
+  protected async pauseSubscription({
     tenantId,
     subscriptionId,
     message,
     now,
     caller,
-  }: TenantInput<"pauseSubscription">): Paused {
+  }: TenantInput<"pauseSubscription">): Promise<Paused> {
     const row = this.records.subscription(subscriptionId);
     if (row === null) return { kind: "NotFound" };
-    if (row.state === "Ended") return { kind: "Ended", subscription: toSubscription(tenantId, row) };
+    if (row.state === "Ended") return { kind: "Ended", subscription: await this.shownSubscription(tenantId, row) };
     const { sessionId } = row;
     this.records.transaction(() => {
       if (row.state === "Active") this.pause(row, { kind: "ByRequest", message }, now);
       if (caller.kind === "Turn" && caller.sessionId === sessionId)
         this.appendEvent({ event: "QuestionAsked", subscriptionId, sessionId, question: message }, now);
     });
-    return { kind: "Changed", subscription: this.presentSubscription(tenantId, subscriptionId) };
+    return { kind: "Changed", subscription: await this.presentSubscription(tenantId, subscriptionId) };
   }
 
-  protected resumeSubscription(tenantId: string, subscriptionId: string, now: number): Resumed {
+  protected async resumeSubscription(tenantId: string, subscriptionId: string, now: number): Promise<Resumed> {
     const row = this.records.subscription(subscriptionId);
     if (row === null) return { kind: "NotFound" };
-    if (row.state === "Ended") return { kind: "Ended", subscription: toSubscription(tenantId, row) };
+    if (row.state === "Ended") return { kind: "Ended", subscription: await this.shownSubscription(tenantId, row) };
     if (row.state === "Paused") {
       if (row.details.crewTags.length > 0) {
         const persona = this.sessionPersona(row.sessionId);
@@ -327,15 +371,15 @@ export abstract class TenantSubscriptions extends TenantSessions {
         this.wake(subscriptionId, now);
       });
     }
-    return { kind: "Changed", subscription: this.presentSubscription(tenantId, subscriptionId) };
+    return { kind: "Changed", subscription: await this.presentSubscription(tenantId, subscriptionId) };
   }
 
-  protected completeSubscription(tenantId: string, subscriptionId: string, now: number): Completed {
+  protected async completeSubscription(tenantId: string, subscriptionId: string, now: number): Promise<Completed> {
     const row = this.records.subscription(subscriptionId);
     if (row === null) return { kind: "NotFound" };
-    if (row.state === "Ended") return { kind: "Ended", subscription: toSubscription(tenantId, row) };
+    if (row.state === "Ended") return { kind: "Ended", subscription: await this.shownSubscription(tenantId, row) };
     this.records.transaction(() => this.end(row, "GoalMet", now));
-    return { kind: "Changed", subscription: this.presentSubscription(tenantId, subscriptionId) };
+    return { kind: "Changed", subscription: await this.presentSubscription(tenantId, subscriptionId) };
   }
 
   protected deleteSubscription(subscriptionId: string, now: number): boolean {
@@ -346,6 +390,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       for (const { turnId } of this.deliveriesOf(row))
         this.records.updateTurn(turnId, { details: { subscription: undefined } });
       this.records.deleteSubscription(subscriptionId);
+      if (row.promptId !== "") this.dropPrompts([this.planKey(row)]);
       this.cancelExpiry(row);
       this.lastActiveGone(row, now);
     });
@@ -700,10 +745,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
     }
   }
 
-  protected withFolded(turn: TurnRecord): TurnRecord[] {
-    return [turn, ...this.records.turns(turn.details.foldedTurnIds)];
-  }
-
   private deliveriesOf({ sessionId, subscriptionId }: SubscriptionRecord): TurnRecord[] {
     const session = this.records.session(sessionId);
     if (session === null) return [];
@@ -737,12 +778,13 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return this.withFolded(this.records.presentTurn(turnId)).some(({ details }) => details.subscription !== undefined);
   }
 
-  protected override offeredPrompt(harness: string, turn: TurnRow): OfferedPrompt {
-    const delivery = this.records.presentTurn(turn.turn_id).details.subscription;
-    if (delivery === undefined) return super.offeredPrompt(harness, turn);
-    if (delivery.composed) return { kind: "Composed", prompt: this.records.presentTurn(turn.turn_id).prompt };
+  protected override offeredPrompt(harness: string, turn: TurnRow, texts: Texts): OfferedPrompt {
+    const { prompt, details } = this.records.presentTurn(turn.turn_id);
+    const delivery = details.subscription;
+    if (delivery === undefined) return super.offeredPrompt(harness, turn, texts);
+    if (delivery.composed) return { kind: "Composed", prompt: prompt || turn.prompt };
     const row = this.subscriptionRow(delivery.subscriptionId);
-    const batch = this.batch(row);
+    const batch = this.batch(row, texts);
     if (batch.kind === "Malformed") {
       if (row.state === "Active") this.pause(row, { kind: "DeliveryFailed", turnId: turn.turn_id }, Date.now());
       return { kind: "Uncomposable", cause: batch.cause };
@@ -751,33 +793,37 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return { kind: "Composed", prompt: batch.prompt };
   }
 
-  protected override fragmentPrompt(turn: TurnRow): FragmentPrompt {
+  protected override fragmentPrompt(turn: TurnRow, texts: Texts): FragmentPrompt {
     const { prompt, details } = this.records.presentTurn(turn.turn_id);
     const delivery = details.subscription;
-    if (delivery === undefined) return super.fragmentPrompt(turn);
-    if (delivery.composed) return { kind: "Composed", prompt };
-    return this.deliveryFragment(delivery.subscriptionId, turn.turn_id);
+    if (delivery === undefined) return super.fragmentPrompt(turn, texts);
+    if (delivery.composed) return { kind: "Composed", prompt: prompt || turn.prompt };
+    return this.deliveryFragment(delivery.subscriptionId, turn.turn_id, texts);
   }
 
-  protected override lineFragment(lined: Lined): FragmentPrompt & { source: string } {
+  protected override lineFragment(lined: Lined, texts: Texts): FragmentPrompt & { source: string } {
     const { sender, turnId } = lined;
-    if (sender.kind !== "Subscription") return super.lineFragment(lined);
-    return { ...this.deliveryFragment(sender.subscriptionId, turnId), source: eventsOf(sender.subscriptionId) };
+    if (sender.kind !== "Subscription") return super.lineFragment(lined, texts);
+    const fragment = this.deliveryFragment(sender.subscriptionId, turnId, texts);
+    return { ...fragment, source: eventsOf(sender.subscriptionId) };
   }
 
-  private deliveryFragment(subscriptionId: string, turnId: string): FragmentPrompt {
+  private deliveryFragment(subscriptionId: string, turnId: string, texts: Texts): FragmentPrompt {
     const row = this.subscriptionRow(subscriptionId);
-    const batch = this.batch(row);
+    const batch = this.batch(row, texts);
     if (batch.kind === "Malformed") return { kind: "Uncomposable" };
     return { kind: "Composed", prompt: batch.prompt, commit: () => this.commitBatch(turnId, row, batch) };
   }
 
-  private batch(row: SubscriptionRecord): SavedBatch | { kind: "Malformed"; cause: string } {
+  private batch(row: SubscriptionRecord, texts: Texts): SavedBatch | { kind: "Malformed"; cause: string } {
     const tenantId = this.ctx.id.name;
     if (tenantId === undefined) throw new Error("the tenant Durable Object composes a delivery turn but has no name");
     const { failedDeliveryTurnId } = row.details;
+    const { prompt, goal = "" } = texts.get(failedDeliveryTurnId ?? row.subscriptionId) ?? {};
+    if (prompt === undefined)
+      throw new Error(`subscription ${row.subscriptionId} composes a delivery before its texts were read`);
     if (failedDeliveryTurnId !== undefined) {
-      const { prompt, details } = this.records.presentTurn(failedDeliveryTurnId);
+      const { details } = this.records.presentTurn(failedDeliveryTurnId);
       if (details.subscription === undefined) throw new Error(`turn ${failedDeliveryTurnId} holds no events to resend`);
       return { kind: "Saved", prompt, lastEventId: details.subscription.lastEventId };
     }
@@ -787,7 +833,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       if (this.reaches(row, event, active)) events.push(event);
       if (events.length === DELIVERY_BATCH) break;
     }
-    const plan = subscriptionPrompt(row.prompt, row.goal);
+    const plan = subscriptionPrompt(prompt, goal);
     const batch: DeliveryBatch | null = deliveryPrompt(plan, tenantId, events);
     if (batch?.kind === "Malformed") return batch;
     return {
@@ -820,8 +866,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return row;
   }
 
-  private presentSubscription(tenantId: string, subscriptionId: string): Subscription {
-    return toSubscription(tenantId, this.subscriptionRow(subscriptionId));
+  private presentSubscription(tenantId: string, subscriptionId: string): Promise<Subscription> {
+    return this.shownSubscription(tenantId, this.subscriptionRow(subscriptionId));
   }
 
   protected override retireSession(sessionId: string, by: "Stop" | "Archive"): void {
@@ -877,7 +923,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
       return;
     }
     const sender = { kind: "Subscription" as const, subscriptionId };
-    const sent = await this.sendToLine(tenantId, line, session, { prompt: row.prompt }, sender, now, () => {
+    const { prompt } = await this.planOf(row);
+    const sent = await this.sendToLine(tenantId, line, session, { prompt }, sender, now, () => {
       const current = this.records.subscription(subscriptionId);
       return current !== null && this.hasDelivery(current) ? null : { kind: "NotFound" };
     });
@@ -897,7 +944,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const row = this.subscriptionRow(subscriptionId);
     if (!this.hasDelivery(row)) return null;
     const session = this.records.presentSession(row.sessionId);
-    const turn = this.newTurn(session, session.hostId, session.boxId, { prompt: row.prompt }, now, {
+    const prompt = row.prompt || PLAN_IN_FILE;
+    const turn = this.newTurn(session, session.hostId, session.boxId, { prompt }, now, {
       kind: "Subscription",
       subscriptionId,
     });
