@@ -75,6 +75,7 @@ test("a wake that waits for a host that is gone stays on that host when its work
 
   const back = await comeBack();
   t.after(back.close);
+  await back.beat({ sessionIds: [], turnIds: [] });
   assert.deepEqual(await offered(back), { turnId: waiting.turnId, boxId: ran.boxId });
 });
 
