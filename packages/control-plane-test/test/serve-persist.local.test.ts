@@ -8,7 +8,7 @@ import type { Channel } from "./channel.ts";
 import { type LocalServer, startLocalServer } from "./local-server.ts";
 import { startOwnTenantRun } from "./own-tenant.ts";
 import { enrolTestHost } from "./test-host.ts";
-import { claimTurn, finishTurn, storeSnapshot } from "./turns.ts";
+import { finishTurn, goTurn, storeSnapshot } from "./turns.ts";
 
 test("localhost Tumpel keeps a session, its transcript and a saved secret across a restart with --data-dir", async (t) => {
   const dataDir = mkdtempSync(join(tmpdir(), "tumpel-serve-persist-"));
@@ -69,7 +69,7 @@ test("localhost Tumpel keeps a session, its transcript and a saved secret across
   );
   const { sessionId } = session;
 
-  const firstOffer = await claimTurn(firstChannel);
+  const firstOffer = await goTurn(firstChannel, sessionId);
   await firstChannel.send({
     type: "TurnLines",
     turnId: firstOffer.turnId,
@@ -111,7 +111,7 @@ test("localhost Tumpel keeps a session, its transcript and a saved secret across
   activeChannel = secondChannel;
   await secondChannel.welcome;
 
-  must(
+  const { session: later } = must(
     await run.api.POST("/v1/sessions", {
       baseUrl,
       body: {
@@ -125,7 +125,7 @@ test("localhost Tumpel keeps a session, its transcript and a saved secret across
     "POST /v1/sessions after restart",
   );
 
-  const secondOffer = await claimTurn(secondChannel);
+  const secondOffer = await goTurn(secondChannel, later.sessionId);
   assert.equal(secondOffer.credential.variables.find(({ name }) => name === "ANTHROPIC_API_KEY")?.value, apiKeyValue);
   assert.equal(secondOffer.credential.variables.find(({ name }) => name === "GITHUB_TOKEN")?.value, secretValue);
   await finishTurn(secondOffer, secondChannel);
