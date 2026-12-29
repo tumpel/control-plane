@@ -43,6 +43,7 @@ type LocalEnv = {
           failures?: number,
         ): Promise<void>;
         setCopyStep(step: "Free" | "Hold" | "Fail" | "RefuseSecondFile"): Promise<void>;
+        refuseDeletes(times: number): Promise<void>;
         copyIsHeld(): Promise<boolean>;
         copiesEnded(): Promise<number>;
         takeQueued(): Promise<WorkMessage[]>;

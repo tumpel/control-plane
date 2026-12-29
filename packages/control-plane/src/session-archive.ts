@@ -4,7 +4,7 @@ import { backoff, errorOf } from "./backoff.ts";
 import { durableDb } from "./db/client.ts";
 import { snapshotDeletions } from "./db/tenant-schema.ts";
 import type { Env } from "./index";
-import { CopyMessageSchema, copyOldTurn } from "./old-transcripts.ts";
+import { CopyMessageSchema, takeCopyWork } from "./old-transcripts.ts";
 
 const QUEUE_BATCH_LIMIT = 100;
 
@@ -57,11 +57,11 @@ export const deleteSnapshots = async (batch: MessageBatch, env: Env): Promise<vo
   for (const message of batch.messages) {
     const body = DeletionQueueMessageSchema.parse(message.body);
     if ("work" in body) {
-      await copyOldTurn(env, body, message.attempts).then(
+      await takeCopyWork(env, body, message.attempts).then(
         () => message.ack(),
         (error: unknown) => {
           console.error(
-            `CopyFailed: try ${message.attempts} of turn ${body.work.turn?.turnId ?? "to start with"} of tenant ${body.tenantId}: ${errorOf(error).message}`,
+            `CopyFailed: try ${message.attempts} of ${body.work.type} for turn ${body.work.turn?.turnId ?? "to start with"} of tenant ${body.tenantId}: ${errorOf(error).message}`,
           );
           message.retry({ delaySeconds: backoff(5, message.attempts - 1) });
         },

@@ -81,14 +81,7 @@ import {
 } from "./limits.ts";
 import { meteredState } from "./metered-state.ts";
 import { writeRateRefused } from "./metrics-sink.ts";
-import {
-  type CopyTurn,
-  discardCopy,
-  endedAfter,
-  type OldTurn,
-  type OldTurns,
-  oldTurnAfter,
-} from "./old-transcripts.ts";
+import { type CopyTurn, endedAfter, type OldTurn, type OldTurns, oldTurnAfter } from "./old-transcripts.ts";
 import { labelRows, reportingRows } from "./operation-rows.ts";
 import { absentKey, keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
@@ -173,6 +166,7 @@ import {
   SESSION_TAG_LIMIT,
   type SendRefusedBy,
   type SentBy,
+  type SessionDeleted,
   sealContext,
   type TurnSend,
 } from "./tenant-sessions";
@@ -301,6 +295,7 @@ type SecretSetRow = typeof tenantSchema.secretSets.$inferSelect;
 
 const USAGE_KEY = "usage";
 const COPYING_KEY = "copyingOldTurns";
+const GIVEN_UP = "givenUpCopy/";
 const RESET_INTERVAL_MS = 5_000;
 const FromHostSchema = z.object({ hostId: z.string() });
 
@@ -1108,23 +1103,19 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     this.work.addCopy(`${copy.run}/${turn?.turnId ?? ""}`, copy);
   }
 
-  async oldTurnCopied(copy: CopyTurn, isLastTry: boolean): Promise<void> {
+  async oldTurnCopied(copy: CopyTurn, givesUp: boolean): Promise<void> {
     await this.serveWork("oldTurnCopied", async () => {
       const tenantId = this.tenantName();
       const { turn } = copy;
-      const unlessLast = (error: unknown): void => {
-        if (!isLastTry) throw error;
-        console.error(`CopyGoesOn: tenant ${tenantId}, after turn ${turn?.turnId}: ${errorOf(error).message}`);
-      };
-      if (turn !== null) await this.cleanCopy(turn, isLastTry).catch(unlessLast);
+      if (turn !== null) await this.settleCopy(turn, givesUp);
       if (this.isNewest(copy)) {
         const after = (turnId: string): Promise<OldTurn | null> =>
-          oldTurnAfter(this.ctx.storage, this.records, isLastTry ? null : this.env.DB, tenantId, turnId);
+          oldTurnAfter(this.ctx.storage, this.records, givesUp ? null : this.env.DB, tenantId, turnId);
         const next = await after(turn?.turnId ?? "");
         const left = next ?? (await after(""));
         if (this.isNewest(copy)) this.goOnCopying(tenantId, next, left);
       }
-      await this.work.sendCopy(this.env, tenantId).catch(unlessLast);
+      await this.work.sendCopy(this.env, tenantId);
     });
   }
 
@@ -1133,10 +1124,26 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     return copy?.run === run && copy.turn?.turnId === turn?.turnId;
   }
 
-  private async cleanCopy(turn: OldTurn, isLastTry: boolean): Promise<void> {
-    await this.deleting.get(turn.sessionId)?.catch(() => undefined);
-    if (this.records.session(turn.sessionId) === null) return discardCopy(this.env, turn, "DropsRow");
-    if (isLastTry) await discardCopy(this.env, turn, "KeepsRow");
+  private async settleCopy(turn: OldTurn, givesUp: boolean): Promise<void> {
+    const { sessionId, turnId } = turn;
+    await this.deleting.get(sessionId)?.catch(() => undefined);
+    if (this.records.session(sessionId) === null) this.queueDiscard(turn);
+    else if (givesUp) this.ctx.storage.kv.put<OldTurn>(`${GIVEN_UP}${sessionId}/${turnId}`, turn);
+  }
+
+  private queueDiscard(turn: OldTurn): void {
+    this.work.addCopy(`discard/${turn.turnId}`, { type: "DiscardCopy", turn });
+  }
+
+  protected override async deleteSession(tenantId: string, sessionId: string, now: number): Promise<SessionDeleted> {
+    const deleted = await super.deleteSession(tenantId, sessionId, now);
+    if (deleted.kind !== "Deleted") return deleted;
+    const { kv } = this.ctx.storage;
+    for (const [key, turn] of [...kv.list<OldTurn>({ prefix: `${GIVEN_UP}${sessionId}/` })]) {
+      this.queueDiscard(turn);
+      kv.delete(key);
+    }
+    return deleted;
   }
 
   private goOnCopying(tenantId: string, next: OldTurn | null, left: OldTurn | null): void {

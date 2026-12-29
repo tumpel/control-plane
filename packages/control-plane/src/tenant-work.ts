@@ -3,14 +3,14 @@ import { and, eq, ne } from "drizzle-orm";
 import { errorOf } from "./backoff.ts";
 import { type DurableStorage, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
-import type { CopyMessage, CopyTurn } from "./old-transcripts.ts";
+import type { CopyMessage, CopyWork } from "./old-transcripts.ts";
 import { within } from "./within.ts";
 import type { HostDoor, Work, WorkMessage } from "./work.ts";
 
 type WorkQueues = { WORK: Queue<WorkMessage>; CALLS: Queue<WorkMessage>; SESSION_ARCHIVE: Queue<CopyMessage> };
 type WorkStorage = DurableStorage & Pick<DurableObjectStorage, "kv">;
 type QueueName = keyof WorkQueues;
-type Unsent = { workId: string; work: Work | CopyTurn };
+type Unsent = { workId: string; work: Work | CopyWork };
 type Sent = Unsent & { tenantId: string };
 
 export const SEND_TIMEOUT_MS = 10_000;
@@ -87,11 +87,11 @@ export class CollectedWork {
     this.addTo(work.type === "WakeSubscription" ? "WORK" : "CALLS", workId, work);
   }
 
-  addCopy(workId: string, work: CopyTurn): void {
+  addCopy(workId: string, work: CopyWork): void {
     this.addTo("SESSION_ARCHIVE", workId, work);
   }
 
-  private addTo(name: QueueName, workId: string, work: Work | CopyTurn): void {
+  private addTo(name: QueueName, workId: string, work: Work | CopyWork): void {
     this.storage().kv.put<Unsent>(`${unsentPrefix(name)}${workId}`, { workId, work });
   }
 

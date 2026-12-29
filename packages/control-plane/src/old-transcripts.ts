@@ -2,6 +2,7 @@ import type { D1Database, R2Bucket } from "@cloudflare/workers-types/index.ts";
 import { HarnessSchema } from "@tumpel/schemas";
 import { and, asc, eq, gt, inArray, lte } from "drizzle-orm";
 import { z } from "zod";
+import { errorOf } from "./backoff.ts";
 import { turnTranscripts } from "./db/central-schema.ts";
 import { centralDb, type DurableStorage, durableDb } from "./db/client.ts";
 import { turnRecords } from "./db/tenant-schema.ts";
@@ -35,16 +36,23 @@ export type OldTurn = z.infer<typeof OldTurnSchema>;
 const CopyTurnSchema = z.object({ type: z.literal("CopyTurn"), run: z.string(), turn: OldTurnSchema.nullable() });
 export type CopyTurn = z.infer<typeof CopyTurnSchema>;
 
-export const CopyMessageSchema = z.object({ tenantId: z.string(), workId: z.string(), work: CopyTurnSchema });
+const DiscardCopySchema = z.object({ type: z.literal("DiscardCopy"), turn: OldTurnSchema });
+export type CopyWork = CopyTurn | z.infer<typeof DiscardCopySchema>;
+
+export const CopyMessageSchema = z.object({
+  tenantId: z.string(),
+  workId: z.string(),
+  work: z.union([CopyTurnSchema, DiscardCopySchema]),
+});
 export type CopyMessage = z.infer<typeof CopyMessageSchema>;
 
 export interface OldTurns {
-  oldTurnCopied(copy: CopyTurn, isLastTry: boolean): Promise<void>;
+  oldTurnCopied(copy: CopyTurn, givesUp: boolean): Promise<void>;
 }
 
 const TURNS_PER_READ = 1000;
 const TENANT_MS = 30_000;
-const TRIES = 10;
+const TRIES = 8;
 const LINES_PER_FILE = 200;
 const BYTES_PER_FILE = 262_144;
 const LOOKS_AT_ONCE = 6;
@@ -184,17 +192,7 @@ const copyTranscript = async ({ DB, STORE }: TranscriptStores, turn: OldTurn): P
   );
 };
 
-export const discardCopy = async (
-  { DB, STORE }: TranscriptStores,
-  turn: OldTurn,
-  rows: "KeepsRow" | "DropsRow",
-): Promise<void> => {
-  if (rows === "KeepsRow") {
-    if ((await transcriptOf(DB, turn.turnId)) !== undefined) return;
-    console.error(
-      `TranscriptNotCopied: turn ${turn.turnId} of tenant ${turn.tenantId} failed ${TRIES} times and stays with today's reader`,
-    );
-  }
+const discardCopy = async ({ DB, STORE }: TranscriptStores, turn: OldTurn): Promise<void> => {
   const { turnId, isCopied } = turnTranscripts;
   await rowsOf(
     centralDb(DB)
@@ -209,12 +207,20 @@ export const discardCopy = async (
     await fromStore(STORE.delete(written.slice(at, at + KEYS_PER_DELETE)));
 };
 
-export const copyOldTurn = async (
+export const takeCopyWork = async (
   env: TranscriptStores & { TENANT: { getByName(tenantId: string): OldTurns } },
   { tenantId, work }: CopyMessage,
   attempt: number,
 ): Promise<void> => {
-  const isLastTry = attempt > TRIES;
-  if (work.turn !== null && !isLastTry) await copyTranscript(env, work.turn);
-  await within(TENANT_MS, "the tenant", env.TENANT.getByName(tenantId).oldTurnCopied(work, isLastTry));
+  const { turn } = work;
+  if (work.type === "DiscardCopy") return discardCopy(env, work.turn);
+  const givesUp = attempt > TRIES;
+  if (turn !== null)
+    await copyTranscript(env, turn).catch((error: unknown) => {
+      if (!givesUp) throw error;
+      console.error(
+        `TranscriptNotCopied: turn ${turn.turnId} of tenant ${tenantId} failed ${attempt} times and stays with today's reader: ${errorOf(error).message}`,
+      );
+    });
+  await within(TENANT_MS, "the tenant", env.TENANT.getByName(tenantId).oldTurnCopied(work, givesUp));
 };

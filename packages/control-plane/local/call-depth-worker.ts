@@ -33,10 +33,17 @@ const listing = (store: R2Bucket): R2Bucket =>
 
 type CopyStep = "Free" | "Hold" | "Held" | "Fail" | "RefuseSecondFile";
 let copyStep: CopyStep = "Free";
+let refusedDeletes = 0;
 
 const holding = (store: R2Bucket): R2Bucket =>
   new Proxy(store, {
     get: (target, name) => {
+      if (name === "delete")
+        return async (keys: string | string[]) => {
+          if (refusedDeletes === 0) return target.delete(keys);
+          refusedDeletes -= 1;
+          throw new Error("the store refuses");
+        };
       if (name !== "put") return Reflect.get(target, name);
       return async (key: string, value: Uint8Array, options?: R2PutOptions) => {
         if (copyStep === "Hold") copyStep = "Held";
@@ -356,6 +363,10 @@ export class Tenant extends LiveTenant {
 
   setCopyStep(step: CopyStep): void {
     copyStep = step;
+  }
+
+  refuseDeletes(times: number): void {
+    refusedDeletes = times;
   }
 
   copyIsHeld(): boolean {

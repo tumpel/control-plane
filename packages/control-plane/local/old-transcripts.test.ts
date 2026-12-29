@@ -128,12 +128,13 @@ test("a turn that misses an old file gets no row and reads as before, and the jo
   );
 });
 
-for (const [ending, step] of [
-  ["goes on", "Free"],
-  ["stops after it and is delivered again", "Fail"],
+for (const [ending, step, refusals] of [
+  ["goes on", "Free", 0],
+  ["stops after it and is delivered again", "Fail", 0],
+  ["goes on and the store refuses the cleanup nine times", "Free", 9],
 ] as const)
   test(`a session deleted while a copy writes a file leaves nothing when the copy ${ending}`, async (t) => {
-    const id = `old-deleted-${step.toLowerCase()}`;
+    const id = `old-deleted-${step.toLowerCase()}-${refusals}`;
     const { tenant, call, channel, runTurn, release, sessionOf } = await openOld(id);
     t.after(channel.close);
     const turn = await runTurn("Old", said(1, 2));
@@ -143,14 +144,16 @@ for (const [ending, step] of [
     await once(() => tenant().copyIsHeld());
     await call("deleteSession", { sessionId: turn.sessionId });
     assert.deepEqual(await filesOf(`${id}/`).then((keys) => keys.filter((key) => key.includes(turn.turnId))), []);
+    await tenant().refuseDeletes(refusals);
     await tenant().setCopyStep(step);
     await once(async () => (await tenant().copiesEnded()) === 1);
-    assert.deepEqual([await filesOf(`${id}/lines/`), await rowOf(turn)], [[], undefined]);
+    await once(async () => (await filesOf(`${id}/lines/`)).length === 0);
+    assert.equal(await rowOf(turn), undefined);
   });
 
-test("a turn whose second file is refused ten times keeps nothing of its copy, and the next turn is copied", async (t) => {
+test("a turn whose second file is always refused keeps its old files, the next turn is copied, and deleting the session leaves nothing", async (t) => {
   const id = "old-refused";
-  const { tenant, channel, runTurn, goOn, read, release, sessionOf } = await openOld(id);
+  const { tenant, call, channel, runTurn, goOn, read, release, sessionOf } = await openOld(id);
   t.after(channel.close);
   const refused = await runTurn("Old", said(1, 200), said(201, 1));
   await goOn(refused);
@@ -163,12 +166,15 @@ test("a turn whose second file is refused ten times keeps nothing of its copy, a
   await sessionOf(refused.sessionId);
   await once(async () => (await tenant().copiesEnded()) === 2);
   assert.equal((await rowOf(next))?.file_count, 1);
-  assert.deepEqual([await rowOf(refused), await filesOf(`${id}/lines/${refused.turnId}/`)], [undefined, []]);
+  assert.equal(await rowOf(refused), undefined);
   assert.deepEqual([await filesOf(`${id}/transcripts/`), await read(refused, "after=0")], [old, before]);
+  await call("deleteSession", { sessionId: refused.sessionId });
+  await once(async () => (await filesOf(`${id}/lines/`)).length === 0);
+  assert.deepEqual(await filesOf(`${id}/transcripts/`), []);
 });
 
 for (const failure of ["Table", "Archive"] as const)
-  test(`a copied turn keeps its row and files when the way to the next turn fails ten times (${failure})`, async (t) => {
+  test(`a copied turn keeps its row and files when the way to the next turn fails again and again (${failure})`, async (t) => {
     const id = `old-handoff-${failure.toLowerCase()}`;
     const { tenant, channel, runTurn, goOn, release, sessionOf } = await openOld(id);
     t.after(channel.close);
@@ -179,10 +185,8 @@ for (const failure of ["Table", "Archive"] as const)
     await tenant().setCopyStep("Hold");
     await sessionOf(first.sessionId);
     await once(() => tenant().copyIsHeld());
-    await tenant().failNext(failure, failure === "Table" ? 10 : 11);
+    await tenant().failNext(failure, failure === "Table" ? 8 : 10);
     await tenant().setCopyStep("Free");
-    await once(async () => (await tenant().copiesEnded()) >= 1);
-    if (failure === "Archive") await sessionOf(first.sessionId);
     await once(async () => (await tenant().copiesEnded()) === 2);
     for (const turn of [first, second]) {
       assert.equal((await rowOf(turn))?.file_count, 1);
