@@ -936,25 +936,28 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     await this.opened;
     if (message.type === "TurnReady" && this.readyElsewhere(hostId, message))
       return { kind: "Refused", detail: `host ${hostId} asked for a turn that waits on another host` };
-    const { answer, next } = await serveHost(hostId, signedAt, () =>
-      storeHostMessage({ getByName: () => this }, this.tenantName(), hostId, message).catch((failure: unknown) => {
-        const error = causeOf(failure);
-        if (message.type === "TurnReady" || resendable(error, message.type)) throw error;
-        return { reply: refusal(message.type, error) };
-      }),
-    );
+    const { answer, next } = await serveHost(hostId, signedAt, async () => {
+      const stored = await storeHostMessage({ getByName: () => this }, this.tenantName(), hostId, message).catch(
+        (failure: unknown) => {
+          const error = causeOf(failure);
+          if (message.type === "TurnReady" || resendable(error, message.type)) throw error;
+          return { reply: refusal(message.type, error) };
+        },
+      );
+      const freed = this.freedReady(hostId);
+      if (freed !== undefined) await this.turnReady(hostId, freed);
+      return stored;
+    });
     if ("unprocessed" in answer) throw new Error(answer.unprocessed);
     const { reply } = answer;
     if (reply?.type === "Refused") {
       console.error(`MessageRefused: host ${hostId} (${message.type}): ${reply.reason}`);
       return { kind: "Refused", detail: reply.reason };
     }
-    const ready = message.type === "TurnReady";
-    const at = next.findIndex(({ type }) => !ready || type === "TurnGo" || type === "TurnNotWanted");
+    const go = next.findIndex(({ type }) => type === "TurnGo" || type === "TurnNotWanted");
+    const at = go === -1 && message.type !== "TurnReady" ? 0 : go;
     const [follows] = at === -1 ? [] : next.splice(at, 1);
     for (const order of openOrdersOf(next)) this.ctx.waitUntil(this.line.order(hostId, order, Date.now()));
-    if (ready && follows === undefined)
-      throw new Error(`the session of the turn that host ${hostId} asked for is not free yet`);
     const ends = message.type === "TurnComplete" || message.type === "TurnFailed";
     const does = reply ?? follows ?? (ends ? await this.snapshotAskedOf(message.turnId) : undefined);
     return does === undefined ? { kind: "Taken" } : { kind: "TakenWithReply", reply: does };

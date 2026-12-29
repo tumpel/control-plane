@@ -37,11 +37,10 @@ test("a session runs from its first turn to its teardown while every message com
   await send(sessionId, "one");
   await send(sessionId, "two");
   await completeTurn(first, host);
-  await assert.rejects(host.ready(sessionId, first.boxId), /messages got 500/);
+  await host.ready(sessionId, first.boxId);
   await storeSnapshot(host);
-  assert.deepEqual([(await turnOf(first.turnId)).state, await stateOf(sessionId)], ["Completed", "Idle"]);
-
-  const both = await goTurn(host, sessionId, first.boxId);
+  const both = (await host.next("TurnGo")).offer;
+  assert.deepEqual([(await turnOf(first.turnId)).state, await stateOf(sessionId)], ["Completed", "Running"]);
   assert.match(both.prompt, /one[\s\S]*two/);
   await completeTurn(both, host);
   await storeSnapshot(host);

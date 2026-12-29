@@ -5049,8 +5049,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const [turnId] = turnIds;
     if (turnId === undefined) throw new Error(`host ${hostId} asked for no turn of session ${sessionId}`);
     if (this.line.turn(turnId)?.hostId === hostId && !(await this.takeFromLine(tenantId, hostId, turnId, ready))) {
-      if (this.sessionBusy(sessionId) && !this.signsRequests(hostId))
-        this.unansweredReadies.set(sessionId, { hostId, ready });
+      if (this.sessionBusy(sessionId)) this.unansweredReadies.set(sessionId, { hostId, ready });
       return;
     }
     const turn = this.turnRow(turnId);
@@ -5066,7 +5065,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected async answerReadies(tenantId: string): Promise<void> {
     for (const [sessionId, { hostId, ready }] of this.unansweredReadies)
-      if (!this.sessionBusy(sessionId)) await this.turnReadyOn(tenantId, hostId, ready);
+      if (!this.signsRequests(hostId) && !this.sessionBusy(sessionId)) await this.turnReadyOn(tenantId, hostId, ready);
+  }
+
+  protected freedReady(hostId: string): TurnReady | undefined {
+    const waiting = [...this.unansweredReadies.values()].filter((each) => each.hostId === hostId);
+    return waiting.find(({ ready }) => !this.sessionBusy(ready.sessionId))?.ready;
   }
 
   private async takeFromLine(

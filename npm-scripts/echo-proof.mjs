@@ -309,12 +309,13 @@ const main = async () => {
 
   const connected = async (endpoint, from, seconds, what) => {
     const hostId = ownHostId();
-    const line = `connected to ${endpoint.replace(/^http/, "ws")}/v1/hosts/${hostId}/channel`;
+    const host = `connected to ${endpoint.replace(/^http/, "ws")}/v1/hosts/${hostId}`;
     await waitFor(what, seconds, async () => {
       if (echo.failed) fail(`${supervisor} did not start: ${echo.failed.message}`);
       if (echo.exitCode !== null || echo.signalCode !== null)
         fail(`the echo ended by itself with ${echo.exitCode ?? echo.signalCode}`);
-      return { value: logged(ECHO_LOG).slice(from).includes(line) };
+      const log = logged(ECHO_LOG).slice(from);
+      return { value: log.includes(`${host}/channel`) || log.includes(`${host}/orders`) };
     });
     const { usage } = await waitFor("the echo's host reading Online", CONNECT_SECONDS, async () => {
       const host = await get("/v1/hosts/{hostId}", { path: { hostId } });

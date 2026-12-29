@@ -227,6 +227,7 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
           placement: columnDefault("placement", hostsTable.placement),
           runtime: columnDefault("runtime", hostsTable.runtime),
           weight: columnDefault("weight", hostsTable.weight),
+          drainUntil: columnDefault("drainUntil", hostsTable.drainUntil),
         })
         .from(enrolmentTokens)
         .where(unusedTokens(byHash, now)),
