@@ -1,4 +1,6 @@
+import { addressOf } from "../../control-plane/src/budgets.ts";
 import { within } from "../../control-plane/src/within.ts";
+import { overBudget } from "./budget.ts";
 import type { HostOrders } from "./host-orders.ts";
 import { problem } from "./problem.ts";
 import { answerHost, REQUESTS, type RequestsEnv } from "./requests.ts";
@@ -10,13 +12,11 @@ export { HostOrders } from "./host-orders.ts";
 interface Env extends RequestsEnv, UnsignedEnv {
   HOST: { getByName(hostId: string): Pick<Fetcher, "fetch"> & ReturnType<UnsignedEnv["HOST"]["getByName"]> };
   HOST_ORDERS: DurableObjectNamespace<HostOrders>;
-  EDGE_GUARD: RateLimit;
 }
 
 const CHANNEL_PATH = /^\/v1\/hosts\/([^/]+)\/channel$/;
 const ORDERS_PATH = /^\/v1\/hosts\/([^/]+)\/orders$/;
 const REQUEST_PATH = /^\/v1\/hosts\/([^/]+)\/(heartbeat|messages)$/;
-const GUARD_WINDOW_SECONDS = 60;
 const TENANT_MS = 10_000;
 
 const unsigned = async (request: Request, env: Env, path: string): Promise<Response | null> => {
@@ -40,25 +40,15 @@ const openOrders = async (request: Request, env: Env, ctx: ExecutionContext, hos
 
 export default {
   async fetch(request, env, ctx): Promise<Response> {
-    const { success } = await env.EDGE_GUARD.limit({ key: `address ${request.headers.get("cf-connecting-ip")}` });
-    if (!success) {
-      return problem(
-        429,
-        {
-          code: "RateLimited",
-          title: "Too many requests",
-          detail: "This address passed the fixed limit that protects the platform. Nothing of this request was written",
-          fix: `Send the same request again after ${GUARD_WINDOW_SECONDS} seconds`,
-        },
-        { "retry-after": String(GUARD_WINDOW_SECONDS) },
-      );
-    }
+    const flooded = await overBudget(env.EDGE_GUARD, addressOf(request));
+    if (flooded !== null) return flooded;
     const path = new URL(request.url).pathname;
     const ordersOf = request.method === "GET" ? ORDERS_PATH.exec(path)?.[1] : undefined;
     if (ordersOf !== undefined) return openOrders(request, env, ctx, ordersOf);
     const [, hostId, asked] = (request.method === "POST" && REQUEST_PATH.exec(path)) || [];
     if (hostId !== undefined) return answerHost(request, env, hostId, REQUESTS[asked as keyof typeof REQUESTS]);
     return (
+      (await overBudget(env.ADDRESS_BUDGET, addressOf(request))) ??
       (await unsigned(request, env, path)) ??
       problem(404, {
         code: "NotFound",

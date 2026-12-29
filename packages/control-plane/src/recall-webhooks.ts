@@ -8,6 +8,7 @@ import { eq, sql } from "drizzle-orm";
 import { Webhook, WebhookVerificationError } from "standardwebhooks";
 import { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
+import { hasRoom, webhookOf } from "./budgets.ts";
 import { TenantConnectorWebhooks } from "./connector-webhooks.ts";
 import { tenants } from "./db/central-schema.ts";
 import { centralDb, durableDb } from "./db/client.ts";
@@ -15,7 +16,7 @@ import * as tenantSchema from "./db/tenant-schema.ts";
 import { fromBase64, toBase64 } from "./envelope.ts";
 import { noContent, problem, withTimeout } from "./http.ts";
 import type { Env } from "./index.ts";
-import { type AdmissionRefused, guardEdge, nameCall, rateRefused } from "./rate-limit.ts";
+import { type AdmissionRefused, markCounted, nameCall, rateRefused, refuse } from "./rate-limit.ts";
 import { sendFailure } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
 import {
@@ -49,7 +50,6 @@ export const handleRecallWebhook = async (request: Request, url: URL, env: Env):
   const route = RECALL_WEBHOOK_ROUTE.exec(url.pathname);
   if (route === null) return null;
   nameCall(env, request, route);
-  await guardEdge(env, `webhook ${url.pathname}`);
   const path = RecallWebhookPathSchema.safeParse({ tenantId: route[1], connectorId: route[2] });
   if (!path.success) return signatureRefused();
   const { tenantId, connectorId } = path.data;
@@ -66,15 +66,18 @@ export const handleRecallWebhook = async (request: Request, url: URL, env: Env):
   });
   if (!headers.success) return signatureRefused();
   const body = toBase64(new Uint8Array(await request.arrayBuffer()));
-  const { accepted, refused } = await tenantApi(env.TENANT, tenantId).call("connectorDelivered", {
+  const delivered = await tenantApi(env.TENANT, tenantId).call("connectorDelivered", {
     tenantId,
     connectorId,
     body,
     headers: headers.data,
     now: Date.now(),
   });
-  if (refused !== undefined) throw rateRefused(refused);
-  return accepted ? noContent() : signatureRefused();
+  if ("pastBudget" in delivered) return refuse(env, webhookOf(`connector ${connectorId}`, tenantId));
+  if (delivered.refused !== undefined) throw rateRefused(delivered.refused);
+  if (!delivered.accepted) return signatureRefused();
+  markCounted(env);
+  return noContent();
 };
 
 const RECALL_EVENTS = [
@@ -202,10 +205,12 @@ export abstract class TenantRecallWebhooks extends TenantConnectorWebhooks {
       if (error instanceof WebhookVerificationError) return { accepted: false };
       throw error;
     }
+    const source = `connector ${connectorId}`;
+    if (!(await hasRoom(this.env.WEBHOOK_BUDGET, webhookOf(source, tenantId)))) return { pastBudget: true };
     const refused =
       tenantApiVersion < ADMISSION_TENANT_API_VERSION
         ? null
-        : await this.admitDelivery(`connector ${connectorId}`, "webhook delivery", now);
+        : await this.admitDelivery(source, "webhook delivery", now);
     if (refused !== null) return "refusal" in refused ? refused : { accepted: true, refused };
     await this.catchUpRecall(tenantId, connectorId);
     return { accepted: true };
