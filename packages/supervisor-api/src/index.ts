@@ -1,24 +1,31 @@
-import type { ProblemSchema } from "@tumpel/schemas";
-import type { z } from "zod";
+import type { HostOrders } from "./host-orders.ts";
+import { problem } from "./problem.ts";
+import { type SignInEnv, signIn } from "./sign-in.ts";
 
-interface Env {
+export { HostOrders } from "./host-orders.ts";
+
+interface Env extends SignInEnv {
   HOST: DurableObjectNamespace;
+  HOST_ORDERS: DurableObjectNamespace<HostOrders>;
   CONTROL_PLANE: Fetcher;
   EDGE_GUARD: RateLimit;
 }
 
 const CHANNEL_PATH = /^\/v1\/hosts\/([^/]+)\/channel$/;
+const ORDERS_PATH = /^\/v1\/hosts\/([^/]+)\/orders$/;
 const CONTROL_PLANE_CALLS: ReadonlySet<string> = new Set(["POST /v1/hosts/enrol", "GET /v1/releases/current"]);
 const GUARD_WINDOW_SECONDS = 60;
-
-const problem = (status: number, body: z.infer<typeof ProblemSchema>, headers: Record<string, string> = {}): Response =>
-  Response.json(body, { status, headers: { "cache-control": "no-store", ...headers } });
 
 const targetOf = (request: Request, path: string, env: Env): Pick<Fetcher, "fetch"> | null => {
   if (CONTROL_PLANE_CALLS.has(`${request.method} ${path}`)) return env.CONTROL_PLANE;
   const hostId = CHANNEL_PATH.exec(path)?.[1];
   if (request.method !== "GET" || hostId === undefined) return null;
   return env.HOST.get(env.HOST.idFromName(hostId));
+};
+
+const openOrders = async (request: Request, env: Env, hostId: string): Promise<Response> => {
+  const signed = await signIn(env, request, hostId, "");
+  return signed.ok ? env.HOST_ORDERS.getByName(hostId).fetch(request) : signed.refusal;
 };
 
 export default {
@@ -37,6 +44,8 @@ export default {
       );
     }
     const path = new URL(request.url).pathname;
+    const ordersOf = request.method === "GET" ? ORDERS_PATH.exec(path)?.[1] : undefined;
+    if (ordersOf !== undefined) return openOrders(request, env, ordersOf);
     const target = targetOf(request, path, env);
     if (target === null) {
       return problem(404, {
