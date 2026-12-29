@@ -64,7 +64,8 @@ import { absentKey, keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import { causeOf } from "./problems.ts";
 import { readPrompts } from "./prompt-answers.ts";
-import type { PromptText } from "./prompts.ts";
+import { textsInRows } from "./prompt-moves.ts";
+import { type PromptText, storePrompt } from "./prompts.ts";
 import {
   type Boot,
   closeRun,
@@ -245,6 +246,8 @@ const toPersona = (
 type SecretSetRow = typeof tenantSchema.secretSets.$inferSelect;
 
 const RESET_INTERVAL_MS = 5_000;
+const PROMPT_MOVE_DUE = "promptMoveDue";
+const PROMPT_MOVE_SECONDS = 60;
 
 export class Tenant extends TenantSmartSubscriptions implements TenantWork, TenantHosts {
   private readonly tenantDb: DurableDb<typeof tenantSchema>;
@@ -252,6 +255,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   private readonly greetings = new Map<string, string>();
   private readonly telemetry = new HostTelemetry(this.env, this.ctx.storage, { getByName: () => this });
   private readonly opened: Promise<void>;
+  private startsPromptMove = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -594,6 +598,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     this.noteSchedules(this.tenantName());
     this.noteKeyReads();
     this.judgeAllDue();
+    this.ctx.storage.kv.put(PROMPT_MOVE_DUE, true);
     this.clock.handOverBy(this.env.CF_VERSION_METADATA.id);
   }
 
@@ -794,6 +799,42 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     await this.deleteSnapshotObjects(storageKey);
   }
 
+  movePrompts(afterTurnId: string): Promise<string | null> {
+    return this.serveWork("movePrompts", async () => {
+      const tenantId = this.tenantName();
+      const texts = textsInRows(this.tenantDb, tenantId, afterTurnId);
+      await Promise.all(texts.map(({ storageKey, text }) => storePrompt(this.env.STORE, storageKey, text)));
+      while (this.deleting.size > 0) await Promise.allSettled(this.deleting.values());
+      const unowned = texts.filter(({ empty }) => empty().length === 0);
+      this.dropPrompts(unowned.map(({ storageKey }) => storageKey));
+      if (texts.length > 0) return texts.at(-1)?.turnId ?? afterTurnId;
+      if (afterTurnId !== "") return "";
+      console.log(
+        `PromptsMoved: tenant ${tenantId} keeps every prompt of an ended turn, steer, trigger and subscription in a file`,
+      );
+      return null;
+    });
+  }
+
+  private startPromptMove(tenantId: string): void {
+    const { kv } = this.ctx.storage;
+    if (this.startsPromptMove || kv.get(PROMPT_MOVE_DUE) === undefined) return;
+    this.startsPromptMove = true;
+    const first = { body: { tenantId, afterTurnId: "" }, delaySeconds: PROMPT_MOVE_SECONDS };
+    const sent = within(SEND_TIMEOUT_MS, "the archive queue", this.env.SESSION_ARCHIVE.sendBatch([first]))
+      .then(() => {
+        kv.delete(PROMPT_MOVE_DUE);
+      })
+      .catch((error: unknown) => {
+        console.error(`PromptMoveUnsent: tenant ${tenantId} sends it at its next call: ${errorOf(error).message}`);
+      });
+    this.ctx.waitUntil(
+      sent.finally(() => {
+        this.startsPromptMove = false;
+      }),
+    );
+  }
+
   private async finish(): Promise<void> {
     const tenantId = this.tenantName();
     const sender = requestHost();
@@ -802,6 +843,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     await told;
     await (sender === undefined ? this.offerDue(tenantId) : this.releaseRooms(tenantId));
     this.wakeEvents();
+    this.startPromptMove(tenantId);
     await Promise.all([
       this.clock.tell(this.env.CLOCK, tenantId).finally(() => this.work.send(this.env, tenantId)),
       this.sendDeletions(tenantId),

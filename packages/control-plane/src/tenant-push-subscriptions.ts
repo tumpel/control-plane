@@ -5,7 +5,7 @@ import {
   PushSubscriptionSchema,
   TenantEventSchema,
 } from "@tumpel/schemas";
-import { and, desc, eq, exists, inArray, isNull, ne, notExists, sql as sqlExpression } from "drizzle-orm";
+import { and, desc, eq, exists, isNull, sql as sqlExpression } from "drizzle-orm";
 import { v5 as uuidV5 } from "uuid";
 import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
@@ -58,15 +58,7 @@ const isPushed = <E extends { event: string }>(event: E): event is Extract<E, Pu
 
 const PUSH_SUBSCRIPTION_NAMESPACE = uuidV5("tumpel:push-subscription", uuidV5.URL);
 const PUSH_TTL_SECONDS = 86_400;
-const {
-  pushDeliveries,
-  pushDeliveryFailures,
-  pushEventDeliveries,
-  pushEvents,
-  pushSubscriptionEvents,
-  pushSubscriptionRetirements,
-  pushSubscriptions,
-} = tenantSchema;
+const { pushDeliveryFailures, pushSubscriptionEvents, pushSubscriptionRetirements, pushSubscriptions } = tenantSchema;
 type TenantDb = DurableDb<typeof tenantSchema>;
 const retiredAt = sqlExpression<
   number | null
@@ -111,35 +103,6 @@ const insertFailure = (
 
 const logFailure = ({ pushSubscriptionId, eventId }: FailedPush, detail: string): void =>
   console.error(`PushDeliveryFailed: push subscription ${pushSubscriptionId} dropped event ${eventId}: ${detail}`);
-
-const dropDeviceDeliveries = (db: TenantDb, pushSubscriptionId: string): void => {
-  db.delete(pushEvents)
-    .where(
-      and(
-        inArray(
-          pushEvents.eventId,
-          db
-            .select({ eventId: pushEventDeliveries.eventId })
-            .from(pushEventDeliveries)
-            .where(eq(pushEventDeliveries.pushSubscriptionId, pushSubscriptionId)),
-        ),
-        notExists(
-          db
-            .select({ eventId: pushEventDeliveries.eventId })
-            .from(pushEventDeliveries)
-            .where(
-              and(
-                eq(pushEventDeliveries.eventId, pushEvents.eventId),
-                ne(pushEventDeliveries.pushSubscriptionId, pushSubscriptionId),
-              ),
-            ),
-        ),
-      ),
-    )
-    .run();
-  db.delete(pushEventDeliveries).where(eq(pushEventDeliveries.pushSubscriptionId, pushSubscriptionId)).run();
-  db.delete(pushDeliveries).where(eq(pushDeliveries.pushSubscriptionId, pushSubscriptionId)).run();
-};
 
 export const importP256dh = (p256dh: string): Promise<CryptoKey> =>
   crypto.subtle.importKey(
@@ -314,11 +277,6 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       ? existing.authSealed
       : await seal(dataKey, create.keys.auth, authContext(pushSubscriptionId));
     this.records.transaction(() => {
-      const previous = db
-        .select({ principalId: tenantSchema.pushSubscriptions.principalId })
-        .from(tenantSchema.pushSubscriptions)
-        .where(eq(tenantSchema.pushSubscriptions.pushSubscriptionId, pushSubscriptionId))
-        .get();
       const registration = { principalId, p256dh: create.keys.p256dh, authSealed, createdAt: now };
       db.insert(pushSubscriptions)
         .values({ pushSubscriptionId, endpoint: create.endpoint, ...registration })
@@ -328,9 +286,6 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         .where(eq(pushSubscriptionRetirements.pushSubscriptionId, pushSubscriptionId))
         .run();
       db.delete(pushDeliveryFailures).where(eq(pushDeliveryFailures.pushSubscriptionId, pushSubscriptionId)).run();
-      if (previous !== undefined && previous.principalId !== principalId) {
-        dropDeviceDeliveries(db, pushSubscriptionId);
-      }
       db.delete(pushSubscriptionEvents).where(eq(pushSubscriptionEvents.pushSubscriptionId, pushSubscriptionId)).run();
       for (const event of new Set([...create.events, "SubscriptionPaused", "SubscriptionEnded"])) {
         db.insert(pushSubscriptionEvents).values({ pushSubscriptionId, event }).run();
@@ -353,7 +308,6 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         )
         .get();
       if (owned === undefined) return false;
-      dropDeviceDeliveries(db, pushSubscriptionId);
       db.delete(pushSubscriptions).where(eq(pushSubscriptions.pushSubscriptionId, pushSubscriptionId)).run();
       return true;
     });

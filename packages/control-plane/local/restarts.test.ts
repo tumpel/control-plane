@@ -109,7 +109,9 @@ for (const waits of ["prompt", "start"] as const) {
     await assert.rejects(channel().send(report), /messages got 5/);
     line.answers = true;
     await restartWhenAsked(() => channel().send(report));
+    line.reads = 0;
     await channel().send(report);
+    assert.equal(line.reads, 1);
     const { reason, prompt } = await turnOf(turnId);
     assert.deepEqual([reason, prompt], ["StorageFailed", waits === "prompt" ? "later" : "prompt"]);
   });

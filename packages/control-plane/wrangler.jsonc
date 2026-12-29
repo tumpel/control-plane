@@ -101,7 +101,8 @@
     { "tag": "v4", "new_sqlite_classes": ["TenantMetrics"] },
     { "tag": "v5", "new_sqlite_classes": ["EventChannel"] },
     { "tag": "v6", "new_sqlite_classes": ["WebhookSender"] },
-    { "tag": "v7", "deleted_classes": ["SessionTimer"] }
+    { "tag": "v7", "deleted_classes": ["SessionTimer"] },
+    { "tag": "v8", "deleted_classes": ["HostChannel", "WebhookSender"] }
   ],
   "rules": [{ "type": "Text", "globs": ["**/*.sql", "**/*.css", "**/*.sh", "**/*.jsonc"], "fallthrough": true }],
   "env": {
@@ -201,7 +202,8 @@
         { "tag": "v4", "new_sqlite_classes": ["TenantMetrics"] },
         { "tag": "v5", "new_sqlite_classes": ["EventChannel"] },
         { "tag": "v6", "new_sqlite_classes": ["WebhookSender"] },
-        { "tag": "v7", "deleted_classes": ["SessionTimer"] }
+        { "tag": "v7", "deleted_classes": ["SessionTimer"] },
+        { "tag": "v8", "deleted_classes": ["HostChannel", "WebhookSender"] }
       ]
     }
   }

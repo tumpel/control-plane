@@ -1,4 +1,3 @@
-import { DurableObject } from "cloudflare:workers";
 import {
   alreadyApprovedPage,
   type ConsentClient,
@@ -270,7 +269,7 @@ import {
   unreadableSecretSet,
 } from "./secret-members.ts";
 import { SecretSetQuery } from "./secret-set-list.ts";
-import { deleteSnapshots, type SnapshotDeletionMessage } from "./session-archive.ts";
+import { type ArchiveMessage, takeArchiveWork } from "./session-archive.ts";
 import { handleSessions, secretUnionConflict } from "./sessions";
 import { settingsOf } from "./settings";
 import { handleSmartSubscriptions } from "./smart-subscriptions.ts";
@@ -288,9 +287,6 @@ import { personaFiles, repositoryTokenUser } from "./write-checks.ts";
 export { EventChannel } from "./event-channel.ts";
 export { Tenant } from "./tenant";
 export { TenantMetrics } from "./tenant-metrics";
-
-export class HostChannel extends DurableObject {}
-export class WebhookSender extends DurableObject {}
 
 export interface Env extends SignerEnv, MetricSinkEnv, BudgetEnv {
   R2_BUCKET_NAME: string;
@@ -310,7 +306,7 @@ export interface Env extends SignerEnv, MetricSinkEnv, BudgetEnv {
   METRICS_READ_TOKEN?: string;
   STORE: R2Bucket;
   RELEASES: R2Bucket;
-  SESSION_ARCHIVE: Queue<SnapshotDeletionMessage>;
+  SESSION_ARCHIVE: Queue<ArchiveMessage>;
   SESSION_ARCHIVE_QUEUE: string;
   WORK: Queue<WorkMessage>;
   CALLS: Queue<WorkMessage>;
@@ -2461,7 +2457,7 @@ export default {
     }
   },
   async queue(batch, env): Promise<void> {
-    if (batch.queue === env.SESSION_ARCHIVE_QUEUE) return deleteSnapshots(batch, env);
+    if (batch.queue === env.SESSION_ARCHIVE_QUEUE) return takeArchiveWork(batch, env);
     await noticeRelease(
       env,
       batch.messages.map((message) => message.body),

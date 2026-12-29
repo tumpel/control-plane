@@ -30,6 +30,7 @@ type WaitingTurn = Extract<HostMessage, { type: "TurnReady" }>["waiting"][number
 
 export type HostLine = {
   answers: boolean;
+  reads: number;
   refusal?: string;
   refusesStops?: boolean;
   beforeRead?: (() => Promise<void>) | undefined;
@@ -37,10 +38,12 @@ export type HostLine = {
   boxes: Map<string, string>;
 };
 
-export const newLine = (): HostLine => ({ answers: true, turns: new Map(), boxes: new Map() });
+export const newLine = (): HostLine => ({ answers: true, reads: 0, turns: new Map(), boxes: new Map() });
 
-export const answerTo = ({ orderId, order }: Order, { turns, refusal, refusesStops }: HostLine): OrderAnswer => {
+export const answerTo = ({ orderId, order }: Order, line: HostLine): OrderAnswer => {
+  const { turns, refusal, refusesStops } = line;
   if (order.type === "LineRead") {
+    line.reads += 1;
     const waiting = order.turnIds.flatMap((turnId) => turns.get(turnId) ?? []);
     return { type: "LineTurns", orderId, waiting: waiting.map(({ sessionId: _, ...turn }) => turn) };
   }

@@ -13,9 +13,20 @@ export const SnapshotDeletionMessageSchema = z.object({
 });
 export type SnapshotDeletionMessage = z.infer<typeof SnapshotDeletionMessageSchema>;
 
+const PromptMoveSchema = z.object({ tenantId: z.string(), afterTurnId: z.string() });
+export type PromptMove = z.infer<typeof PromptMoveSchema>;
+
+const ArchiveMessageSchema = z.union([SnapshotDeletionMessageSchema, PromptMoveSchema]);
+export type ArchiveMessage = z.infer<typeof ArchiveMessageSchema>;
+
+const movePrompts = async (env: Env, { tenantId, afterTurnId }: PromptMove): Promise<void> => {
+  const next = await env.TENANT.getByName(tenantId).movePrompts(afterTurnId);
+  if (next !== null) await env.SESSION_ARCHIVE.send({ tenantId, afterTurnId: next });
+};
+
 export const queueSnapshotDeletions = async (
   storage: DurableObjectStorage,
-  queue: Queue<SnapshotDeletionMessage>,
+  queue: Queue<ArchiveMessage>,
   tenantId: string,
   now: number,
   dueBy = now,
@@ -41,19 +52,17 @@ export const queueSnapshotDeletions = async (
   }
 };
 
-export const deleteSnapshots = async (batch: MessageBatch, env: Env): Promise<void> => {
+export const takeArchiveWork = async (batch: MessageBatch, env: Env): Promise<void> => {
   for (const message of batch.messages) {
-    const deletion = SnapshotDeletionMessageSchema.parse(message.body);
-    await env.TENANT.getByName(deletion.tenantId)
-      .deleteSnapshot(deletion)
-      .then(
-        () => message.ack(),
-        (error: unknown) => {
-          console.error(
-            `deleting snapshot ${deletion.storageKey} failed on attempt ${message.attempts}, retrying: ${errorOf(error).message}`,
-          );
-          message.retry({ delaySeconds: backoff(60, message.attempts - 1) });
-        },
-      );
+    const work = ArchiveMessageSchema.parse(message.body);
+    const isDeletion = "storageKey" in work;
+    const does = isDeletion ? `deleting snapshot ${work.storageKey}` : `moving the prompts of tenant ${work.tenantId}`;
+    await (isDeletion ? env.TENANT.getByName(work.tenantId).deleteSnapshot(work) : movePrompts(env, work)).then(
+      () => message.ack(),
+      (error: unknown) => {
+        console.error(`${does} failed on attempt ${message.attempts}, retrying: ${errorOf(error).message}`);
+        message.retry({ delaySeconds: backoff(60, message.attempts - 1) });
+      },
+    );
   }
 };

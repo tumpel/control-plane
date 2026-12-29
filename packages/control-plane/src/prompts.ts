@@ -33,6 +33,13 @@ export const putPrompt = async (
   return { prompt: "", goal: undefined };
 };
 
+export const storePrompt = async (store: R2Bucket, storageKey: string, text: PromptText): Promise<void> => {
+  await putPrompt(store, storageKey, text);
+  const { prompt, goal } = await promptText(store, storageKey, { prompt: "" });
+  if (prompt !== text.prompt || goal !== text.goal)
+    throw new Error(`prompt file ${storageKey} does not read back as its row`);
+};
+
 export const shownText = (prompt: string, promptFile: string): Shown =>
   prompt === "" ? { prompt: promptFile, promptFile } : { prompt };
 
