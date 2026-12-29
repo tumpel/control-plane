@@ -4,11 +4,11 @@
 | Author | Matthijs van Henten |
 | Date | 2026-12-28 |
 | Reviewers | Matthijs van Henten |
-| Related | [Tenets](../adr/000-tenets.md), [ADR 003](../adr/003-host-channel-dials-out-provider-agnostic.md), [ADR 010](../adr/010-bulk-data-out-of-the-database.md), [ADR 012](../adr/012-conditions-judged-after-a-turn.md), [RFC Session Lifecycle](RFC-Session-Lifecycle.md), [RFC Rate Limiting](RFC-Rate-Limiting.md) |
+| Related | [Tenets](../adr/000-tenets.md), [ADR 003](../adr/003-host-channel-dials-out-provider-agnostic.md), [ADR 010](../adr/010-bulk-data-out-of-the-database.md), [ADR 012](../adr/012-conditions-judged-after-a-turn.md), [RFC Supervisor API](RFC-Supervisor-API.md), [RFC Session Lifecycle](RFC-Session-Lifecycle.md), [RFC Rate Limiting](RFC-Rate-Limiting.md) |
 
 ## Status
 
-Draft, for review by Matthijs van Henten.
+Draft, for review.
 
 ## Context
 
@@ -50,33 +50,30 @@ The parts talk through contracts written in TypeSpec. Each part does one thing, 
 - FR-2. A start, a steer or a stop has its answer within three seconds, counted from the person's request. After three seconds the request fails with one message.
 - FR-3. A turn that a host has taken runs once its session is free and the host has room. A restart of the host keeps its line.
 - FR-4. The turns of one session run in the order they came. Prompts that wait for the same session run as one turn.
-- FR-5. The control plane stores what a host sends before it answers "stored". A message that arrives twice counts once.
-- FR-6. A turn reads Completed once all its transcript lines and the snapshot after it are stored.
-- FR-7. Every listener hears about the end of a turn separately. A listener is a session, a webhook, a device or a judge. A session that set conditions on the turn hears after the judge, as [ADR 012](../adr/012-conditions-judged-after-a-turn.md) describes.
-- FR-8. Scheduled work starts at its time or shortly after. When Tumpel was down at that time, the work starts once afterwards.
-- FR-9. A person can read a transcript from any point, also while the turn runs.
-- FR-10. A person can read and stop a turn that waits.
+- FR-5. A turn reads Completed once all its transcript lines and the snapshot after it are stored.
+- FR-6. Every listener hears about the end of a turn separately. A listener is a session, a webhook, a device or a judge. A session that set conditions on the turn hears after the judge, as [ADR 012](../adr/012-conditions-judged-after-a-turn.md) describes.
+- FR-7. Scheduled work starts at its time or shortly after. When Tumpel was down at that time, the work starts once afterwards.
+- FR-8. A person can read a transcript from any point, also while the turn runs.
+- FR-9. A person can read and stop a turn that waits.
 
 ## Non-functional requirements
 
 - NFR-1. Every call has a timeout.
-- NFR-2. Every retry waits a growing, random delay and stops after ten tries. A host never gives up on its connection.
+- NFR-2. Every retry waits a growing, random delay and stops after ten tries. Only a host's connection is tried until it works.
 - NFR-3. Each handler does one thing.
-- NFR-4. Any copy of the supervisor API can answer any request. Everything it must remember is in storage.
-- NFR-5. The database holds a fixed, small number of rows for each host, session and turn (tenet 10).
-- NFR-6. The sign-in of hosts and the sign-in of people have separate code.
-- NFR-7. Every contract is written in TypeSpec, in Tumpel's own words (tenet 5).
-- NFR-8. The host keeps the order of its line. The control plane makes every decision about a turn (tenet 2).
-- NFR-9. A host can change only what is its own: its boxes, and the turns it runs with their transcript lines and snapshots.
+- NFR-4. The database holds a fixed, small number of rows for each host, session and turn (tenet 10).
+- NFR-5. Every contract is written in TypeSpec, in Tumpel's own words (tenet 5).
+- NFR-6. The host keeps the order of its line. The control plane makes every decision about a turn (tenet 2).
 
 ## Operational requirements
 
-- OR-1. Work that fails its last try is set aside with its reason, and the operator finds it there (BR-3).
-- OR-2. A tenant's Owner enrols a host with a one-time token, and can revoke the host.
-- OR-3. A developer starts every part on one machine with one command, behind the same contracts (BR-5).
+- OR-1. A developer starts every part on one machine with one command, behind the same contracts (BR-5).
+
+[RFC Supervisor API](RFC-Supervisor-API.md) says how an Owner enrols and revokes a host, and what an operator sees of each queue.
 
 ## Out of scope
 
+- What a host and the supervisor API say to each other. [RFC Supervisor API](RFC-Supervisor-API.md) describes it.
 - How a box and its snapshots work.
 - The timeouts of a session at rest. [RFC Session Lifecycle](RFC-Session-Lifecycle.md) sets them.
 - Rates and budgets. [RFC Rate Limiting](RFC-Rate-Limiting.md) sets them.
@@ -111,28 +108,7 @@ Every request is finished when its answer goes out. A failure gives one message,
 
 ### The supervisor API
 
-Only hosts use this API, and it is the only one they use. It is stateless. For each request it checks which host calls and what that host may do. It has the fact stored at once, and the work that follows goes on the queue. The host opens every connection itself, and needs only a way out to the internet.
-
-| A host sends | It gets back |
-| --- | --- |
-| its one-time token, to enrol | its identity |
-| a report, every ten seconds | the boxes it must hold, open orders about boxes, the current release |
-| a message, such as transcript lines or the end of a turn | "stored", and what to do next |
-| a request for its orders | a connection on which each order arrives |
-
-Once enrolled, the host signs every request with a private key that stays on the host, and Tumpel holds the public key. When a copy of the API restarts in the middle of a turn, the host sends its request again.
-
-### What a host sends
-
-The supervisor API writes transcript lines to files itself. Before it does, it checks in the database that the turn runs on the host that signed the request, for the tenant of that host. It refuses the lines of any other turn and stores nothing of them. It passes every other message to the tenant object, which makes the same check. Every message says which turn, transcript line, snapshot or box it is about.
-
-A host keeps a message on its disk until it hears "stored". After ten tries without an answer it treats its connection as lost, opens a new one and starts again. So no transcript line, end of a turn or snapshot gets lost. A host is connected while its reports are answered and its connection for orders is open. It sends the messages of one session one after another, and sessions run side by side. A host is online when Tumpel heard from it in the last thirty seconds.
-
-### Orders to a host
-
-An order tells a host what to do, such as start a turn or remove a box. For each host, one small object holds the connection for its orders. It passes an order on, waits for the answer and stores nothing.
-
-When that connection is missing, a start or a steer fails for the person at once, and so does a stop of a turn that runs. A turn that waits can be stopped without its host. An order about a box follows from what is stored, so the answer to each report repeats it until the host has done it.
+Only hosts use this API. [RFC Supervisor API](RFC-Supervisor-API.md) describes the principles behind it, what a host sends, how it signs, and how its orders reach it.
 
 ### The internal contracts
 
@@ -249,7 +225,7 @@ sequenceDiagram
 
 When three seconds pass without an answer, the person reads that the start failed. That turn never runs, because the control plane says no to a turn it doesn't know.
 
-When the host hears nothing after "may it run?", it asks again, ten times at most. Then it also treats its connection as lost, opens a new one and starts again. The turn stays in the line until the host has an answer. A turn starts once, also when the host asks again. When every host is offline, the start fails at once and says so.
+The turn stays in the line until the host has an answer to "may it run?". A turn starts once, also when the host asks again. When every host is offline, the start fails at once and says so.
 
 ### Steering
 
@@ -261,6 +237,7 @@ sequenceDiagram
   participant S as Supervisor<br/>API
   participant H as Host
   P->>T: steer
+  Note over T: store: Pending
   T->>S: order: steer
   S->>H: order: steer
   Note over H: hand to the agent
@@ -271,7 +248,7 @@ sequenceDiagram
   S->>T: store: Delivered
 ```
 
-"Taken" means that the host has the steer. The steer reads Delivered once the agent has read it. The host refuses a steer when the turn has ended or when the agent takes no steers, and the person reads that reason. Stopping a turn that runs goes the same way.
+"Taken" means that the host has the steer. The steer reads Delivered once the agent has read it. When the host gives no answer in time, the person hears that the steer can still arrive, and the list of steers shows what became of it. The host refuses a steer when the turn has ended or when the agent takes no steers, and the person reads that reason. An order to stop a running turn travels the same way.
 
 ### The end of a turn
 
@@ -297,8 +274,6 @@ sequenceDiagram
 ```
 
 The host sends the number of the last transcript line, here 812. When the row knows fewer lines, some are missing, and the turn fails with that reason. When the snapshot can't be stored, the turn fails with that reason too. The work stays in the box until a later snapshot holds it.
-
-The work for the listeners is on the queue before the host hears "stored". When the queue refuses it, the host sends its message again, and the work goes on the queue then.
 
 Everybody who watches the turn gets each batch of transcript lines live. A batch says where in the transcript it belongs. A viewer who missed one reads the transcript from where they stopped.
 
@@ -342,10 +317,6 @@ Each waiting turn gets a no and reads Failed. Its prompt is stored as a file.
 
 It stays on the host that took it. A person can stop it at any time and send the prompt again.
 
-### What happens when the time on a host is wrong?
-
-Its requests are refused with that reason, because a signature is valid for five minutes. The host goes on once its time is right.
-
 ### Where do I see what waits?
 
 A waiting turn is in the list of turns, with its host. The clock lists its schedules by tenant.
@@ -362,81 +333,7 @@ A waiting turn is in the list of turns, with its host. The clock lists its sched
 | The central database | D1 |
 | Files | R2 |
 
-## Appendix: Contracts in TypeSpec
-
-What an enrolled host can ask of the supervisor API:
-
-```typespec
-@route("/v1/hosts/{hostId}")
-interface HostRequests {
-  @route("/heartbeat")
-  @post heartbeat(
-    ...HostPath,
-    ...SignedByHost,
-    @bodyRoot body: HostReport,
-  ): HostStanding | ProblemResponse;
-
-  @route("/messages")
-  @post message(
-    ...HostPath,
-    ...SignedByHost,
-    @body body: HostMessage,
-  ): MessageStored | MessageStoredWithReply | ProblemResponse;
-
-  @route("/orders")
-  @get orders(
-    ...HostPath,
-    ...SignedByHost,
-  ): ChannelUpgrade | ProblemResponse;
-}
-
-model SignedByHost {
-  @header("Tumpel-Signed-At")
-  signedAt: offsetDateTime;
-
-  @doc("Ed25519, over the method, path, time and body.")
-  @header("Tumpel-Signature")
-  signature: Token;
-}
-
-@doc("The host has nothing to do next.")
-model MessageStored {
-  type: "MessageStored";
-}
-
-@doc("reply is what the host does next.")
-model MessageStoredWithReply {
-  type: "MessageStoredWithReply";
-  reply: ControlMessage;
-}
-```
-
-How the control plane gives an order. The caller passes a `HostOrder`, and the parts in between hand it on unread:
-
-```typespec
-interface HostOrders {
-  @doc("Waits until answerBy, three seconds after the person's request, and tries once.")
-  order(hostId: EntityId, order: unknown, answerBy: utcDateTime):
-    | OrderTaken
-    | LineTurns
-    | OrderRefused
-    | OrderUnanswered;
-}
-
-model OrderTaken {
-  type: "OrderTaken";
-  orderId: EntityId;
-}
-
-@doc("The prompts that were asked for and still wait.")
-model LineTurns {
-  type: "LineTurns";
-  orderId: EntityId;
-  @maxItems(100) waiting: WaitingTurn[];
-}
-```
-
-One message on the queue:
+## Appendix: The queue's contract in TypeSpec
 
 ```typespec
 @doc("The same workId is the same work.")

@@ -1,6 +1,6 @@
 # Agent rules
 
-Read `doc/adr/000-tenets.md` first. Its tenets bind every change. Tenet 1, fail fast, is the primary tenet.
+Read `doc/adr/000-tenets.md` first. Its tenets bind every change. Tenet 0, build only what Tumpel has to own, goes before all others. Tenet 1, fail fast, follows it.
 
 Always follow `rules/errors.md`, `rules/coding-standards.md` and `rules/architecture.md`.
 
