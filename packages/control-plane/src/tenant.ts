@@ -1013,7 +1013,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     await this.deleteSnapshotObjects(storageKey);
   }
 
-  protected override async finish(): Promise<void> {
+  private async finish(): Promise<void> {
     const tenantId = this.tenantName();
     await this.tellHosts();
     await this.answerReadies(tenantId);

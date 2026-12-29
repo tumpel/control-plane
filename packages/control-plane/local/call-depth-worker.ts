@@ -122,6 +122,7 @@ export class Tenant extends LiveTenant {
   private readonly requests = new OpenRequests();
   private readonly handling = new Set<Promise<unknown>>();
   private queued: WorkMessage[] = [];
+  private heard: string[] = [];
   private failure: Failure | null = null;
   private failures = 0;
   private resets: Reset | null = null;
@@ -217,6 +218,15 @@ export class Tenant extends LiveTenant {
     const { queued } = this;
     this.queued = [];
     return queued;
+  }
+
+  override hostSent(...input: Parameters<LiveTenant["hostSent"]>): ReturnType<LiveTenant["hostSent"]> {
+    this.heard.push((input[2] as { type: string }).type);
+    return super.hostSent(...input);
+  }
+
+  takeHeard(): string[] {
+    return this.heard.splice(0);
   }
 
   takeListed(): string[] {
