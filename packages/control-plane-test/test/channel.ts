@@ -43,7 +43,7 @@ export const answerTo = ({ orderId, order }: Order, { turns, refusal, refusesSto
     const waiting = order.turnIds.flatMap((turnId) => turns.get(turnId) ?? []);
     return { type: "LineTurns", orderId, waiting: waiting.map(({ sessionId: _, ...turn }) => turn) };
   }
-  if (order.type === "TurnStart" && refusal !== undefined)
+  if ((order.type === "TurnStart" || order.type === "TurnSteer") && refusal !== undefined)
     return { type: "OrderRefused", orderId, reason: "LineNotStored", detail: refusal };
   if (order.type === "TurnStart") {
     const { turnId, sessionId, prompt, goal } = order;

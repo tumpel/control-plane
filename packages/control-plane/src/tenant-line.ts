@@ -101,13 +101,11 @@ export class HostLine {
     order: HostOrder,
     since: number,
     store: () => Stored,
-    storeSilent: () => void = () => undefined,
   ): Promise<Given<Stored>> {
-    const stored = this.order(hostId, order, since).then((answer): Given<Stored> => {
-      if (answer.type === "OrderTaken") return { kind: "Taken", stored: store() };
-      if (answer.type === "OrderUnanswered") storeSilent();
-      return { kind: "Unanswered", answer };
-    });
+    const stored = this.order(hostId, order, since).then(
+      (answer): Given<Stored> =>
+        answer.type === "OrderTaken" ? { kind: "Taken", stored: store() } : { kind: "Unanswered", answer },
+    );
     this.storing.set(id, stored);
     return stored.finally(() => this.storing.delete(id));
   }

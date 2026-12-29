@@ -996,6 +996,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
         reportedHealth: report.health ?? "Healthy",
         reportedHealthDetail: report.healthDetail,
       });
+      await this.pushSteersOn(hostId);
     });
     const { stored, memory } = splitTurnMemory(report.telemetry);
     if (memory.length > 0) recordTurnMemory(this.tenantDb, hostId, memory);

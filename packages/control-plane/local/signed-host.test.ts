@@ -375,3 +375,17 @@ test("a host that goes back to its channel and signs again gets each start where
     assert.equal((await goTurn(host, sessionId)).sessionId, sessionId);
   }
 });
+
+test("a steer that a host without its orders socket misses reaches it with the same id once the socket is open again", async () => {
+  const { dial, connect, startNow, call } = await openSigned("resteered");
+  const host = await dial();
+  const { turnId } = await goTurn(host, (await startNow()).sessionId);
+  host.close();
+  const sent = await call("steerTurn", { turnId, steer: { prompt: "left" }, now: Date.now() });
+  const back = await connect("resteered", [turnId], 0, SIGNED);
+  const { steerId, prompt } = await back.next("TurnSteer");
+  assert.equal(prompt, "left");
+  assert.deepEqual(sent, { sent: { kind: "HostSilent", host: "resteered", steerId } });
+  await back.send({ type: "TurnSteerDelivered", turnId, steerId });
+  assert.partialDeepStrictEqual(await call("listSteers", { turnId }), { steers: [{ steerId, state: "Delivered" }] });
+});

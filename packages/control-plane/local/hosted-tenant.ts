@@ -110,6 +110,7 @@ const SIGNED_HOSTS = [
   "waited",
   "restarted",
   "switches",
+  "resteered",
   "signs",
   ...REVOKED_HOSTS,
 ];

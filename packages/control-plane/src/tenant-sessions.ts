@@ -65,6 +65,7 @@ import type {
   HostDiskFree,
   HostMessage,
   HostReportedHealth,
+  OrderAnswer,
   PersonaFileDownload,
   PreparedClaudeSetup,
   PreparedOffer,
@@ -330,6 +331,7 @@ import {
   tellFollowers,
   transcriptOf,
 } from "./turn-transcripts.ts";
+import type { OrderUnanswered } from "./work.ts";
 
 export type Session = z.infer<typeof SessionSchema>;
 export type Turn = z.infer<typeof TurnSchema>;
@@ -765,6 +767,14 @@ type Handoff = { hostId: string; offer: StoredTurnOffer };
 type TurnHandoff = Handoff & { type: "TurnHandoff" };
 type StaleHosts = ReadonlyMap<string, number>;
 const NONE_STALE: StaleHosts = new Map();
+const hasEnded = ({ state }: { state: string }): boolean => state !== "Running" && state !== "Offered";
+const orderRefusal = (
+  answer: OrderAnswer | OrderUnanswered | null,
+): Extract<SteerSent, { kind: "NotRunning" | "Unsupported" }> | null => {
+  if (answer?.type !== "OrderRefused") return null;
+  if (answer.reason === "NotRunning") return { kind: "NotRunning", state: "Running" };
+  return { kind: "Unsupported", detail: answer.detail };
+};
 type ColdSessionState = "Stopped" | "Suspended" | "Archived";
 
 type Placed = Pick<SessionRow, "host_id" | "box_id">;
@@ -3203,13 +3213,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
     if (holds !== null && !this.signsRequests(hostId)) {
       await this.channel(hostId).welcome(holds, await this.welcomeOrders(hostId, holds));
-      const steered = this.inFlightOn(hostId).filter(
-        (turn) => turn.state === "Running" && (turn.takes_steers || this.speaksLine(hostId)),
-      );
-      await this.pushSteers(
-        hostId,
-        steered.map((turn) => turn.turn_id),
-      );
+      await this.pushSteersOn(hostId);
     }
 
     const sent = this.inFlightOn(hostId).filter(
@@ -5492,31 +5496,29 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const late = this.steerRefusal(tenantId, turnId);
     if (late !== null) return late;
     const running = this.presentTurnRow(turnId);
-    const steerId = newId();
-    if (this.keepsLine(running.host_id)) {
-      const order = { type: "TurnSteer" as const, turnId, steerId, prompt };
-      const store = () => this.storeSteer(turnId, steerId, prompt, now);
-      const ended = () => this.steerRefusal(tenantId, turnId, NONE_STALE);
-      const given = await this.line.give(steerId, running.host_id, order, now, store, () => {
-        if (ended() === null) store();
-      });
-      if (given.kind === "Taken") return { kind: "Sent", steer: given.stored };
-      if (given.answer.type === "OrderRefused" && given.answer.reason === "NotRunning")
-        return { kind: "NotRunning", state: "Running" };
-      if (given.answer.type === "OrderRefused") return { kind: "Unsupported", detail: given.answer.detail };
-      return ended() ?? { kind: "HostSilent", host: await this.hostName(tenantId, running.host_id), steerId };
-    }
-    if (!running.takes_steers)
+    const hostId = running.host_id;
+    const lined = this.keepsLine(hostId);
+    if (!lined && !running.takes_steers)
       return {
         kind: "Unsupported",
         detail: `turn ${turnId} runs in a box that takes no steer`,
       };
-    const steer = this.storeSteer(turnId, steerId, prompt, now);
-    await this.pushSteers(running.host_id, [turnId]);
-    return { kind: "Sent", steer };
+    const steerId = this.storeSteer(turnId, prompt, now);
+    const answer = lined ? await this.line.order(hostId, { type: "TurnSteer", turnId, steerId, prompt }, now) : null;
+    if (answer === null) await this.pushSteers(hostId, [turnId]);
+    const steer = this.steerOf(turnId, steerId);
+    if (steer === null) return { kind: "NotFound" };
+    if (steer.state === "Delivered") return { kind: "Sent", steer };
+    const missed = this.steerRefusal(tenantId, turnId, NONE_STALE) ?? orderRefusal(answer);
+    if (missed !== null) {
+      if (steer.state === "Pending") this.dropSteer(turnId, steerId);
+      return missed;
+    }
+    if (answer?.type !== "OrderUnanswered") return { kind: "Sent", steer };
+    return { kind: "HostSilent", host: await this.hostName(tenantId, hostId), steerId };
   }
 
-  private storeSteer(turnId: string, steerId: string, prompt: string, now: number): Steer {
+  private storeSteer(turnId: string, prompt: string, now: number): string {
     const { turnSteers: steers } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const newest = db
@@ -5525,8 +5527,37 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .where(eq(steers.turnId, turnId))
       .get();
     const createdAt = Math.max(now, (newest?.createdAt ?? 0) + 1);
+    const steerId = newId();
     db.insert(steers).values({ steerId, turnId, prompt, createdAt, delivered: 0 }).run();
-    return { steerId, turnId, prompt, state: "Pending", createdAt };
+    return steerId;
+  }
+
+  private steerOf(turnId: string, steerId: string): Steer | null {
+    const { turnSteers: steers } = tenantSchema;
+    const row = durableDb(this.ctx.storage, tenantSchema)
+      .select()
+      .from(steers)
+      .where(and(eq(steers.turnId, turnId), eq(steers.steerId, steerId)))
+      .get();
+    return row === undefined ? null : this.steerProjection(turnId, hasEnded(this.presentTurnRow(turnId)))(row);
+  }
+
+  private dropSteer(turnId: string, steerId: string): void {
+    const { turnSteers: steers } = tenantSchema;
+    durableDb(this.ctx.storage, tenantSchema)
+      .delete(steers)
+      .where(and(eq(steers.turnId, turnId), eq(steers.steerId, steerId)))
+      .run();
+  }
+
+  protected pushSteersOn(hostId: string): Promise<void> {
+    const steered = this.inFlightOn(hostId).filter(
+      (turn) => turn.state === "Running" && (turn.takes_steers || this.speaksLine(hostId)),
+    );
+    return this.pushSteers(
+      hostId,
+      steered.map((turn) => turn.turn_id),
+    );
   }
 
   private async pushSteers(hostId: string, turnIds: string[]): Promise<void> {
@@ -5572,7 +5603,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }: TenantInput<"listSteers">): TenantResult<"listSteers"> {
     const turn = this.getTurn(tenantId, turnId);
     if (turn === null) return { steers: this.queuedOwner(turnId) === null ? null : [], nextCursor: null };
-    const ended = turn.state !== "Running" && turn.state !== "Offered";
+    const ended = hasEnded(turn);
     const steerOf = this.steerProjection(turnId, ended);
     const { turnSteers: steers } = tenantSchema;
     const inState =
@@ -7328,7 +7359,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const offered = this.offeredTurn(hostId, message);
       return offered.type === "Refused" ? offered : this.restoreChunks(tenantId, message);
     }
-    if (message.type === "TurnSteerDelivered") await this.line.stored([message.steerId]);
     if ((message.type === "TurnComplete" || message.type === "TurnFailed") && message.credentialFile !== undefined) {
       const offered = this.offeredTurn(hostId, message);
       if (offered.type === "Refused") return offered;
