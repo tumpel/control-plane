@@ -81,6 +81,7 @@ import {
 } from "./limits.ts";
 import { meteredState } from "./metered-state.ts";
 import { writeRateRefused } from "./metrics-sink.ts";
+import { type CopyTurn, endedAfter, type OldTurn, type OldTurns, oldTurnAfter } from "./old-transcripts.ts";
 import { labelRows, reportingRows } from "./operation-rows.ts";
 import { absentKey, keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
@@ -167,6 +168,7 @@ import {
   SESSION_TAG_LIMIT,
   type SendRefusedBy,
   type SentBy,
+  type SessionDeleted,
   sealContext,
   type TurnSend,
 } from "./tenant-sessions";
@@ -294,13 +296,15 @@ const toPersona = (
 type SecretSetRow = typeof tenantSchema.secretSets.$inferSelect;
 
 const USAGE_KEY = "usage";
+const COPYING_KEY = "copyingOldTurns";
+const GIVEN_UP = "givenUpCopy/";
 const RESET_INTERVAL_MS = 5_000;
 const FromHostSchema = z.object({ hostId: z.string() });
 
 type ClientRate = { kind: RateLimitKind; client: LimitClient; use: RateUse };
 type RatedCall = Pick<TenantInput<"admit">, "call" | "kind" | "budgets" | "now">;
 
-export class Tenant extends TenantSmartSubscriptions implements TenantWork, TenantHosts {
+export class Tenant extends TenantSmartSubscriptions implements TenantWork, TenantHosts, OldTurns {
   private readonly cursors: { readonly rowsRead: number; readonly rowsWritten: number }[];
   private readonly tenantDb: DurableDb<typeof tenantSchema>;
   private savedUsage: SavedCounter[] = [];
@@ -901,6 +905,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     for (const hostId of this.work.movedHosts()) this.handOverHost(hostId);
     if (this.clock.keepsHostless()) this.handOverHostless(this.tenantName());
     this.judgeAllDue();
+    this.startCopy();
     this.clock.handOverBy(this.env.CF_VERSION_METADATA.id);
   }
 
@@ -1090,6 +1095,77 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     });
   }
 
+  private copying(): CopyTurn | undefined {
+    return this.ctx.storage.kv.get<CopyTurn>(COPYING_KEY);
+  }
+
+  private startCopy(): void {
+    const copy = this.copying();
+    if (copy || endedAfter(this.ctx.storage, "", 1).length > 0) this.queueCopy(copy?.turn ?? null);
+  }
+
+  private queueCopy(turn: OldTurn | null): void {
+    const copy: CopyTurn = { type: "CopyTurn", run: this.env.CF_VERSION_METADATA.id, turn };
+    this.ctx.storage.kv.put<CopyTurn>(COPYING_KEY, copy);
+    this.work.addCopy(`${copy.run}/${turn?.turnId ?? ""}`, copy);
+  }
+
+  async oldTurnCopied(copy: CopyTurn, givesUp: boolean): Promise<void> {
+    await this.serveWork("oldTurnCopied", async () => {
+      const tenantId = this.tenantName();
+      const { turn } = copy;
+      if (turn !== null) await this.settleCopy(turn, givesUp);
+      if (this.isNewest(copy)) {
+        const after = (turnId: string): Promise<OldTurn | null> =>
+          oldTurnAfter(this.ctx.storage, this.records, givesUp ? null : this.env.DB, tenantId, turnId);
+        const next = await after(turn?.turnId ?? "");
+        const left = next ?? (await after(""));
+        if (this.isNewest(copy)) this.goOnCopying(tenantId, next, left);
+      }
+      await this.work.sendCopy(this.env, tenantId);
+    });
+  }
+
+  private isNewest({ run, turn }: CopyTurn): boolean {
+    const copy = this.copying();
+    return copy?.run === run && copy.turn?.turnId === turn?.turnId;
+  }
+
+  private async settleCopy(turn: OldTurn, givesUp: boolean): Promise<void> {
+    const { sessionId, turnId } = turn;
+    await this.deleting.get(sessionId)?.catch(() => undefined);
+    if (this.records.session(sessionId) === null) this.queueDiscard(turn);
+    else if (givesUp) this.ctx.storage.kv.put<OldTurn>(`${GIVEN_UP}${sessionId}/${turnId}`, turn);
+  }
+
+  private queueDiscard(turn: OldTurn): void {
+    this.work.addCopy(`discard/${turn.turnId}`, { type: "DiscardCopy", turn });
+  }
+
+  protected override async deleteSession(tenantId: string, sessionId: string, now: number): Promise<SessionDeleted> {
+    const deleted = await super.deleteSession(tenantId, sessionId, now);
+    if (deleted.kind !== "Deleted") return deleted;
+    const { kv } = this.ctx.storage;
+    for (const [key, turn] of [...kv.list<OldTurn>({ prefix: `${GIVEN_UP}${sessionId}/` })]) {
+      this.queueDiscard(turn);
+      kv.delete(key);
+    }
+    return deleted;
+  }
+
+  private goOnCopying(tenantId: string, next: OldTurn | null, left: OldTurn | null): void {
+    if (next !== null) {
+      this.queueCopy(next);
+      return;
+    }
+    this.ctx.storage.kv.delete(COPYING_KEY);
+    console.log(
+      left === null
+        ? `TranscriptsCopied: every turn of tenant ${tenantId} that ended has its row`
+        : `TranscriptsLeft: tenant ${tenantId} may have turns without a row, from turn ${left.turnId} on, and the next release tries again`,
+    );
+  }
+
   private async serveWork<Answer>(operation: string, serve: () => Promise<Answer>): Promise<Answer> {
     await this.opened;
     const held = this.heldRefusal();
@@ -1117,6 +1193,11 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     this.wakeEvents();
     this.wakeWebhooks();
     if (pushDirty) this.ctx.waitUntil(this.deliverPushes(tenantId));
+    this.ctx.waitUntil(
+      this.work.sendCopy(this.env, tenantId).catch((error: unknown) => {
+        console.error(`CopyUnsent: tenant ${tenantId} sends it again at its next call: ${errorOf(error).message}`);
+      }),
+    );
     await Promise.all([
       this.clock.tell(this.env.CLOCK, tenantId).finally(() => this.work.send(this.env, tenantId)),
       this.clock.keepsHostless() ? this.sendDeletions(tenantId) : undefined,
