@@ -136,8 +136,11 @@ export class HostLine {
           const turnIds = turns.slice(start, start + TURNS_PER_ORDER).map(({ turnId }) => turnId);
           const read = await this.order(hostId, { type: "LineRead", turnIds }, since);
           if (read.type !== "LineTurns") return;
-          await storePrompts(read.waiting);
-          await this.order(hostId, { type: "TurnStop", turnIds }, since);
+          await storePrompts(read.waiting).catch((error: unknown) => {
+            this.left.push(...turns.slice(start).map((turn) => ({ ...turn, since: Date.now() })));
+            throw error;
+          });
+          await this.order(hostId, { type: "TurnStop", turnIds }, Date.now());
         }
       }),
     );

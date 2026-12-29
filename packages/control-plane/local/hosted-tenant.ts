@@ -39,7 +39,7 @@ type LocalEnv = {
       OldTurns & {
         handle(request: object): Promise<object>;
         failNext(
-          failure: "Depth" | "Read" | "Lookup" | "Queue" | "Archive" | "Clock" | "Table" | "Judge",
+          failure: "Depth" | "Read" | "Lookup" | "Queue" | "Archive" | "Clock" | "Table" | "Judge" | "Write",
           failures?: number,
         ): Promise<void>;
         setCopyStep(step: "Free" | "Hold" | "Fail" | "RefuseSecondFile"): Promise<void>;
@@ -48,13 +48,14 @@ type LocalEnv = {
         copiesEnded(): Promise<number>;
         takeQueued(): Promise<WorkMessage[]>;
         takeListed(): Promise<string[]>;
+        takeWritten(): Promise<string[]>;
         takeHeard(): Promise<string[]>;
         takeTold(): Promise<Told[]>;
         ringForReal(): Promise<void>;
         takeDeletionDelays(): Promise<(number | undefined)[]>;
         alarmAt(): Promise<number | null>;
         resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
-        hold(step: "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row"): Promise<void>;
+        hold(step: "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row" | "Write"): Promise<void>;
         reached(): Promise<void>;
         release(): Promise<void>;
         reset(release?: string): Promise<void>;
@@ -103,6 +104,9 @@ export const REVOKED_HOSTS = [
   "0e1a7c52-6a53-4c1e-9d0b-3f4f5b1c2d03",
 ];
 const SIGNED_HOSTS = [
+  "again",
+  "taken",
+  "raced",
   "passes",
   "refuses",
   "overloads",

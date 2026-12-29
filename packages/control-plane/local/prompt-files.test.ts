@@ -1,8 +1,16 @@
 import assert from "node:assert/strict";
 import { after, type TestContext, test } from "node:test";
 import { promptKey, turnPromptKey } from "../src/prompts.ts";
-import { holdArbiter, MINUTE, openCrew, openJudged, PERSON } from "./foreman-crew.ts";
-import { arbiter, env, harness, openTenant, supervisorApi } from "./hosted-tenant.ts";
+import {
+  holdArbiter,
+  MINUTE,
+  openJudged,
+  PERSON,
+  promptFilesOf,
+  removeSession,
+  wakeSubscriptions,
+} from "./foreman-crew.ts";
+import { arbiter, env, harness, openTenant } from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
@@ -61,14 +69,6 @@ const deletionsOf = async (store: Store): Promise<string[]> => {
   return (rows as { key: string }[]).map(({ key }) => key);
 };
 
-const wakeSubscriptions = async (tenant: Awaited<ReturnType<typeof openJudged>>["tenant"]): Promise<void> => {
-  for (const message of await tenant().takeQueued())
-    if (message.work.type === "WakeSubscription") await tenant().wakeSubscription(message.work);
-};
-
-const filesOf = async (tenantId: string): Promise<string[]> =>
-  (await env.STORE.list({ prefix: `${tenantId}/prompts/` })).objects.map(({ key }) => key);
-
 test("a prompt that is in a file runs, folds, is judged, is sent again and goes with its session", async (t) => {
   const id = "filed";
   const crew = await openJudged(t, id);
@@ -125,6 +125,7 @@ test("a prompt that is in a file runs, folds, is judged, is sent again and goes 
   );
   await tenant().takeQueued();
   await fail(both, new Date((await tenant().pass(0)) + MINUTE).toISOString());
+  await crew.snapshot(both);
   await wakeSubscriptions(tenant);
   await crew.passMinute([foreman, job.sessionId]);
   const offers = [await claimOffer(), await claimOffer()];
@@ -138,12 +139,12 @@ test("a prompt that is in a file runs, folds, is judged, is sent again and goes 
   await asked;
   answer({ choice: "No", probability: 1 });
   const { state } = arbiter.asked.at(-1) ?? assert.fail("the arbiter was not asked");
-  assert.match(state, /left for later:\nprompt\n[\s\S]*only its last turn was asked to do:\none/);
+  assert.match(state, /left for later:\nprompt\n[\s\S]*only its last turn was asked to do:\n[\s\S]*one[\s\S]*two/);
 
   const { subscription } = (await call("getSubscription", { subscriptionId })) as { subscription: object };
   assert.partialDeepStrictEqual(subscription, { prompt: "The plan", goal: "goal" });
-  for (const sessionId of [foreman, job.sessionId]) await remove(crew, sessionId);
-  assert.deepEqual([await filesOf(id), await tenant().takeListed()], [[], []]);
+  for (const sessionId of [foreman, job.sessionId]) await removeSession(crew, sessionId);
+  assert.deepEqual([await promptFilesOf(id), await tenant().takeListed()], [[], []]);
 });
 
 test("the prompt of a trigger in a file fires and reads back, and a new text drops the file", async (t) => {
@@ -264,95 +265,4 @@ test("a stop whose answer cannot be read has told the host", async (t) => {
   );
   assert.equal((await channel().next("BoxTeardown")).sessionId, job.sessionId);
   assert.equal((await sessionOf(job.sessionId)).state, "Stopping");
-});
-
-const LONG = "x".repeat(99_990);
-
-const rowsWith = async (store: Store, text: string): Promise<string[]> => {
-  const tables = (await store("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '%_cf_%'")) as {
-    name: string;
-  }[];
-  const held = [];
-  for (const { name } of tables)
-    if (JSON.stringify(await store(`SELECT * FROM "${name}"`)).includes(text)) held.push(name);
-  return held;
-};
-
-const remove = async ({ tenant, call, store }: Awaited<ReturnType<typeof openCrew>>, sessionId: string) => {
-  await call("stopSession", { sessionId, cancelledBy: null, now: await tenant().pass(0) });
-  await store(`UPDATE session_records SET state = 'Stopped' WHERE session_id = '${sessionId}'`);
-  await call("deleteSession", { sessionId });
-};
-
-test("a host at the new address runs long prompts that are in no row, and each reads back by itself", async (t) => {
-  const id = "writes";
-  const crew = await openCrew(t, id, { origin: supervisorApi, signed: true });
-  const { tenant, call, store, foreman, subscriptionId, claimOffer, complete, fail } = crew;
-  const at = () => tenant().pass(0);
-  const readTurn = async (turnId: string) =>
-    ((await call("getTurn", { turnId })) as { turn: { prompt: string; goal?: string; state: string } }).turn;
-  const send = async (sessionId: string, prompt: string, goal?: string): Promise<string> => {
-    const asked = { sessionId, send: { prompt, goal }, caller: PERSON, hosts: [], now: await at() };
-    const { sent } = (await call("sendTurn", asked)) as { sent: { turn: { turnId: string; prompt: string } } };
-    assert.equal(sent.turn.prompt, prompt);
-    return sent.turn.turnId;
-  };
-
-  const job = await crew.startJob();
-  const long = await send(job.sessionId, `${LONG}long`, "a goal");
-  assert.equal((await readTurn(long)).prompt, `${LONG}long`);
-  assert.deepEqual(await filesOf(id).then((files) => files.filter((key) => key.includes(long))), []);
-  const { sent } = (await call("steerTurn", {
-    turnId: job.turnId,
-    steer: { prompt: `${LONG}steer` },
-    now: await at(),
-  })) as {
-    sent: { kind: string; steer: { prompt: string } };
-  };
-  assert.deepEqual([sent.kind, sent.steer.prompt], ["Sent", `${LONG}steer`]);
-  const { steers } = (await call("listSteers", { turnId: job.turnId })) as { steers: { prompt: string }[] };
-  assert.equal(steers[0]?.prompt, `${LONG}steer`);
-  await complete(job);
-  const ran = await claimOffer();
-  assert.ok(ran.prompt.includes(`${LONG}long`));
-  const { prompt, goal } = await readTurn(long);
-  assert.deepEqual([ran.turnId, prompt, goal], [long, `${LONG}long`, "a goal"]);
-
-  const pair = [await send(job.sessionId, "one"), await send(job.sessionId, "two")];
-  await complete(ran);
-  const both = await claimOffer();
-  assert.match(both.prompt, /one[\s\S]*two/);
-  assert.deepEqual(await Promise.all(pair.map(async (turnId) => (await readTurn(turnId)).prompt)), ["one", "two"]);
-  const stopped = await send(job.sessionId, "never ran");
-  for (const turnId of [pair[1], stopped]) assert.equal((await crew.channel().next("TurnStart")).turnId, turnId);
-  await call("cancelTurn", { turnId: stopped, cancelledBy: "a person", now: await at() });
-  const { state, prompt: kept } = await readTurn(stopped);
-  assert.deepEqual([state, kept], ["Failed", "never ran"]);
-
-  await fail(both);
-  await wakeSubscriptions(tenant);
-  const heard = await claimOffer();
-  assert.match(heard.prompt, /The plan[\s\S]*TurnFailed/);
-  assert.equal((await readTurn(heard.turnId)).prompt, heard.prompt);
-  const source = { kind: "GitHub", event: "status", conditions: [] };
-  const trigger = { name: "review", source, personaId: "persona", prompt: `${LONG}trigger` };
-  const by = { principalId: "principal", caller: PERSON, now: await at() };
-  const { created } = (await call("createTrigger", { trigger, ...by })) as {
-    created: { trigger: { triggerId: string; prompt: string } };
-  };
-  assert.equal(created.trigger.prompt, `${LONG}trigger`);
-  const { created: refused } = (await call("createTrigger", { trigger, ...by })) as { created: { kind: string } };
-  assert.equal(refused.kind, "NameTaken");
-
-  assert.deepEqual(await rowsWith(store, "xxxxxxxx"), []);
-  for (const text of ["The plan", "never ran"]) assert.deepEqual(await rowsWith(store, text), []);
-  await complete(heard);
-  await call("deleteTrigger", { triggerId: created.trigger.triggerId, now: await at() });
-  await call("deleteSubscription", { subscriptionId, now: await at() });
-  const dropped = await tenant().takeDeletionDelays();
-  for (const sessionId of [foreman, job.sessionId]) await remove(crew, sessionId);
-  const waitForQueue = (await filesOf(id)).map((key) => key.split("/")[2]);
-  assert.deepEqual([waitForQueue.length, dropped.length], [2, 2]);
-  for (const owner of [created.trigger.triggerId, subscriptionId]) assert.ok(waitForQueue.includes(owner));
-  assert.deepEqual(await tenant().takeListed(), []);
 });

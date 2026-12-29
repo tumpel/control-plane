@@ -1376,6 +1376,22 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return promptText(this.env.STORE, turnPromptKey(this.tenantName(), turnId), { prompt, goal });
   }
 
+  protected async textTogether(turns: TurnRecord[]): Promise<PromptText> {
+    const read = turns.map(async (turn) => ({ turnId: turn.turnId, ...(await this.textOf(turn)) }));
+    const [first, ...rest] = (await Promise.all(read)).map(({ turnId, prompt, goal = null }) => ({
+      turnId,
+      source: this.promptSource(turnId),
+      prompt,
+      goal,
+    }));
+    if (first === undefined) throw new Error("a turn is sent again without a prompt");
+    const next = (): FoldCandidate | null => {
+      const fragment = rest.shift();
+      return fragment === undefined ? null : { fragment, accept: () => undefined };
+    };
+    return { prompt: foldPrompts(first, next, (prompt) => prompt, Infinity), goal: first.goal ?? undefined };
+  }
+
   protected async textsOf(sessionId: string): Promise<Map<string, PromptText>> {
     const session = this.records.session(sessionId);
     const turns = session === null ? [] : this.records.openTurns(session).flatMap((turn) => this.withFolded(turn));
@@ -5222,11 +5238,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const from =
       found.host_id === "" ? host : ((await hostOf(this.env.DB, tenantId, found.host_id))?.name ?? "removed");
     const read = await this.textsOf(sessionId);
-    const written = await this.writeWaiting(found, waiting, read);
+    const written = await this.writeWaiting(found, runs, waiting, read);
     const texts = new Map([...read, ...[...written].map(([each, { text }]) => [each, text] as const)]);
     const now = Date.now();
     const left = this.records.transaction((): Placed | false | null => {
-      const [head, ...rest] = this.linedOf(waiting, written);
+      const [head, ...rest] = this.linedOf(waiting, written).filter((lined) => written.has(lined.turnId));
       const start = this.queuedStartRow("session_id", sessionId);
       const session = this.sessionOrStart(sessionId);
       if (session === null || head?.turnId !== turnId) return null;
@@ -5360,15 +5376,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async writeWaiting(
     { session_id: sessionId, persona_id: personaId }: SessionRow,
+    runs: RunModel,
     waiting: TurnReady["waiting"],
     texts: Texts,
   ): Promise<Map<string, WrittenPrompt>> {
     const session = this.records.session(sessionId);
     const connectorIds = session?.details.connectorIds ?? personaConnectorIds(this.ctx.storage, personaId);
-    const written = this.linedOf(waiting).map(async (lined) => {
-      const text = this.waitingText(connectorIds, lined, texts);
-      return [lined.turnId, { text, column: await this.putTurn(lined.turnId, text) }] as const;
+    const lined = this.linedOf(waiting).map((each) => ({ ...each, text: this.waitingText(connectorIds, each, texts) }));
+    let room = TurnOfferSchema.shape.prompt.maxLength ?? 0;
+    const stays = lined.findIndex(({ model, text }, index) => {
+      room -= text.prompt.length;
+      return index > 0 && (room < 0 || (model !== "" && !runsAlike(calledModelOf(model), runs)));
     });
+    const written = lined
+      .slice(0, stays === -1 ? undefined : stays)
+      .map(async ({ turnId, text }) => [turnId, { text, column: await this.putTurn(turnId, text) }] as const);
     return new Map(await Promise.all(written));
   }
 
@@ -5378,8 +5400,25 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected async writePrompt(ownerId: string, text: PromptText): Promise<StoredPrompt> {
     const promptId = newId();
-    const column = await putPrompt(this.env.STORE, promptKey(this.tenantName(), ownerId, promptId), text);
+    const storageKey = promptKey(this.tenantName(), ownerId, promptId);
+    const column = await putPrompt(this.env.STORE, storageKey, text).catch((error: unknown) => {
+      this.dropPrompts([storageKey]);
+      throw error;
+    });
     return { ...text, ...column, promptId };
+  }
+
+  protected async writePrompts<Owned extends PromptText & { triggerId: string }>(
+    owned: Owned[],
+  ): Promise<(Owned & StoredPrompt)[]> {
+    const writes = await Promise.allSettled(
+      owned.map(async (each) => ({ ...each, ...(await this.writePrompt(each.triggerId, { prompt: each.prompt })) })),
+    );
+    const written = writes.flatMap((write) => (write.status === "fulfilled" ? [write.value] : []));
+    const failed = writes.find((write) => write.status === "rejected");
+    if (failed === undefined) return written;
+    this.dropPrompts(written.map(({ triggerId, promptId }) => promptKey(this.tenantName(), triggerId, promptId)));
+    throw failed.reason;
   }
 
   private async deleteUnowned(waiting: TurnReady["waiting"]): Promise<void> {

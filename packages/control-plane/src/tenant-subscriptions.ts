@@ -771,9 +771,13 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return this.records.presentTurn(turn.turn_id).details.subscription !== undefined || super.resends(turn);
   }
 
+  protected sentTogether(turn: TurnRecord): TurnRecord[] {
+    return this.withFolded(turn).filter(({ details }) => details.subscription === undefined);
+  }
+
   protected deliverAgain(turn: TurnRecord, now: number): boolean {
     const { subscription } = turn.details;
-    if (subscription === undefined) return false;
+    if (subscription === undefined || this.sentTogether(turn).length > 0) return false;
     this.records.transaction(() => {
       if (takeResend(this.records, turn)) this.wake(subscription.subscriptionId, now);
     });
@@ -988,7 +992,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
     this.endLine(lined, "Cancelled", detail, now);
     const resend = this.records.session(row.sessionId)?.details.resend;
     const resent = resend === undefined ? null : this.records.presentTurn(resend.turnId);
-    if (resent?.details.subscription?.subscriptionId === row.subscriptionId) takeResend(this.records, resent);
+    if (resent?.details.subscription?.subscriptionId === row.subscriptionId && this.sentTogether(resent).length === 0)
+      takeResend(this.records, resent);
     for (const { turnId, phase } of this.deliveriesOf(row)) {
       if (phase !== "Waiting") continue;
       this.records.updateTurn(turnId, { details: { subscription: undefined } });

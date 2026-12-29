@@ -710,14 +710,18 @@ export abstract class TenantTriggers extends TenantWebhooks {
       ),
       triggerId,
     }));
-    const written = await Promise.all(
-      wakes
-        .filter((wake) => repeatedOf(present, wake) === undefined)
-        .map(async ({ triggerId, details: { prompt } }) => ({
-          triggerId,
-          ...(await this.writePrompt(triggerId, { prompt })),
-        })),
-    );
+    const written: (StoredPrompt & { triggerId: string })[] = [];
+    const unwritten = () => {
+      const held = present.filter(({ triggerId }) => wakeTrigger(this.db(), triggerId) !== null);
+      return wakes.filter(
+        (wake) =>
+          repeatedOf(held, wake) === undefined && written.every(({ triggerId }) => triggerId !== wake.triggerId),
+      );
+    };
+    for (let owed = unwritten(); owed.length > 0; owed = unwritten())
+      written.push(
+        ...(await this.writePrompts(owed.map(({ triggerId, details: { prompt } }) => ({ triggerId, prompt })))),
+      );
     const set = this.placeWakes(input, wakes, present, written);
     await this.deleteObjects(
       this.filesOf(written.filter(({ triggerId }) => wakeTrigger(this.db(), triggerId) === null)),
@@ -914,10 +918,9 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const texts = writes.flatMap((write) => {
       if (write.kind !== "CreateTrigger" && write.kind !== "UpdateTrigger") return [];
       const triggerId = write.kind === "CreateTrigger" ? newId() : write.triggerId;
-      const { prompt } = write.trigger;
-      return [this.writePrompt(triggerId, { prompt }).then((text) => [write, { triggerId, ...text }] as const)];
+      return [{ write, triggerId, prompt: write.trigger.prompt }];
     });
-    return new Map(await Promise.all(texts));
+    return new Map((await this.writePrompts(texts)).map(({ write, ...text }) => [write, text]));
   }
 
   protected deleteConfigTexts(texts: ConfigTexts): Promise<void> {
