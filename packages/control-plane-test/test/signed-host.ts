@@ -93,9 +93,9 @@ export const dialSigned = ({
   const send = async (message: HostMessage): Promise<void> => {
     if (message.type === "BoxTeardownFailed") carried.delete(`BoxTeardown ${message.boxId}`);
     const stored = await post<Stored>("messages", message);
-    const again = await post<Stored>("messages", message);
     if (stored.type === "MessageStoredWithReply") carry(stored.reply);
-    else if (again.type === "MessageStoredWithReply") carry(again.reply);
+    const again = await post<Stored>("messages", message);
+    if (stored.type === "MessageStored" && again.type === "MessageStoredWithReply") carry(again.reply);
   };
   const open = (): void => {
     const url = new URL(`/v1/hosts/${hostId}/orders`, origin.replace(/^http/, "ws"));
