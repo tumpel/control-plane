@@ -8046,6 +8046,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .openSessions()
         .flatMap((session) => this.openRequests(session))
         .find(isAnswered);
+    const unsettledFailure = () =>
+      this.records
+        .openSessions()
+        .flatMap(({ sessionId, details }) => details.snapshotFailures.map((failure) => ({ ...failure, sessionId })))
+        .filter(isAnswered)
+        .find(({ turnId }) => this.records.turn(turnId)?.state === "Running" && !this.snapshotAsked(turnId));
     const answered = async (): Promise<null> => {
       const stored = storedSnapshot();
       if (stored === undefined) return notStored("RequestNotPending");
@@ -8058,6 +8064,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (!Array.isArray(orders)) return orders;
       request = openRequest() ?? orders.find(isAnswered);
     }
+    if (request === undefined && message.type === "SnapshotFailed") request = unsettledFailure();
     if (request === undefined) {
       if (message.type === "SnapshotFailed") return null;
       return answered();

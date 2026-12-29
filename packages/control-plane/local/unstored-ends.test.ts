@@ -40,3 +40,25 @@ test("a turn's end that the tenant fails to store gets a 500 and counts once whe
     ["TurnCompleted", "TurnFailed"],
   );
 });
+
+test("a snapshot that failed ends its turn when its message is sent again after a fault between the two", async () => {
+  const { connect, start, store, turnOf } = await openTenant("unsettled", ["unsettled"]);
+  const host = await connect("unsettled", [], 0, { origin: supervisorApi, signed: true });
+  const { turnId } = await goTurn(host, (await start({}, Date.now())).sessionId);
+  const at = new Date().toISOString();
+  await host.send({ type: "TurnLines", turnId, firstLineSeq: 1, lines: [RESULT] });
+  await host.send({ type: "TurnComplete", turnId, lastLineSeq: 1, completedAt: at });
+  const { snapshotId } = await host.next("SnapshotRequest");
+  const failed = { type: "SnapshotFailed", snapshotId, reason: "BoxNotFound", detail: "gone", failedAt: at } as const;
+  await store(
+    "CREATE TRIGGER refuses_ends BEFORE UPDATE ON turn_records WHEN NEW.state = 'Failed' BEGIN SELECT RAISE(ABORT, 'an unknown fault'); END",
+  );
+  await assert.rejects(host.send(failed), /messages got 500/);
+  const stored = "SELECT json_array_length(details, '$.snapshotFailures') AS failures FROM session_records";
+  assert.deepEqual([(await turnOf(turnId)).state, await store(stored)], ["Running", [{ failures: 1 }]]);
+  await store("DROP TRIGGER refuses_ends");
+
+  await host.send(failed);
+  const { state, reason } = await turnOf(turnId);
+  assert.deepEqual([state, reason, await store(stored)], ["Failed", "SnapshotNotStored", [{ failures: 1 }]]);
+});
