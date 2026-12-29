@@ -28,7 +28,7 @@ type LocalEnv = {
       failNext(failure: "Depth" | "Read" | "Lookup" | "Queue", failures?: number): Promise<void>;
       takeQueued(): Promise<WorkMessage[]>;
       resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
-      hold(step: "Lookup" | "Fleet" | "Wake"): Promise<void>;
+      hold(step: "Lookup" | "Fleet" | "Wake" | "Revoked"): Promise<void>;
       reached(): Promise<void>;
       release(): Promise<void>;
       reset(): Promise<void>;

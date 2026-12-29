@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
+import { setTimeout as pause } from "node:timers/promises";
 import type { Channel, HostMessage } from "../../control-plane-test/test/channel.ts";
 import { completeTurn, goTurn } from "../../control-plane-test/test/turns.ts";
 import { env, harness, openTenant, personRequests, RESULT, REVOKED_HOSTS, supervisorApi } from "./hosted-tenant.ts";
@@ -136,9 +137,14 @@ test("a revoked host signs in while its tenant has a time for it to finish on re
     const { sessionId } = await opened.startNow();
     const offer = await goTurn(host, sessionId);
     const request = await personRequests(id);
-    const answer = await request(`/v1/hosts/${id}/revoke`, { method: "POST" });
-    assert.equal(answer.status, 200, await answer.text());
-    await host.beat({ sessionIds: [sessionId], turnIds: [offer.turnId] });
+    await opened.tenant().hold("Revoked");
+    const answer = request(`/v1/hosts/${id}/revoke`, { method: "POST" });
+    await opened.tenant().reached();
+    const reported = host.beat({ sessionIds: [sessionId], turnIds: [offer.turnId] });
+    await Promise.race([reported, pause(500)]);
+    await opened.tenant().release();
+    await reported;
+    assert.equal((await answer).status, 200);
     return { ...opened, host, sessionId, offer };
   };
   const none = { sessionIds: [], turnIds: [] };
