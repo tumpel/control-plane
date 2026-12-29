@@ -6,7 +6,7 @@ import {
   type TriggerFiredInputSchema,
   type TriggerFiredResultSchema,
   type TriggerPatchSchema,
-  TriggerSchema,
+  type TriggerSchema,
   TriggerStartRefusalSchema,
   TriggerSummarySchema,
   type UpdateTriggerResultSchema,
@@ -26,6 +26,7 @@ import { newId } from "./id.ts";
 import type { LimitsProfile } from "./limits.ts";
 import { absentKey, keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { SettingsUnreadError, UNNAMED_MODEL } from "./persona-model.ts";
+import { promptKey, readPrompt, shownText } from "./prompts.ts";
 import { forgetRefusedWakes, wakeAccepted } from "./refused-wakes.ts";
 import { placed, sendFailure, sessionNotFound } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
@@ -42,6 +43,8 @@ import { REPEATED_NON_TRANSIENT_FAILURE_LIMIT, triggerFailureRefusal } from "./t
 import {
   insertWakeSchedule,
   insertWakeTrigger,
+  type StoredTrigger,
+  StoredTriggerSchema,
   triggerOfSchedule,
   triggerOfWake,
   updateWakeSchedule,
@@ -77,7 +80,7 @@ const SESSION_VIEW_LIMIT = 20;
 
 const pageWith = <Item>(items: Item[] | null, nextCursor: string | null) => ({ items: items ?? [], nextCursor });
 
-const summaryOf = ({ prompt: _prompt, ...summary }: Trigger, lastRunAt: number | null) =>
+const summaryOf = ({ prompt: _prompt, promptFile: _promptFile, ...summary }: StoredTrigger, lastRunAt: number | null) =>
   TriggerSummarySchema.parse({ ...summary, lastRunAt: lastRunAt ?? undefined });
 
 const wakeOf = (
@@ -98,8 +101,13 @@ const wakeOf = (
   },
 });
 
-const contentOf = ({ name, source, event, details }: Omit<WakeTrigger, "triggerId">): string =>
-  JSON.stringify([name, source, event, WakeTriggerDetailsSchema.parse(details)]);
+const contentOf = (
+  { name, source, event, details }: Omit<WakeTrigger, "triggerId">,
+  prompt: string | undefined = details.prompt,
+): string => {
+  const { promptId: _promptId, ...content } = WakeTriggerDetailsSchema.parse(details);
+  return JSON.stringify([name, source, event, { ...content, prompt }]);
+};
 
 type PlacedRefusal = { kind: "ConnectorNotAttached"; place: number } | Extract<WakeSet, { kind: "LimitReached" }>;
 
@@ -163,6 +171,7 @@ const selectTriggerRows = (db: DurableDb<typeof tenantSchema>, triggerId: string
       model: triggers.model,
       modelNamed: triggers.modelNamed,
       prompt: triggers.prompt,
+      promptId: triggers.promptId,
       principalId: triggers.principalId,
       createdAt: triggers.createdAt,
       updatedAt: triggers.updatedAt,
@@ -183,7 +192,11 @@ const selectTriggerRows = (db: DurableDb<typeof tenantSchema>, triggerId: string
 
 type TriggerRow = ReturnType<typeof selectTriggerRows>[number];
 
-const startingTriggers = (db: DurableDb<typeof tenantSchema>, tenantId: string, triggerId?: string): Trigger[] => {
+const startingTriggers = (
+  db: DurableDb<typeof tenantSchema>,
+  tenantId: string,
+  triggerId?: string,
+): StoredTrigger[] => {
   const { triggerConditions } = tenantSchema;
   const rows = selectTriggerRows(db, triggerId);
   const stored = db
@@ -246,9 +259,10 @@ const eventSource = (row: TriggerRow, conditionRows: readonly ConditionRow[]) =>
   throw new Error(`trigger ${row.triggerId} holds source ${row.source}, which the trigger store does not read back`);
 };
 
-const toTrigger = (tenantId: string, row: TriggerRow, conditionRows: readonly ConditionRow[]): Trigger => {
+const toTrigger = (tenantId: string, row: TriggerRow, conditionRows: readonly ConditionRow[]): StoredTrigger => {
+  const text = shownText(row.prompt, promptKey(tenantId, row.triggerId, row.promptId));
   if (row.source === "Schedule") {
-    return TriggerSchema.parse({
+    return StoredTriggerSchema.parse({
       triggerId: row.triggerId,
       tenantId,
       name: row.name,
@@ -261,20 +275,20 @@ const toTrigger = (tenantId: string, row: TriggerRow, conditionRows: readonly Co
       },
       personaId: row.personaId,
       model: row.modelNamed === 1 ? row.model : undefined,
-      prompt: row.prompt,
+      ...text,
       principalId: row.principalId,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
     });
   }
-  return TriggerSchema.parse({
+  return StoredTriggerSchema.parse({
     triggerId: row.triggerId,
     tenantId,
     name: row.name,
     source: eventSource(row, conditionRows),
     personaId: row.personaId,
     model: row.modelNamed === 1 ? row.model : undefined,
-    prompt: row.prompt,
+    ...text,
     principalId: row.principalId,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -294,6 +308,15 @@ const {
   wakeTriggerLastRuns,
   wakeTriggers,
 } = tenantSchema;
+
+const wakePrompt = {
+  triggerId: wakeTriggers.triggerId,
+  promptId: sql<string | null>`json_extract(${wakeTriggers.details}, '$.promptId')`,
+};
+const schedulePrompt = {
+  triggerId: wakeSchedules.triggerId,
+  promptId: sql<string | null>`json_extract(${wakeSchedules.details}, '$.promptId')`,
+};
 
 const TRIGGER_ORDER = { ...NAMED_ORDER, NextRun: "nextRunAt", LastRun: "lastRunAt" } as const;
 
@@ -324,10 +347,38 @@ export abstract class TenantTriggers extends TenantWebhooks {
     forgetRefusedWakes(this.records, sessionId);
   }
 
+  private filesOf(rows: { triggerId: string; promptId: string | null }[]): string[] {
+    return rows.flatMap(({ triggerId, promptId }) =>
+      promptId ? [promptKey(this.tenantName(), triggerId, promptId)] : [],
+    );
+  }
+
+  protected override promptFiles(tenantId: string, sessionId: string): string[] {
+    const db = this.db();
+    return [
+      ...super.promptFiles(tenantId, sessionId),
+      ...this.filesOf(db.select(wakePrompt).from(wakeTriggers).where(eq(wakeTriggers.sessionId, sessionId)).all()),
+      ...this.filesOf(
+        db.select(schedulePrompt).from(wakeSchedules).where(eq(wakeSchedules.sessionId, sessionId)).all(),
+      ),
+    ];
+  }
+
+  protected removeStarts(where: SQL): { triggerId: string; source: string }[] {
+    const { triggerId, source, promptId } = triggers;
+    const removed = this.db().delete(triggers).where(where).returning({ triggerId, source, promptId }).all();
+    this.dropPrompts(this.filesOf(removed));
+    return removed;
+  }
+
   protected removeWakes(triggered: SQL, scheduled?: SQL): number {
     return this.records.transaction(() => {
       const db = this.db();
-      const removed = db.delete(wakeTriggers).where(triggered).returning({ sessionId: wakeTriggers.sessionId }).all();
+      const removed = db
+        .delete(wakeTriggers)
+        .where(triggered)
+        .returning({ ...wakePrompt, sessionId: wakeTriggers.sessionId })
+        .all();
       const schedules =
         scheduled === undefined
           ? []
@@ -335,11 +386,12 @@ export abstract class TenantTriggers extends TenantWebhooks {
               .delete(wakeSchedules)
               .where(scheduled)
               .returning({
-                triggerId: wakeSchedules.triggerId,
+                ...schedulePrompt,
                 sessionId: wakeSchedules.sessionId,
                 woke: sql`${wakeSchedules.state} = 'Armed' AND ${wakesSession}`.mapWith(Boolean),
               })
               .all();
+      this.dropPrompts(this.filesOf([...removed, ...schedules]));
       for (const { triggerId } of schedules) this.noteSchedule(triggerId, null);
       for (const { sessionId } of [...removed, ...schedules.filter(({ woke }) => woke)])
         this.wakeGone(sessionId, Date.now());
@@ -385,7 +437,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const listed = sessionId === undefined ? this.listedTriggers() : this.listedWakes(sessionId);
     const page = keyset(order, sql`coalesce(${listed[field]}, ${absentKey(order)})`, listed.triggerId, after);
     const matches = and(
-      searched(search, sql`${listed.name}`, sql`${listed.prompt}`),
+      searched(search, sql`${listed.name}`),
       personaId === undefined ? undefined : eq(listed.personaId, personaId),
     );
     const rows = this.db()
@@ -432,7 +484,6 @@ export abstract class TenantTriggers extends TenantWebhooks {
       .select({
         triggerId: triggers.triggerId,
         name: sql<string>`${triggers.name}`.as("name"),
-        prompt: sql<string>`${triggers.prompt}`.as("prompt"),
         personaId: sql<string>`${triggers.personaId}`.as("persona_id"),
         createdAt: triggers.createdAt,
         updatedAt: triggers.updatedAt,
@@ -460,7 +511,6 @@ export abstract class TenantTriggers extends TenantWebhooks {
       .select({
         triggerId: wakeTriggers.triggerId,
         name: sql<string>`${wakeTriggers.name}`.as("name"),
-        prompt: sql<string>`json_extract(${wakeTriggers.details}, '$.prompt')`.as("prompt"),
         personaId: sql<string>`json_extract(${wakeTriggers.details}, '$.personaId')`.as("persona_id"),
         createdAt: wakeTriggers.createdAt,
         updatedAt: wakeTriggers.updatedAt,
@@ -474,7 +524,6 @@ export abstract class TenantTriggers extends TenantWebhooks {
       .select({
         triggerId: wakeSchedules.triggerId,
         name: sql<string>`${wakeSchedules.name}`.as("name"),
-        prompt: sql<string>`json_extract(${wakeSchedules.details}, '$.prompt')`.as("prompt"),
         personaId: sql<string>`json_extract(${wakeSchedules.details}, '$.personaId')`.as("persona_id"),
         createdAt: wakeSchedules.createdAt,
         updatedAt: wakeSchedules.updatedAt,
@@ -488,7 +537,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return [waking, scheduled] as const;
   }
 
-  protected allTriggers(tenantId: string): Trigger[] {
+  protected allTriggers(tenantId: string): StoredTrigger[] {
     const db = this.db();
     const wakes = [
       ...db.select({ triggerId: wakeTriggers.triggerId }).from(wakeTriggers).all(),
@@ -500,7 +549,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     ].sort((a, b) => a.createdAt - b.createdAt || (a.triggerId < b.triggerId ? -1 : 1));
   }
 
-  protected getTrigger(tenantId: string, triggerId: string): Trigger | null {
+  protected getTrigger(tenantId: string, triggerId: string): StoredTrigger | null {
     const db = this.db();
     const wake = wakeTrigger(db, triggerId);
     if (wake !== null) return triggerOfWake(tenantId, wake);
@@ -509,15 +558,15 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return startingTriggers(db, tenantId, triggerId)[0] ?? null;
   }
 
-  protected pauseTrigger(tenantId: string, triggerId: string, now: number): Trigger | null {
+  protected pauseTrigger(tenantId: string, triggerId: string, now: number): StoredTrigger | null {
     return this.changeSchedule(tenantId, triggerId, now, true);
   }
 
-  protected resumeTrigger(tenantId: string, triggerId: string, now: number): Trigger | null {
+  protected resumeTrigger(tenantId: string, triggerId: string, now: number): StoredTrigger | null {
     return this.changeSchedule(tenantId, triggerId, now, false);
   }
 
-  private changeSchedule(tenantId: string, triggerId: string, now: number, pause: boolean): Trigger | null {
+  private changeSchedule(tenantId: string, triggerId: string, now: number, pause: boolean): StoredTrigger | null {
     const current = this.getTrigger(tenantId, triggerId);
     if (current === null) return null;
     const { source } = current;
@@ -617,7 +666,15 @@ export abstract class TenantTriggers extends TenantWebhooks {
     this.storeWakes(sessionId, held, [...held, wake], now, () => insertWakeTrigger(this.db(), { ...wake, triggerId }));
   }
 
-  protected setWakeTriggers({
+  private async wakeTexts(sessionId: string, wakeName: string): Promise<Map<string, string>> {
+    const held = this.heldWakes().filter((wake) => wake.sessionId === sessionId && wake.wakeName === wakeName);
+    const wakes = held.flatMap(({ triggerId }) => wakeTrigger(this.db(), triggerId) ?? []);
+    const shown = wakes.map((wake) => triggerOfWake(this.tenantName(), wake));
+    await Promise.all(shown.map((trigger) => readPrompt(this.env.STORE, trigger)));
+    return new Map(shown.map(({ triggerId, prompt }) => [triggerId, prompt]));
+  }
+
+  protected async setWakeTriggers({
     tenantId,
     sessionId,
     wakeName,
@@ -625,7 +682,8 @@ export abstract class TenantTriggers extends TenantWebhooks {
     principalId,
     caller,
     now,
-  }: TenantInput<"setWakeTriggers">): WakeSet {
+  }: TenantInput<"setWakeTriggers">): Promise<WakeSet> {
+    const texts = await this.wakeTexts(sessionId, wakeName);
     const session = this.records.session(sessionId);
     if (session === null) return { kind: "NotFound" };
     const ended = endedState(session);
@@ -673,11 +731,14 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (refused !== -1) return { kind: "NameTaken", place: refused + 1 };
 
     const current = replaced.flatMap((id) => wakeTrigger(db, id) ?? []);
-    const set = wakes.map((wake) => current.find((stored) => contentOf(stored) === contentOf(wake)) ?? wake);
+    const set = wakes.map(
+      (wake) => current.find((stored) => contentOf(stored, texts.get(stored.triggerId)) === contentOf(wake)) ?? wake,
+    );
     const removedTriggerIds = replaced.filter((id) => set.every((wake) => wake.triggerId !== id));
     this.storeWakes(sessionId, held, [...others, ...set], now, () => {
       if (removedTriggerIds.length > 0) {
-        db.delete(wakeTriggers).where(inJsonList(wakeTriggers.triggerId, removedTriggerIds)).run();
+        const removing = inJsonList(wakeTriggers.triggerId, removedTriggerIds);
+        this.dropPrompts(this.filesOf(db.delete(wakeTriggers).where(removing).returning(wakePrompt).all()));
       }
       for (const wake of set) if (!replaced.includes(wake.triggerId)) insertWakeTrigger(db, wake);
       wakeAccepted(this.records, sessionId, wakeName);
@@ -765,7 +826,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     this.records.transaction(() =>
       this.replaceTrigger(
         triggerId,
-        { ...current, ...patch },
+        { ...current, ...patch, prompt: patch.prompt },
         patch.source === undefined,
         current.source,
         principalId,
@@ -782,12 +843,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
   }
 
   private removeStarting(triggerId: string): { source: string } | undefined {
-    const db = this.db();
-    const removed = db
-      .delete(triggers)
-      .where(eq(triggers.triggerId, triggerId))
-      .returning({ source: triggers.source })
-      .get();
+    const [removed] = this.removeStarts(eq(triggers.triggerId, triggerId));
     if (removed?.source === "Schedule") this.noteSchedule(triggerId, null);
     return removed;
   }
@@ -897,7 +953,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
   }
 
   private async fireSchedule(
-    trigger: Trigger,
+    trigger: StoredTrigger,
     deliveryId: string,
     now: number,
     check: (trigger: Trigger) => Outcome<HarnessCatalogEntry>,
@@ -910,6 +966,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (trigger.sessionId === undefined && source.repository === undefined) {
       throw new Error(`schedule trigger ${trigger.triggerId} starts a session without a repository`);
     }
+    await readPrompt(this.env.STORE, trigger);
     const fired = this.dispatch(trigger, deliveryId, trigger.prompt, source.repository, now, check, ring);
     return fired.catch((error: unknown) => {
       if (!(error instanceof SettingsUnreadError)) throw error;
@@ -1137,15 +1194,17 @@ export abstract class TenantTriggers extends TenantWebhooks {
 
   private replaceTrigger(
     triggerId: string,
-    trigger: TriggerCreate,
+    trigger: Omit<TriggerCreate, "prompt"> & { prompt: string | undefined },
     metadataOnly: boolean,
     previous: PreviousSource,
     principalId: string,
     now: number,
     preservePause = false,
   ): void {
-    const { source } = trigger;
+    const { source, prompt } = trigger;
     const db = this.db();
+    if (prompt !== undefined)
+      this.dropPrompts(this.filesOf(db.select().from(triggers).where(eq(triggers.triggerId, triggerId)).all()));
     db.update(triggers)
       .set({
         name: trigger.name,
@@ -1153,7 +1212,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
         personaId: trigger.personaId,
         model: trigger.model ?? UNNAMED_MODEL,
         modelNamed: Number(trigger.model !== undefined),
-        prompt: trigger.prompt,
+        ...(prompt === undefined ? {} : { prompt, promptId: "" }),
         principalId,
         updatedAt: sql`MAX(${now}, ${triggers.updatedAt} + 1)`,
       })
@@ -1341,7 +1400,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     }
   }
 
-  private presentTrigger(tenantId: string, triggerId: string): Trigger {
+  private presentTrigger(tenantId: string, triggerId: string): StoredTrigger {
     const trigger = this.getTrigger(tenantId, triggerId);
     if (trigger === null) throw new Error(`trigger ${triggerId} vanished while it was read back`);
     return trigger;

@@ -152,7 +152,7 @@ export abstract class TenantSmartSubscriptions extends TenantArbiters {
     for (const { turnId } of this.smartDb().select().from(judgementsDue).all()) this.judgeSoon(turnId);
   }
 
-  protected judgementOf(turnId: string): Judgement | NothingToDo {
+  protected async judgementOf(turnId: string): Promise<Judgement | NothingToDo> {
     if (!this.isDue(turnId)) return NOTHING_TO_DO;
     const turn = this.records.presentTurn(turnId);
     const { sessionId } = turn;
@@ -162,10 +162,12 @@ export abstract class TenantSmartSubscriptions extends TenantArbiters {
       where: (each) => isNull(sql`json_extract(${each.details}, '$.previousTurnId')`),
       limit: 1,
     });
-    const asked = [first, ...(first.turnId === turnId ? [] : [turn])].map((each) =>
-      this.withFolded(each).map(({ prompt, details: { goal } }) => ({ prompt, goal })),
-    );
     const { conditions } = this.judgesOf(sessionId);
+    const asked = await Promise.all(
+      [first, ...(first.turnId === turnId ? [] : [turn])].map((each) =>
+        Promise.all(this.withFolded(each).map((asking) => this.textOf(asking))),
+      ),
+    );
     return { kind: "Judgement", sessionId, principalId, harness: HarnessSchema.parse(harness), conditions, asked };
   }
 

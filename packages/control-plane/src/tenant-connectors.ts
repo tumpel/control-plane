@@ -407,7 +407,7 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
         .from(triggerConnectorEvents)
         .where(eq(triggerConnectorEvents.connectorId, connectorId));
       this.removeWakes(eq(sql`json_extract(${wakeTriggers.details}, '$.connectorId')`, connectorId));
-      db.delete(triggers).where(inArray(triggers.triggerId, listening)).run();
+      this.removeStarts(inArray(triggers.triggerId, listening));
       db.delete(connectorNames).where(current).run();
       return true;
     });

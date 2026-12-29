@@ -3,6 +3,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { DurableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
+import { promptKey, shownText } from "./prompts.ts";
 import { conditionsOf } from "./trigger-match.ts";
 
 type TenantDb = DurableDb<typeof tenantSchema>;
@@ -11,6 +12,7 @@ const { wakeSchedules, wakeTriggers } = tenantSchema;
 
 const wakeShape = {
   prompt: z.string(),
+  promptId: z.string().optional(),
   principalId: z.string(),
   personaId: z.string(),
   model: z.string().optional(),
@@ -41,7 +43,8 @@ export type WakeTrigger = Omit<typeof wakeTriggers.$inferSelect, "details"> & {
 export type WakeSchedule = Omit<typeof wakeSchedules.$inferSelect, "details"> & {
   details: z.infer<typeof WakeScheduleDetailsSchema>;
 };
-type Trigger = z.infer<typeof TriggerSchema>;
+export const StoredTriggerSchema = TriggerSchema.extend({ promptFile: z.string().optional() });
+export type StoredTrigger = z.infer<typeof StoredTriggerSchema>;
 
 export const wakeTrigger = (db: TenantDb, triggerId: string): WakeTrigger | null => {
   const row = db.select().from(wakeTriggers).where(eq(wakeTriggers.triggerId, triggerId)).get();
@@ -93,16 +96,17 @@ export const wakingSessions = (db: TenantDb): Set<string> => {
   return new Set([...triggered, ...scheduled].map(({ sessionId }) => sessionId));
 };
 
-const sharedFields = ({ triggerId, name, createdAt, updatedAt, details }: WakeTrigger | WakeSchedule) => {
-  const { personaId, model, prompt, principalId } = details;
-  return { triggerId, name, personaId, model, prompt, principalId, createdAt, updatedAt };
+const sharedFields = (tenantId: string, wake: WakeTrigger | WakeSchedule) => {
+  const { triggerId, name, createdAt, updatedAt, details } = wake;
+  const { personaId, model, prompt, promptId = "", principalId } = details;
+  const text = shownText(prompt, promptKey(tenantId, triggerId, promptId));
+  return { triggerId, tenantId, name, personaId, model, ...text, principalId, createdAt, updatedAt };
 };
 
-export const triggerOfWake = (tenantId: string, wake: WakeTrigger): Trigger => {
+export const triggerOfWake = (tenantId: string, wake: WakeTrigger): StoredTrigger => {
   const { connectorId, repository, conditions } = wake.details;
-  return TriggerSchema.parse({
-    ...sharedFields(wake),
-    tenantId,
+  return StoredTriggerSchema.parse({
+    ...sharedFields(tenantId, wake),
     sessionId: wake.sessionId,
     source: {
       kind: wake.source,
@@ -113,12 +117,11 @@ export const triggerOfWake = (tenantId: string, wake: WakeTrigger): Trigger => {
   });
 };
 
-export const triggerOfSchedule = (tenantId: string, wake: WakeSchedule): Trigger => {
+export const triggerOfSchedule = (tenantId: string, wake: WakeSchedule): StoredTrigger => {
   const { sessionId, details } = wake;
   const { wakes, when, repository, pausedAt, lastRun } = details;
-  return TriggerSchema.parse({
-    ...sharedFields(wake),
-    tenantId,
+  return StoredTriggerSchema.parse({
+    ...sharedFields(tenantId, wake),
     ...(wakes === "Session" ? { sessionId } : { handover: { sessionId } }),
     source: {
       kind: "Schedule",
