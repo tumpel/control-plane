@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { promptKey, turnPromptKey } from "../src/prompts.ts";
-import { MINUTE, openJudged, PERSON } from "./foreman-crew.ts";
-import { arbiter, env, harness } from "./hosted-tenant.ts";
+import { MINUTE, openCrew, openJudged, PERSON } from "./foreman-crew.ts";
+import { arbiter, env, harness, supervisorApi } from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
@@ -14,24 +14,24 @@ type Answer = { session: { lastTurn: { prompt: string } } };
 const PROMPT_ID = "text";
 const inDetails = (table: string) => ({
   read: `SELECT trigger_id AS owner, '${PROMPT_ID}' AS id, json_extract(details, '$.prompt') AS prompt, NULL AS goal FROM ${table}`,
-  empty: `UPDATE ${table} SET details = json_set(details, '$.prompt', '', '$.promptId', '${PROMPT_ID}')`,
+  empty: `UPDATE ${table} SET details = json_set(details, '$.prompt', '', '$.promptId', '${PROMPT_ID}') WHERE json_extract(details, '$.prompt') != ''`,
 });
 const TEXTS = [
   {
     read: "SELECT turn_id AS owner, '' AS id, prompt, json_extract(details, '$.goal') AS goal FROM turn_records",
-    empty: "UPDATE turn_records SET prompt = '', details = json_remove(details, '$.goal')",
+    empty: "UPDATE turn_records SET prompt = '', details = json_remove(details, '$.goal') WHERE prompt != ''",
   },
   {
     read: "SELECT turn_id AS owner, steer_id AS id, prompt, NULL AS goal FROM turn_steers",
-    empty: "UPDATE turn_steers SET prompt = ''",
+    empty: "UPDATE turn_steers SET prompt = '' WHERE prompt != ''",
   },
   {
     read: `SELECT subscription_id AS owner, '${PROMPT_ID}' AS id, prompt, goal FROM subscription_records`,
-    empty: `UPDATE subscription_records SET prompt = '', goal = '', prompt_id = '${PROMPT_ID}'`,
+    empty: `UPDATE subscription_records SET prompt = '', goal = '', prompt_id = '${PROMPT_ID}' WHERE prompt != ''`,
   },
   {
     read: `SELECT trigger_id AS owner, '${PROMPT_ID}' AS id, prompt, NULL AS goal FROM triggers`,
-    empty: `UPDATE triggers SET prompt = '', prompt_id = '${PROMPT_ID}'`,
+    empty: `UPDATE triggers SET prompt = '', prompt_id = '${PROMPT_ID}' WHERE prompt != ''`,
   },
   inDetails("wake_schedules"),
   inDetails("wake_triggers"),
@@ -117,11 +117,7 @@ test("a prompt that is in a file runs, folds, is judged, is sent again and goes 
 
   const { subscription } = (await call("getSubscription", { subscriptionId })) as { subscription: object };
   assert.partialDeepStrictEqual(subscription, { prompt: "The plan", goal: "goal" });
-  for (const sessionId of [foreman, job.sessionId]) {
-    await call("stopSession", { sessionId, cancelledBy: null, now: await tenant().pass(0) });
-    await store(`UPDATE session_records SET state = 'Stopped' WHERE session_id = '${sessionId}'`);
-    await call("deleteSession", { sessionId });
-  }
+  for (const sessionId of [foreman, job.sessionId]) await remove(crew, sessionId);
   assert.deepEqual([await filesOf(id), await tenant().takeListed()], [[], []]);
 });
 
@@ -164,10 +160,103 @@ test("the prompt of a trigger in a file fires and reads back, and a new text dro
   assert.equal((await claimOffer()).prompt, "look again");
   await call("updateTrigger", { triggerId, patch: { prompt: "Look twice" }, ...by });
   assert.equal(await promptOf(triggerId), "Look twice");
+  const dropped = (await store("SELECT storage_key AS key FROM snapshot_deletions ORDER BY retry_at")) as {
+    key: string;
+  }[];
   assert.deepEqual(
-    (await store("SELECT storage_key AS key FROM snapshot_deletions ORDER BY retry_at")).map(
-      (row) => (row as { key: string }).key,
-    ),
-    [later, triggerId].map((owner) => promptKey(id, owner, PROMPT_ID)),
+    dropped.map(({ key }) => key.split("/")[2]),
+    [later, triggerId],
   );
+});
+
+const LONG = "x".repeat(99_990);
+
+const rowsWith = async (store: Store, text: string): Promise<string[]> => {
+  const tables = (await store("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '%_cf_%'")) as {
+    name: string;
+  }[];
+  const held = [];
+  for (const { name } of tables)
+    if (JSON.stringify(await store(`SELECT * FROM "${name}"`)).includes(text)) held.push(name);
+  return held;
+};
+
+const remove = async ({ tenant, call, store }: Awaited<ReturnType<typeof openCrew>>, sessionId: string) => {
+  await call("stopSession", { sessionId, cancelledBy: null, now: await tenant().pass(0) });
+  await store(`UPDATE session_records SET state = 'Stopped' WHERE session_id = '${sessionId}'`);
+  await call("deleteSession", { sessionId });
+};
+
+test("a host at the new address runs long prompts that are in no row, and each reads back by itself", async (t) => {
+  const id = "writes";
+  const crew = await openCrew(t, id, { origin: supervisorApi, signed: true });
+  const { tenant, call, store, foreman, subscriptionId, claimOffer, complete, fail } = crew;
+  const at = () => tenant().pass(0);
+  const readTurn = async (turnId: string) =>
+    ((await call("getTurn", { turnId })) as { turn: { prompt: string; goal?: string; state: string } }).turn;
+  const send = async (sessionId: string, prompt: string, goal?: string): Promise<string> => {
+    const asked = { sessionId, send: { prompt, goal }, caller: PERSON, hosts: [], now: await at() };
+    const { sent } = (await call("sendTurn", asked)) as { sent: { turn: { turnId: string; prompt: string } } };
+    assert.equal(sent.turn.prompt, prompt);
+    return sent.turn.turnId;
+  };
+
+  const job = await crew.startJob();
+  const long = await send(job.sessionId, `${LONG}long`, "a goal");
+  assert.equal((await readTurn(long)).prompt, `${LONG}long`);
+  assert.deepEqual(await filesOf(id).then((files) => files.filter((key) => key.includes(long))), []);
+  const { sent } = (await call("steerTurn", {
+    turnId: job.turnId,
+    steer: { prompt: `${LONG}steer` },
+    now: await at(),
+  })) as {
+    sent: { kind: string; steer: { prompt: string } };
+  };
+  assert.deepEqual([sent.kind, sent.steer.prompt], ["Sent", `${LONG}steer`]);
+  const { steers } = (await call("listSteers", { turnId: job.turnId })) as { steers: { prompt: string }[] };
+  assert.equal(steers[0]?.prompt, `${LONG}steer`);
+  await complete(job);
+  const ran = await claimOffer();
+  assert.ok(ran.prompt.includes(`${LONG}long`));
+  const { prompt, goal } = await readTurn(long);
+  assert.deepEqual([ran.turnId, prompt, goal], [long, `${LONG}long`, "a goal"]);
+
+  const pair = [await send(job.sessionId, "one"), await send(job.sessionId, "two")];
+  await complete(ran);
+  const both = await claimOffer();
+  assert.match(both.prompt, /one[\s\S]*two/);
+  assert.deepEqual(await Promise.all(pair.map(async (turnId) => (await readTurn(turnId)).prompt)), ["one", "two"]);
+  const stopped = await send(job.sessionId, "never ran");
+  for (const turnId of [pair[1], stopped]) assert.equal((await crew.channel().next("TurnStart")).turnId, turnId);
+  await call("cancelTurn", { turnId: stopped, cancelledBy: "a person", now: await at() });
+  const { state, prompt: kept } = await readTurn(stopped);
+  assert.deepEqual([state, kept], ["Failed", "never ran"]);
+
+  await fail(both);
+  for (const message of await tenant().takeQueued())
+    if (message.work.type === "WakeSubscription") await env.WORK.send(message);
+  const heard = await claimOffer();
+  assert.match(heard.prompt, /The plan[\s\S]*TurnFailed/);
+  assert.equal((await readTurn(heard.turnId)).prompt, heard.prompt);
+  const source = { kind: "GitHub", event: "status", conditions: [] };
+  const trigger = { name: "review", source, personaId: "persona", prompt: `${LONG}trigger` };
+  const by = { principalId: "principal", caller: PERSON, now: await at() };
+  const { created } = (await call("createTrigger", { trigger, ...by })) as {
+    created: { trigger: { triggerId: string; prompt: string } };
+  };
+  assert.equal(created.trigger.prompt, `${LONG}trigger`);
+  const { created: refused } = (await call("createTrigger", { trigger, ...by })) as { created: { kind: string } };
+  assert.equal(refused.kind, "NameTaken");
+
+  assert.deepEqual(await rowsWith(store, "xxxxxxxx"), []);
+  for (const text of ["The plan", "never ran"]) assert.deepEqual(await rowsWith(store, text), []);
+  await complete(heard);
+  await call("deleteTrigger", { triggerId: created.trigger.triggerId, now: await at() });
+  await call("deleteSubscription", { subscriptionId, now: await at() });
+  const dropped = await tenant().takeDeletionDelays();
+  for (const sessionId of [foreman, job.sessionId]) await remove(crew, sessionId);
+  const waitForQueue = (await filesOf(id)).map((key) => key.split("/")[2]);
+  assert.deepEqual([waitForQueue.length, dropped.length], [3, 3]);
+  for (const owner of [created.trigger.triggerId, subscriptionId]) assert.ok(waitForQueue.includes(owner));
+  assert.deepEqual(await tenant().takeListed(), []);
 });

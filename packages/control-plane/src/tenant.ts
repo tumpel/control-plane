@@ -171,13 +171,14 @@ import {
   type TurnSend,
 } from "./tenant-sessions";
 import { TenantSmartSubscriptions } from "./tenant-smart-subscriptions.ts";
-import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
+import type { ConfigTexts, Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
 import { SEND_TIMEOUT_MS, WorkUnsent, workUnsent } from "./tenant-work.ts";
 import { groupTurnMemory, listTurnMemory, recordTurnMemory } from "./turn-memory.ts";
 import { splitTurnMemory } from "./turn-memory-metrics.ts";
 import { type DueResend, dueResends, pendingResend, retryResend, takeResend } from "./turn-resend.ts";
 import { uniquely } from "./unique-write.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
+import type { StoredTrigger } from "./wake-records.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
 import { within } from "./within.ts";
 import type {
@@ -2502,6 +2503,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     tenantId: string,
     write: ConfigWrite,
     sealed: Map<string, SealedMember[]>,
+    texts: ConfigTexts,
     now: number,
   ): TriggerRouteDelta {
     switch (write.kind) {
@@ -2533,9 +2535,9 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
         this.deletePersonaRow(tenantId, write.personaId);
         return null;
       case "CreateTrigger":
-        return this.writeConfigTrigger(tenantId, null, write.trigger, write.principalId, now);
+        return this.writeConfigTrigger(tenantId, true, write.trigger, texts.get(write), write.principalId, now);
       case "UpdateTrigger":
-        return this.writeConfigTrigger(tenantId, write.triggerId, write.trigger, write.principalId, now);
+        return this.writeConfigTrigger(tenantId, false, write.trigger, texts.get(write), write.principalId, now);
       case "DeleteTrigger":
         return this.deleteConfigTrigger(write.triggerId);
       case "CreateArbiter":
@@ -2661,6 +2663,18 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   }
 
   protected async applyConfig(tenantId: string, writes: ConfigWrite[], now: number): Promise<ConfigApplied> {
+    const texts = await this.writeConfigTexts(writes);
+    const applied = await this.applyWrites(tenantId, writes, texts, now);
+    if (applied.kind !== "Applied") this.dropConfigTexts(texts);
+    return applied;
+  }
+
+  private async applyWrites(
+    tenantId: string,
+    writes: ConfigWrite[],
+    texts: ConfigTexts,
+    now: number,
+  ): Promise<ConfigApplied> {
     const sealed = new Map<string, SealedMember[]>();
     for (const write of writes) {
       if (write.kind !== "CreateSecretSet" && write.kind !== "RewriteSecretSet") continue;
@@ -2699,13 +2713,13 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     }
     const refused = this.configBindingRefusal(tenantId, writes);
     if (refused !== null) return refused;
-    const projectedTriggers: Trigger[] = [];
+    const projected: StoredTrigger[] = [];
     const droppedRoutes: { triggerId: string; updatedAt?: number }[] = [];
     const written = uniquely(() =>
       this.records.transaction(() => {
         for (const write of writes) {
-          const delta = this.writeConfig(tenantId, write, sealed, now);
-          if (delta?.kind === "Project") projectedTriggers.push(delta.trigger);
+          const delta = this.writeConfig(tenantId, write, sealed, texts, now);
+          if (delta?.kind === "Project") projected.push(delta.trigger);
           else if (delta?.kind === "Drop") {
             droppedRoutes.push(
               delta.updatedAt === undefined
@@ -2724,6 +2738,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     ) {
       await this.armAlarm();
     }
+    const projectedTriggers = await Promise.all(projected.map((trigger) => this.shownTrigger(trigger)));
     return { kind: "Applied", projectedTriggers, droppedRoutes };
   }
 }
