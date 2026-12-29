@@ -31,13 +31,15 @@ const toLineTurn = ({ asked: _, ...row }: typeof lineTurns.$inferSelect): LineTu
   sender: JSON.parse(row.sender),
 });
 
+type LeftTurn = { turnId: string; hostId: string; since: number };
+type StorePrompts = (waiting: Extract<OrderAnswer, { type: "LineTurns" }>["waiting"]) => Promise<void>;
 type LineStorage = DurableStorage & Pick<DurableObjectStorage, "kv">;
 
 export class HostLine {
   private readonly storage: () => LineStorage;
   private readonly host: (hostId: string) => HostOrders;
   private readonly storing = new Map<string, Promise<unknown>>();
-  private readonly left: { turnId: string; hostId: string; since: number }[] = [];
+  private left: LeftTurn[] = [];
 
   constructor(storage: () => LineStorage, host: (hostId: string) => HostOrders) {
     this.storage = storage;
@@ -119,6 +121,7 @@ export class HostLine {
   leave(turns: LineTurn[], since: number): void {
     this.take(turns.map(({ turnId }) => turnId));
     this.left.push(...turns.map(({ turnId, hostId }) => ({ turnId, hostId, since })));
+    for (const { turnId, hostId } of turns) this.storage().kv.put(`${LEFT}${hostId}/${turnId}`, turnId);
   }
 
   async order(hostId: string, order: HostOrder, since: number): Promise<OrderAnswer | OrderUnanswered> {
@@ -159,24 +162,22 @@ export class HostLine {
     return kept;
   }
 
-  private leftFor(only: string | undefined): { turnId: string; hostId: string; since: number }[] {
-    const left = this.left.splice(0);
-    if (only === undefined) return left;
-    const { kv } = this.storage();
-    for (const { turnId, hostId } of left) if (hostId !== only) kv.put(`${LEFT}${hostId}/${turnId}`, turnId);
-    const since = Date.now();
-    const kept = [...kv.list<string>({ prefix: `${LEFT}${only}/` })].map(([key, turnId]) => {
-      kv.delete(key);
-      return { turnId, hostId: only, since };
-    });
-    return [...left.filter(({ hostId }) => hostId === only), ...kept];
+  tellHosts(storePrompts: StorePrompts, only: string | undefined): Promise<void> {
+    const told = this.left.filter(({ hostId }) => only === undefined || hostId === only);
+    this.left = this.left.filter((turn) => !told.includes(turn));
+    return this.readLeft(storePrompts, told);
   }
 
-  async tellHosts(
-    storePrompts: (waiting: Extract<OrderAnswer, { type: "LineTurns" }>["waiting"]) => Promise<void>,
-    only: string | undefined,
-  ): Promise<void> {
-    const left = this.leftFor(only);
+  readKept(storePrompts: StorePrompts, hostId: string): Promise<void> {
+    const since = Date.now();
+    const kept = [...this.storage().kv.list<string>({ prefix: `${LEFT}${hostId}/` })];
+    return this.readLeft(
+      storePrompts,
+      kept.map(([, turnId]) => ({ turnId, hostId, since })),
+    );
+  }
+
+  private async readLeft(storePrompts: StorePrompts, left: LeftTurn[]): Promise<void> {
     const calls = new Map(left.map(({ hostId, since }) => [`${hostId}/${since}`, { hostId, since }]));
     await Promise.all(
       [...calls.values()].map(async ({ hostId, since }) => {
@@ -186,6 +187,7 @@ export class HostLine {
           const read = await this.order(hostId, { type: "LineRead", turnIds }, since);
           if (read.type !== "LineTurns") return;
           await storePrompts(read.waiting);
+          for (const turnId of turnIds) this.storage().kv.delete(`${LEFT}${hostId}/${turnId}`);
           await this.order(hostId, { type: "TurnStop", turnIds }, Date.now());
         }
       }),

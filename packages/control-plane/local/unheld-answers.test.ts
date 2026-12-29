@@ -41,6 +41,31 @@ test("a host that gives back a turn is answered while the next host stays silent
   assert.equal((await atOnce(next.next("TurnStart"))).turnId, turnId);
 });
 
+test("a turn that its host gives back twice at once moves to one other box", async () => {
+  const { tenant, connect, dial, startNow, store } = await openSigned("twice", ["twice", "takes"]);
+  const host = await dial();
+  const { sessionId } = await startNow();
+  const { turnId } = await goTurn(host, sessionId);
+  await connect("takes", []);
+  const failedAt = new Date().toISOString();
+  const giveBack = () =>
+    assert.rejects(
+      host.send({ type: "TurnFailed", turnId, reason: "HostUpdating", detail: "updating", failedAt }),
+      /not offered to it/,
+    );
+  const placed = () => store(`SELECT host_id, box_id FROM turn_records WHERE turn_id = '${turnId}'`);
+
+  await tenant().hold("Fleet");
+  const first = giveBack();
+  await tenant().reached();
+  await giveBack();
+  const moved = await placed();
+  assert.partialDeepStrictEqual(moved, [{ host_id: "takes" }]);
+  await tenant().release();
+  await first;
+  assert.deepEqual(await placed(), moved);
+});
+
 test("a host is answered while another session of it has a question that waits", async () => {
   const { connect, startNow, send } = await openSigned("asks");
   const line = newLine();
@@ -94,8 +119,11 @@ test("a turn that ends in the request of another host gets its prompt from its o
   await tenant().pass(LIFETIME_MS);
   await atOnce(host.beat(NOTHING_HELD));
   assert.equal((await turnOf(waiting.turnId)).state, "Failed");
-  await tenant().pass(ORDER_MS);
+  const held = { sessionIds: [lead.sessionId], turnIds: [lead.turnId] };
+  await atOnce(keeper.beat(held));
+  await assert.rejects(tenant().reset());
   line.answers = true;
-  await keeper.beat({ sessionIds: [lead.sessionId], turnIds: [lead.turnId] });
+  await keeper.beat(held);
+  await atOnce(keeper.next("TurnStop"));
   assert.equal((await turnOf(waiting.turnId)).prompt, waiting.prompt);
 });
