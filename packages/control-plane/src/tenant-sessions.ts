@@ -65,7 +65,6 @@ import type {
   HostDiskFree,
   HostMessage,
   HostReportedHealth,
-  OrderAnswer,
   PersonaFileDownload,
   PreparedClaudeSetup,
   PreparedOffer,
@@ -331,7 +330,6 @@ import {
   tellFollowers,
   transcriptOf,
 } from "./turn-transcripts.ts";
-import type { OrderUnanswered } from "./work.ts";
 
 export type Session = z.infer<typeof SessionSchema>;
 export type Turn = z.infer<typeof TurnSchema>;
@@ -768,13 +766,6 @@ type TurnHandoff = Handoff & { type: "TurnHandoff" };
 type StaleHosts = ReadonlyMap<string, number>;
 const NONE_STALE: StaleHosts = new Map();
 const hasEnded = ({ state }: { state: string }): boolean => state !== "Running" && state !== "Offered";
-const orderRefusal = (
-  answer: OrderAnswer | OrderUnanswered | null,
-): Extract<SteerSent, { kind: "NotRunning" | "Unsupported" }> | null => {
-  if (answer?.type !== "OrderRefused") return null;
-  if (answer.reason === "NotRunning") return { kind: "NotRunning", state: "Running" };
-  return { kind: "Unsupported", detail: answer.detail };
-};
 type ColdSessionState = "Stopped" | "Suspended" | "Archived";
 
 type Placed = Pick<SessionRow, "host_id" | "box_id">;
@@ -5474,9 +5465,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private steerRefusal(
     tenantId: string,
     turnId: string,
-    stale: StaleHosts = this.staleHosts(),
   ): Extract<SteerSent, { kind: "NotFound" | "NotRunning" }> | null {
-    const turn = this.getTurn(tenantId, turnId, stale);
+    const turn = this.getTurn(tenantId, turnId, this.staleHosts());
     if (turn === null) return { kind: "NotFound" };
     if (turn.state !== "Running" || this.snapshotAsked(turnId)) return { kind: "NotRunning", state: turn.state };
     return null;
@@ -5507,15 +5497,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const answer = lined ? await this.line.order(hostId, { type: "TurnSteer", turnId, steerId, prompt }, now) : null;
     if (answer === null) await this.pushSteers(hostId, [turnId]);
     const steer = this.steerOf(turnId, steerId);
-    if (steer === null) return { kind: "NotFound" };
+    const settled = this.getTurn(tenantId, turnId);
+    if (steer === null || settled === null) return { kind: "NotFound" };
+    if (steer.state === "TurnEnded") return { kind: "NotRunning", state: settled.state };
     if (steer.state === "Delivered") return { kind: "Sent", steer };
-    const missed = this.steerRefusal(tenantId, turnId, NONE_STALE) ?? orderRefusal(answer);
-    if (missed !== null) {
-      if (steer.state === "Pending") this.dropSteer(turnId, steerId);
-      return missed;
-    }
-    if (answer?.type !== "OrderUnanswered") return { kind: "Sent", steer };
-    return { kind: "HostSilent", host: await this.hostName(tenantId, hostId), steerId };
+    if (answer?.type === "OrderUnanswered")
+      return { kind: "HostSilent", host: await this.hostName(tenantId, hostId), steerId };
+    if (answer?.type !== "OrderRefused") return { kind: "Sent", steer };
+    this.dropSteer(turnId, steerId);
+    if (answer.reason === "NotRunning") return { kind: "NotRunning", state: "Running" };
+    return { kind: "Unsupported", detail: answer.detail };
   }
 
   private storeSteer(turnId: string, prompt: string, now: number): string {

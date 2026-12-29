@@ -14,6 +14,7 @@ import {
   type Pushed,
   readyFrom,
   USAGE,
+  whenRead,
 } from "./channel.ts";
 
 type Standing = components["schemas"]["Tumpel.Channel.HostStanding"];
@@ -98,10 +99,11 @@ export const dialSigned = ({ origin, hostId, key, boxCapacity = 2, line = newLin
     orders.addEventListener("error", () => opened.reject(new Error("the connection for orders did not open")));
     orders.addEventListener("close", ({ code, reason }) => closed.resolve({ code, reason }));
     orders.addEventListener("message", (event) => {
-      if (!line.answers) return;
       const order: Order = JSON.parse(String(event.data));
-      orders.send(JSON.stringify(answerTo(order, line)));
-      carry(order.order);
+      whenRead(line, () => {
+        orders.send(JSON.stringify(answerTo(order, line)));
+        carry(order.order);
+      });
     });
     socket = orders;
   };
@@ -119,5 +121,6 @@ export const dialSigned = ({ origin, hostId, key, boxCapacity = 2, line = newLin
     resend: () => [],
     close: () => socket?.close(),
     standing: () => standing,
+    reopen: open,
   };
 };

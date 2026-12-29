@@ -55,6 +55,12 @@ export const answerTo = ({ orderId, order }: Order, { turns, refusal, refusesSto
   return { type: "OrderTaken", orderId };
 };
 
+export const whenRead = ({ answers, beforeRead }: HostLine, read: () => void): void => {
+  if (!answers) return;
+  if (beforeRead === undefined) read();
+  else void beforeRead().then(read);
+};
+
 export type Channel = {
   welcome: Promise<Extract<ControlEnvelope, { type: "Welcome" }>>;
   closed: Promise<{ code: number; reason: string }>;
@@ -67,6 +73,7 @@ export type Channel = {
   resend(): Promise<void>[];
   close(): void;
   standing?(): components["schemas"]["Channel.HostStanding"];
+  reopen?(): void;
 };
 
 export const newInbox = (line: HostLine): Pick<Channel, "next"> & { arrive: (message: Pushed) => void } => {
@@ -186,14 +193,11 @@ export const dial = ({
         ?.frame.reject(new Error(`the control plane refused frame ${envelope.seq}: ${envelope.reason}`));
     }
     if (envelope.type === "TurnSteer") arrive(envelope);
-    if (envelope.type === "Order" && line.answers) {
-      const read = () => {
+    if (envelope.type === "Order")
+      whenRead(line, () => {
         write(answerTo(envelope, line));
         arrive(envelope.order);
-      };
-      if (line.beforeRead === undefined) read();
-      else void line.beforeRead().then(read);
-    }
+      });
     if (envelope.type !== "Frame") return;
     cursor = envelope.seq;
     arrive(envelope.message);

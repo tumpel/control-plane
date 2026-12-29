@@ -959,6 +959,11 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     return this.finishesUntil(hostId) > Date.now();
   }
 
+  async hostListens(hostId: string): Promise<void> {
+    await this.opened;
+    await this.pushSteersOn(hostId);
+  }
+
   async hostReported(hostId: string, sent: unknown): Promise<HostReportResult> {
     const read = HostReportSchema.safeParse(sent);
     if (!read.success) return { kind: "Refused", detail: z.prettifyError(read.error) };
@@ -996,7 +1001,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
         reportedHealth: report.health ?? "Healthy",
         reportedHealthDetail: report.healthDetail,
       });
-      await this.pushSteersOn(hostId);
     });
     const { stored, memory } = splitTurnMemory(report.telemetry);
     if (memory.length > 0) recordTurnMemory(this.tenantDb, hostId, memory);
