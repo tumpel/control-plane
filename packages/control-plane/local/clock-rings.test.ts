@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
 import { after, type TestContext, test } from "node:test";
-import { setTimeout as pause } from "node:timers/promises";
 import { claimTurn, type TurnOffer } from "../../control-plane-test/test/turns.ts";
 import { openCrew } from "./foreman-crew.ts";
-import { env, harness, openRepositories } from "./hosted-tenant.ts";
+import { env, harness, openRepositories, until } from "./hosted-tenant.ts";
 
 const DEPLOY_DRAIN_KEY = "deploy-drain.json";
 const SOON_MS = 2_000;
-const LONGEST_WAIT_MS = 40_000;
 
 after(() => harness.close());
 
@@ -15,14 +13,6 @@ const openRinging = async (t: TestContext, tenantId: string) => {
   const crew = await openCrew(t, tenantId);
   await crew.tenant().ringForReal();
   return crew;
-};
-
-const until = async (what: string, holds: () => boolean | Promise<boolean>): Promise<void> => {
-  const latest = Date.now() + LONGEST_WAIT_MS;
-  while (!(await holds())) {
-    assert.ok(Date.now() < latest, `${what} did not happen within ${LONGEST_WAIT_MS} ms`);
-    await pause(100);
-  }
 };
 
 const triesOf = (name: string): number =>

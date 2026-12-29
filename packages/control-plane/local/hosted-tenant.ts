@@ -3,6 +3,7 @@ import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { text } from "node:stream/consumers";
+import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { D1Database } from "@cloudflare/workers-types/index.ts";
 import { TenantApiProtocol } from "@tumpel/schemas";
@@ -44,7 +45,7 @@ type LocalEnv = {
         ringDue(): Promise<void>;
         takeDeletionDelays(): Promise<(number | undefined)[]>;
         resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
-        hold(step: "Fleet" | "Revoked" | "Row"): Promise<void>;
+        hold(step: "Fleet" | "Revoking" | "Revoked" | "Row"): Promise<void>;
         reached(): Promise<void>;
         release(): Promise<void>;
         reset(release?: string): Promise<void>;
@@ -77,6 +78,7 @@ export type Created = { kind: string; subscription?: { subscriptionId: string } 
 
 export const SETTINGS_DIGEST = "0".repeat(64);
 export const HOUR = 3_600_000;
+const LONGEST_WAIT_MS = 40_000;
 export const QUEUED = 16;
 export const REVOKED_HOSTS = [
   "0e1a7c52-6a53-4c1e-9d0b-3f4f5b1c2d01",
@@ -84,6 +86,15 @@ export const REVOKED_HOSTS = [
   "0e1a7c52-6a53-4c1e-9d0b-3f4f5b1c2d03",
 ];
 export const RESULT = JSON.stringify({ type: "result", subtype: "success", is_error: false });
+
+export const until = async (what: string, holds: () => boolean | Promise<boolean>): Promise<void> => {
+  const latest = Date.now() + LONGEST_WAIT_MS;
+  while (!(await holds())) {
+    assert.ok(Date.now() < latest, `${what} did not happen within ${LONGEST_WAIT_MS} ms`);
+    await pause(100);
+  }
+};
+
 const SECRETS_KEK = randomBytes(32).toString("base64");
 type Question = { state: string; questions: { ruling: { instructions: string } } };
 export type Ruling = { choice: "Yes" | "No"; probability: number };
@@ -391,6 +402,14 @@ export const turnRequests = async (tenantId: string, id: string, now: number, tu
   const token = await mintTurnToken(key, { tenantId, principalId, sessionId: id, turnId, expiresAt: now + HOUR });
   return requestsWith(token);
 };
+
+export const refuseRevokes = (id: string): Promise<unknown> =>
+  env.DB.prepare(
+    `CREATE TRIGGER "refuses-${id}" BEFORE UPDATE OF state ON hosts WHEN NEW.host_id = '${id}' BEGIN SELECT RAISE(ABORT, 'refused'); END`,
+  ).run();
+
+export const sendLast = (host: Channel, message: HostMessage): Promise<void> =>
+  host.send(message).catch((error: Error) => assert.match(error.message, /^messages got 403.*HostRevoked/));
 
 export const boxGone = (id: string): HostMessage => ({ type: "BoxGone", sessionId: id, boxId: id });
 

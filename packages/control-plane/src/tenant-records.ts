@@ -1025,6 +1025,16 @@ export class TenantRecords {
       .sort((a, b) => a.createdAt - b.createdAt || (a.subscriptionId < b.subscriptionId ? -1 : 1));
   }
 
+  hasRoomWait(): boolean {
+    const waits = sql`${subscriptionRecords.state} != 'Ended' AND json_extract(${subscriptionRecords.details}, '$.roomWait') IS NOT NULL`;
+    const found = this.db()
+      .select({ id: subscriptionRecords.subscriptionId })
+      .from(subscriptionRecords)
+      .where(waits)
+      .get();
+    return found !== undefined;
+  }
+
   queuedSubscriptions(sessionId?: string): SubscriptionRecord[] {
     return this.db()
       .select()

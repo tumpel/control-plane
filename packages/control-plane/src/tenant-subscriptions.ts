@@ -75,6 +75,7 @@ type SavedBatch = { kind: "Saved"; prompt: string; lastEventId: number };
 
 const eventsOf = (subscriptionId: string): string => `the events of subscription ${subscriptionId}`;
 
+const RELEASED = "releasedRoom/";
 const DELIVERY_FAILURE_LIMIT = 3;
 const START_REFUSAL_LIMIT = 10;
 const EVENTS_LOST =
@@ -179,7 +180,6 @@ const iso = (epochMs: number): string => new Date(epochMs).toISOString();
 
 export abstract class TenantSubscriptions extends TenantSessions {
   private offersDue: Set<string> | null = null;
-  private released = new Map<string, ReleaseCode>();
   protected getSubscription(tenantId: string, subscriptionId: string): Subscription | null {
     const row = this.records.subscription(subscriptionId);
     return row === null ? null : toSubscription(tenantId, row);
@@ -616,7 +616,9 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   protected override releaseRoom(hostId: string, code: ReleaseCode): void {
     this.refusedTurns.delete(hostId);
-    if (!this.released.has(hostId)) this.released.set(hostId, code);
+    const { kv } = this.ctx.storage;
+    const key = `${RELEASED}${hostId}`;
+    if (kv.get(key) === undefined && this.records.hasRoomWait()) kv.put<ReleaseCode>(key, code);
   }
 
   protected async hostAdmissionRaised(tenantId: string, hostId: string): Promise<void> {
@@ -626,15 +628,14 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }
 
   protected async releaseRooms(tenantId: string): Promise<void> {
-    const released = this.released;
-    this.released = new Map();
-    if (released.size === 0) return;
-    const waits = this.roomWaits();
-    if (waits.length === 0) return;
-    const hosts = waits.some(({ roomWait }) => roomWait.sized) ? await this.hostRecords(tenantId) : [];
+    const { kv } = this.ctx.storage;
+    const released = [...kv.list<ReleaseCode>({ prefix: RELEASED })];
+    if (released.length === 0) return;
+    const hosts = this.roomWaits().some(({ roomWait }) => roomWait.sized) ? await this.hostRecords(tenantId) : [];
     const now = Date.now();
     this.records.transaction(() => {
-      for (const [hostId, code] of released) this.releaseHost(tenantId, hosts, hostId, code, now);
+      for (const [key, code] of released)
+        if (kv.delete(key)) this.releaseHost(tenantId, hosts, key.slice(RELEASED.length), code, now);
     });
   }
 

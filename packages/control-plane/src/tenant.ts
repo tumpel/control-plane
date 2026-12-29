@@ -624,7 +624,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       case "SubscriptionDue":
         return this.expireSubscription(work.subscriptionId, now);
       case "HostDrainDue":
-        if (await this.revokeDue(tenantId, now, work.hostId)) return;
+        if (await this.emptyHost(tenantId, work.hostId, now)) return;
         return this.roomAvailable(tenantId, work.hostId, false);
       case "KeyReadDue":
         return this.takeDueKeyReads(tenantId, now, work.prebuildConfigurationId);
@@ -640,7 +640,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
 
   async hostFinishes(hostId: string): Promise<boolean> {
     await this.opened;
-    await this.revoking.get(hostId);
     return this.finishesUntil(hostId) > Date.now();
   }
 
@@ -801,7 +800,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     const told = this.tellHosts(sender);
     this.ctx.waitUntil(this.tellHosts());
     await told;
-    await this.advanceDrains(tenantId, Date.now());
     await (sender === undefined ? this.offerDue(tenantId) : this.releaseRooms(tenantId));
     this.wakeEvents();
     await Promise.all([

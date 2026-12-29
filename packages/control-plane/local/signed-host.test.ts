@@ -3,7 +3,17 @@ import { after, test } from "node:test";
 import { setTimeout as pause } from "node:timers/promises";
 import { type HostMessage, newLine } from "../../control-plane-test/test/channel.ts";
 import { completeTurn, goTurn } from "../../control-plane-test/test/turns.ts";
-import { env, harness, personRequests, planFor, RESULT, REVOKED_HOSTS } from "./hosted-tenant.ts";
+import {
+  env,
+  harness,
+  personRequests,
+  planFor,
+  RESULT,
+  REVOKED_HOSTS,
+  refuseRevokes,
+  sendLast,
+  until,
+} from "./hosted-tenant.ts";
 import { openSigned, storeSnapshot } from "./signed-tenant.ts";
 
 after(() => harness.close());
@@ -143,12 +153,14 @@ test("a revoked host signs in while its tenant has a time for it to finish on re
   };
   const none = { sessionIds: [], turnIds: [] };
 
-  const { host, sessionId, offer, stateOf, turnOf } = await revoked(finishes);
+  const { host, sessionId, offer, stateOf, turnOf, store } = await revoked(finishes);
+  await refuseRevokes(finishes);
   await completeTurn(offer, host);
   await storeSnapshot(host);
   await host.beat({ sessionIds: [sessionId], turnIds: [] });
   const { boxId } = await host.next("BoxTeardown");
-  await assert.rejects(host.send({ type: "BoxGone", sessionId, boxId }), /messages got 403.*HostRevoked/);
+  await sendLast(host, { type: "BoxGone", sessionId, boxId });
+  await until("the end of the drain", async () => (await store("SELECT host_id FROM host_drains")).length === 0);
   assert.deepEqual([(await turnOf(offer.turnId)).state, await stateOf(sessionId)], ["Completed", "Stopped"]);
   await assert.rejects(host.beat(none), /heartbeat got 403.*HostRevoked/);
 
@@ -159,15 +171,23 @@ test("a revoked host signs in while its tenant has a time for it to finish on re
 
 test("a revoke and a delete that the central database refuses leave the host at work", async () => {
   const [, , id = ""] = REVOKED_HOSTS;
-  const { dial, startNow, turnOf, store } = await openSigned(id);
+  const { tenant, dial, startNow, turnOf, store } = await openSigned(id);
   const host = await dial();
-  const first = await goTurn(host, (await startNow()).sessionId);
-  await env.DB.prepare(
-    `CREATE TRIGGER refuses BEFORE UPDATE OF state ON hosts WHEN NEW.host_id = '${id}' BEGIN SELECT RAISE(ABORT, 'refused'); END`,
-  ).run();
+  const { sessionId } = await startNow();
+  const first = await goTurn(host, sessionId);
+  await refuseRevokes(id);
   const request = await personRequests(id);
-  assert.equal((await request(`/v1/hosts/${id}/revoke`, { method: "POST" })).status, 500);
-  assert.equal((await request(`/v1/hosts/${id}`, { method: "DELETE" })).status, 500);
+  await tenant().hold("Revoking");
+  const revoke = request(`/v1/hosts/${id}/revoke`, { method: "POST" });
+  await tenant().reached();
+  await host.beat({ sessionIds: [sessionId], turnIds: [first.turnId] });
+  const remove = request(`/v1/hosts/${id}`, { method: "DELETE" });
+  await until("the shorter drain", async () => {
+    const [drain] = (await store("SELECT revoke_at AS revokeAt FROM host_drains")) as { revokeAt: number }[];
+    return drain !== undefined && drain.revokeAt <= Date.now();
+  });
+  await tenant().release();
+  assert.deepEqual([(await revoke).status, (await remove).status], [500, 500]);
   assert.deepEqual(await store("SELECT * FROM host_drains"), []);
   await completeTurn(first, host);
   await storeSnapshot(host);

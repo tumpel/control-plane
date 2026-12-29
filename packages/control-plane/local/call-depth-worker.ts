@@ -37,7 +37,7 @@ export default {
 
 type Failure = "Read" | "Queue" | "Clock" | "Table" | "Judge";
 type Told = { name: string; dueAt?: string; cron?: string; work?: WorkMessage["work"] };
-type Step = "Fleet" | "Revoked" | "Row";
+type Step = "Fleet" | "Revoking" | "Revoked" | "Row";
 type Delivery = { metrics: unknown; stored: boolean };
 type Reset = { messageType: string; when: "Before" | "After" };
 
@@ -144,8 +144,8 @@ export class Tenant extends LiveTenant {
   }
 
   private slowed(query: string, statement: D1PreparedStatement): D1PreparedStatement {
-    if (query.startsWith(HOST_UPDATE)) return this.heldAfter("Revoked", statement);
-    if (query.startsWith(ROW_INSERT)) return this.heldAfter("Row", statement);
+    if (query.startsWith(HOST_UPDATE)) return this.heldAround("Revoked", statement, "Revoking");
+    if (query.startsWith(ROW_INSERT)) return this.heldAround("Row", statement);
     if (!query.includes(FLEET_LOOKUP)) return statement;
     return new Proxy(statement, {
       get: (target, name) => {
@@ -161,14 +161,15 @@ export class Tenant extends LiveTenant {
     });
   }
 
-  private heldAfter(step: Step, statement: D1PreparedStatement): D1PreparedStatement {
+  private heldAround(after: Step, statement: D1PreparedStatement, before?: Step): D1PreparedStatement {
     return new Proxy(statement, {
       get: (target, name) => {
-        if (name === "bind") return (...values: unknown[]) => this.heldAfter(step, target.bind(...values));
+        if (name === "bind") return (...values: unknown[]) => this.heldAround(after, target.bind(...values), before);
         if (name !== "run") return Reflect.get(target, name);
         return async () => {
+          if (before !== undefined) await this.reach(before);
           const updated = await target.run();
-          await this.reach(step);
+          await this.reach(after);
           return updated;
         };
       },
