@@ -37,6 +37,20 @@ test("prompts for a busy session wait on its host and run as one", async (t) => 
   assert.deepEqual(await store("SELECT count(*) AS lined FROM line_turns"), [{ lined: 0 }]);
 });
 
+test("a session that asks with turns of another session gets only its own", async (t) => {
+  const { channel, line, startNow, send, turnOf } = await openLine(t, "foreign");
+  const other = await startNow();
+  const running = await goTurn(channel(), other.sessionId);
+  const { turn: lined } = await send(other.sessionId, "theirs");
+  const { sessionId } = await startNow();
+  const waiting = [running, ...line.turns.values()].map(({ turnId, prompt }) => ({ turnId, prompt }));
+
+  await channel().send({ type: "TurnReady", sessionId, waiting });
+  const { offer, joinedTurnIds } = await channel().next("TurnGo");
+  assert.deepEqual([offer.sessionId, offer.prompt, joinedTurnIds], [sessionId, "prompt", [offer.turnId]]);
+  assert.equal((await turnOf(lined.turnId)).state, "Offered");
+});
+
 test("a waiting turn that is stopped leaves the line of its host with its prompt stored", async (t) => {
   const { channel, line, startNow, send, cancel, turnOf } = await openLine(t, "left");
   const { sessionId } = await startNow();
