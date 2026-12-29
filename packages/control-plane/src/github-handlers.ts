@@ -129,7 +129,7 @@ import {
   pagedQuery,
   textMatches,
 } from "./paging.ts";
-import { admitDelivery, guardAddress, guardInstallation, nameCall, nameOpenCall, nameSender } from "./rate-limit.ts";
+import { guardAddress, guardInstallation, nameCall, nameOpenCall, nameSender } from "./rate-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
 import { fireTriggers } from "./triggers.ts";
 
@@ -1003,7 +1003,6 @@ const handleTriggerEvent = async (
   const tenantId = await tenantOfInstallation(env.DB, delivery.data.installation.id);
   if (tenantId === null) return noContent;
   nameSender(env, { tenantId });
-  await admitDelivery(env, tenantId, `GitHub installation ${delivery.data.installation.id}`, event);
   const repository = delivery.data.repository.html_url;
   await fireTriggers(env, { tenantId, event, deliveryId, repository, payload });
   if (event === "push") return pushed(env, tenantId, repository, deliveryId, payload, noContent);

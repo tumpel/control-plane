@@ -43,13 +43,6 @@ const GRACE_MS = 90_000;
 const report = (hostId: string): Promise<Record<string, unknown>> =>
   rowsIn("TENANT", "tenant", `SELECT present, heard_at FROM host_reports WHERE host_id = '${hostId}'`);
 
-const rate = (perMinute: number, burst: number) => ({ soft: { perMinute, burst }, hard: { perMinute, burst } });
-
-const ownLimits = (tenantId: string, own: object): Promise<unknown> =>
-  env.DB.prepare(
-    `INSERT INTO tenant_limit_overrides (tenant_id, overrides, updated_at) VALUES ('${tenantId}', '${JSON.stringify(own)}', 1)`,
-  ).run();
-
 test("the host object writes two rows when it sets its alarm on a Hello and one per message it sends, and none for a heartbeat, a wake or an acknowledgement", async () => {
   await enrol("rows");
   await store(session("session", "rows", "Archived"));
@@ -326,7 +319,7 @@ test("a snapshot that only the host object holds survives a tenant restart, and 
   assert.deepEqual(await ended("restarted"), { state: "Completed", reason: undefined, stored: 1, failed: 0 });
 });
 
-test("a running turn's box gets its tokens once its session may write no more", async () => {
+test("a running turn's box gets its tokens", async () => {
   const now = await pass("unused", 0);
   await env.DB.prepare(
     "INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('spent', 'spent', 1, 1)",
@@ -347,18 +340,6 @@ test("a running turn's box gets its tokens once its session may write no more", 
     `INSERT INTO github_installations (installation_id, tenant_id, account_login, account_type, status, created_at, updated_at)
      VALUES (2001, 'spent', 'local-user', 'User', 'Active', 1, 1)`,
   ).run();
-
-  await ownLimits("spent", { writes: rate(1, 1) });
-  const write = async () =>
-    tenantApi(env.TENANT, "spent").call("admit", {
-      tenantId: "spent",
-      sender: { kind: "Turn", turnId: "polls" },
-      call: "POST /v1/sessions",
-      kind: "Writes",
-      budgets: "All",
-      now,
-    });
-  assert.deepEqual([(await write()).kind, (await write()).kind], ["Admitted", "Refused"]);
 
   const key = await keyStore.signingKey(TURN_TOKEN_PURPOSE);
   const post = async (path: string, box: string, holder: string): Promise<unknown> => {
@@ -432,88 +413,6 @@ test("a turn that fails with a clone reason but keeps its box stores no discard"
   const query = `SELECT (SELECT state FROM session_records WHERE session_id = '${id}') AS state, (SELECT count(*) FROM box_discards WHERE session_id = '${id}') AS discards`;
   assert.deepEqual(await rowsIn("TENANT", "tenant", query), { state: "Idle", discards: 0 });
 });
-
-test("a host whose frame limit cannot be read keeps it, and its channel reads it again a minute later", async (t) => {
-  const id = "unread-limit";
-  await enrol(id);
-  await store(session(id, id, "Archived"));
-  const channel = await dial(id);
-  t.after(channel.close);
-  t.after(() => env.DB.prepare("DELETE FROM tenant_limit_overrides WHERE tenant_id = 'tenant'").run());
-  const twoFrames = async () =>
-    (await Promise.allSettled([1, 2].map(() => channel.send({ type: "BoxGone", sessionId: id, boxId: "box" })))).map(
-      ({ status }) => status,
-    );
-  await channel.beat(IDLE);
-  await env.DB.prepare("ALTER TABLE deployment_limits RENAME TO unreadable").run();
-  await pass(id, 60_000);
-  await channel.beat(IDLE);
-  await env.DB.prepare("ALTER TABLE unreadable RENAME TO deployment_limits").run();
-  await ownLimits("tenant", { hostFrames: rate(60, 1) });
-  await channel.beat(IDLE);
-  assert.deepEqual(await twoFrames(), ["fulfilled", "fulfilled"]);
-  await pass(id, 60_000);
-  await channel.beat(IDLE);
-  assert.deepEqual(await twoFrames(), ["fulfilled", "rejected"]);
-});
-
-for (const burst of [2, 1]) {
-  test(`a quiet host takes a lowered frame limit after a minute and sends a refused backlog again in order, with a burst of ${burst}`, async (t) => {
-    const id = `burst-${burst}`;
-    await enrol(id);
-    await store(session(id, id, "Archived"));
-    const channel = await dial(id);
-    t.after(channel.close);
-    const frame = { type: "BoxGone", sessionId: id, boxId: "box" } as const;
-    const settled = async (sent: Promise<void>[]) => (await Promise.allSettled(sent)).map(({ status }) => status);
-    const backlog = (count: number) => settled(Array.from({ length: count }, () => channel.send(frame)));
-    t.after(() => env.DB.prepare("DELETE FROM tenant_limit_overrides WHERE tenant_id = 'tenant'").run());
-    await ownLimits("tenant", { hostFrames: { soft: rate(1, 1).soft, hard: rate(60, burst).hard } });
-
-    await channel.beat(IDLE);
-    assert.deepEqual(await backlog(5), Array(5).fill("fulfilled"));
-    await pass(id, 60_000);
-    await channel.beat(IDLE);
-
-    const size = 3 * burst;
-    const waiting = size - burst;
-    const refused = (count: number) => Array(count).fill("rejected");
-    assert.deepEqual(await backlog(size), [...Array(burst).fill("fulfilled"), ...refused(waiting)]);
-    for (let left = waiting; left > 0; left -= 1) {
-      assert.deepEqual(await settled(channel.resend()), refused(left));
-      await pass(id, 1_000);
-      assert.deepEqual(await settled(channel.resend()), ["fulfilled", ...refused(left - 1)]);
-    }
-    await channel.beat(IDLE);
-
-    const { listed } = await tenantApi(env.TENANT, "tenant").call("listEvents", {
-      tenantId: "tenant",
-      afterEventId: 0,
-      events: ["SoftLimitPassed"],
-      sessionId: null,
-      triggerId: null,
-    });
-    assert.ok(listed.kind === "Read");
-    const signals = listed.page.events.flatMap((event) =>
-      event.event === "SoftLimitPassed" && event.most?.client.kind === "Host" && event.most.client.hostId === id
-        ? [event]
-        : [],
-    );
-    assert.deepEqual(
-      signals.map(({ limit, most }) => ({ limit, most })),
-      [
-        {
-          limit: "HostFrames",
-          most: {
-            client: { kind: "Host", hostId: id },
-            used: Math.min(burst, 2),
-            calls: [{ call: "BoxGone", used: Math.min(burst, 2) }],
-          },
-        },
-      ],
-    );
-  });
-}
 
 const offerTurn = async (id: string): Promise<Channel> => {
   await enrol(id);

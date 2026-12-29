@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { type MetricSinkEnv, operationalIndex, writeOperationalMetric } from "./metrics-sink.ts";
-import type { Rows } from "./usage-meter.ts";
 
+type Rows = { readonly rowsRead: number; readonly rowsWritten: number };
 type RowReport = { cursors: Rows[]; dimensions: Record<string, string> };
 
 const rowReports = new AsyncLocalStorage<RowReport>();

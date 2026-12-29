@@ -1,28 +1,6 @@
 import type { SessionDetails, SessionRecord, TenantRecords } from "./tenant-records.ts";
 
-export type RateLimitWaker = { sessionId: string; turnId: string; action: string };
-
 export type DueWake = SessionDetails["rateLimitWakes"][number] & { sessionId: string; principalId: string };
-
-const SHORTEST_WAIT_MS = 60_000;
-
-export const storeWake = (
-  records: TenantRecords,
-  { sessionId, turnId, action }: RateLimitWaker,
-  now: number,
-  retryAt: string,
-): void => {
-  const session = records.session(sessionId);
-  if (session === null || session.state === "Stopping" || session.state === "Archived") return;
-  if (records.turn(turnId)?.details.failure?.reason === "Cancelled") return;
-  const { rateLimitWakes } = session.details;
-  if (rateLimitWakes.length > 0) return;
-  const refusedAt = new Date(now).toISOString();
-  const wakeAt = new Date(Math.max(Date.parse(retryAt), now + SHORTEST_WAIT_MS)).toISOString();
-  records.updateSession(sessionId, {
-    details: { rateLimitWakes: [{ wakeAt, action, refusedAt, attempts: 0 }] },
-  });
-};
 
 const dueAtOf = ({ dueAt, wakeAt }: DueWake): string => dueAt ?? wakeAt;
 

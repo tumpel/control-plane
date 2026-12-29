@@ -152,7 +152,6 @@
         "RELEASES_BUCKET_NAME": "tumpel-releases-dev",
         "SESSION_ARCHIVE_QUEUE": "tumpel-session-archive-dev",
         "METRICS_DATASET": "tumpel_metrics_dev",
-        "OPERATOR_TENANT_ID": "13648761-0cbe-413a-9edf-989c480ef4dd",
         "GITHUB_API_ORIGIN": "https://api.github.com",
         "GITHUB_WEB_ORIGIN": "https://github.com",
         "OPENROUTER_ORIGIN": "https://openrouter.ai",

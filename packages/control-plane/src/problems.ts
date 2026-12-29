@@ -1,8 +1,8 @@
 import { durableObjectReset } from "./channel/failure.ts";
 import { BodyRefused, problem } from "./http";
-import { RateLimited, secondsUntil } from "./rate-limit.ts";
+import { RateLimited } from "./rate-limit.ts";
 import { storageFailed } from "./storage.ts";
-import { TenantLimited, TenantSkew, tenantSkewed } from "./tenant-api.ts";
+import { TenantSkew, tenantSkewed } from "./tenant-api.ts";
 
 export const requestFailed = (error: unknown): Response => {
   if (error instanceof BodyRefused) return error.response;
@@ -16,18 +16,6 @@ export const requestFailed = (error: unknown): Response => {
         fix: error.fix,
       },
       { "retry-after": String(error.retryAfterSeconds) },
-    );
-  }
-  if (error instanceof TenantLimited) {
-    return problem(
-      429,
-      {
-        code: "UsageLimitReached",
-        title: "Usage limit reached",
-        detail: `${error.message}; nothing of this request was written`,
-        fix: `Retry after ${error.refusal.resetsAt}, or move the tenant to a tier with higher limits`,
-      },
-      { "retry-after": String(secondsUntil(error.refusal.resetsAt)) },
     );
   }
   if (storageFailed(error)) {
