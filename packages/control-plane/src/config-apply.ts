@@ -9,7 +9,6 @@ import {
   type TenantConfigApplySchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
-import { decodeBase64 } from "./channel/protocol.ts";
 import {
   type ConfigPersona,
   type ConfigWrite,
@@ -27,6 +26,7 @@ import {
   stopped,
   TRIGGER_STEPS,
 } from "./configs.ts";
+import { strictBase64 } from "./envelope.ts";
 import { hostOf, listHostRecords, setHostLabels } from "./hosts.ts";
 import { json, type Problem, problem } from "./http.ts";
 import { newId } from "./id.ts";
@@ -336,7 +336,7 @@ const writtenFiles = async (files: ApplyRequest["files"], problems: string[]): P
       sent.set(file.from, { mediaType: file.mediaType, digest: file.digest, sizeBytes: file.sizeBytes, content: null });
       continue;
     }
-    const bytes = decodeBase64(file.content);
+    const bytes = strictBase64(file.content);
     if (bytes === null) {
       problems.push(`the content of ${file.from} is not base64; send the file's bytes base64-encoded`);
       continue;

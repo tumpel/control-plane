@@ -4,7 +4,7 @@ import { EventEmitter, once } from "node:events";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { text } from "node:stream/consumers";
-import { after, before, test } from "node:test";
+import { after, before, type TestContext, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { D1Database, D1PreparedStatement, D1Result } from "@cloudflare/workers-types/index.ts";
 import { TenantApiProtocol } from "@tumpel/schemas";
@@ -22,7 +22,7 @@ type TenantAnswer = { result: Record<string, unknown> };
 type TenantStub = {
   handle(request: object): Promise<TenantAnswer>;
   refuseNextDelete(): Promise<void>;
-  refuseNextQueued(): Promise<void>;
+  refuseDeletions(refuse: boolean): Promise<void>;
   due(work: DueWork, dueAt: string, lastTry: boolean): Promise<void>;
   nextDeletion(storageKey: string): Promise<void>;
   deleteTriggerInNextStart(triggerId: string): Promise<void>;
@@ -190,6 +190,11 @@ const storeSessions = async (
     SELECT last_turn_id, session_id, ${isOpen}, '${turnState}', '${phase}', created_at, 0, host_id, box_id, 0, created_at, updated_at,
       'prompt', '${TURN_DETAILS}'
     FROM session_records WHERE session_id LIKE '${prefix}-%'`);
+  if (turnState === "Running")
+    await env.DB.prepare(`
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${count})
+      INSERT INTO turn_transcripts (turn_id, tenant_id, host_id, session_id, harness, is_open, first_line_seq, last_line_seq, file_count, outcome, updated_at)
+      SELECT 'turn-${prefix}-' || i, 'tenant', '${hostId}', '${prefix}-' || i, 'ClaudeCode', 1, 1, 0, 0, '{"cost":"None"}', 1 FROM n`).run();
 };
 
 const subscribe = async (sessionId: string, event: string, crewTags: string[]): Promise<string> => {
@@ -214,13 +219,11 @@ before(async () => {
   ).run();
   await store(
     `INSERT INTO host_reports (host_id, box_capacity, channel_protocol, memory_budget_mib, memory_held_mib, memory_available_mib, disk_budget_mib, disk_held_mib, load_average, heard_at, created_at, present)
-     SELECT value, 50, 60, 65536, 65536, 60000, 2000000, 0, 1, 1, 1, 1 FROM json_each('["host", "other-host"]')`,
+     SELECT value, 50, 65, 65536, 65536, 60000, 2000000, 0, 1, ${Date.now() + 3_600_000}, 1, 1 FROM json_each('["host", "other-host"]')`,
   );
   await store(`
     INSERT INTO personas (persona_id, tenant_id, name, harness, tumpel_mcp, created_at, updated_at)
     VALUES ('persona', 'tenant', 'persona', 'ClaudeCode', 1, 1, 1)`);
-  const host = await worker.getDurableObjectStorage("HOST", { name: "host" });
-  await host.exec("INSERT INTO host (host_id, public_key, revoked) VALUES ('host', 'key', 0)");
   await storeSessions("archived", ARCHIVED, "Archived", "Completed");
   await storeSessions("running", HELD, "Running", "Running");
   await storeSessions("elsewhere", ELSEWHERE, "Running", "Running", "other-host");
@@ -544,8 +547,6 @@ test("a session that fails is pushed to the person who started it", async () => 
     now,
   });
   await storeSessions("lost", 1, "Idle", "Completed", "lost-host");
-  const host = await worker.getDurableObjectStorage("HOST", { name: "lost-host" });
-  await host.exec("INSERT INTO host (host_id, public_key, revoked) VALUES ('lost-host', 'key', 1)");
   await call("revokeHost", {
     hostId: "lost-host",
     hostName: "lost-host",
@@ -707,6 +708,11 @@ test("a stopped session is archived at the due time it holds, however long ago i
   ]);
 });
 
+const drainHost = async (t: TestContext): Promise<void> => {
+  await store("INSERT INTO host_drains VALUES ('host', 'host', 9999999999999, 'Stopped')");
+  t.after(() => store("DELETE FROM host_drains WHERE host_id = 'host'"));
+};
+
 const failTurn = async (sessionId: string): Promise<number> => {
   const failure = { reason: "HarnessExited", detail: "the harness exited", failedAt: new Date().toISOString() };
   await call("hostMessage", {
@@ -716,18 +722,16 @@ const failTurn = async (sessionId: string): Promise<number> => {
   return (await rowsOf("hostMessage")).written;
 };
 
-test("a crew event writes one row for the wake it hands to the queue, and the wake two for its delivery", async () => {
+test("a crew event writes one row for the wake it hands to the queue", async () => {
   await storeSessions("foreman", 1, "Running", "Running");
   await storeSessions("alone", 1, "Running", "Running");
   await storeSessions("crew", 1, "Running", "Running");
-  const subscriptionId = await subscribe("foreman-1", "TurnFailed", ["crew-crew-0"]);
+  await subscribe("foreman-1", "TurnFailed", ["crew-crew-0"]);
 
   const alone = await failTurn("alone-1");
   const delivering = await failTurn("crew-1");
-  const woken = await rowsOf("wakeSubscription");
-  assert.deepEqual([delivering - alone, woken.written], [1, 2]);
-  const { turns } = await call("listTurns", { sessionId: "foreman-1", limit: 1 });
-  assert.deepEqual((turns as { sender: unknown }[])[0]?.sender, { kind: "Subscription", subscriptionId });
+  assert.equal(delivering - alone, 1);
+  await rowsOf("wakeSubscription");
   points.length = 0;
 });
 
@@ -1170,7 +1174,7 @@ test("a refused delete of a replaced snapshot still ends the turn, and gives the
   assert.deepEqual(await store("SELECT * FROM snapshot_deletions WHERE storage_key LIKE 'tenant/refused-%'"), []);
 });
 
-test("a deletion the queue refuses is sent again without another call of a person", async () => {
+test("a deletion the queue refuses stays stored, and the next call sends it", async () => {
   await storeSessions("unsent", 1, "Idle", "Completed");
   const storageKey = "tenant/unsent-1/work/1";
   const snapshot = { snapshotId: "unsent", boxId: "box-unsent-1", turnId: "turn-unsent-1", snapshotSeq: 1, storageKey };
@@ -1182,11 +1186,14 @@ test("a deletion the queue refuses is sent again without another call of a perso
   const queued = (): Promise<unknown[]> =>
     store(`SELECT * FROM snapshot_deletions WHERE storage_key = '${storageKey}'`);
 
-  const refused = tenant.refuseNextQueued();
+  await tenant.refuseDeletions(true);
   const deleted = tenant.nextDeletion(storageKey);
   const { archived } = await call("archiveSession", { sessionId: "unsent-1", now: Date.now() });
   assert.equal((archived as { kind: string }).kind, "Archived");
-  await refused;
+  assert.equal((await queued()).length, 1);
+
+  await tenant.refuseDeletions(false);
+  await call("getSession", { sessionId: "unsent-1" });
   await deleted;
   assert.deepEqual(await queued(), []);
 });
@@ -1250,7 +1257,8 @@ test("a page of a long session's turns or handovers reads about its own rows, an
   assert.ok(Math.max(...reads) <= 100, `pages of a session of 401 turns read ${reads.join(", ")} rows`);
 });
 
-test("a turn names the newest earlier turn that carries credentials or still can, past any that ended without", async () => {
+test("a turn names the newest earlier turn that carries credentials or still can, past any that ended without", async (t) => {
+  await drainHost(t);
   await storeSessions("handing", 1, "Running", "Running");
   const caller = { kind: "Turn", sessionId: "running-1", turnId: "turn-running-1" };
   const send = async (): Promise<string> => {

@@ -1,8 +1,14 @@
-import { durableObjectReset } from "./channel/failure.ts";
+import { DrizzleQueryError } from "drizzle-orm";
 import { BodyRefused, problem } from "./http";
 import { RateLimited } from "./rate-limit.ts";
 import { storageFailed } from "./storage.ts";
 import { TenantSkew, tenantSkewed } from "./tenant-api.ts";
+
+export const causeOf = (failure: unknown): unknown =>
+  failure instanceof DrizzleQueryError ? (failure.cause ?? failure) : failure;
+
+const durableObjectReset = (error: unknown): boolean =>
+  typeof error === "object" && error !== null && "durableObjectReset" in error && error.durableObjectReset === true;
 
 export const requestFailed = (error: unknown): Response => {
   if (error instanceof BodyRefused) return error.response;

@@ -17,7 +17,7 @@ import type {
 } from "@tumpel/internal";
 import type { z } from "zod";
 import type { CancelInput, Schedule, ScheduleInput, ScheduleRefused } from "../../clock/src/contract.ts";
-import type { HostOrder, OrderAnswer, TurnReady } from "./channel/protocol.ts";
+import type { HostOrder, OrderAnswer, TurnReady } from "./host-protocol.ts";
 
 export type WorkMessage = z.infer<typeof WorkMessageSchema>;
 export type Work = WorkMessage["work"];

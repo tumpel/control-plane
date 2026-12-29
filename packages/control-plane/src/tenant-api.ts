@@ -66,7 +66,6 @@ import {
   DeleteWebhookEndpointResultSchema,
   DetachPrebuildConfigurationSecretSetInputSchema,
   DetachPrebuildConfigurationSecretSetResultSchema,
-  DispatchGrantSchema,
   FollowEventsInputSchema,
   FollowEventsResultSchema,
   ForgetHostUsageInputSchema,
@@ -111,8 +110,6 @@ import {
   GroupTurnMemoryResultSchema,
   HostAdmissionRaisedInputSchema,
   HostAdmissionRaisedResultSchema,
-  HostGoneInputSchema,
-  HostGoneResultSchema,
   HostHeartbeatInputSchema,
   HostHeartbeatResultSchema,
   HostHelloInputSchema,
@@ -158,8 +155,6 @@ import {
   ListTurnsResultSchema,
   ListWebhookEndpointsInputSchema,
   ListWebhookEndpointsResultSchema,
-  OfferReadySchema,
-  OfferWithdrawnSchema,
   OpenInputSchema,
   OpenResultSchema,
   OpenRouterCallbackInputSchema,
@@ -184,9 +179,6 @@ import {
   PrebuildListQuerySchema,
   PrebuildPushedInputSchema,
   PrebuildPushedResultSchema,
-  PrepareClaudeSetupInputSchema,
-  PrepareClaudeSetupResultSchema,
-  PrepareOfferInputSchema as PrepareTurnOfferInputSchema,
   ReadSessionLifecycleInputSchema,
   ReadSessionLifecycleResultSchema,
   ReadSubscriptionSettingsInputSchema,
@@ -243,8 +235,6 @@ import {
   SetStaticTokenResultSchema,
   SetSubscriptionSettingsInputSchema,
   SetSubscriptionSettingsResultSchema,
-  SetWebhookEndpointStatusInputSchema,
-  SetWebhookEndpointStatusResultSchema,
   StartClaudeSetupInputSchema,
   StartClaudeSetupResultSchema,
   StartConnectorAuthorizationInputSchema,
@@ -304,18 +294,8 @@ import { ListSecretSetsInput } from "./secret-set-list.ts";
 const UnprocessedSchema = z.object({ unprocessed: z.string() });
 export type Unprocessed = z.infer<typeof UnprocessedSchema>;
 const PastBudgetSchema = z.object({ pastBudget: z.literal(true) });
-const PrepareOfferInputSchema = PrepareTurnOfferInputSchema.extend({ boxId: StoredTurnOfferSchema.shape.boxId });
 const HostSilentSchema = z.object({ kind: z.literal("HostSilent"), host: z.string(), steerId: z.string() });
 const SteerSentSchema = z.object({ sent: z.union([SteerTurnResultSchema.shape.sent, HostSilentSchema]) });
-export const PrepareOfferResultSchema = z.object({
-  prepared: z.union([
-    OfferReadySchema.extend({
-      credential: DispatchGrantSchema,
-      harnessVersion: StoredTurnOfferSchema.shape.harnessVersion,
-    }),
-    OfferWithdrawnSchema,
-  ]),
-});
 const SessionFilterInput = SessionFilterSchema.extend({
   startedAfter: z.int().optional(),
   startedBefore: z.int().optional(),
@@ -673,7 +653,6 @@ export const TENANT_OPERATIONS = {
   listClaudeSetups: { input: ListClaudeSetupsInputSchema, result: ListClaudeSetupsResultSchema },
   submitClaudeSetupCode: { input: SubmitClaudeSetupCodeInputSchema, result: SubmitClaudeSetupCodeResultSchema },
   writeClaudeSetupToken: { input: WriteClaudeSetupTokenInputSchema, result: WriteClaudeSetupTokenResultSchema },
-  prepareClaudeSetup: { input: PrepareClaudeSetupInputSchema, result: PrepareClaudeSetupResultSchema },
   listPrebuilds: { input: ListPrebuildsInput, result: ListPrebuildsResultSchema },
   getPrebuild: { input: GetPrebuildInputSchema, result: GetPrebuildResultSchema },
   getPrebuildFailure: { input: GetPrebuildFailureInputSchema, result: GetPrebuildFailureResultSchema },
@@ -798,10 +777,6 @@ export const TENANT_OPERATIONS = {
   createWebhookEndpoint: { input: CreateWebhookEndpointInputSchema, result: CreateWebhookEndpointResultSchema },
   getWebhookEndpoint: { input: GetWebhookEndpointInputSchema, result: GetWebhookEndpointResultSchema },
   deleteWebhookEndpoint: { input: DeleteWebhookEndpointInputSchema, result: DeleteWebhookEndpointResultSchema },
-  setWebhookEndpointStatus: {
-    input: SetWebhookEndpointStatusInputSchema,
-    result: SetWebhookEndpointStatusResultSchema,
-  },
   getTurnFailure: { input: GetTurnFailureInputSchema, result: GetTurnFailureResultSchema },
   listStopFailures: { input: ListStopFailuresInputSchema, result: ListStopFailuresResultSchema },
   listSnapshots: { input: ListSnapshotsInputSchema, result: ListSnapshotsResultSchema },
@@ -814,7 +789,6 @@ export const TENANT_OPERATIONS = {
   transcriptCursor: { input: TranscriptCursorInputSchema, result: TranscriptCursorResultSchema },
   hostHello: { input: HostHelloInputSchema, result: HostHelloResultSchema },
   hostHeartbeat: { input: HostHeartbeatInputSchema, result: HostHeartbeatResultSchema },
-  hostGone: { input: HostGoneInputSchema, result: HostGoneResultSchema },
   hostAdmissionRaised: { input: HostAdmissionRaisedInputSchema, result: HostAdmissionRaisedResultSchema },
   revokeHost: { input: RevokeHostInputSchema, result: ForgetHostUsageResultSchema },
   runningTurnsByHost: { input: RunningTurnsByHostInputSchema, result: RunningTurnsByHostResultSchema },
@@ -822,7 +796,6 @@ export const TENANT_OPERATIONS = {
   readHostUsage: { input: ReadHostUsageInputSchema, result: ReadHostUsageResultSchema },
   readSessionLifecycle: { input: ReadSessionLifecycleInputSchema, result: ReadSessionLifecycleResultSchema },
   setSessionLifecycle: { input: SetSessionLifecycleInputSchema, result: SetSessionLifecycleResultSchema },
-  prepareOffer: { input: PrepareOfferInputSchema, result: PrepareOfferResultSchema },
   hostMessage: { input: HostMessageInputSchema, result: z.union([HostMessageResultSchema, UnprocessedSchema]) },
 } as const;
 
@@ -856,7 +829,7 @@ const CALLER_CHECKED: ReadonlySet<string> = new Set([
 const REPLACED_WORKER_TENANT_API_VERSION = 90;
 
 const protocolOf = (operation: string): { Oldest: number; Version: number } =>
-  operation === "hostMessage" || operation === "prepareOffer" || CALLER_CHECKED.has(operation)
+  operation === "hostMessage" || CALLER_CHECKED.has(operation)
     ? { Oldest: REPLACED_WORKER_TENANT_API_VERSION, Version: TenantApiProtocol.Version }
     : TenantApiProtocol;
 

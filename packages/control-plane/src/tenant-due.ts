@@ -97,10 +97,6 @@ export class ClockNotes {
     return this.notes().length > 0;
   }
 
-  untoldTimes(): number[] {
-    return this.notes().flatMap(({ change }) => (change.kind === "Schedule" ? [Date.parse(change.dueAt)] : []));
-  }
-
   async tell(clock: Clock, tenantId: string): Promise<void> {
     if (this.telling !== null) await this.telling;
     if (!this.owesClock()) return;

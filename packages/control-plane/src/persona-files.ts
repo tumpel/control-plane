@@ -7,7 +7,7 @@ import {
   PersonaSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
-import { decodeBase64, encodeBase64 } from "./channel/protocol.ts";
+import { strictBase64, toBase64 } from "./envelope.ts";
 import type { HarnessCatalogEntry } from "./harness-catalog.ts";
 import type { Problem } from "./http.ts";
 import { type SignerEnv, signerOf } from "./presign.ts";
@@ -68,7 +68,7 @@ const decoded = async (write: PersonaFileWrite): Promise<CheckedFile | null> => 
     const { path, mediaType, digest, sizeBytes } = write;
     return { path, mediaType, digest, sizeBytes, bytes: null };
   }
-  const bytes = decodeBase64(write.content);
+  const bytes = strictBase64(write.content);
   if (bytes === null) return null;
   return {
     path: write.path,
@@ -205,7 +205,7 @@ const editedBytes = async (
   if (held === null) throw new Error(`the store holds no bytes for ${file.path} under digest ${file.digest}`);
   const bytes = new Uint8Array(await held.arrayBuffer());
   const text = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }).decode(bytes);
-  if (encodeBase64(new TextEncoder().encode(text)) !== encodeBase64(bytes)) {
+  if (toBase64(new TextEncoder().encode(text)) !== toBase64(bytes)) {
     return {
       ok: false,
       problem: {
@@ -298,7 +298,7 @@ const fileRead = async (
   }
   const held = await env.STORE.get(key);
   if (held === null) throw new Error(`the store holds no bytes for ${file.path} under digest ${file.digest}`);
-  return { ...file, source: "Inline", content: encodeBase64(new Uint8Array(await held.arrayBuffer())) };
+  return { ...file, source: "Inline", content: toBase64(new Uint8Array(await held.arrayBuffer())) };
 };
 
 export const readPersona = async (env: PersonaReadEnv, persona: StoredPersona, now: number): Promise<Persona> =>

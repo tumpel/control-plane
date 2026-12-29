@@ -10,7 +10,6 @@ after(() => harness.close());
 const openClocked = async (t: TestContext, tenantId: string) => {
   const crew = await openCrew(t, tenantId);
   const { tenant, call, channel, foreman } = crew;
-  await tenant().ring();
   const told = async () => new Map((await tenant().takeTold()).map((each) => [each.name, each]));
   return {
     ...crew,
@@ -36,14 +35,13 @@ const openClocked = async (t: TestContext, tenantId: string) => {
   };
 };
 
-test("a session stops when its time rings, once, and no alarm is set for it", async (t) => {
+test("a session stops when its time rings, once", async (t) => {
   const { tenant, told, ring, passHeard, startJob, complete, sessionOf, channel } = await openClocked(t, "steps");
   const job = await startJob({});
   await told();
   await complete(job);
   const step = (await told()).get(`session-step/${job.sessionId}`);
   assert.ok(step?.dueAt);
-  assert.equal(await tenant().alarmAt(), null);
 
   await ring({ ...step, dueAt: new Date(await tenant().pass(0)).toISOString() });
   assert.equal((await sessionOf(job.sessionId)).state, "Idle");
@@ -131,19 +129,25 @@ test("a subscription ends when its time rings, also when its session has not sta
     assert.deepEqual(await store(`SELECT state FROM ${table} WHERE session_id = '${id}'`), [{ state: "Ended" }]);
 });
 
-test("a person's change is answered while the clock is down, and the clock hears of it once it is back", async (t) => {
-  const { tenant, told, wakeAt, foreman, turnsOf } = await openClocked(t, "person");
+test("a change is answered while the clock is down, and the next report of a host tells the clock", async (t) => {
+  const { tenant, call, told, schedule, passHeard, foreman } = await openClocked(t, "person");
+  const at = new Date((await tenant().pass(0)) + MINUTE).toISOString();
+  const paused = await schedule("paused", { kind: "At", at }, foreman);
   await told();
-  assert.equal(await tenant().alarmAt(), null);
-  await tenant().failNext("Clock", 2);
-  const first = await wakeAt(foreman, "first");
-  assert.notEqual(await tenant().alarmAt(), null);
-  await tenant().pass(MINUTE);
-  await assert.rejects(tenant().ring());
+  await tenant().failNext("Clock", Number.POSITIVE_INFINITY);
+  const made = await schedule("made", { kind: "At", at }, foreman);
+  await call("pauseTrigger", { triggerId: paused, now: await tenant().pass(0) });
   assert.equal((await told()).size, 0);
 
-  assert.equal(await turnsOf(foreman), 1);
-  assert.deepEqual([...(await told()).keys()], [`trigger/${first}`]);
+  await tenant().failNext("Clock", 0);
+  await passHeard(0);
+  assert.deepEqual(
+    await told(),
+    new Map<string, Told>([
+      [`trigger/${made}`, { name: `trigger/${made}`, dueAt: at, work: { type: "TriggerDue", triggerId: made } }],
+      [`trigger/${paused}`, { name: `trigger/${paused}` }],
+    ]),
+  );
 });
 
 test("a trigger that finds its host offline goes with a later try, and only the last try refuses it", async (t) => {
@@ -186,7 +190,7 @@ test("a person's turn that waited for its plan and finds its host silent goes wi
   assert.equal(await turnsOf(job.sessionId), 2);
 });
 
-test("a snapshot that has to go later waits on the deletion queue, and no alarm is set for it", async (t) => {
+test("a snapshot that has to go later waits on the deletion queue", async (t) => {
   const { tenant, store, sessionOf, foreman } = await openClocked(t, "deletions");
   const retryAt = (await tenant().pass(0)) + MINUTE;
   await store(`INSERT INTO snapshot_deletions (storage_key, attempts, retry_at) VALUES ('gone', 0, ${retryAt})`);
@@ -194,5 +198,4 @@ test("a snapshot that has to go later waits on the deletion queue, and no alarm 
   const [delay = 0, ...others] = await tenant().takeDeletionDelays();
   assert.ok(delay > 50 && delay <= 60, `the deletion waits ${delay} seconds`);
   assert.deepEqual(others, []);
-  assert.equal(await tenant().alarmAt(), null);
 });

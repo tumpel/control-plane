@@ -12,28 +12,15 @@ import {
   harness,
   pass,
   restart,
-  rowsWritten,
   runTurn,
   stopSession,
 } from "./clocked-host.ts";
 
 after(() => harness.close());
 
-const _rowsAt = async (hostId: string, step: () => Promise<unknown>): Promise<{ tenant: number; host: number }> => {
-  let host = 0;
-  const tenant = await rowsWritten(
-    "tenant",
-    async () => {
-      host = await rowsWritten(hostId, step);
-    },
-    "TENANT",
-  );
-  return { tenant, host };
-};
-
 const runFinished = async (id: string): Promise<Channel> => {
   await enrol(id);
-  await runTurn(id, id, { result: "Success" });
+  await runTurn(id, id);
   const channel = await dial(id);
   await channel.beat({ sessionIds: [id], turnIds: [id] });
   return channel;

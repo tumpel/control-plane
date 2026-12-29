@@ -13,7 +13,6 @@ import { ownerRequired } from "./members.ts";
 import { listQuery, pagedQuery } from "./paging.ts";
 import { nameCall } from "./rate-limit.ts";
 import { tenantApi } from "./tenant-api.ts";
-import { webhookSenderName } from "./webhook-sender.ts";
 import { webhookPublicKey } from "./webhook-signing.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
@@ -110,6 +109,5 @@ export const handleWebhooks = async (
   if (refused !== null) return refused;
   const { deleted } = await tenant.call("deleteWebhookEndpoint", { tenantId: caller.tenantId, webhookEndpointId });
   if (!deleted) return notFound(webhookEndpointId);
-  await env.WEBHOOKS.getByName(webhookSenderName(caller.tenantId, webhookEndpointId)).stop();
   return noContent();
 };

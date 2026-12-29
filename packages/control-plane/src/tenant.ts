@@ -33,12 +33,10 @@ import {
 import { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { turnFailureDetail } from "./bounded-detail.ts";
-import { causeOf } from "./channel/failure.ts";
-import { diskFreeOf, SIGNED_CHANNEL_PROTOCOL, type TurnReady } from "./channel/protocol.ts";
 import type { ConfigWrite } from "./configs.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
-import { dropTable, inJsonList, rowId, sqliteMaster } from "./db/values.ts";
+import { dropTable, epochMillis, inJsonList, rowId, sqliteMaster } from "./db/values.ts";
 import { migrateDurableObject } from "./durable-migrate";
 import { seal, unseal } from "./envelope.ts";
 import {
@@ -52,6 +50,7 @@ import {
 } from "./event-sockets.ts";
 import { type GitHubUser, REPOSITORY_TOKEN } from "./github.ts";
 import type { HarnessCatalogEntry } from "./harness-catalog.ts";
+import { diskFreeOf, SIGNED_CHANNEL_PROTOCOL, type TurnReady } from "./host-protocol.ts";
 import { HostTelemetry } from "./host-telemetry.ts";
 import { type Outcome, storeHostVersions } from "./hosts.ts";
 import { problem } from "./http.ts";
@@ -60,18 +59,10 @@ import type { Env } from "./index";
 import { type LegacyMember, legacyMembers, type PlaintextRow } from "./legacy-secrets.ts";
 import { meteredState } from "./metered-state.ts";
 import { writeRateRefused } from "./metrics-sink.ts";
-import {
-  type CopyTurn,
-  endedAfter,
-  type OldTurn,
-  type OldTurns,
-  oldTurnAfter,
-  RANGES,
-  rangeOf,
-} from "./old-transcripts.ts";
 import { labelRows, reportingRows } from "./operation-rows.ts";
 import { absentKey, keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
+import { causeOf } from "./problems.ts";
 import { readPrompts } from "./prompt-answers.ts";
 import type { PromptText } from "./prompts.ts";
 import {
@@ -127,7 +118,6 @@ import {
   type SupervisorUpdates,
   supervisorUpdatesByHost,
 } from "./supervisor-updates";
-import { epochMillis, ringTenantAlarm } from "./tenant-alarm.ts";
 import {
   serveTenantRequest,
   type TenantHandlers,
@@ -143,7 +133,7 @@ import { openOrdersOf, requestHost, serveHost, storeHostMessage } from "./tenant
 import type { Question } from "./tenant-line.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import type { TurnRecord } from "./tenant-records.ts";
-import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, type SessionDeleted, sealContext } from "./tenant-sessions";
+import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext } from "./tenant-sessions";
 import { TenantSmartSubscriptions } from "./tenant-smart-subscriptions.ts";
 import type { ConfigTexts, Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
 import { SEND_TIMEOUT_MS, WorkUnsent, workUnsent } from "./tenant-work.ts";
@@ -254,13 +244,9 @@ const toPersona = (
 
 type SecretSetRow = typeof tenantSchema.secretSets.$inferSelect;
 
-const COPYING_KEY = "copyingOldTurns";
-const GIVEN_UP = "givenUpCopy/";
-const copyingKey = (turn: Pick<OldTurn, "turnId"> | null): string =>
-  turn === null ? COPYING_KEY : `${COPYING_KEY}/${rangeOf(turn.turnId)}`;
 const RESET_INTERVAL_MS = 5_000;
 
-export class Tenant extends TenantSmartSubscriptions implements TenantWork, TenantHosts, OldTurns {
+export class Tenant extends TenantSmartSubscriptions implements TenantWork, TenantHosts {
   private readonly tenantDb: DurableDb<typeof tenantSchema>;
   private readonly startedAt = Date.now();
   private readonly greetings = new Map<string, string>();
@@ -278,16 +264,10 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       await this.holdDataKey();
       await this.sealPlaintext();
       reconnectFollowers(this.ctx.getWebSockets());
-      if (boot.kind === "Finished" || !this.clock.handedOverBy(this.env.CF_VERSION_METADATA.id)) await this.handOver();
+      if (boot.kind === "Finished" || !this.clock.handedOverBy(this.env.CF_VERSION_METADATA.id)) this.handOver();
       if (boot.kind !== "Finished") return;
       await closeRun(this.ctx.storage, this.env.STORE, boot.run);
     });
-  }
-
-  async alarm(): Promise<void> {
-    await this.opened;
-    if (this.recoveryHeld) return;
-    await reportingRows(this.env, this.tenantName(), { operation: "alarm" }, () => this.finish());
   }
 
   private checkTriggerStart(tenantId: string, trigger: Trigger, now: number): Outcome<HarnessCatalogEntry> {
@@ -601,23 +581,20 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     } catch (error: unknown) {
       if (!(error instanceof WorkUnsent)) throw error;
       if (request.operation === "hostMessage") return { result: { unprocessed: error.message } };
-      console.error(`WorkUnsent: tenant ${this.tenantName()} sends it again: ${error.message}`);
-      await ringTenantAlarm(this.ctx.storage, Date.now() + SEND_TIMEOUT_MS);
+      console.error(`WorkUnsent: tenant ${this.tenantName()} hands it over at its next call: ${error.message}`);
     }
     if ("result" in response) await readPrompts(this.env.STORE, request.operation, response.result);
     return response;
   }
 
-  private async handOver(): Promise<void> {
+  private handOver(): void {
     for (const session of this.records.openSessions()) this.sessionStored(null, session);
     this.noteExpiries();
     this.noteDrains();
     this.noteSchedules(this.tenantName());
     this.noteKeyReads();
     this.judgeAllDue();
-    this.startCopy();
     this.clock.handOverBy(this.env.CF_VERSION_METADATA.id);
-    await ringTenantAlarm(this.ctx.storage, Date.now());
   }
 
   async due(work: DueWork, dueAt: string, lastTry: boolean): Promise<void> {
@@ -804,103 +781,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     });
   }
 
-  private copying(turn: Pick<OldTurn, "turnId"> | null): CopyTurn | undefined {
-    return this.ctx.storage.kv.get<CopyTurn>(copyingKey(turn));
-  }
-
-  private copyingRanges(): CopyTurn[] {
-    return [...this.ctx.storage.kv.list<CopyTurn>({ prefix: `${COPYING_KEY}/` })].map(([, copy]) => copy);
-  }
-
-  private startCopy(): void {
-    const single = this.copying(null);
-    for (const { turn } of this.copyingRanges()) this.queueCopy(turn);
-    if (single?.turn) this.queueCopy(single.turn);
-    if (single || RANGES.some((range) => endedAfter(this.ctx.storage, range, 1).length > 0)) this.queueCopy(null);
-  }
-
-  private queueCopy(turn: OldTurn | null): void {
-    const copy: CopyTurn = { type: "CopyTurn", run: this.env.CF_VERSION_METADATA.id, turn };
-    this.ctx.storage.kv.put<CopyTurn>(copyingKey(turn), copy);
-    this.work.addCopy(`${copy.run}/${turn?.turnId ?? ""}`, copy);
-  }
-
-  async oldTurnCopied(copy: CopyTurn, givesUp: boolean): Promise<void> {
-    await this.serveWork("oldTurnCopied", async () => {
-      const tenantId = this.tenantName();
-      const { turn } = copy;
-      if (turn !== null) await this.settleCopy(turn, givesUp);
-      if (this.isNewest(copy)) {
-        const after = (turnId: string): Promise<OldTurn | null> =>
-          oldTurnAfter(this.ctx.storage, this.records, givesUp ? null : this.env.DB, tenantId, turnId);
-        if (turn === null) await this.startRanges(tenantId, after);
-        else {
-          const next = await after(turn.turnId);
-          const left = next ?? (await after(rangeOf(turn.turnId)));
-          if (this.isNewest(copy)) this.goOnCopying(tenantId, turn, next, left);
-        }
-      }
-      await this.work.sendCopy(this.env, tenantId);
-    });
-  }
-
-  private isNewest({ run, turn }: CopyTurn): boolean {
-    const copy = this.copying(turn);
-    return copy?.run === run && copy.turn?.turnId === turn?.turnId;
-  }
-
-  private async settleCopy(turn: OldTurn, givesUp: boolean): Promise<void> {
-    const { sessionId, turnId } = turn;
-    await this.deleting.get(sessionId)?.catch(() => undefined);
-    if (this.records.session(sessionId) === null) this.queueDiscard(turn);
-    else if (givesUp) this.ctx.storage.kv.put<OldTurn>(`${GIVEN_UP}${sessionId}/${turnId}`, turn);
-  }
-
-  private queueDiscard(turn: OldTurn): void {
-    this.work.addCopy(`discard/${turn.turnId}`, { type: "DiscardCopy", turn });
-  }
-
-  protected override async deleteSession(tenantId: string, sessionId: string, now: number): Promise<SessionDeleted> {
-    const deleted = await super.deleteSession(tenantId, sessionId, now);
-    if (deleted.kind !== "Deleted") return deleted;
-    const { kv } = this.ctx.storage;
-    for (const [key, turn] of [...kv.list<OldTurn>({ prefix: `${GIVEN_UP}${sessionId}/` })]) {
-      this.queueDiscard(turn);
-      kv.delete(key);
-    }
-    return deleted;
-  }
-
-  private async startRanges(tenantId: string, after: (turnId: string) => Promise<OldTurn | null>): Promise<void> {
-    let isCopied = true;
-    for (const range of RANGES) {
-      const goesOn = this.copying({ turnId: range }) !== undefined;
-      const first = goesOn ? null : await after(range);
-      if (first !== null) this.queueCopy(first);
-      isCopied &&= !goesOn && first === null;
-    }
-    this.ctx.storage.kv.delete(COPYING_KEY);
-    if (isCopied) this.rangeEnded(tenantId, null);
-  }
-
-  private goOnCopying(tenantId: string, turn: OldTurn, next: OldTurn | null, left: OldTurn | null): void {
-    if (next !== null) {
-      this.queueCopy(next);
-      return;
-    }
-    this.ctx.storage.kv.delete(copyingKey(turn));
-    this.rangeEnded(tenantId, left);
-  }
-
-  private rangeEnded(tenantId: string, left: OldTurn | null): void {
-    const open = `${this.copyingRanges().length} of ${RANGES.length} ranges go on`;
-    console.log(
-      left === null
-        ? `TranscriptsCopied: every turn that ended has its row in a range of tenant ${tenantId}, and ${open}`
-        : `TranscriptsLeft: tenant ${tenantId} may have turns without a row in a range, from turn ${left.turnId} on, the next release tries again, and ${open}`,
-    );
-  }
-
   private async serveWork<Answer>(operation: string, serve: () => Promise<Answer>): Promise<Answer> {
     await this.opened;
     const held = this.heldRefusal();
@@ -924,11 +804,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     await this.advanceDrains(tenantId, Date.now());
     await (sender === undefined ? this.offerDue(tenantId) : this.releaseRooms(tenantId));
     this.wakeEvents();
-    this.ctx.waitUntil(
-      this.work.sendCopy(this.env, tenantId).catch((error: unknown) => {
-        console.error(`CopyUnsent: tenant ${tenantId} sends it again at its next call: ${errorOf(error).message}`);
-      }),
-    );
     await Promise.all([
       this.clock.tell(this.env.CLOCK, tenantId).finally(() => this.work.send(this.env, tenantId)),
       this.sendDeletions(tenantId),
@@ -1102,9 +977,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     writeClaudeSetupToken: async ({ tenantId, claudeSetupId, credential, token, tokenExpiresAt, now }) => ({
       stored: await this.writeClaudeSetupToken(tenantId, claudeSetupId, credential, token, tokenExpiresAt, now),
     }),
-    prepareClaudeSetup: async ({ tenantId, stored, hostId, now }) => ({
-      prepared: await this.prepareClaudeSetup(tenantId, stored, hostId, now),
-    }),
     listPrebuilds: (input) => this.listPrebuilds(input),
     getPrebuild: ({ tenantId, prebuildId }) => ({ prebuild: this.getPrebuild(tenantId, prebuildId) }),
     getPrebuildFailure: ({ tenantId, prebuildId }) => ({ failure: this.getPrebuildFailure(tenantId, prebuildId) }),
@@ -1257,10 +1129,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     deleteWebhookEndpoint: ({ webhookEndpointId }) => ({
       deleted: this.deleteWebhookEndpoint(webhookEndpointId),
     }),
-    setWebhookEndpointStatus: ({ webhookEndpointId, status }) => {
-      this.setWebhookEndpointStatus(webhookEndpointId, status);
-      return {};
-    },
     getTurnFailure: async ({ tenantId, turnId }) => ({ failure: await this.getTurnFailure(tenantId, turnId) }),
     listStopFailures: (input) => this.listStopFailures(input),
     listSnapshots: (input) => this.listSnapshots(input),
@@ -1276,20 +1144,15 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     transcriptCursor: async ({ tenantId, sessionId, after, turnId }) => ({
       cursor: await this.transcriptCursor(tenantId, sessionId, after, turnId),
     }),
-    hostHello: async ({ tenantId, hostId, boxCapacity, usage, diskFree, now, channelProtocol, heldTurnIds }) => {
-      await this.hostHello(tenantId, hostId, { boxCapacity, channelProtocol, usage, diskFree, now }, heldTurnIds);
-      await this.failUncarriedSetups(hostId, channelProtocol, now);
-      return { wakeDiskAvailableMib: this.wakeDisk(tenantId, hostId) };
+    hostHello: async ({ tenantId, hostId, boxCapacity, usage, diskFree, now, channelProtocol }) => {
+      await this.hostHello(tenantId, hostId, { boxCapacity, channelProtocol, usage, diskFree, now });
+      return {};
     },
     hostHeartbeat: async (input) => {
       const { tenantId, hostId, boxCapacity, usage, diskFree, reportedHealth, now, channelProtocol } = input;
       const report = { boxCapacity, channelProtocol, usage, diskFree, now };
       await this.hostHeartbeat(tenantId, hostId, report, reportedHealth, input);
       await this.failUnheldClaudeSetups(hostId, input.heldClaudeSetupIds, now);
-      return { wakeDiskAvailableMib: this.wakeDisk(tenantId, hostId) };
-    },
-    hostGone: async ({ tenantId, hostId, heardAt }) => {
-      await this.hostGone(tenantId, hostId, Date.parse(heardAt));
       return {};
     },
     hostAdmissionRaised: async ({ tenantId, hostId }) => {
@@ -1303,9 +1166,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     runningTurnsByHost: () => ({ running: this.runningTurnsByHost() }),
     listHostUsage: (input) => this.pageHostUsage(input),
     readHostUsage: ({ tenantId, hostIds }) => ({ usage: this.readHostUsage(tenantId, hostIds) }),
-    prepareOffer: async ({ tenantId, turnId, hostId, boxId, now }) => ({
-      prepared: await this.prepareOffer(tenantId, turnId, hostId, boxId, now),
-    }),
     hostMessage: async ({ tenantId, hostId, message }) => {
       labelRows({ message: message.type });
       const answer = await this.hostMessage(tenantId, hostId, message);

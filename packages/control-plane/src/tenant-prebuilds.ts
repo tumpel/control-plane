@@ -24,6 +24,7 @@ import {
   lte,
   max,
   ne,
+  notExists,
   notInArray,
   or,
   type SQL,
@@ -35,6 +36,7 @@ import { boundedTo } from "./bounded-detail.ts";
 import { readBranchConfig } from "./branch-config.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
+import { epochMillis } from "./db/values.ts";
 import { CONTENTS_READ, githubRepository } from "./github.ts";
 import { HARNESS_CATALOG } from "./harness-catalog.ts";
 import type { Outcome } from "./hosts.ts";
@@ -61,7 +63,6 @@ import {
 } from "./prebuild-rules.ts";
 import { baseHoldKey } from "./release-prune.ts";
 import { apiOriginOf, settingsOf, turnCredentialSeconds } from "./settings.ts";
-import { epochMillis, noBuildRuns } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { TenantPushSubscriptions } from "./tenant-push-subscriptions.ts";
 import { type PrebuildDetails, PrebuildDetailsSchema, type SessionRecord } from "./tenant-records.ts";
@@ -122,6 +123,21 @@ const pastCursor = (after: string, column: SQLiteColumn, id: SQLiteColumn, beyon
   const at = Number(after.slice(0, separator));
   return or(beyond(column, at), and(eq(column, at), beyond(id, after.slice(separator + 1))));
 };
+
+const noBuildRuns = (db: DurableDb<typeof tenantSchema>): SQL =>
+  notExists(
+    db
+      .select({ prebuildId: builds.prebuildId })
+      .from(builds)
+      .innerJoin(sessionRecords, eq(sessionRecords.sessionId, builds.sessionId))
+      .where(
+        and(
+          eq(builds.prebuildConfigurationId, keyReads.prebuildConfigurationId),
+          inArray(builds.state, RUNNING_BUILD_STATES),
+          ne(sessionRecords.state, "Stopped"),
+        ),
+      ),
+  );
 
 export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   private prebuildDb(): DurableDb<typeof tenantSchema> {
@@ -918,7 +934,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     const [entry] = HARNESS_CATALOG;
     if (entry === undefined)
       return refuse("HarnessNotInCatalog", "the harness catalog lists no harness to boot a setup box with");
-    const [host, ...others] = this.layerHosts(await this.hostRecords(tenantId), this.listHostUsage(tenantId));
+    const [host, ...others] = this.layerHosts(await this.hostRecords(tenantId));
     if (host === undefined) {
       return refuse(
         "NoHostAvailable",

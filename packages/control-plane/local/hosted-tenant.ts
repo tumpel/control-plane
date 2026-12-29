@@ -13,7 +13,6 @@ import { sha256Hex } from "../src/crypto.ts";
 import { linkInstallation, storeApp } from "../src/github-store.ts";
 import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
 import { keyStoreOf } from "../src/key-store.ts";
-import type { CopyTurn, OldTurns } from "../src/old-transcripts.ts";
 import { personaFileKey } from "../src/persona-files.ts";
 import { baseManifestKey, CURRENT_RELEASE_KEY, kernelKey, rootfsKey } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
@@ -30,18 +29,9 @@ type LocalEnv = {
   DB: D1Database;
   TENANT: {
     getByName(name: string): TenantWork &
-      Pick<TenantHosts, "hostListens"> &
-      OldTurns & {
+      Pick<TenantHosts, "hostListens"> & {
         handle(request: object): Promise<object>;
-        failNext(
-          failure: "Depth" | "Read" | "Lookup" | "Queue" | "Archive" | "Clock" | "Table" | "Judge",
-          failures?: number,
-        ): Promise<void>;
-        setCopyStep(step: "Free" | "Hold" | "Fail" | "RefuseSecondFile"): Promise<void>;
-        refuseDeletes(times: number): Promise<void>;
-        copyIsHeld(): Promise<boolean>;
-        keepCopyPlace(key: string, place: CopyTurn): Promise<void>;
-        copiesEnded(): Promise<number>;
+        failNext(failure: "Read" | "Queue" | "Clock" | "Table" | "Judge", failures?: number): Promise<void>;
         takeQueued(): Promise<WorkMessage[]>;
         takeListed(): Promise<string[]>;
         refuseFiles(part: string): Promise<void>;
@@ -53,14 +43,12 @@ type LocalEnv = {
         wakeForReal(): Promise<void>;
         ringDue(): Promise<void>;
         takeDeletionDelays(): Promise<(number | undefined)[]>;
-        alarmAt(): Promise<number | null>;
         resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
-        hold(step: "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row"): Promise<void>;
+        hold(step: "Fleet" | "Revoked" | "Row"): Promise<void>;
         reached(): Promise<void>;
         release(): Promise<void>;
         reset(release?: string): Promise<void>;
         pass(ms: number): Promise<number>;
-        ring(): Promise<void>;
       };
   };
   EVENTS: { getByName(name: string): { holdLines(): Promise<void>; releaseLines(): Promise<void> } };
@@ -232,6 +220,10 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
       `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
        VALUES ('${id}', '${id}', 1, 'Running', 'Working', 1, '${hostId}', '${id}', 1, 1, 'prompt', '${JSON.stringify(TURN_DETAILS)}')`,
     );
+    await env.DB.prepare(
+      `INSERT OR REPLACE INTO turn_transcripts (turn_id, tenant_id, host_id, session_id, harness, is_open, first_line_seq, last_line_seq, file_count, outcome, updated_at)
+       VALUES ('${id}', '${tenantId}', '${hostId}', '${id}', 'ClaudeCode', 1, 1, 0, 0, '{"cost":"None"}', 1)`,
+    ).run();
   };
 
   const stopSession = async (id: string): Promise<void> => {
@@ -330,8 +322,6 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
       `INSERT INTO hosts (host_id, tenant_id, name, state, architecture, cpu_count, memory_bytes, public_key, supervisor_version, memory_oversubscription_percent, created_at, updated_at)
        VALUES ('${hostId}', '${tenantId}', '${hostId}', 'Enrolled', 'Amd64', 8, 68719476736, '${publicKey}', '1', 0, 1, 1)`,
     ).run();
-    const host = await worker.getDurableObjectStorage("HOST", { name: hostId });
-    await host.exec(`INSERT INTO host (host_id, public_key, revoked) VALUES ('${hostId}', '${publicKey}', 0)`);
   }
   return {
     tenant,

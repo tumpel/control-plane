@@ -2,22 +2,21 @@ import type { HostPatchSchema, HostSchema } from "@tumpel/schemas";
 import { EnrolmentTokenSchema, type HostLabelsPatchSchema, MintedEnrolmentTokenSchema } from "@tumpel/schemas";
 import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type { z } from "zod";
-import {
-  ANTIGRAVITY_GUEST_PROTOCOL,
-  type Hello,
-  PREBUILD_GUEST_PROTOCOL,
-  UNNAMED_MODEL_GUEST_PROTOCOL,
-} from "./channel/protocol.ts";
 import { randomToken, sha256Hex } from "./crypto";
 import { enrolmentTokens, hostChannelProtocols, hostGuestProtocols, hosts as hostsTable } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
 import { unusedTokens } from "./enrol-host.ts";
+import {
+  ANTIGRAVITY_GUEST_PROTOCOL,
+  PREBUILD_GUEST_PROTOCOL,
+  type SignedReport,
+  UNNAMED_MODEL_GUEST_PROTOCOL,
+} from "./host-protocol.ts";
 import { type HostEntry, type HostRecord, toHost } from "./host-record.ts";
 import { type Refused, refuse } from "./http";
 import { newId } from "./id.ts";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
-import { oversubscribes } from "./placement.ts";
 import { NO_SUPERVISOR_UPDATES } from "./supervisor-updates";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
 
@@ -136,8 +135,6 @@ export const revokeEnrolmentToken = async (
   });
 };
 
-export type OfferSent = "Sent" | "Offline" | "Incompatible";
-
 type GuestRange = Pick<typeof hostGuestProtocols.$inferSelect, "guestProtocolOldest" | "guestProtocolVersion">;
 
 const speaks = (guest: GuestRange | null, protocol: number): boolean =>
@@ -157,7 +154,7 @@ export const takesPrebuildGuest = speaksGuest(PREBUILD_GUEST_PROTOCOL);
 export const takesUnnamedModelGuest = speaksGuest(UNNAMED_MODEL_GUEST_PROTOCOL);
 
 export type HostVersions = Pick<
-  Hello,
+  SignedReport,
   "supervisorVersion" | "protocolVersion" | "channelProtocolOldest" | "guestProtocol"
 >;
 
@@ -447,15 +444,10 @@ export const patchHost = async (
   const raised =
     updated.memoryOversubscriptionPercent > host.memoryOversubscriptionPercent ||
     updated.diskOversubscriptionPercent > host.diskOversubscriptionPercent;
-  if (patch.placement === "Open" || (raised && (await oversubscribing(env, tenantId, hostId)))) {
+  if (patch.placement === "Open" || raised) {
     await tenantApi(env.TENANT, tenantId).call("hostAdmissionRaised", { tenantId, hostId, now });
   }
   return { ok: true, value: toHost(updated) };
-};
-
-const oversubscribing = async (env: Pick<Env, "TENANT">, tenantId: string, hostId: string): Promise<boolean> => {
-  const [report] = await hostUsageOf(env, tenantId, [hostId]);
-  return report !== undefined && oversubscribes(report.channelProtocol);
 };
 
 const refusedPatch = (hostId: string, current: HostEntry): Refused => {

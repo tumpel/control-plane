@@ -7,16 +7,11 @@ import {
   ClaudeSetupStateSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
-import { type BootImage, type ClaudeSetupBoxOffer, SIZED_SETUP_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
+import type { BootImage, ClaudeSetupBoxOffer } from "./host-protocol.ts";
 import type { BoxSize } from "./placement.ts";
 import type { Settings } from "./settings.ts";
 
-const LARGEST_HOST_DEFAULT_BOX_MIB = 4096;
-const SETUP_DISK_MIB = 32_768;
-export const SETUP_BOX: BoxSize = { boxMemoryMib: LARGEST_HOST_DEFAULT_BOX_MIB, boxDiskMib: SETUP_DISK_MIB };
-export const SIZED_SETUP_BOX: BoxSize = { boxMemoryMib: BoxMemoryLimit.DefaultMib, boxDiskMib: SETUP_DISK_MIB };
-export const setupBox = (channelProtocol: number): BoxSize =>
-  channelProtocol >= SIZED_SETUP_CHANNEL_PROTOCOL ? SIZED_SETUP_BOX : SETUP_BOX;
+export const SETUP_BOX: BoxSize = { boxMemoryMib: BoxMemoryLimit.DefaultMib, boxDiskMib: 32_768 };
 
 export type ClaudeSetup = z.infer<typeof ClaudeSetupSchema>;
 export type ClaudeSetupFailureReason = z.infer<typeof ClaudeSetupFailureReasonSchema>;
@@ -204,9 +199,6 @@ export const boxOf = (row: ClaudeSetupRow): BoxSize => ({
   boxDiskMib: row.box_disk_mib,
 });
 
-const offeredSize = (box: BoxSize): Partial<BoxSize> =>
-  box.boxMemoryMib === SETUP_BOX.boxMemoryMib && box.boxDiskMib === SETUP_BOX.boxDiskMib ? {} : box;
-
 export const stateOf = (row: ClaudeSetupRow): ClaudeSetupState => ClaudeSetupStateSchema.parse(row.state);
 
 export const harnessOf = (row: ClaudeSetupRow): ClaudeSetupHarness => ClaudeSetupHarnessSchema.parse(row.harness);
@@ -294,5 +286,5 @@ export const setupOffer = (
   expiresAt: iso(boxEndsAt(row.created_at, budgets)),
   urlSeconds: budgets.claudeSetupUrlBudgetSeconds,
   codeSeconds: codeSeconds(harnessOf(row), budgets),
-  ...offeredSize(boxOf(row)),
+  ...boxOf(row),
 });

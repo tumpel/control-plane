@@ -5,8 +5,8 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { R2Bucket } from "@cloudflare/workers-types/index.ts";
 import { createTestHarness, unstable_readConfig } from "wrangler";
-import type { HostMessage } from "../src/channel/protocol.ts";
 import type { Migration } from "../src/durable-migrate.ts";
+import type { HostMessage } from "../src/host-protocol.ts";
 import type { ReadOutcome, RunPhase, StartedRun, StartOutcome } from "../src/recovery.ts";
 
 type Recovered = {
@@ -16,8 +16,7 @@ type Recovered = {
   finishExport(): Promise<void>;
   stopped(): Promise<never>;
   seedRefusal(): Promise<string>;
-  hostKeeps(message: Extract<HostMessage, { type: "TurnComplete" }>): Promise<boolean>;
-  alarmAtOpen(): Promise<number | null>;
+  completionRefusal(message: Extract<HostMessage, { type: "TurnComplete" }>): Promise<string>;
   recoveryStart(at: string, fault: "None"): Promise<StartOutcome>;
   recoveryStatus(): Promise<{ held: boolean; runs: RunPhase[] }>;
   recoveryRead(at: string, runId: string, part: string): Promise<ReadOutcome>;
@@ -126,7 +125,8 @@ for (const [point, release] of Object.entries({
     const held = env.TENANT.getByName(started.restoreBookmark);
     assert.match(await held.seedRefusal(), /is held at the recovery restore point/);
     const completedAt = new Date().toISOString();
-    assert.equal(await held.hostKeeps({ type: "TurnComplete", turnId: "running", lastLineSeq: 0, completedAt }), true);
+    const completion = { type: "TurnComplete", turnId: "running", lastLineSeq: 0, completedAt } as const;
+    assert.match(await held.completionRefusal(completion), /is held at the recovery restore point/);
     const stopped = assert.rejects(held.stopped());
     await held.finishExport();
     await stopped;
@@ -135,7 +135,6 @@ for (const [point, release] of Object.entries({
     const run = (await present.recoveryStatus()).runs.at(-1);
     assert.ok(run?.phase === "Finished");
     assert.equal(run.finished.identical, true);
-    assert.ok(Number(await present.alarmAtOpen()) >= Date.parse(run.finished.finishedAt));
     const exported = new Map<string, string[]>();
     for (const table of Object.keys(run.exported.rows)) {
       const parts = run.exported.parts.filter((key) => key.includes(`/${table}-`));

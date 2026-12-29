@@ -12,6 +12,11 @@ export const toBase64 = (bytes: Uint8Array): string => {
 export const fromBase64 = (text: string): Uint8Array<ArrayBuffer> =>
   Uint8Array.from(atob(text), (char) => char.charCodeAt(0));
 
+const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+export const strictBase64 = (text: string): Uint8Array<ArrayBuffer> | null =>
+  BASE64.test(text) ? fromBase64(text) : null;
+
 const joined = (iv: Uint8Array, body: ArrayBuffer): Uint8Array<ArrayBuffer> => {
   const bytes = new Uint8Array(iv.byteLength + body.byteLength);
   bytes.set(iv, 0);

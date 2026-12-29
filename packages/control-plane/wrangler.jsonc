@@ -89,11 +89,9 @@
   "durable_objects": {
     "bindings": [
       { "name": "TENANT", "class_name": "Tenant" },
-      { "name": "HOST", "class_name": "HostChannel" },
       { "name": "HOST_ORDERS", "class_name": "HostOrders", "script_name": "tumpel-supervisor-api" },
       { "name": "TENANT_METRICS", "class_name": "TenantMetrics" },
-      { "name": "EVENTS", "class_name": "EventChannel" },
-      { "name": "WEBHOOKS", "class_name": "WebhookSender" }
+      { "name": "EVENTS", "class_name": "EventChannel" }
     ]
   },
   "migrations": [
@@ -191,11 +189,9 @@
       "durable_objects": {
         "bindings": [
           { "name": "TENANT", "class_name": "Tenant" },
-          { "name": "HOST", "class_name": "HostChannel" },
           { "name": "HOST_ORDERS", "class_name": "HostOrders", "script_name": "tumpel-supervisor-api-dev" },
           { "name": "TENANT_METRICS", "class_name": "TenantMetrics" },
-          { "name": "EVENTS", "class_name": "EventChannel" },
-          { "name": "WEBHOOKS", "class_name": "WebhookSender" }
+          { "name": "EVENTS", "class_name": "EventChannel" }
         ]
       },
       "migrations": [

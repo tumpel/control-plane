@@ -5,7 +5,7 @@ import {
   ReleaseManifestSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
-import type { BootImage } from "./channel/protocol.ts";
+import type { BootImage } from "./host-protocol.ts";
 import { issues, type Problem, problem, storedJson } from "./http.ts";
 import type { Signer } from "./presign.ts";
 

@@ -28,11 +28,10 @@ export const storeTurnLines = async (
   if (!message.success) return null;
   const { turnId, firstLineSeq, lines } = message.data;
   const row = await transcriptOf(env.DB, turnId);
-  if (row === undefined) return null;
-  const isOffered = row.hostId === hostId && row.tenantId === tenantId;
-  const stored = isOffered ? await storeLines(env, row, { firstLineSeq, texts: lines, now: Date.now() }) : null;
-  if (stored === null || stored.kind === "Closed")
-    return `host ${hostId} sent TurnLines for turn ${turnId}, which is not offered to it`;
+  const notOffered = `host ${hostId} sent TurnLines for turn ${turnId}, which is not offered to it`;
+  if (row?.hostId !== hostId || row.tenantId !== tenantId) return notOffered;
+  const stored = await storeLines(env, row, { firstLineSeq, texts: lines, now: Date.now() });
+  if (stored.kind === "Closed") return notOffered;
   if (stored.kind === "Gap")
     return `the lines of turn ${turnId} from lineSeq ${firstLineSeq} do not follow on line ${row.lastLineSeq}, the last one stored`;
   if (stored.kind === "Stored") waitUntil(tellFollowers(env.EVENTS.getByName(tenantId), row.harness, stored.read));

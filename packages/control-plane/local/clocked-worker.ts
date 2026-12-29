@@ -1,8 +1,4 @@
-import {
-  HostChannel as LiveHostChannel,
-  Tenant as LiveTenant,
-  TenantMetrics as LiveTenantMetrics,
-} from "../src/index.ts";
+import { Tenant as LiveTenant, TenantMetrics as LiveTenantMetrics } from "../src/index.ts";
 import { heldClock } from "./held-clock.ts";
 
 export * from "../src/index.ts";
@@ -11,16 +7,14 @@ export { default } from "../src/index.ts";
 let now = Date.UTC(2100, 0);
 Date.now = () => now;
 
-export class HostChannel extends LiveHostChannel {
+export class TenantMetrics extends LiveTenantMetrics {
+  private readonly batches: unknown[] = [];
+  private stored: () => void = () => undefined;
+
   pass(ms: number): number {
     now += ms;
     return now;
   }
-}
-
-export class TenantMetrics extends LiveTenantMetrics {
-  private readonly batches: unknown[] = [];
-  private stored: () => void = () => undefined;
 
   override record(batch: unknown): ReturnType<LiveTenantMetrics["record"]> {
     const recorded = super.record(batch);
@@ -87,32 +81,43 @@ export class Tenant extends LiveTenant {
     this.ctx.abort("the tenant restarted");
   }
 
-  private onNext(
-    name: "STORE" | "RELEASES",
-    operation: "list" | "delete",
-    answer: (keys: string[]) => Promise<void>,
-  ): void {
+  private onNextDrop(answer: (keys: string[]) => Promise<void>): void {
     const { env } = this;
     const once = (keys: string[]): Promise<void> => {
       this.env = env;
       return answer(keys);
     };
-    const answering = new Proxy(env[name], {
-      get: (bucket, key) => (key === operation ? once : Reflect.get(bucket, key).bind(bucket)),
+    const RELEASES = new Proxy(env.RELEASES, {
+      get: (bucket, key) => (key === "delete" ? once : Reflect.get(bucket, key).bind(bucket)),
     });
-    this.env = { ...env, [name]: answering };
+    this.env = { ...env, RELEASES };
   }
 
-  refuseBucket(name: "STORE" | "RELEASES", operation: "list" | "delete"): void {
-    this.onNext(name, operation, () => Promise.reject(new Error(`${name} refused the ${operation}`)));
+  refuseDrop(): void {
+    this.onNextDrop(() => Promise.reject(new Error("RELEASES refused the delete")));
   }
 
   holdDrop(): void {
-    this.onNext("RELEASES", "delete", async (keys) => {
+    this.onNextDrop(async (keys) => {
       await this.env.RELEASES.delete(keys);
       this.dropLands.resolve();
       await this.dropEnds.promise;
     });
+  }
+
+  refuseTranscripts(): void {
+    const { env } = this;
+    const DB = new Proxy(env.DB, {
+      get: (db, name) => {
+        if (name !== "prepare") return Reflect.get(db, name).bind(db);
+        return (query: string) => {
+          if (!query.includes("turn_transcripts")) return db.prepare(query);
+          this.env = env;
+          throw new Error("the table of transcripts is overloaded");
+        };
+      },
+    });
+    this.env = { ...env, DB };
   }
 
   dropLanded(): Promise<void> {
@@ -123,14 +128,7 @@ export class Tenant extends LiveTenant {
     this.dropEnds.resolve();
   }
 
-  armedAt(): Promise<number | null> {
-    return this.ctx.storage.getAlarm();
-  }
-
-  async ring(): Promise<void> {
-    await this.clockOfTest.ringDue((work, dueAt) => this.due(work, dueAt, false));
-    if ((await this.ctx.storage.getAlarm()) === null) return;
-    await this.ctx.storage.deleteAlarm();
-    await this.alarm();
+  ring(): Promise<void> {
+    return this.clockOfTest.ringDue((work, dueAt) => this.due(work, dueAt, false));
   }
 }

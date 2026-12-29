@@ -32,3 +32,11 @@ export const draftPartObjects = async (store: R2Bucket, storageKey: string): Pro
   } while (cursor !== undefined);
   return objects;
 };
+
+export const deletePrefix = async (store: R2Bucket, prefix: string): Promise<void> => {
+  for (;;) {
+    const listed = await store.list({ prefix });
+    if (listed.objects.length > 0) await store.delete(listed.objects.map((object) => object.key));
+    if (!listed.truncated) return;
+  }
+};

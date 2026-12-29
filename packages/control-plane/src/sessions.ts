@@ -57,8 +57,8 @@ import { listQuery, pagedQuery } from "./paging.ts";
 import {
   degradedOnly,
   diskShortDetail,
-  fullUsages,
   memoryAction,
+  memoryFull,
   type NeverPlaceableCause,
   placementRefusals,
   pressureOn,
@@ -234,12 +234,10 @@ const resumable = (hosts: readonly Unplaceable[], fix: string): string =>
     ? `Resume a paused host, or ${fix.charAt(0).toLowerCase()}${fix.slice(1)}`
     : fix;
 
-const roomFix = (hosts: readonly Unplaceable[], box: "Session" | "Setup", retry: string): string => {
-  const full = fullUsages(hosts);
-  return full.length > 0
-    ? capitalized(memoryAction(full, box, retry))
+const roomFix = (hosts: readonly Unplaceable[], box: "Session" | "Setup", retry: string): string =>
+  memoryFull(hosts)
+    ? capitalized(memoryAction(box, retry))
     : `Wait for the host's running boxes to free a slot, memory or disk, or enrol another host, then ${retry}`;
-};
 
 export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: string): string =>
   resumable(hosts, unpausedFix(hosts, box, retry));

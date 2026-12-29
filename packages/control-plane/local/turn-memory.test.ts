@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, test } from "node:test";
 import { dialSigned } from "../../control-plane-test/test/signed-host.ts";
+import { claimTurn } from "../../control-plane-test/test/turns.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { openWorker } from "./signed-in.ts";
 
@@ -27,10 +28,11 @@ const metricsStore = createServer((_, outgoing) => {
 });
 await new Promise<void>((resolve) => metricsStore.listen(0, "127.0.0.1", resolve));
 
-const { harness, worker, db, supervisorApi, points, inTenant, signIn, request } = await openWorker(1_000_000, {
+const { harness, db, supervisorApi, points, inTenant, signIn, request } = await openWorker(1_000_000, {
   ANALYTICS_API_ORIGIN: `http://127.0.0.1:${(metricsStore.address() as AddressInfo).port}`,
   METRICS_ACCOUNT_ID: "account",
   METRICS_READ_TOKEN: "token",
+  R2_STUB_ORIGIN: "http://storage.localhost",
 });
 
 after(async () => {
@@ -71,7 +73,7 @@ const storeTurns = async (
     await inTenant(tenantId, statement);
 };
 
-test("a turn shows what its box reserved from its claim and what it used from a heartbeat, which stays out of the metrics store", async (t) => {
+test("a turn shows what its box reserved and what it used from a heartbeat, which stays out of the metrics store", async (t) => {
   const { device } = await signIn("measured");
   const keys = generateKeyPairSync("ed25519");
   const publicKey = Buffer.from(keys.publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
@@ -81,22 +83,37 @@ test("a turn shows what its box reserved from its claim and what it used from a 
        VALUES ('host', 'measured', 'host', 'Enrolled', 'Amd64', 8, 68719476736, '${publicKey}', '1', 1, 1)`,
     )
     .run();
-  const host = await worker.getDurableObjectStorage("HOST", { name: "host" });
-  await host.exec(`INSERT INTO host (host_id, public_key, revoked) VALUES ('host', '${publicKey}', 0)`);
-  await inTenant("measured", "UPDATE session_records SET box_memory_mib = 3072");
-  await inTenant("measured", `UPDATE turn_records SET state = 'Offered', phase = 'Offered', created_at = ${JANUARY}`);
-  const boxMemory = async () =>
-    (await read<{ boxMemory?: { reservedMib: number; usedMib?: number } }>(device, "/v1/turns/a")).body.boxMemory;
   const channel = dialSigned({ origin: supervisorApi, hostId: "host", key: keys.privateKey });
   t.after(channel.close);
   await channel.welcome;
-  assert.equal(await boxMemory(), undefined);
-
-  await channel.send({ type: "TurnClaim", turnId: "a", boxId: "box" });
+  const create = async (path: string, body: object): Promise<Record<string, string>> => {
+    const response = await request("POST", path, device, body);
+    const created = await response.text();
+    assert.ok(response.ok, created);
+    return JSON.parse(created);
+  };
+  const { secretSetId } = await create("/v1/secret-sets", {
+    name: "secrets",
+    secrets: [
+      { kind: "Variable", name: "CLAUDE_CODE_OAUTH_TOKEN", value: "token" },
+      { kind: "Variable", name: "GITHUB_TOKEN", value: "token" },
+    ],
+  });
+  const { personaId } = await create("/v1/personas", {
+    name: "persona",
+    harness: "ClaudeCode",
+    secretSetId,
+    connectorIds: [],
+  });
+  await create("/v1/sessions", { personaId, repository: REPOSITORY, prompt: "prompt", boxMemoryMib: 3072 });
+  const { turnId, sessionId } = await claimTurn(channel);
+  const boxMemory = async () =>
+    (await read<{ boxMemory?: { reservedMib: number; usedMib?: number } }>(device, `/v1/turns/${turnId}`)).body
+      .boxMemory;
   assert.deepEqual(await boxMemory(), { reservedMib: 3072 });
 
-  const point = { turnId: "a", sessionId: "a", at: "2100-01-01T00:00:00Z", dimensions: { harness: "ClaudeCode" } };
-  await channel.beat({ sessionIds: ["a"], turnIds: ["a"] }, undefined, {
+  const point = { turnId, sessionId, at: "2100-01-01T00:00:00Z", dimensions: { harness: "ClaudeCode" } };
+  await channel.beat({ sessionIds: [sessionId], turnIds: [turnId] }, undefined, {
     instruments: [
       { metric: "turn.memory.used", unit: "MiB", kind: "Turn", description: "Most memory in use" },
       { metric: "turn.duration", unit: "s", kind: "Turn", description: "Run time" },
@@ -117,7 +134,7 @@ test("a turn shows what its box reserved from its claim and what it used from a 
     body.metrics.map(({ metric, unit, facets }) => [metric, unit, facets.map(({ dimension }) => dimension)]),
     [
       ["turn.duration", "s", ["harness"]],
-      ["turn.memory.used", "MiB", ["personaId", "repository"]],
+      ["turn.memory.used", "MiB", ["personaId", "personaName", "repository"]],
     ],
   );
 });

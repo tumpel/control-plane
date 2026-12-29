@@ -7,7 +7,6 @@ import { convertManifest } from "../src/github.ts";
 import { storeApp } from "../src/github-store.ts";
 import { keyStoreOf } from "../src/key-store.ts";
 import { tenantApi } from "../src/tenant-api.ts";
-import { chunkKey } from "../src/transcript.ts";
 import {
   answerSnapshot,
   complete,
@@ -22,7 +21,6 @@ import {
   origin,
   pass,
   rowsIn,
-  rowsWritten,
   runTurn,
   SECRETS_KEK,
   session,
@@ -36,16 +34,14 @@ after(() => harness.close());
 
 const GRACE_MS = 90_000;
 
-test("a turn whose harness printed its result before a restart completes after it with the whole cost of its lines, or none when an older release stored some", async () => {
+test("a turn whose harness printed its result before a restart completes after it with the whole cost of its lines", async () => {
   await enrol("results");
-  const printed = { result: "Success" };
   const handover = { hostId: "results", variableNames: ["GITHUB_TOKEN", "ANTHROPIC_API_KEY"], createdAt: 1 };
   const handovers = [{ ...handover, credentialHandoverId: "handover", repositoryCredentialSource: "None" }];
   const priced = { handovers };
-  for (const [turnId, details] of Object.entries({ copied: printed, sent: priced, crossed: priced })) {
+  for (const [turnId, details] of Object.entries({ copied: {}, sent: priced })) {
     await runTurn(turnId, "results", details);
   }
-  await env.STORE.put(chunkKey("tenant", "crossed", "crossed", 1, 1), "stored without a cost");
   const channel = await dial("results");
   const { send, next, close } = channel;
   const result = (costUSD: number): string =>
@@ -59,11 +55,10 @@ test("a turn whose harness printed its result before a restart completes after i
   await send(first);
   await send(first);
   await send({ type: "TurnLines", turnId: "sent", firstLineSeq: 2, lines: ['{"type":"system"}', result(0.15)] });
-  await send({ type: "TurnLines", turnId: "crossed", firstLineSeq: 2, lines: [result(0.15)] });
   await worker.evictDurableObject("TENANT", { name: "tenant" });
 
   const ended: Record<string, unknown> = {};
-  for (const [turnId, lastLineSeq] of Object.entries({ copied: 0, sent: 3, crossed: 2 })) {
+  for (const [turnId, lastLineSeq] of Object.entries({ copied: 0, sent: 3 })) {
     await send({ type: "TurnComplete", turnId, lastLineSeq, completedAt: new Date().toISOString() });
     const request = await next("SnapshotRequest");
     assert.equal(request.turnId, turnId);
@@ -75,7 +70,6 @@ test("a turn whose harness printed its result before a restart completes after i
   assert.deepEqual(ended, {
     copied: { state: "Completed", cost: undefined },
     sent: { state: "Completed", cost: { costBasis: "Billed", costMicroUsd: 2_000_000 } },
-    crossed: { state: "Completed", cost: undefined },
   });
 });
 
@@ -142,7 +136,7 @@ test("a running turn's box gets its tokens", async () => {
     `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
      VALUES ('polls', 'polls', 1, 'Running', 'Working', ${now}, 'unused', 'box', ${now}, ${now}, 'prompt', '${TURN_DETAILS}')`,
   ])
-    await rowsIn("TENANT", "spent", statement);
+    await rowsIn("spent", statement);
   const keyStore = keyStoreOf({ SECRETS_KEK });
   const converted = await convertManifest(fetch, gitHub.origin, "code");
   assert.ok(converted.ok);
@@ -185,7 +179,7 @@ test("a clone failure whose transcript could not be read stores no discard for t
   await channel.beat({ sessionIds: [id], turnIds: [id] });
   const settled = async () => {
     const query = `SELECT count(*) AS discards FROM box_discards WHERE session_id = '${id}'`;
-    const { discards } = await rowsIn("TENANT", "tenant", query);
+    const { discards } = await rowsIn("tenant", query);
     const { state, reason } = await ended(id);
     return { state, reason, discards };
   };
@@ -198,7 +192,7 @@ test("a clone failure whose transcript could not be read stores no discard for t
       failedAt,
     });
 
-  await env.TENANT.getByName("tenant").refuseBucket("STORE", "list");
+  await env.TENANT.getByName("tenant").refuseTranscripts();
   await assert.rejects(failClone());
   assert.deepEqual(await settled(), { state: "Running", reason: undefined, discards: 0 });
 
@@ -222,13 +216,12 @@ test("a turn that fails with a clone reason but keeps its box stores no discard"
     failedAt,
   });
   const query = `SELECT (SELECT state FROM session_records WHERE session_id = '${id}') AS state, (SELECT count(*) FROM box_discards WHERE session_id = '${id}') AS discards`;
-  assert.deepEqual(await rowsIn("TENANT", "tenant", query), { state: "Idle", discards: 0 });
+  assert.deepEqual(await rowsIn("tenant", query), { state: "Idle", discards: 0 });
 });
 
-const offerTurn = async (id: string): Promise<Channel> => {
+const running = async (id: string): Promise<Channel> => {
   await enrol(id);
-  await runTurn(id, id, { result: "Success" });
-  await store(`UPDATE turn_records SET state = 'Offered', phase = 'Offered' WHERE turn_id = '${id}'`);
+  await runTurn(id, id);
   return dial(id);
 };
 
@@ -253,7 +246,6 @@ const steerStates = async (turnId: string): Promise<Record<string, string>> => {
 
 const endEvent = async (turnId: string): Promise<Record<string, unknown>> => {
   const { event, missed } = await rowsIn(
-    "TENANT",
     "tenant",
     `SELECT json_extract(value, '$.payload.event') AS event, json_extract(value, '$.payload.missedSteers') AS missed
      FROM event_pages, json_each(event_pages.events)
@@ -263,13 +255,10 @@ const endEvent = async (turnId: string): Promise<Record<string, unknown>> => {
   return { event, missed };
 };
 
-test("a steer is pushed to the host of a turn that takes steers and reads Delivered once the host confirms it", async (t) => {
+test("a steer is pushed to the host of its turn and reads Delivered once the host confirms it", async (t) => {
   const id = "pushed";
-  const channel = await offerTurn(id);
+  const channel = await running(id);
   t.after(channel.close);
-  const claim = { type: "TurnClaim", turnId: id, boxId: "box" } as const;
-  await channel.send({ ...claim, takesSteers: true });
-
   const first = await steerIdOf(id, "use pnpm");
   assert.deepEqual(await channel.next("TurnSteer"), {
     type: "TurnSteer",
@@ -277,7 +266,6 @@ test("a steer is pushed to the host of a turn that takes steers and reads Delive
     steerId: first,
     prompt: "use pnpm",
   });
-  assert.equal(await rowsWritten("tenant", () => channel.send(claim), "TENANT"), 0);
   const next = channel.next("TurnSteer");
   const answered = channel.beat({ sessionIds: [id], turnIds: [id] }).then(() => "no steer");
   assert.equal(await Promise.race([next, answered]), "no steer");
@@ -291,14 +279,13 @@ test("a steer is pushed to the host of a turn that takes steers and reads Delive
 });
 
 test("the event that ends a turn counts the steers it missed, and a later confirmation changes nothing", async (t) => {
-  const running = async (id: string): Promise<{ channel: Channel; unread: string }> => {
-    const channel = await offerTurn(id);
+  const steered = async (id: string): Promise<{ channel: Channel; unread: string }> => {
+    const channel = await running(id);
     t.after(channel.close);
-    await channel.send({ type: "TurnClaim", turnId: id, boxId: "box", takesSteers: true });
     await channel.send({ type: "TurnSteerDelivered", turnId: id, steerId: await steerIdOf(id, "read") });
     return { channel, unread: await steerIdOf(id, "unread") };
   };
-  const completed = await running("missed-completed");
+  const completed = await steered("missed-completed");
   const lines = [JSON.stringify({ type: "result", subtype: "success", is_error: false })];
   await completed.channel.send({ type: "TurnLines", turnId: "missed-completed", firstLineSeq: 1, lines });
   await completed.channel.send({ ...complete("missed-completed"), lastLineSeq: 1 });
@@ -306,7 +293,7 @@ test("the event that ends a turn counts the steers it missed, and a later confir
   assert.deepEqual((await steer("missed-completed", "too late")).sent, { kind: "NotRunning", state: "Running" });
   await answerSnapshot(request, completed.channel);
 
-  const failed = await running("missed-failed");
+  const failed = await steered("missed-failed");
   await failed.channel.send({
     type: "TurnFailed",
     turnId: "missed-failed",
@@ -315,7 +302,7 @@ test("the event that ends a turn counts the steers it missed, and a later confir
     failedAt,
   });
 
-  const stopped = await running("missed-stopped");
+  const stopped = await steered("missed-stopped");
   await stopSession("missed-stopped");
 
   for (const [turnId, { channel, unread }, event] of [
@@ -331,8 +318,7 @@ test("the event that ends a turn counts the steers it missed, and a later confir
 
 test("a turn whose host went silent keeps its steers Pending and takes no new one", async () => {
   const id = "silent-steer";
-  const channel = await offerTurn(id);
-  await channel.send({ type: "TurnClaim", turnId: id, boxId: "box", takesSteers: true });
+  const channel = await running(id);
   await steerIdOf(id, "use pnpm");
   channel.close();
   await pass(GRACE_MS);

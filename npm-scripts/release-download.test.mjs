@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CHANNEL_PROTOCOL_NEWEST } from "../packages/control-plane/src/channel/protocol.ts";
+import { CHANNEL_PROTOCOL_NEWEST } from "../packages/control-plane/src/host-protocol.ts";
 import { CHANNEL_WINDOW, checkedPins, supervisorRefusal } from "./release-download.mjs";
 
 const CHANNEL = { Oldest: 18, Version: 19 };

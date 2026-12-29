@@ -21,7 +21,7 @@ const atOnce = async <Answer>(answered: Promise<Answer>): Promise<Answer> =>
   ]);
 
 test("a host that gives back a turn is answered while the next host stays silent, and the queue gives that host the turn", async () => {
-  const { dial, connect, startNow } = await openSigned("gives-back", ["gives-back", "silent"]);
+  const { dial, connect, startNow, call } = await openSigned("gives-back", ["gives-back", "silent"]);
   const host = await dial();
   const { sessionId } = await startNow();
   const { turnId } = await goTurn(host, sessionId);
@@ -34,8 +34,8 @@ test("a host that gives back a turn is answered while the next host stays silent
   const next = await connect("silent", [], line);
 
   const failedAt = new Date().toISOString();
-  const givenBack = host.send({ type: "TurnFailed", turnId, reason: "HostUpdating", detail: "updating", failedAt });
-  await atOnce(assert.rejects(givenBack, /not offered to it/));
+  const givesBack = { type: "TurnFailed", turnId, reason: "HostUpdating", detail: "updating", failedAt };
+  assert.deepEqual(await atOnce(call("hostMessage", { hostId: "gives-back", message: givesBack })), { reply: null });
   await atOnce(asked.promise);
   speaks.resolve();
   assert.equal((await atOnce(next.next("TurnStart"))).turnId, turnId);

@@ -13,6 +13,7 @@ import { and, eq, lte, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
+import { epochMillis } from "./db/values.ts";
 import {
   ALWAYS_DELIVERED,
   DELIVERY_BATCH,
@@ -28,7 +29,6 @@ import { carries, placeOn, pressureOn } from "./placement.ts";
 import { type PromptText, promptKey, promptText, type StoredPrompt, shownText, type Texts } from "./prompts.ts";
 import { noticeOf } from "./refused-wakes.ts";
 import { subscriptionSettingsOf } from "./subscription-settings.ts";
-import { epochMillis } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { changedDues } from "./tenant-due.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";

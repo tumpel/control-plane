@@ -1,31 +1,36 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import type { D1Database } from "@cloudflare/workers-types/index.ts";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import type { Channel, Held, HostLine, HostMessage } from "../../control-plane-test/test/channel.ts";
 import { dialSigned } from "../../control-plane-test/test/signed-host.ts";
 import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import { tenantApi } from "../src/tenant-api.ts";
 import { emptySessionDetails, emptyTurnDetails, type SnapshotRequest } from "../src/tenant-records.ts";
+import { openTranscript } from "../src/turn-transcripts.ts";
 import { listenGitHubStub } from "./github-stub.ts";
 import { localRelease } from "./release.ts";
 import { supervisorApiAt } from "./supervisor-api.ts";
 
-type HostStub = { pass(ms: number): Promise<number> };
-
 type LocalEnv = {
-  DB: { prepare(query: string): { run(): Promise<unknown> } };
+  DB: D1Database;
   STORE: { put(key: string, value: string): Promise<unknown>; head(key: string): Promise<unknown> };
   RELEASES: { put(key: string, value: string): Promise<unknown>; head(key: string): Promise<unknown> };
-  HOST: { getByName(name: string): HostStub };
   TENANT: {
     getByName(name: string): ReturnType<Parameters<typeof tenantApi>[0]["getByName"]> & {
       restart(): Promise<void>;
-      refuseBucket(name: "STORE" | "RELEASES", operation: "list" | "delete"): Promise<void>;
+      refuseTranscripts(): Promise<void>;
+      refuseDrop(): Promise<void>;
       deleteSnapshot(message: { tenantId: string; storageKey: string }): Promise<void>;
     };
   };
-  TENANT_METRICS: { getByName(name: string): { recorded(count: number): Promise<unknown[]> } };
+  TENANT_METRICS: {
+    getByName(name: string): {
+      pass(ms: number): Promise<number>;
+      recorded(count: number): Promise<unknown[]>;
+    };
+  };
 };
 
 export const IDLE = { sessionIds: [], turnIds: [] };
@@ -69,28 +74,19 @@ await env.DB.prepare(
   "INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('tenant', 't', 1, 1)",
 ).run();
 
-export const rowsIn = async (
-  object: "HOST" | "TENANT",
-  name: string,
-  query: string,
-): Promise<Record<string, unknown>> => {
-  const [row] = await (await worker.getDurableObjectStorage(object, { name })).exec(query);
+export const rowsIn = async (name: string, query: string): Promise<Record<string, unknown>> => {
+  const [row] = await (await worker.getDurableObjectStorage("TENANT", { name })).exec(query);
   return (row ?? {}) as Record<string, unknown>;
 };
 
-export const rowsWritten = async (
-  name: string,
-  step: () => Promise<unknown>,
-  object: "HOST" | "TENANT" = "HOST",
-): Promise<number> => {
-  const total = async (): Promise<number> =>
-    Number((await rowsIn(object, name, "SELECT total_changes() AS written")).written);
+export const rowsWritten = async (name: string, step: () => Promise<unknown>): Promise<number> => {
+  const total = async (): Promise<number> => Number((await rowsIn(name, "SELECT total_changes() AS written")).written);
   const start = await total();
   await step();
   return (await total()) - start;
 };
 
-export const store = (statement: string): Promise<unknown> => rowsIn("TENANT", "tenant", statement);
+export const store = (statement: string): Promise<unknown> => rowsIn("tenant", statement);
 
 const SESSION_DETAILS = JSON.stringify({
   ...emptySessionDetails,
@@ -119,6 +115,18 @@ export const runTurn = async (turnId: string, hostId: string, details: object = 
      VALUES ('${turnId}', '${turnId}', 1, 'Running', 'Working', 1, '${hostId}', 'box', 1, 1, 'prompt',
        '${JSON.stringify({ ...JSON.parse(TURN_DETAILS), ...details })}')`,
   );
+  const turn = {
+    turnId,
+    tenantId: "tenant",
+    hostId,
+    sessionId: turnId,
+    harness: "ClaudeCode" as const,
+    lastLineSeq: 0,
+  };
+  await openTranscript(env.DB, turn, Date.now());
+  await env.DB.prepare(
+    `UPDATE turn_transcripts SET outcome = '{"result":"Success","cost":"None"}' WHERE turn_id = '${turnId}'`,
+  ).run();
 };
 
 export const failedAt = "2100-01-01T00:00:00Z";
@@ -141,13 +149,12 @@ export const answerSnapshot = async (
 export const restart = (): Promise<void> => assert.rejects(env.TENANT.getByName("tenant").restart());
 
 export const turnRow = (turnId: string): Promise<Record<string, unknown>> =>
-  rowsIn("TENANT", "tenant", `SELECT * FROM turn_records WHERE turn_id = '${turnId}'`);
+  rowsIn("tenant", `SELECT * FROM turn_records WHERE turn_id = '${turnId}'`);
 
 export const ended = async (turnId: string): Promise<Record<string, unknown>> => {
   const { state, details } = await turnRow(turnId);
   const { failure } = JSON.parse(String(details));
   const { stored, failed } = await rowsIn(
-    "TENANT",
     "tenant",
     `SELECT json_array_length(details, '$.snapshots') AS stored, json_array_length(details, '$.snapshotFailures') AS failed
      FROM session_records WHERE session_id = '${turnId}'`,
@@ -163,18 +170,13 @@ export const stopSession = async (sessionId: string): Promise<unknown> =>
     now: await pass(0),
   });
 
-export const pass = (ms: number): Promise<number> => env.HOST.getByName("clock").pass(ms);
+export const pass = (ms: number): Promise<number> => env.TENANT_METRICS.getByName("clock").pass(ms);
 
 export const enrol = async (hostId: string): Promise<void> => {
   await env.DB.prepare(
     `INSERT INTO hosts (host_id, tenant_id, name, state, architecture, cpu_count, memory_bytes, public_key, supervisor_version, created_at, updated_at)
      VALUES ('${hostId}', 'tenant', '${hostId}', 'Enrolled', 'Amd64', 8, 68719476736, '${publicKey}', '1', 1, 1)`,
   ).run();
-  await rowsIn(
-    "HOST",
-    hostId,
-    `INSERT INTO host (host_id, public_key, revoked) VALUES ('${hostId}', '${publicKey}', 0)`,
-  );
 };
 
 export const dial = async (hostId: string, line?: HostLine, held: Held = IDLE): Promise<Channel> => {

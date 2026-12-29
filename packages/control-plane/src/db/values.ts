@@ -17,6 +17,9 @@ export const boundValue = <Value extends string | number>(alias: string, value: 
 
 export const equalsIgnoringCase = (column: Column, value: string): SQL => sql`${column} = ${value} COLLATE NOCASE`;
 
+export const epochMillis = (column: Column): SQL<number> =>
+  sql<number>`cast((julianday(${column}) - 2440587.5) * 86400000 + 0.5 as integer)`;
+
 export const inJsonList = (expression: Column | SQL, values: readonly string[]): SQL =>
   sql`${expression} IN (SELECT value FROM json_each(${JSON.stringify(values)}))`;
 
