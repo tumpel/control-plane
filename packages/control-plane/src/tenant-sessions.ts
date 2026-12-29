@@ -870,7 +870,8 @@ const inFlightState = (state: string, hostId: string, stale: StaleHosts): Record
     : { state: "Unknown", heardAt: iso(heardAt), detail: unknownTurnDetail(hostId, heardAt) };
 };
 
-const shownSender = (sender: SentBy): SentBy | undefined => (sender.kind === "Prebuild" ? undefined : sender);
+const shownSender = (sender: SentBy): SentBy | undefined =>
+  sender.kind === "Prebuild" || sender.kind === "ControlPlane" ? undefined : sender;
 
 const turnState = (row: TurnRow, stale: StaleHosts): Record<string, unknown> => {
   if (IN_FLIGHT.includes(row.state)) return inFlightState(row.state, row.host_id, stale);

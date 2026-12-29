@@ -4,7 +4,7 @@ import { fromEnv, must } from "@tumpel/control-plane-seed/client";
 import { profile, seed } from "@tumpel/control-plane-seed/seed";
 import { startOwnTenantRun } from "./own-tenant.ts";
 import { enrolTestHost } from "./test-host.ts";
-import { claimTurn, finishTurn } from "./turns.ts";
+import { finishTurn, goTurn } from "./turns.ts";
 
 const MINUTE = 60_000;
 const LATEST_MS = 10_000;
@@ -33,9 +33,10 @@ test("behind the supervisor API the clock starts the session of a cron trigger a
     "POST /v1/triggers",
   );
   run.ledger.record("Trigger", triggerId);
-  const started = await claimTurn(channel);
+  const { sessionId } = await channel.next("TurnStart");
   const late = Date.now() % MINUTE;
-  run.ledger.record("Session", started.sessionId);
+  run.ledger.record("Session", sessionId);
+  const started = await goTurn(channel, sessionId);
   assert.equal(started.prompt, "On the minute");
   assert.ok(late < LATEST_MS, `the trigger started its session ${late} ms after the minute`);
   await finishTurn(started, channel);

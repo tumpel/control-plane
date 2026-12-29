@@ -6,7 +6,7 @@ import { profile, seed } from "@tumpel/control-plane-seed/seed";
 import { startOwnTenantRun } from "./own-tenant.ts";
 import { listenReceiver } from "./receiver.ts";
 import { enrolTestHost } from "./test-host.ts";
-import { claimTurn, finishTurn } from "./turns.ts";
+import { finishTurn, goTurn } from "./turns.ts";
 
 const LATEST_MS = 10_000;
 const ANSWER_MS = 30_000;
@@ -64,7 +64,8 @@ test("behind the supervisor API the clock starts a trigger's session, ends a sub
     "POST /v1/sessions",
   ).session;
   run.ledger.record("Session", sessionId);
-  const first = await claimTurn(channel);
+  const first = await goTurn(channel, sessionId);
+  await channel.next("TurnStart");
   const expiresAt = Date.now() + 8_000;
   must(
     await run.api.POST("/v1/subscriptions", {
@@ -99,14 +100,15 @@ test("behind the supervisor API the clock starts a trigger's session, ends a sub
     "POST /v1/triggers",
   );
   run.ledger.record("Trigger", triggerId);
-  const started = await claimTurn(channel);
+  const { sessionId: startedId } = await channel.next("TurnStart");
   const late = Date.now() - at;
   run.ledger.forget("Trigger", triggerId);
-  run.ledger.record("Session", started.sessionId);
+  run.ledger.record("Session", startedId);
+  const started = await goTurn(channel, startedId);
   assert.equal(started.prompt, "On time");
   assert.ok(late >= 0 && late < LATEST_MS, `the trigger started its session ${late} ms after its time`);
-  const startedArchived = told("SessionArchived", started.sessionId);
+  const startedArchived = told("SessionArchived", startedId);
   await finishTurn(started, channel);
-  await stopBox(started.sessionId);
+  await stopBox(startedId);
   await startedArchived;
 });

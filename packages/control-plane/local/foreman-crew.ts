@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import type { TestContext } from "node:test";
+import { claimTurn, goTurn } from "../../control-plane-test/test/turns.ts";
 import type { TurnFailureReason } from "../src/turn-failures.ts";
 import { type Address, arbiter, env, openTenant, planFor, RESULT, type Ruling } from "./hosted-tenant.ts";
 
@@ -14,11 +15,17 @@ export const openCrew = async (t: TestContext, tenantId: string, address: Addres
   await store("UPDATE personas SET tumpel_mcp = 1");
   let channel = await connect(tenantId, [], 0, address);
   t.after(() => channel.close());
+  let keepsLine = address.origin !== undefined;
+  const boxes = new Map<string, string>();
   const lines = new Map<string, number>();
 
+  const goFromLine = async () => {
+    const { sessionId } = await channel.next("TurnStart");
+    return goTurn(channel, sessionId, boxes.get(sessionId));
+  };
   const claimOffer = async (): Promise<Turn> => {
-    const { sessionId, turnId, boxId, prompt } = await channel.next("TurnOffer");
-    await channel.send({ type: "TurnClaim", turnId, boxId });
+    const { sessionId, turnId, boxId, prompt } = await (keepsLine ? goFromLine() : claimTurn(channel));
+    boxes.set(sessionId, boxId);
     return { sessionId, turnId, prompt };
   };
   const complete = async ({ sessionId, turnId }: Turn, answer?: string): Promise<void> => {
@@ -50,7 +57,7 @@ export const openCrew = async (t: TestContext, tenantId: string, address: Addres
       ...(resetsAt === undefined ? {} : { resetsAt }),
     });
   const startJob = async (own: object = { tags: ["crew:x"] }): Promise<Turn> => {
-    const { sessionId } = await start(own);
+    const { sessionId } = await start(own, await tenant().pass(0));
     const turn = await claimOffer();
     assert.equal(turn.sessionId, sessionId);
     return turn;
@@ -81,6 +88,7 @@ export const openCrew = async (t: TestContext, tenantId: string, address: Addres
   const reconnect = async (sessionIds: string[], through: Address): Promise<void> => {
     channel.close();
     channel = await connect(tenantId, sessionIds, channel.received(), through);
+    keepsLine = through.origin !== undefined;
   };
   const passMinute = async (sessionIds: string[]): Promise<void> => {
     await tenant().pass(MINUTE);
