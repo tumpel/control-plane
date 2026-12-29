@@ -22,7 +22,15 @@ export const openCrew = async (t: TestContext, tenantId: string) => {
     const { sessionId, turnId, prompt } = await claimTurn(channel);
     return { sessionId, turnId, prompt };
   };
-  const complete = async ({ sessionId, turnId }: Turn, answer?: string): Promise<void> => {
+  const snapshot = async ({ turnId }: Turn): Promise<void> => {
+    let asked = await channel.next("SnapshotRequest");
+    while (asked.turnId !== turnId) asked = await channel.next("SnapshotRequest");
+    const { snapshotId, storageKey } = asked;
+    await env.STORE.put(storageKey, "snapshot");
+    await channel.send({ type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
+  };
+  const complete = async (turn: Turn, answer?: string): Promise<void> => {
+    const { sessionId, turnId } = turn;
     const content = [{ type: "text", text: answer }];
     const said = answer === undefined ? [] : [JSON.stringify({ type: "assistant", message: { content } })];
     const printed = [...said, RESULT];
@@ -31,11 +39,7 @@ export const openCrew = async (t: TestContext, tenantId: string) => {
     lines.set(sessionId, lastLineSeq);
     await channel.send({ type: "TurnLines", turnId, firstLineSeq, lines: printed });
     await channel.send({ type: "TurnComplete", turnId, lastLineSeq, completedAt: new Date().toISOString() });
-    let asked = await channel.next("SnapshotRequest");
-    while (asked.turnId !== turnId) asked = await channel.next("SnapshotRequest");
-    const { snapshotId, storageKey } = asked;
-    await env.STORE.put(storageKey, "snapshot");
-    await channel.send({ type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
+    await snapshot(turn);
   };
   const fail = async (
     { turnId }: Turn,
@@ -105,6 +109,7 @@ export const openCrew = async (t: TestContext, tenantId: string) => {
     subscriptionId,
     claimOffer,
     complete,
+    snapshot,
     fail,
     startJob,
     plan,
@@ -174,4 +179,22 @@ export const holdArbiter = () => {
     return answered.promise;
   };
   return { asked: asked.promise, answer: answered.resolve };
+};
+
+export const wakeSubscriptions = async (tenant: Awaited<ReturnType<typeof openCrew>>["tenant"]): Promise<void> => {
+  for (const message of await tenant().takeQueued())
+    if (message.work.type === "WakeSubscription") await tenant().wakeSubscription(message.work);
+};
+
+export const promptFilesOf = async (tenantId: string): Promise<string[]> =>
+  (await env.STORE.list({ prefix: `${tenantId}/prompts/` })).objects.map(({ key }) => key);
+
+export const removeSession = async (
+  { tenant, call, channel }: Awaited<ReturnType<typeof openCrew>>,
+  sessionId: string,
+) => {
+  await call("stopSession", { sessionId, cancelledBy: null, now: await tenant().pass(0) });
+  const { boxId } = await channel().next("BoxTeardown");
+  await channel().send({ type: "BoxGone", sessionId, boxId });
+  await call("deleteSession", { sessionId });
 };

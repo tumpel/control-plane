@@ -49,6 +49,8 @@ type LocalEnv = {
         copiesEnded(): Promise<number>;
         takeQueued(): Promise<WorkMessage[]>;
         takeListed(): Promise<string[]>;
+        refuseFiles(part: string): Promise<void>;
+        deleteAtOnce(): Promise<void>;
         takeHeard(): Promise<string[]>;
         takeDeliveries(count: number): Promise<{ metrics: unknown; stored: boolean }[]>;
         takeTold(): Promise<Told[]>;

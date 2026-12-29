@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { promptKey, turnPromptKey } from "../src/prompts.ts";
-import { holdArbiter, MINUTE, openJudged, PERSON } from "./foreman-crew.ts";
+import {
+  holdArbiter,
+  MINUTE,
+  openJudged,
+  PERSON,
+  promptFilesOf,
+  removeSession,
+  wakeSubscriptions,
+} from "./foreman-crew.ts";
 import { arbiter, env, harness } from "./hosted-tenant.ts";
 
 after(() => harness.close());
@@ -14,24 +22,24 @@ type Answer = { session: { lastTurn: { prompt: string } } };
 const PROMPT_ID = "text";
 const inDetails = (table: string) => ({
   read: `SELECT trigger_id AS owner, '${PROMPT_ID}' AS id, json_extract(details, '$.prompt') AS prompt, NULL AS goal FROM ${table}`,
-  empty: `UPDATE ${table} SET details = json_set(details, '$.prompt', '', '$.promptId', '${PROMPT_ID}')`,
+  empty: `UPDATE ${table} SET details = json_set(details, '$.prompt', '', '$.promptId', '${PROMPT_ID}') WHERE json_extract(details, '$.prompt') != ''`,
 });
 const TEXTS = [
   {
     read: "SELECT turn_id AS owner, '' AS id, prompt, json_extract(details, '$.goal') AS goal FROM turn_records",
-    empty: "UPDATE turn_records SET prompt = '', details = json_remove(details, '$.goal')",
+    empty: "UPDATE turn_records SET prompt = '', details = json_remove(details, '$.goal') WHERE prompt != ''",
   },
   {
     read: "SELECT turn_id AS owner, steer_id AS id, prompt, NULL AS goal FROM turn_steers",
-    empty: "UPDATE turn_steers SET prompt = ''",
+    empty: "UPDATE turn_steers SET prompt = '' WHERE prompt != ''",
   },
   {
     read: `SELECT subscription_id AS owner, '${PROMPT_ID}' AS id, prompt, goal FROM subscription_records`,
-    empty: `UPDATE subscription_records SET prompt = '', goal = '', prompt_id = '${PROMPT_ID}'`,
+    empty: `UPDATE subscription_records SET prompt = '', goal = '', prompt_id = '${PROMPT_ID}' WHERE prompt != ''`,
   },
   {
     read: `SELECT trigger_id AS owner, '${PROMPT_ID}' AS id, prompt, NULL AS goal FROM triggers`,
-    empty: `UPDATE triggers SET prompt = '', prompt_id = '${PROMPT_ID}'`,
+    empty: `UPDATE triggers SET prompt = '', prompt_id = '${PROMPT_ID}' WHERE prompt != ''`,
   },
   inDetails("wake_schedules"),
   inDetails("wake_triggers"),
@@ -55,14 +63,6 @@ const moveToFiles = async (tenantId: string, store: Store): Promise<void> => {
     await store(empty);
   }
 };
-
-const wakeSubscriptions = async (tenant: Awaited<ReturnType<typeof openJudged>>["tenant"]): Promise<void> => {
-  for (const message of await tenant().takeQueued())
-    if (message.work.type === "WakeSubscription") await tenant().wakeSubscription(message.work);
-};
-
-const filesOf = async (tenantId: string): Promise<string[]> =>
-  (await env.STORE.list({ prefix: `${tenantId}/prompts/` })).objects.map(({ key }) => key);
 
 test("a prompt that is in a file runs, folds, is judged, is sent again and goes with its session", async (t) => {
   const id = "filed";
@@ -120,6 +120,7 @@ test("a prompt that is in a file runs, folds, is judged, is sent again and goes 
   );
   await tenant().takeQueued();
   await fail(both, new Date((await tenant().pass(0)) + MINUTE).toISOString());
+  await crew.snapshot(both);
   await wakeSubscriptions(tenant);
   await crew.passMinute([foreman, job.sessionId]);
   const offers = [await claimOffer(), await claimOffer()];
@@ -133,16 +134,13 @@ test("a prompt that is in a file runs, folds, is judged, is sent again and goes 
   await asked;
   answer({ choice: "No", probability: 1 });
   const { state } = arbiter.asked.at(-1) ?? assert.fail("the arbiter was not asked");
-  assert.match(state, /left for later:\nprompt\n[\s\S]*only its last turn was asked to do:\none/);
+  assert.match(state, /left for later:\nprompt\n[\s\S]*only its last turn was asked to do:\n[\s\S]*one[\s\S]*two/);
 
   const { subscription } = (await call("getSubscription", { subscriptionId })) as { subscription: object };
   assert.partialDeepStrictEqual(subscription, { prompt: "The plan", goal: "goal" });
-  for (const sessionId of [foreman, job.sessionId]) {
-    await call("stopSession", { sessionId, cancelledBy: null, now: await tenant().pass(0) });
-    await store(`UPDATE session_records SET state = 'Stopped' WHERE session_id = '${sessionId}'`);
-    await call("deleteSession", { sessionId });
-  }
-  assert.deepEqual([await filesOf(id), await tenant().takeListed()], [[], []]);
+  await complete(await claimOffer());
+  for (const sessionId of [foreman, job.sessionId]) await removeSession(crew, sessionId);
+  assert.deepEqual([await promptFilesOf(id), await tenant().takeListed()], [[], []]);
 });
 
 test("the prompt of a trigger in a file fires and reads back, and a new text drops the file", async (t) => {

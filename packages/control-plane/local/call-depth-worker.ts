@@ -180,6 +180,8 @@ export class Tenant extends LiveTenant {
   private deliveries: Delivery[] = [];
   private noticed: () => void = () => undefined;
   private told: Told[] = [];
+  private refusedFiles: string | null = null;
+  private deletesAtOnce = false;
   private ringsForReal = false;
   private deletionDelays: (number | undefined)[] = [];
   private failure: Failure | null = null;
@@ -205,7 +207,12 @@ export class Tenant extends LiveTenant {
     const STORE = new Proxy(listing(env.STORE), {
       get: (store, name) => {
         if (name === "get" && this.fails("Read")) return () => Promise.reject(new Error(READ_DEPTH_REACHED));
-        return Reflect.get(store, name).bind(store);
+        const call = Reflect.get(store, name).bind(store);
+        if (name !== "get" && name !== "put") return call;
+        return async (key: string, ...input: unknown[]) => {
+          if (this.refusedFiles !== null && key.includes(this.refusedFiles)) throw new Error("the store refuses");
+          return call(key, ...input);
+        };
       },
     });
     const HOST = this.requests.callsTo(env.HOST, async (method) => {
@@ -233,7 +240,8 @@ export class Tenant extends LiveTenant {
         async (messages: { delaySeconds?: number }[]): Promise<unknown> => {
           if (this.fails("Archive")) throw new Error("the queue is full");
           this.deletionDelays.push(...messages.map(({ delaySeconds }) => delaySeconds));
-          return Reflect.get(queue, name).call(queue, messages);
+          const sent = this.deletesAtOnce ? messages.map((each) => ({ ...each, delaySeconds: 0 })) : messages;
+          return Reflect.get(queue, name).call(queue, sent);
         },
     });
     const CLOCK: Clock = {
@@ -341,6 +349,14 @@ export class Tenant extends LiveTenant {
 
   takeHeard(): string[] {
     return this.heard.splice(0);
+  }
+
+  deleteAtOnce(): void {
+    this.deletesAtOnce = true;
+  }
+
+  refuseFiles(part: string): void {
+    this.refusedFiles = part;
   }
 
   takeListed(): string[] {

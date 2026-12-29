@@ -4,12 +4,11 @@ export type FoldCandidate = { fragment: PromptFragment; accept: () => void };
 
 const FRAGMENT_RULE = "\n\n---\n\n";
 
+export const withGoal = ({ prompt, goal }: PromptFragment): string =>
+  goal === null ? prompt : `${prompt}\nGoal of this prompt: ${goal}`;
+
 const section = (fragment: PromptFragment): string =>
-  [
-    `Prompt from ${fragment.source}, turn ${fragment.turnId}:`,
-    fragment.prompt,
-    ...(fragment.goal === null ? [] : [`Goal of this prompt: ${fragment.goal}`]),
-  ].join("\n");
+  `Prompt from ${fragment.source}, turn ${fragment.turnId}:\n${withGoal(fragment)}`;
 
 export const foldPrompts = (
   head: PromptFragment,
