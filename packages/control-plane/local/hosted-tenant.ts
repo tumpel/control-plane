@@ -19,6 +19,7 @@ import { sha256Hex } from "../src/crypto.ts";
 import { linkInstallation, storeApp } from "../src/github-store.ts";
 import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
 import { keyStoreOf } from "../src/key-store.ts";
+import type { OldTurns } from "../src/old-transcripts.ts";
 import { personaFileKey } from "../src/persona-files.ts";
 import { baseManifestKey, CURRENT_RELEASE_KEY, kernelKey, rootfsKey } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
@@ -34,27 +35,28 @@ export type Told = { name: string; dueAt?: string; cron?: string; work?: DueWork
 type LocalEnv = {
   DB: D1Database;
   TENANT: {
-    getByName(name: string): TenantWork & {
-      handle(request: object): Promise<object>;
-      failNext(
-        failure: "Depth" | "Read" | "Lookup" | "Queue" | "Clock" | "Table" | "Judge",
-        failures?: number,
-      ): Promise<void>;
-      takeQueued(): Promise<WorkMessage[]>;
-      takeListed(): Promise<string[]>;
-      takeHeard(): Promise<string[]>;
-      takeTold(): Promise<Told[]>;
-      ringForReal(): Promise<void>;
-      takeDeletionDelays(): Promise<(number | undefined)[]>;
-      alarmAt(): Promise<number | null>;
-      resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
-      hold(step: "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row"): Promise<void>;
-      reached(): Promise<void>;
-      release(): Promise<void>;
-      reset(release?: string): Promise<void>;
-      pass(ms: number): Promise<number>;
-      ring(retryCount?: number): Promise<void>;
-    };
+    getByName(name: string): TenantWork &
+      OldTurns & {
+        handle(request: object): Promise<object>;
+        failNext(
+          failure: "Depth" | "Read" | "Lookup" | "Queue" | "Clock" | "Table" | "Judge",
+          failures?: number,
+        ): Promise<void>;
+        takeQueued(): Promise<WorkMessage[]>;
+        takeListed(): Promise<string[]>;
+        takeHeard(): Promise<string[]>;
+        takeTold(): Promise<Told[]>;
+        ringForReal(): Promise<void>;
+        takeDeletionDelays(): Promise<(number | undefined)[]>;
+        alarmAt(): Promise<number | null>;
+        resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
+        hold(step: "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row"): Promise<void>;
+        reached(): Promise<void>;
+        release(): Promise<void>;
+        reset(release?: string): Promise<void>;
+        pass(ms: number): Promise<number>;
+        ring(retryCount?: number): Promise<void>;
+      };
   };
   WORK: { send(message: WorkMessage): Promise<unknown> };
   CALLS: { send(message: WorkMessage): Promise<unknown> };

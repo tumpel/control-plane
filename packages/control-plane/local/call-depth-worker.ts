@@ -34,6 +34,7 @@ const listing = (store: R2Bucket): R2Bucket =>
 export default {
   ...live,
   fetch: (request, env) => live.fetch(request, { ...env, STORE: listing(env.STORE) }),
+  queue: (batch, env) => live.queue(batch, { ...env, STORE: listing(env.STORE) }),
 } satisfies ExportedHandler<Env>;
 
 type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Clock" | "Table" | "Judge";

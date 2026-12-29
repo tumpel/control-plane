@@ -4,6 +4,7 @@ import { backoff, errorOf } from "./backoff.ts";
 import { durableDb } from "./db/client.ts";
 import { snapshotDeletions } from "./db/tenant-schema.ts";
 import type { Env } from "./index";
+import { CopyTurnSchema, copyNextTurn } from "./old-transcripts.ts";
 
 const QUEUE_BATCH_LIMIT = 100;
 
@@ -18,7 +19,11 @@ const LegacySessionArchiveMessageSchema = z.object({
   sessionId: z.string(),
   stoppedEventId: z.int().positive(),
 });
-const DeletionQueueMessageSchema = z.union([SnapshotDeletionMessageSchema, LegacySessionArchiveMessageSchema]);
+const DeletionQueueMessageSchema = z.union([
+  SnapshotDeletionMessageSchema,
+  LegacySessionArchiveMessageSchema,
+  CopyTurnSchema,
+]);
 
 export const queueSnapshotDeletions = async (
   storage: DurableObjectStorage,
@@ -51,6 +56,18 @@ export const queueSnapshotDeletions = async (
 export const deleteSnapshots = async (batch: MessageBatch, env: Env): Promise<void> => {
   for (const message of batch.messages) {
     const body = DeletionQueueMessageSchema.parse(message.body);
+    if ("after" in body) {
+      await copyNextTurn(env, body, message.attempts).then(
+        () => message.ack(),
+        (error: unknown) => {
+          console.error(
+            `CopyFailed: try ${message.attempts} of the turn after "${body.after}" of tenant ${body.tenantId}: ${errorOf(error).message}`,
+          );
+          message.retry({ delaySeconds: backoff(5, message.attempts - 1) });
+        },
+      );
+      continue;
+    }
     if (!("storageKey" in body)) {
       message.ack();
       continue;
