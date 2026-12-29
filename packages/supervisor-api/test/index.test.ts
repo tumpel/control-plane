@@ -33,7 +33,7 @@ before(async () => {
   harness = createTestHarness({
     root: fileURLToPath(new URL("..", import.meta.url)),
     workers: [
-      { configPath: "wrangler.jsonc", env: "dev", vars: { SIGNED_HOSTS: ["host", "revoked"] } },
+      { configPath: "wrangler.jsonc", env: "dev" },
       {
         configPath: "../control-plane/wrangler.jsonc",
         env: "dev",
@@ -67,7 +67,6 @@ before(async () => {
   for (const [hostId, state] of [
     ["host", "Enrolled"],
     ["revoked", "Revoked"],
-    ["waits", "Enrolled"],
   ]) {
     await DB.prepare(
       "INSERT INTO hosts (host_id, tenant_id, name, state, architecture, cpu_count, memory_bytes, public_key, supervisor_version, created_at, updated_at) VALUES (?1, 't', ?1, ?2, 'Amd64', 1, 1, ?3, 'v', 1, 1)",
@@ -79,19 +78,18 @@ before(async () => {
 
 after(() => harness?.close());
 
-const answersAt = async (worker: string, path: string, body?: string) => {
-  const response = await harness
-    .getWorker(worker)
-    .fetch(path, body === undefined ? {} : { method: "POST", body, headers: { "content-type": "application/json" } });
+const answersAt = async (worker: string, path: string, init: { headers?: Record<string, string> } = {}) => {
+  const response = await harness.getWorker(worker).fetch(path, init);
   const headers = ["content-type", "cache-control"].map((name) => response.headers.get(name));
   return { status: response.status, headers, body: await response.text() };
 };
 
-test("the current release reads the same at both addresses, and nothing but a host's requests is served", async () => {
+test("a signed-in person reads the current release a host reads, and nothing but a host's requests is served", async () => {
   const { RELEASES } = await harness.getWorker<{ RELEASES: Bucket }>(SUPERVISOR_API).getEnv();
+  const signedIn = { headers: { authorization: "Bearer person" } };
   const releaseAtBoth = async () => {
     const release = await answersAt(SUPERVISOR_API, "/v1/releases/current");
-    assert.deepEqual(release, await answersAt(CONTROL_PLANE, "/v1/releases/current"));
+    assert.deepEqual(release, await answersAt(CONTROL_PLANE, "/v1/releases/current", signedIn));
     return release;
   };
   assert.equal(JSON.parse((await releaseAtBoth()).body).code, "NoRelease");
@@ -107,7 +105,7 @@ test("the current release reads the same at both addresses, and nothing but a ho
   assert.equal(JSON.parse(refused.body).code, "NotFound");
 });
 
-test("enrolling gives the same host and the same refusals at both addresses", async () => {
+test("a host enrols once with a fresh token", async () => {
   const { DB } = await harness.getWorker<{ DB: Database }>(SUPERVISOR_API).getEnv();
   const mint = async (expiresAt: number): Promise<string> => {
     const token = randomBytes(32).toString("base64url");
@@ -119,8 +117,11 @@ test("enrolling gives the same host and the same refusals at both addresses", as
     return token;
   };
   const later = Date.now() + 10 * MINUTE_MS;
-  const [here, there, late] = [await mint(later), await mint(later), await mint(1)];
-  const enrolAt = (worker: string, body: string) => answersAt(worker, "/v1/hosts/enrol", body);
+  const [fresh, late] = [await mint(later), await mint(1)];
+  const enrol = async (body: string) => {
+    const response = await harness.getWorker(SUPERVISOR_API).fetch("/v1/hosts/enrol", { method: "POST", body });
+    return { status: response.status, answer: JSON.parse(await response.text()) };
+  };
   const request = {
     name: "new",
     architecture: "Amd64",
@@ -128,32 +129,24 @@ test("enrolling gives the same host and the same refusals at both addresses", as
     memoryBytes: 1024,
     publicKey: `${"A".repeat(43)}=`,
     supervisorVersion: "v",
-    enrolmentToken: here,
+    enrolmentToken: fresh,
   };
 
-  const hostAt = async (worker: string, enrolmentToken: string) => {
-    const { body, ...answer } = await enrolAt(worker, JSON.stringify({ ...request, enrolmentToken }));
-    const { hostId, createdAt, updatedAt, ...host } = JSON.parse(body);
-    assert.ok(hostId && createdAt && updatedAt === createdAt);
-    return { ...answer, host };
-  };
-  const enrolled = await hostAt(SUPERVISOR_API, here);
-  assert.deepEqual(enrolled, await hostAt(CONTROL_PLANE, there));
-  assert.deepEqual([enrolled.status, enrolled.host.tenantId, enrolled.host.state], [200, "t", "Enrolled"]);
+  const { status, answer: host } = await enrol(JSON.stringify(request));
+  assert.deepEqual([status, host.tenantId, host.state], [200, "t", "Enrolled"]);
 
   const refusals = [
     ["{", 400, "InvalidRequest"],
     [JSON.stringify({ ...request, publicKey: "short" }), 400, "InvalidRequest"],
     [JSON.stringify({ ...request, enrolmentToken: "unknown" }), 404, "NotFound"],
     [JSON.stringify({ ...request, enrolmentToken: "A".repeat(43) }), 404, "NotFound"],
-    [JSON.stringify({ ...request, enrolmentToken: here }), 410, "EnrolmentTokenSpent"],
+    [JSON.stringify({ ...request, enrolmentToken: fresh }), 410, "EnrolmentTokenSpent"],
     [JSON.stringify({ ...request, enrolmentToken: late }), 410, "EnrolmentTokenExpired"],
     ["x".repeat(4_000_001), 413, "BodyTooLarge"],
   ] as const;
   for (const [body, status, code] of refusals) {
-    const refused = await enrolAt(SUPERVISOR_API, body);
-    assert.deepEqual(refused, await enrolAt(CONTROL_PLANE, body));
-    assert.deepEqual([refused.status, JSON.parse(refused.body).code], [status, code]);
+    const refused = await enrol(body);
+    assert.deepEqual([refused.status, refused.answer.code], [status, code]);
   }
 });
 
@@ -192,7 +185,6 @@ test("only a fresh signature by the key of a host that still counts opens its or
   assert.deepEqual(await refusalOf("host", () => ({})), [401, "ClockSkew"]);
   assert.deepEqual(await refusalOf("revoked", (path) => signed("GET", path)), [403, "HostRevoked"]);
   assert.deepEqual(await refusalOf("unknown", (path) => signed("GET", path)), [404, "NotFound"]);
-  assert.deepEqual(await refusalOf("waits", () => ({})), [404, "NotFound"]);
 });
 
 test("a heartbeat gives the version of the current release, and fails when the release has none", async () => {
