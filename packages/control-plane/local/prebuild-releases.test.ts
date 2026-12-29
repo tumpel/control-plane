@@ -237,7 +237,7 @@ test("a session that moves to a host of another architecture boots an image of t
   const failedAt = new Date(NOW).toISOString();
   const refusal = { type: "TurnFailed", turnId, reason: "HostUpdating", detail: "updating", failedAt } as const;
   await assert.rejects(host.send(refusal), /messages got 422.*which is not offered to it/);
-  for (const _ of ["kept", "refused"]) await host.next("BoxDiscard");
+  await host.next("BoxDiscard");
   const moved = await runTurn(arm);
   assert.deepEqual([moved.turnId, bootedOn(moved)], [turnId, armImage.imageDigest]);
   arm.close();
