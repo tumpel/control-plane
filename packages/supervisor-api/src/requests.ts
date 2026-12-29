@@ -1,4 +1,3 @@
-import { z } from "zod";
 import { readStreamWithin } from "../../control-plane/src/read-stream.ts";
 import { within } from "../../control-plane/src/within.ts";
 import { type LinesEnv, storeTurnLines } from "./lines.ts";
@@ -23,13 +22,9 @@ const invalid = (detail: string): Response =>
     fix: "Update the supervisor when this comes back",
   });
 
-const CurrentReleaseSchema = z.object({ releaseVersion: z.string().min(1) });
-
 const releaseVersion = async (env: RequestsEnv): Promise<string> => {
-  const reading = env.RELEASES.get("current.json").then((stored) => stored?.text());
-  const stored = await within(RELEASE_MS, "the release bucket", reading);
-  if (stored === undefined) throw new Error("the release bucket holds no current.json");
-  return CurrentReleaseSchema.parse(JSON.parse(stored)).releaseVersion;
+  const { readReleaseVersion } = await import("../../control-plane/src/releases.ts");
+  return within(RELEASE_MS, "the release bucket", readReleaseVersion(env.RELEASES));
 };
 
 const report = async (env: RequestsEnv, { hostId, tenantId }: SignedHost, body: unknown): Answered => {

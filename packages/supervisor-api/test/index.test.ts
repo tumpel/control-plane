@@ -4,6 +4,7 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createTestHarness, type TestHarness } from "wrangler";
 import { localRelease } from "../../control-plane/local/release.ts";
+import { dialSigned } from "../../control-plane-test/test/signed-host.ts";
 
 const SUPERVISOR_API = "tumpel-supervisor-api-dev";
 const CONTROL_PLANE = "tumpel-control-plane-dev";
@@ -192,6 +193,17 @@ test("only a fresh signature by the key of a host that still counts opens its or
   assert.deepEqual(await refusalOf("revoked", (path) => signed("GET", path)), [403, "HostRevoked"]);
   assert.deepEqual(await refusalOf("unknown", (path) => signed("GET", path)), [404, "NotFound"]);
   assert.deepEqual(await refusalOf("waits", () => ({})), [404, "NotFound"]);
+});
+
+test("a heartbeat gives the version of the current release, and fails when the release has none", async () => {
+  const { RELEASES } = await harness.getWorker<{ RELEASES: Bucket }>(SUPERVISOR_API).getEnv();
+  await RELEASES.put("current.json", JSON.stringify(localRelease()));
+  const host = dialSigned({ origin: origin.href, hostId: "host", key: privateKey });
+  await host.welcome;
+  assert.equal(host.standing().releaseVersion, localRelease().releaseVersion);
+  await RELEASES.put("current.json", "{}");
+  await assert.rejects(host.beat({ sessionIds: [], turnIds: [] }), /heartbeat got 500/);
+  host.close();
 });
 
 test("a body over the limit is refused, with or without its length", async () => {

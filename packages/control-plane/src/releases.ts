@@ -125,6 +125,12 @@ export const unreadableRelease = (detail: string): Response =>
     fix: "Publish a release with the release workflow, then try again",
   });
 
+export const readReleaseVersion = async (bucket: ReleaseBucket): Promise<string> => {
+  const object = await bucket.get(CURRENT_RELEASE_KEY);
+  if (object === null) throw new Error(`the release bucket holds no ${CURRENT_RELEASE_KEY}`);
+  return ReleaseManifestSchema.pick({ releaseVersion: true }).parse(JSON.parse(await object.text())).releaseVersion;
+};
+
 export const currentRelease = async (bucket: ReleaseBucket): Promise<Response> => {
   const release = await readPublishedRelease(bucket);
   if (release.kind === "Unpublished") return noRelease();
