@@ -1,4 +1,4 @@
-import type { MetricBatch } from "./channel/protocol.ts";
+import type { MetricBatch } from "./host-protocol.ts";
 import type { Env } from "./index";
 import { metricSink } from "./metrics-sink.ts";
 import {

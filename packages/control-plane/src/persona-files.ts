@@ -7,8 +7,8 @@ import {
   PersonaSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
-import { decodeBase64, encodeBase64 } from "./channel/protocol.ts";
 import type { HarnessCatalogEntry } from "./harness-catalog.ts";
+import { decodeBase64, encodeBase64 } from "./host-protocol.ts";
 import type { Problem } from "./http.ts";
 import { type SignerEnv, signerOf } from "./presign.ts";
 

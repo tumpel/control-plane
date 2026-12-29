@@ -5,8 +5,8 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { R2Bucket } from "@cloudflare/workers-types/index.ts";
 import { createTestHarness, unstable_readConfig } from "wrangler";
-import type { HostMessage } from "../src/channel/protocol.ts";
 import type { Migration } from "../src/durable-migrate.ts";
+import type { HostMessage } from "../src/host-protocol.ts";
 import type { ReadOutcome, RunPhase, StartedRun, StartOutcome } from "../src/recovery.ts";
 
 type Recovered = {

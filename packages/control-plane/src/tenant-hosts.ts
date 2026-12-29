@@ -2,42 +2,30 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { OrderUnansweredSchema } from "@tumpel/internal";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import { spokenAt } from "./channel/control.ts";
+import { hostReports } from "./db/tenant-schema.ts";
 import {
+  type ControlMessage,
   type HostMessage,
   type HostOrder,
   type OrderAnswer,
   OrderAnswerSchema,
   type PreparedClaudeSetup,
-  type PreparedMessage,
-  SIGNED_CHANNEL_PROTOCOL,
-  type SpokenMessage,
+  type SentMessage,
   type StoredClaudeSetupCode,
   type StoredClaudeSetupOffer,
-  type StoredControlMessage,
+  type StoredOffer,
   type TurnReady,
   type TurnSteer,
-} from "./channel/protocol.ts";
-import { hostReports } from "./db/tenant-schema.ts";
-import type { OfferSent } from "./hosts";
+} from "./host-protocol.ts";
 import { isSupervisorUpdate } from "./supervisor-updates";
 import { type TenantResult, type TenantStub, tenantApi } from "./tenant-api.ts";
 import type { HostLine } from "./tenant-line.ts";
 import type { HostOrders, OrderUnanswered } from "./work.ts";
 
 const HEARD_WITHIN_MS = 30_000;
-const SPOKEN = {
-  phase: "Open",
-  protocolVersion: SIGNED_CHANNEL_PROTOCOL,
-  cursor: 0,
-  acked: 0,
-  replayedThrough: 0,
-  antigravity: true,
-  unnamedModel: true,
-} as const;
 const AnswerSchema = z.union([OrderAnswerSchema, OrderUnansweredSchema]);
 
-type HostRequest = { hostId: string; signedAt: number; next: SpokenMessage[]; open: boolean };
+type HostRequest = { hostId: string; signedAt: number; next: ControlMessage[]; open: boolean };
 type OpenOrder = Exclude<HostOrder, { type: "TurnStart" | "TurnSteer" | "TurnStop" | "LineRead" }>;
 
 const requests = new AsyncLocalStorage<HostRequest>();
@@ -50,7 +38,7 @@ export const serveHost = async <Answer>(
   hostId: string,
   signedAt: string,
   serve: () => Promise<Answer>,
-): Promise<{ answer: Answer; next: SpokenMessage[] }> => {
+): Promise<{ answer: Answer; next: ControlMessage[] }> => {
   const request: HostRequest = { hostId, signedAt: Date.parse(signedAt), next: [], open: true };
   try {
     return { answer: await requests.run(request, serve), next: request.next };
@@ -59,10 +47,9 @@ export const serveHost = async <Answer>(
   }
 };
 
-export const online = () =>
-  sql<number>`iif(${hostReports.channelProtocol} < ${SIGNED_CHANNEL_PROTOCOL}, ${hostReports.present}, ${hostReports.heardAt} > ${Date.now() - HEARD_WITHIN_MS})`;
+export const online = () => sql<number>`${hostReports.heardAt} > ${Date.now() - HEARD_WITHIN_MS}`;
 
-export const openOrdersOf = (orders: SpokenMessage[]): OpenOrder[] => {
+export const openOrdersOf = (orders: ControlMessage[]): OpenOrder[] => {
   const byId = new Map<string, OpenOrder>();
   for (const order of orders as OpenOrder[]) {
     const { snapshotId, claudeSetupId, boxId }: Partial<Record<string, unknown>> = order;
@@ -90,15 +77,14 @@ export const storeHostMessage = async (
 };
 
 export interface HostLink extends HostOrders {
-  raiseWake(): Promise<boolean>;
   steer(steers: TurnSteer[]): Promise<void>;
-  send(message: StoredControlMessage, prepared?: PreparedMessage): Promise<OfferSent>;
+  start(offer: StoredOffer): Promise<boolean>;
+  send(message: SentMessage): Promise<void>;
 }
 
 export interface SignedHostTenant {
   line: HostLine;
   orders: { order(hostId: string, order: HostOrder, answerBy: string): Promise<unknown> };
-  online(): boolean;
   offered(turnId: string): void;
   prepareClaudeSetup(stored: StoredClaudeSetupOffer | StoredClaudeSetupCode): Promise<PreparedClaudeSetup>;
   waitUntil(given: Promise<unknown>): void;
@@ -117,10 +103,6 @@ export class SignedHost implements HostLink {
     return AnswerSchema.parse(await this.tenant.orders.order(hostId, order, answerBy));
   }
 
-  async raiseWake(): Promise<boolean> {
-    return this.tenant.online();
-  }
-
   async steer(steers: TurnSteer[]): Promise<void> {
     const oldestFirst = async (): Promise<void> => {
       for (const steer of steers) await this.tenant.line.order(this.hostId, steer, Date.now());
@@ -128,29 +110,22 @@ export class SignedHost implements HostLink {
     this.tenant.waitUntil(oldestFirst());
   }
 
-  async send(message: StoredControlMessage, prepared?: PreparedMessage): Promise<OfferSent> {
-    if (message.type === "TurnCancel") {
-      this.give({ type: "TurnStop", turnIds: [message.turnId] });
-      return "Sent";
-    }
-    if (message.type === "TurnOffer" && message.joinedTurnIds === undefined) return this.start(message);
+  async send(message: SentMessage): Promise<void> {
+    if (message.type === "TurnCancel") return this.give({ type: "TurnStop", turnIds: [message.turnId] });
     const setup = message.type === "ClaudeSetupBoxOffer" || message.type === "ClaudeSetupBoxCode";
-    const ready = setup ? (await this.tenant.prepareClaudeSetup(message)).message : prepared;
-    const spoken = spokenAt(ready ?? (message as PreparedMessage), SPOKEN);
+    const ready = setup ? (await this.tenant.prepareClaudeSetup(message)).message : message;
     const request = requests.getStore();
-    if (request?.open === true && request.hostId === this.hostId) request.next.push(spoken);
-    else this.give(spoken as OpenOrder);
-    return "Sent";
+    if (request?.open === true && request.hostId === this.hostId) request.next.push(ready);
+    else this.give(ready as OpenOrder);
   }
 
-  private async start(offer: Extract<StoredControlMessage, { type: "TurnOffer" }>): Promise<OfferSent> {
-    const { turnId, sessionId, prompt, boxMemoryMib, boxDiskMib } = offer;
+  async start({ turnId, sessionId, prompt, boxMemoryMib, boxDiskMib }: StoredOffer): Promise<boolean> {
     if (boxMemoryMib === undefined || boxDiskMib === undefined) throw new Error(`turn ${turnId} has no box size`);
     const order = { type: "TurnStart" as const, turnId, sessionId, prompt, boxMemoryMib, boxDiskMib };
     const given = await this.tenant.line.give(turnId, this.hostId, order, Date.now(), () =>
       this.tenant.offered(turnId),
     );
-    return given.kind === "Taken" ? "Sent" : "Offline";
+    return given.kind === "Taken";
   }
 
   private give(order: HostOrder): void {

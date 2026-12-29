@@ -6,7 +6,6 @@ import {
   type UnplaceableSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
-import { DISK_FREE_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
 import type { HostRecord as Host } from "./host-record.ts";
 import type { HostArchitecture } from "./releases.ts";
 
@@ -46,8 +45,6 @@ export interface BoxSize {
   boxDiskMib: number;
 }
 
-export type SizeOn = (channelProtocol: number) => BoxSize;
-
 export interface HeldBox extends BoxSize {
   sessionId: string;
   hostId: string;
@@ -59,9 +56,7 @@ export interface HeldBox extends BoxSize {
 
 type Candidate = { kind: "Candidate"; host: Host; usage: ReportedHostUsage };
 
-export type Placement =
-  | { kind: "Placed"; host: Host; evict: HeldBox[]; box: BoxSize }
-  | { kind: "Refused"; hosts: Unplaceable[] };
+export type Placement = { kind: "Placed"; host: Host; evict: HeldBox[] } | { kind: "Refused"; hosts: Unplaceable[] };
 
 const MIB = 1024 ** 2;
 
@@ -89,21 +84,17 @@ const boxSlots = (usage: ReportedHostUsage): number => usage.boxCapacity - usage
 export const slotsHeldDetail = ({ boxCapacity }: ReportedHostUsage): string =>
   `has ${boxCapacity} box slots, and boxes hold all of them`;
 
-export const oversubscribes = (channelProtocol: number): boolean => channelProtocol >= 43;
+export const admissionBudgetMib = ({ memoryBudgetMib }: ReportedHostUsage, percent: number): number =>
+  Math.floor((memoryBudgetMib * (100 + percent)) / 100);
 
-export const admissionBudgetMib = ({ memoryBudgetMib, channelProtocol }: ReportedHostUsage, percent: number): number =>
-  oversubscribes(channelProtocol) ? Math.floor((memoryBudgetMib * (100 + percent)) / 100) : memoryBudgetMib;
+export const memoryAction = (box: "Session" | "Setup", retry: string): string =>
+  `wait for a box to end, raise the host's memoryOversubscriptionPercent, ${box === "Session" ? "lower the session's boxMemoryMib, " : ""}or enrol another host, then ${retry}`;
 
-export const memoryAction = (usages: readonly ReportedHostUsage[], box: "Session" | "Setup", retry: string): string =>
-  `wait for a box to end, ${usages.some(({ channelProtocol }) => oversubscribes(channelProtocol)) ? "raise the host's memoryOversubscriptionPercent, " : ""}${box === "Session" ? "lower the session's boxMemoryMib, " : ""}or enrol another host, then ${retry}`;
+export const memoryFull = (hosts: readonly Unplaceable[]): boolean =>
+  hosts.some(({ reason }) => reason === "MemoryFull");
 
-export const fullUsages = (hosts: readonly Unplaceable[]): ReportedHostUsage[] =>
-  hosts.flatMap((each) => (each.reason === "MemoryFull" ? [each.usage] : []));
-
-export const refusedAction = (hosts: readonly Unplaceable[], retry: string): string => {
-  const full = fullUsages(hosts);
-  return full.length > 0 ? memoryAction(full, "Session", retry) : retry;
-};
+export const refusedAction = (hosts: readonly Unplaceable[], retry: string): string =>
+  memoryFull(hosts) ? memoryAction("Session", retry) : retry;
 
 export const reservationLimit = (usage: ReportedHostUsage, percent: number): string => {
   const limit = admissionBudgetMib(usage, percent);
@@ -115,14 +106,11 @@ export const reservationLimit = (usage: ReportedHostUsage, percent: number): str
 const freeMemoryMib = (usage: ReportedHostUsage, percent: number): number =>
   admissionBudgetMib(usage, percent) - usage.memoryHeldMib;
 
-const diskAdmissionBudgetMib = ({ diskBudgetMib, channelProtocol }: ReportedHostUsage, percent: number): number =>
-  channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL ? Math.floor((diskBudgetMib * (100 + percent)) / 100) : diskBudgetMib;
+const diskAdmissionBudgetMib = ({ diskBudgetMib }: ReportedHostUsage, percent: number): number =>
+  Math.floor((diskBudgetMib * (100 + percent)) / 100);
 
 const diskBoxesThatFit = (usage: ReportedHostUsage, percent: number, boxDiskMib: number): number =>
-  Math.max(
-    usage.diskHeldMib === 0 && usage.channelProtocol < DISK_FREE_CHANNEL_PROTOCOL ? 1 : 0,
-    Math.floor((diskAdmissionBudgetMib(usage, percent) - usage.diskHeldMib) / boxDiskMib),
-  );
+  Math.max(0, Math.floor((diskAdmissionBudgetMib(usage, percent) - usage.diskHeldMib) / boxDiskMib));
 
 export const freeSlots = (usage: ReportedHostUsage, policy: AdmissionPolicy): number =>
   Math.max(
@@ -139,24 +127,9 @@ const diskAllowanceMib = (boxDiskMib: number): number => Math.min(boxDiskMib, DI
 const overDiskBudget = (usage: ReportedHostUsage, percent: number, boxDiskMib: number): boolean =>
   diskBoxesThatFit(usage, percent, boxDiskMib) === 0;
 
-export const diskHeadroomMib = ({
-  channelProtocol,
-  diskFree,
-  diskAllowanceHeldMib,
-}: ReportedHostUsage): number | undefined =>
-  channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL && diskFree.state === "Reported"
-    ? diskFree.diskAvailableMib - diskAllowanceHeldMib - diskFree.diskFloorMib
-    : undefined;
-
-const underDiskFloor = (usage: ReportedHostUsage, boxDiskMib: number): boolean => {
-  const headroom = diskHeadroomMib(usage);
-  return headroom !== undefined && diskAllowanceMib(boxDiskMib) > headroom;
-};
-
-export const diskWakeMib = (usage: ReportedHostUsage, boxDiskMib: number): number | undefined =>
-  usage.diskFree.state === "Reported" && underDiskFloor(usage, boxDiskMib)
-    ? usage.diskFree.diskFloorMib + usage.diskAllowanceHeldMib + diskAllowanceMib(boxDiskMib)
-    : undefined;
+const underDiskFloor = ({ diskFree, diskAllowanceHeldMib }: ReportedHostUsage, boxDiskMib: number): boolean =>
+  diskFree.state === "Reported" &&
+  diskAllowanceMib(boxDiskMib) > diskFree.diskAvailableMib - diskAllowanceHeldMib - diskFree.diskFloorMib;
 
 export const diskShortDetail = (usage: ReportedHostUsage, percent: number, boxDiskMib: number): string => {
   const { diskFree } = usage;
@@ -282,12 +255,11 @@ const assess = (
   host: Host,
   usages: ReadonlyMap<string, ReportedHostUsage>,
   image: ImageAvailability,
-  sizeOn: SizeOn,
+  box: BoxSize,
 ): Candidate | Unplaceable => {
   if (host.placement === "Paused") return { kind: "Unplaceable", host, reason: "Paused" };
   const usage = usages.get(host.hostId);
   if (host.state === "Revoked" || usage === undefined) return { kind: "Unplaceable", host, reason: "NotOnline" };
-  const box = sizeOn(usage.channelProtocol);
   const { boxMemoryMib, boxDiskMib } = box;
   const placed = placeOn(usage, host, box, []);
   if ("reason" in placed && placed.reason === "NotOnline") return { kind: "Unplaceable", host, reason: "NotOnline" };
@@ -396,17 +368,16 @@ export const placeSession = (
   hosts: readonly Host[],
   usages: readonly ReportedHostUsage[],
   image: ImageAvailability,
-  sizeOn: SizeOn,
+  box: BoxSize,
   held: readonly HeldBox[],
   retained: readonly HeldBox[] = [],
 ): Placement => {
   const byHost = new Map(usages.map((usage) => [usage.hostId, withHeld(usage, held)]));
-  const assessed = hosts.map((host) => assess(host, byHost, image, sizeOn));
+  const assessed = hosts.map((host) => assess(host, byHost, image, box));
   const [best] = assessed
     .filter((each): each is Candidate => each.kind === "Candidate")
     .sort((a, b) => weighted(a) - weighted(b) || boxSlots(b.usage) - boxSlots(a.usage));
-  if (best !== undefined)
-    return { kind: "Placed", host: best.host, evict: [], box: sizeOn(best.usage.channelProtocol) };
+  if (best !== undefined) return { kind: "Placed", host: best.host, evict: [] };
   const order = [
     ...held.filter((each) => each.stopping),
     ...held.filter((each) => each.evictable).sort(byTurnEnd),
@@ -416,10 +387,9 @@ export const placeSession = (
     const short = assessed.find((each) => each.host.hostId === hostId);
     if (short?.kind !== "Unplaceable") continue;
     if (short.reason !== "MemoryFull" && short.reason !== "NoDisk" && short.reason !== "Full") continue;
-    const box = sizeOn(short.usage.channelProtocol);
     const victims = victimsOn(hostId, held, retained);
     const placed = placeOn(short.usage, short.host, box, victims);
-    if ("evict" in placed) return { kind: "Placed", host: short.host, evict: evictionFor(placed.evict, victims), box };
+    if ("evict" in placed) return { kind: "Placed", host: short.host, evict: evictionFor(placed.evict, victims) };
   }
   return { kind: "Refused", hosts: assessed.filter((each): each is Unplaceable => each.kind === "Unplaceable") };
 };

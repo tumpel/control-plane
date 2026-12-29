@@ -9,7 +9,6 @@ import {
   type TenantConfigApplySchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
-import { decodeBase64 } from "./channel/protocol.ts";
 import {
   type ConfigPersona,
   type ConfigWrite,
@@ -27,6 +26,7 @@ import {
   stopped,
   TRIGGER_STEPS,
 } from "./configs.ts";
+import { decodeBase64 } from "./host-protocol.ts";
 import { hostOf, listHostRecords, setHostLabels } from "./hosts.ts";
 import { json, type Problem, problem } from "./http.ts";
 import { newId } from "./id.ts";

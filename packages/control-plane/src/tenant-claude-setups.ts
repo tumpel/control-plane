@@ -1,13 +1,4 @@
-import { and, asc, eq, inArray, ne, not, or } from "drizzle-orm";
-import type {
-  BootImage,
-  HostMessage,
-  PreparedClaudeSetup,
-  SpokenMessage,
-  StoredClaudeSetupCode,
-  StoredClaudeSetupOffer,
-} from "./channel/protocol.ts";
-import { SIZED_SETUP_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
+import { and, asc, eq, inArray, ne, not } from "drizzle-orm";
 import {
   advance,
   boxOf,
@@ -20,7 +11,6 @@ import {
   overdue,
   SETUP_BOX,
   SETUP_CREDENTIALS,
-  setupBox,
   setupOffer,
   stateOf,
   TOKEN_LIFETIME_MS,
@@ -31,6 +21,14 @@ import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { inJsonList } from "./db/values.ts";
 import { seal, unseal } from "./envelope.ts";
+import type {
+  BootImage,
+  ControlMessage,
+  HostMessage,
+  PreparedClaudeSetup,
+  StoredClaudeSetupCode,
+  StoredClaudeSetupOffer,
+} from "./host-protocol.ts";
 import { type HostRecord, hostOf } from "./hosts";
 import { newId } from "./id.ts";
 import { keyStoreOf } from "./key-store.ts";
@@ -220,8 +218,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
         phaseDueAt: dueAt,
         createdAt: now,
         updatedAt: now,
-        boxMemoryMib: placement.box.boxMemoryMib,
-        boxDiskMib: placement.box.boxDiskMib,
+        ...SETUP_BOX,
       })
       .run();
     if (placement.evict.length > 0) this.holdClaudeSetupWait(claudeSetupId);
@@ -247,7 +244,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
   }
 
   private placeSetupBox(tenantId: string, { image, hosts }: SetupPlacementInputs, _now: number): Placement {
-    return placeSession(hosts, this.listHostUsage(tenantId), image, setupBox, this.heldBoxes());
+    return placeSession(hosts, this.listHostUsage(tenantId), image, SETUP_BOX, this.heldBoxes());
   }
 
   private claimsWait({ claude_setup_id, host_id, box_id }: ClaudeSetupRow): boolean {
@@ -308,8 +305,8 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
       const moved = {
         ...row,
         host_id: placement.host.hostId,
-        box_memory_mib: placement.box.boxMemoryMib,
-        box_disk_mib: placement.box.boxDiskMib,
+        box_memory_mib: SETUP_BOX.boxMemoryMib,
+        box_disk_mib: SETUP_BOX.boxDiskMib,
       };
       this.setupDb()
         .update(claudeSetups)
@@ -331,25 +328,8 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
         : `no host of your tenant can take it: ${placement.hosts.map(why).join(", ")}`;
     const stillShort = shortDetail(host, usage, box, short, "the setup");
     const retry = "start the setup again";
-    const action = short === "Memory" ? memoryAction([usage], "Setup", retry) : retry;
+    const action = short === "Memory" ? memoryAction("Setup", retry) : retry;
     await this.failClaudeSetup(row, "NoHostOnline", `${stillShort}, and ${unplaced}; ${action}`, now, false);
-  }
-
-  protected async failUncarriedSetups(hostId: string, channelProtocol: number, now: number): Promise<void> {
-    if (channelProtocol >= SIZED_SETUP_CHANNEL_PROTOCOL) return;
-    const rows = this.selectClaudeSetups()
-      .where(
-        and(
-          eq(claudeSetups.hostId, hostId),
-          eq(claudeSetups.state, "Starting"),
-          or(ne(claudeSetups.boxMemoryMib, SETUP_BOX.boxMemoryMib), ne(claudeSetups.boxDiskMib, SETUP_BOX.boxDiskMib)),
-        ),
-      )
-      .all();
-    for (const row of rows) {
-      const detail = `host ${hostId} reconnected on channel ${channelProtocol}, which cannot carry the setup's box of ${row.box_memory_mib} MiB of memory and ${row.box_disk_mib} MiB of disk it was placed with; start the setup again`;
-      await this.discardClaudeSetupBox(row, await this.failClaudeSetup(row, "NoHostOnline", detail, now, true));
-    }
   }
 
   private waitingSetup(hostId: string): ClaudeSetupRow | undefined {
@@ -635,7 +615,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     return bootImage(signer, boot, seconds, seconds, now);
   }
 
-  protected async openSetupOrders(tenantId: string, hostId: string, now: number): Promise<SpokenMessage[]> {
+  protected async openSetupOrders(tenantId: string, hostId: string, now: number): Promise<ControlMessage[]> {
     const waits = this.setupDb().select({ claudeSetupId: claudeSetupWaits.claudeSetupId }).from(claudeSetupWaits);
     const open = this.selectClaudeSetups()
       .where(

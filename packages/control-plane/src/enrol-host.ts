@@ -1,17 +1,16 @@
 import { EnrolledHostSchema, HostEnrolSchema } from "@tumpel/schemas";
 import { and, eq, gt, type SQL } from "drizzle-orm";
-import { decodeBase64 } from "./channel/protocol.ts";
 import { sha256Hex, TOKEN_PATTERN } from "./crypto.ts";
 import { enrolmentTokens, hosts as hostsTable } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
 import { boundValue, columnDefault } from "./db/values.ts";
+import { decodeBase64 } from "./host-protocol.ts";
 import { toHost } from "./host-record.ts";
 import { json, parseBody, problem } from "./http.ts";
 import { newId } from "./id.ts";
 
 export interface EnrolEnv {
   DB: D1Database;
-  HOST: { getByName(hostId: string): { register(hostId: string, publicKey: string): Promise<void> } };
 }
 
 const mintFix = "Mint a new enrolment token and enrol with it";
@@ -64,7 +63,6 @@ export const enrolHost = async (request: Request, env: EnrolEnv): Promise<Respon
     });
   }
   const hostId = newId();
-  await env.HOST.getByName(hostId).register(hostId, body.publicKey);
   const byHash = eq(enrolmentTokens.tokenSha256, tokenHash);
   const [inserted] = await db.batch([
     db

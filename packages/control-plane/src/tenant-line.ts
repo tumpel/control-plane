@@ -1,9 +1,9 @@
 import { and, asc, count, eq, ne } from "drizzle-orm";
 import { errorOf } from "./backoff.ts";
-import type { HostOrder, OrderAnswer, TurnReady } from "./channel/protocol.ts";
 import { type DurableStorage, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { inJsonList, rowId } from "./db/values.ts";
+import type { HostOrder, OrderAnswer, TurnReady } from "./host-protocol.ts";
 import type { SentBy } from "./tenant-sessions.ts";
 import { within } from "./within.ts";
 import type { HostOrders, OrderUnanswered } from "./work.ts";

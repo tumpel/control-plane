@@ -1,10 +1,10 @@
 import { SupervisorUpdateLatestFailureSchema, SupervisorUpdateLatestStepSchema } from "@tumpel/schemas";
 import { and, eq } from "drizzle-orm";
 import type { z } from "zod";
-import type { HostMessage } from "./channel/protocol.ts";
 import { type DurableStorage, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { inJsonList } from "./db/values.ts";
+import type { HostMessage } from "./host-protocol.ts";
 
 export type SupervisorUpdateMessage = Extract<HostMessage, { type: "SupervisorUpdateStep" | "SupervisorUpdateFailed" }>;
 type LatestStep = z.infer<typeof SupervisorUpdateLatestStepSchema>;

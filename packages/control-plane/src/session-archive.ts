@@ -4,7 +4,6 @@ import { backoff, errorOf } from "./backoff.ts";
 import { durableDb } from "./db/client.ts";
 import { snapshotDeletions } from "./db/tenant-schema.ts";
 import type { Env } from "./index";
-import { CopyMessageSchema, takeCopyWork } from "./old-transcripts.ts";
 
 const QUEUE_BATCH_LIMIT = 100;
 
@@ -13,17 +12,6 @@ export const SnapshotDeletionMessageSchema = z.object({
   storageKey: z.string(),
 });
 export type SnapshotDeletionMessage = z.infer<typeof SnapshotDeletionMessageSchema>;
-
-const LegacySessionArchiveMessageSchema = z.object({
-  tenantId: z.string(),
-  sessionId: z.string(),
-  stoppedEventId: z.int().positive(),
-});
-const DeletionQueueMessageSchema = z.union([
-  SnapshotDeletionMessageSchema,
-  LegacySessionArchiveMessageSchema,
-  CopyMessageSchema,
-]);
 
 export const queueSnapshotDeletions = async (
   storage: DurableObjectStorage,
@@ -55,30 +43,14 @@ export const queueSnapshotDeletions = async (
 
 export const deleteSnapshots = async (batch: MessageBatch, env: Env): Promise<void> => {
   for (const message of batch.messages) {
-    const body = DeletionQueueMessageSchema.parse(message.body);
-    if ("work" in body) {
-      await takeCopyWork(env, body, message.attempts).then(
-        () => message.ack(),
-        (error: unknown) => {
-          console.error(
-            `CopyFailed: try ${message.attempts} of ${body.work.type} for turn ${body.work.turn?.turnId ?? "to start with"} of tenant ${body.tenantId}: ${errorOf(error).message}`,
-          );
-          message.retry({ delaySeconds: backoff(5, message.attempts - 1) });
-        },
-      );
-      continue;
-    }
-    if (!("storageKey" in body)) {
-      message.ack();
-      continue;
-    }
-    await env.TENANT.getByName(body.tenantId)
-      .deleteSnapshot(body)
+    const deletion = SnapshotDeletionMessageSchema.parse(message.body);
+    await env.TENANT.getByName(deletion.tenantId)
+      .deleteSnapshot(deletion)
       .then(
         () => message.ack(),
         (error: unknown) => {
           console.error(
-            `deleting snapshot ${body.storageKey} failed on attempt ${message.attempts}, retrying: ${errorOf(error).message}`,
+            `deleting snapshot ${deletion.storageKey} failed on attempt ${message.attempts}, retrying: ${errorOf(error).message}`,
           );
           message.retry({ delaySeconds: backoff(60, message.attempts - 1) });
         },

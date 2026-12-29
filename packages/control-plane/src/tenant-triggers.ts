@@ -18,7 +18,7 @@ import { boundedTo } from "./bounded-detail.ts";
 import type { ConfigTrigger, ConfigWrite } from "./configs.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
-import { inJsonList } from "./db/values.ts";
+import { epochMillis, inJsonList } from "./db/values.ts";
 import type { HarnessCatalogEntry } from "./harness-catalog.ts";
 import type { Outcome } from "./hosts.ts";
 import { type Refused, refuse } from "./http.ts";
@@ -30,7 +30,6 @@ import { promptKey, readPrompt, type StoredPrompt, shownText } from "./prompts.t
 import { forgetRefusedWakes, wakeAccepted } from "./refused-wakes.ts";
 import { placed, sendFailure, sessionNotFound } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
-import { epochMillis } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { type Ring, tryAgainLater } from "./tenant-due.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";

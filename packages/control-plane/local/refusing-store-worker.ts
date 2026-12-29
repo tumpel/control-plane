@@ -1,6 +1,6 @@
 import { resendable } from "../src/channel/failure.ts";
-import type { HostMessage } from "../src/channel/protocol.ts";
 import { type Migration, migrateDurableObject } from "../src/durable-migrate.ts";
+import type { HostMessage } from "../src/host-protocol.ts";
 import { Tenant as LiveTenant } from "../src/index.ts";
 import { tenantApi } from "../src/tenant-api.ts";
 

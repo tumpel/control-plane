@@ -1,3 +1,4 @@
+import { DurableObject } from "cloudflare:workers";
 import {
   alreadyApprovedPage,
   type ConsentClient,
@@ -86,7 +87,6 @@ import type { z } from "zod";
 import { accessVerifier, type Verification, type Verify } from "./access";
 import { handleArbiters } from "./arbiters.ts";
 import { logRefused } from "./budgets.ts";
-import { CHANNEL_PATH } from "./channel/protocol.ts";
 import { handleClaudeSetups } from "./claude-setups";
 import { idOf } from "./client-rate.ts";
 import { applyConfig, planConfig } from "./config-apply.ts";
@@ -116,7 +116,7 @@ import { REPOSITORY_TOKEN } from "./github.ts";
 import { handleGitHubConnection, handleGitHubPage, handleGitHubWebhook } from "./github-handlers.ts";
 import { handleGitHubTokens } from "./github-tokens.ts";
 import { HARNESS_CATALOG } from "./harness-catalog";
-import type { HostChannel } from "./host-channel";
+import { CHANNEL_PATH } from "./host-protocol.ts";
 import {
   HOST_DRAIN_MS,
   type Host,
@@ -212,7 +212,6 @@ import {
   TOKEN_PATH,
   usableRedirect,
 } from "./oauth";
-import type { CopyMessage } from "./old-transcripts.ts";
 import { handleOpenRouterAuthorizations, handleOpenRouterCallback } from "./openrouter-authorizations.ts";
 import {
   CONSENT_CSRF_COOKIE,
@@ -282,16 +281,16 @@ import type { SignedHostTenant } from "./tenant-hosts.ts";
 import type { TenantMetrics } from "./tenant-metrics";
 import { handleTriggers } from "./triggers.ts";
 import { TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
-import type { WebhookSender } from "./webhook-sender.ts";
 import { handleWebhooks } from "./webhooks.ts";
 import type { Clock, WorkMessage } from "./work.ts";
 import { personaFiles, repositoryTokenUser } from "./write-checks.ts";
 
 export { EventChannel } from "./event-channel.ts";
-export { HostChannel } from "./host-channel";
 export { Tenant } from "./tenant";
 export { TenantMetrics } from "./tenant-metrics";
-export { WebhookSender } from "./webhook-sender.ts";
+
+export class HostChannel extends DurableObject {}
+export class WebhookSender extends DurableObject {}
 
 export interface Env extends SignerEnv, MetricSinkEnv, BudgetEnv {
   R2_BUCKET_NAME: string;
@@ -303,8 +302,6 @@ export interface Env extends SignerEnv, MetricSinkEnv, BudgetEnv {
   DB: D1Database;
   TENANT: DurableObjectNamespace<Tenant>;
   EVENTS: DurableObjectNamespace<EventChannel>;
-  WEBHOOKS: DurableObjectNamespace<WebhookSender>;
-  HOST: DurableObjectNamespace<HostChannel>;
   HOST_ORDERS: { getByName(hostId: string): SignedHostTenant["orders"] };
   TENANT_METRICS: DurableObjectNamespace<TenantMetrics>;
   METRICS: AnalyticsEngineDataset;
@@ -313,7 +310,7 @@ export interface Env extends SignerEnv, MetricSinkEnv, BudgetEnv {
   METRICS_READ_TOKEN?: string;
   STORE: R2Bucket;
   RELEASES: R2Bucket;
-  SESSION_ARCHIVE: Queue<SnapshotDeletionMessage | CopyMessage>;
+  SESSION_ARCHIVE: Queue<SnapshotDeletionMessage>;
   SESSION_ARCHIVE_QUEUE: string;
   WORK: Queue<WorkMessage>;
   CALLS: Queue<WorkMessage>;
@@ -2288,8 +2285,8 @@ const ROUTES: Record<string, Route> = {
   "GET /v1/releases/rollout": open(handleReleaseRollout),
   "GET /v1/releases/install.sh": open(handleInstallScript),
   [`GET ${DEVICE_PAGE}`]: open(handleDevicePage),
-  [`POST /mcp`]: (request, _url, env) => handleMcp(request, env),
-  [`GET /mcp`]: (request, _url, env) => handleMcp(request, env),
+  "POST /mcp": (request, _url, env) => handleMcp(request, env),
+  "GET /mcp": (request, _url, env) => handleMcp(request, env),
   [`POST ${REGISTER_PATH}`]: open((request, _url, env) => handleRegister(request, env)),
   [`GET ${AUTHORIZE_PATH}`]: open(handleAuthorize),
   [`GET ${CONSENT_PATH}`]: open(handleConsent),

@@ -10,7 +10,6 @@ const FORMAT_AS = "packages/control-plane/src/db/schema.ts";
 
 export const STORES = [
   { migrations: "packages/control-plane/migrations", schema: "packages/control-plane/src/db/central-schema.ts" },
-  { migrations: "packages/control-plane/migrations/host", schema: "packages/control-plane/src/db/host-schema.ts" },
   {
     migrations: "packages/control-plane/migrations/tenant",
     schema: "packages/control-plane/src/db/tenant-schema.ts",

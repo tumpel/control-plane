@@ -1,4 +1,4 @@
-import type { R2Bucket, R2Object } from "@cloudflare/workers-types/index.ts";
+import type { R2Bucket } from "@cloudflare/workers-types/index.ts";
 import type {
   TranscriptAppendedSchema,
   TranscriptCursorResultSchema,
@@ -6,17 +6,7 @@ import type {
   TranscriptPageSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
-import {
-  type Compactor,
-  type CompactPart,
-  compactText,
-  type HarnessResult,
-  HarnessResultSchema,
-  parsedJson,
-  partsOf,
-  type ReportedCost,
-  ReportedCostSchema,
-} from "./compact.ts";
+import { type Compactor, type CompactPart, compactText, parsedJson, partsOf } from "./compact.ts";
 import {
   encodeLines,
   fromStore,
@@ -26,7 +16,6 @@ import {
   readFile,
   type TranscriptOwner,
   type TranscriptStores,
-  type TurnOutcome,
   type TurnTranscript,
   transcriptsBetween,
 } from "./turn-transcripts.ts";
@@ -34,87 +23,6 @@ import {
 export type TranscriptLine = z.infer<typeof TranscriptLineSchema>;
 export type TranscriptPage = z.infer<typeof TranscriptPageSchema>;
 export type TranscriptCursor = NonNullable<z.infer<typeof TranscriptCursorResultSchema>["cursor"]>;
-
-const LINE_SEQ_DIGITS = 16;
-
-const paddedLineSeq = (lineSeq: number): string => String(lineSeq).padStart(LINE_SEQ_DIGITS, "0");
-
-export const transcriptPrefix = (tenantId: string, sessionId: string): string =>
-  `${tenantId}/transcripts/${sessionId}/`;
-
-export const chunkKey = (
-  tenantId: string,
-  sessionId: string,
-  turnId: string,
-  firstLineSeq: number,
-  lastLineSeq: number,
-): string =>
-  `${transcriptPrefix(tenantId, sessionId)}${paddedLineSeq(lastLineSeq)}-${paddedLineSeq(firstLineSeq)}-${turnId}.jsonl`;
-
-const keysEndingAfter = (prefix: string, lineSeq: number): string => `${prefix}${paddedLineSeq(lineSeq)}~`;
-
-export type ResultChunk = {
-  storageKey: string;
-  firstLineSeq: number;
-  lastLineSeq: number;
-  turnId: string;
-  size: number;
-  result: HarnessResult | undefined;
-  cost: ReportedCost;
-};
-
-export const resultMetadata = ({ result, cost }: TurnOutcome): Record<string, string> => ({
-  ...(result === undefined ? {} : { harnessResult: result }),
-  cost: String(cost),
-});
-
-const STORED_CHUNK = /^(\d+)-(\d+)-(.+)\.jsonl$/;
-
-const storedChunk = (prefix: string, { key: storageKey, size, customMetadata }: R2Object): ResultChunk => {
-  const match = STORED_CHUNK.exec(storageKey.slice(prefix.length));
-  if (match === null || match[3] === undefined)
-    throw new Error(`transcript object ${storageKey} is not named <lastLineSeq>-<firstLineSeq>-<turnId>.jsonl`);
-  return {
-    storageKey,
-    lastLineSeq: Number(match[1]),
-    firstLineSeq: Number(match[2]),
-    turnId: match[3],
-    size,
-    result: HarnessResultSchema.optional().parse(customMetadata?.harnessResult),
-    cost: ReportedCostSchema.parse(customMetadata?.cost ?? "Unknown"),
-  };
-};
-
-export async function* chunksAfter(store: R2Bucket, prefix: string, after: number): AsyncGenerator<ResultChunk> {
-  for (let startAfter = keysEndingAfter(prefix, after); ; ) {
-    const listed = await store.list({ prefix, startAfter, include: ["customMetadata"] });
-    for (const object of listed.objects) yield storedChunk(prefix, object);
-    const last = listed.objects.at(-1);
-    if (!listed.truncated || last === undefined) return;
-    startAfter = last.key;
-  }
-}
-
-async function* chunksBetween(
-  store: R2Bucket,
-  { tenantId, sessionId }: TranscriptOwner,
-  from: number,
-  to: number,
-): AsyncGenerator<ResultChunk> {
-  if (from >= to) return;
-  for await (const chunk of chunksAfter(store, transcriptPrefix(tenantId, sessionId), from)) {
-    if (chunk.firstLineSeq > to) return;
-    yield chunk;
-  }
-}
-
-export const deletePrefix = async (store: R2Bucket, prefix: string): Promise<void> => {
-  for (;;) {
-    const listed = await store.list({ prefix });
-    if (listed.objects.length > 0) await store.delete(listed.objects.map((object) => object.key));
-    if (!listed.truncated) return;
-  }
-};
 
 export const DEFAULT_PAGE_BYTES = 32768;
 
@@ -166,18 +74,10 @@ export async function* filesAfter(
     at = own.at(-1)?.lineSeq ?? at;
     return { lines: own, size };
   };
-  async function* listed(to: number): AsyncGenerator<StoredFile> {
-    for await (const chunk of chunksBetween(STORE, owner, at, to)) {
-      if (turnId !== null && chunk.turnId !== turnId) return;
-      yield unread(chunk.storageKey);
-    }
-  }
   for await (const row of transcriptsBetween(DB, owner, turnId, after, last)) {
-    yield* listed(row.firstLineSeq - 1);
     for (let file = await fileHolding(STORE, row, at + 1); file <= row.fileCount && at < last; file += 1)
       yield unread(linesKey(row, file));
   }
-  yield* listed(last);
 }
 
 const END_BYTES = 800_000;
@@ -221,24 +121,15 @@ async function* newestFiles(
   oldest: number,
   last: number,
 ): AsyncGenerator<FileHead> {
-  async function* listed(from: number, to: number): AsyncGenerator<FileHead> {
-    const chunks: FileHead[] = [];
-    for await (const chunk of chunksBetween(STORE, owner, from, to)) chunks.push(chunk);
-    yield* chunks.toReversed();
-  }
-  let at = last;
   for (const row of await newestTranscripts(DB, owner, oldest, last)) {
-    yield* listed(row.lastLineSeq, at);
     for (let file = row.fileCount; file > 0; file -= FILES_AT_ONCE) {
       const files = Array.from({ length: Math.min(file, FILES_AT_ONCE) }, (_, back) => file - back);
       yield* await Promise.all(files.map((each) => headOf(STORE, row, each)));
     }
-    at = row.firstLineSeq - 1;
   }
-  yield* listed(oldest, at);
 }
 
-export const readFiles = async (store: R2Bucket, storageKeys: readonly string[]): Promise<StoredFile[]> => {
+const readFiles = async (store: R2Bucket, storageKeys: readonly string[]): Promise<StoredFile[]> => {
   const files: StoredFile[] = [];
   for (let at = 0; at < storageKeys.length; at += FILES_AT_ONCE) {
     const batch = storageKeys.slice(at, at + FILES_AT_ONCE);

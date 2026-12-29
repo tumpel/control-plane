@@ -145,23 +145,16 @@ export const newestTranscripts = async (
   return (await rowsOf(rows)).map(toTranscript);
 };
 
-export const sessionFiles = async (
-  db: D1Database,
-  owner: TranscriptOwner,
-): Promise<{ lineCount: number; hasOldFiles: boolean; storageKeys: string[] }> => {
-  const { turnId, tenantId, firstLineSeq, lastLineSeq, fileCount, isCopied } = turnTranscripts;
-  const rows = await rowsOf(
-    centralDb(db)
-      .select({ turnId, tenantId, firstLineSeq, lastLineSeq, fileCount, isCopied })
-      .from(turnTranscripts)
-      .where(ofSession(owner))
-      .all(),
+export const sessionFiles = async (db: D1Database, owner: TranscriptOwner): Promise<string[]> => {
+  const { turnId, tenantId, fileCount } = turnTranscripts;
+  const rows = centralDb(db)
+    .select({ turnId, tenantId, fileCount })
+    .from(turnTranscripts)
+    .where(ofSession(owner))
+    .all();
+  return (await rowsOf(rows)).flatMap((row) =>
+    Array.from({ length: row.fileCount + 1 }, (_, at) => linesKey(row, at + 1)),
   );
-  return {
-    lineCount: rows.reduce((sum, row) => sum + row.lastLineSeq - row.firstLineSeq + 1, 0),
-    hasOldFiles: rows.some((row) => row.isCopied === 1),
-    storageKeys: rows.flatMap((row) => Array.from({ length: row.fileCount + 1 }, (_, at) => linesKey(row, at + 1))),
-  };
 };
 
 export const forgetTranscripts = async (db: D1Database, owner: TranscriptOwner): Promise<void> => {

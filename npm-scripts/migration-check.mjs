@@ -7,7 +7,6 @@ const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const REVIEWED = /--\s*bulk-data-reviewed:\s*\S/;
 const BASELINE = {
   "packages/control-plane/migrations": "0025_tenant_tier.sql",
-  "packages/control-plane/migrations/host": "0002_host_without_tenant.sql",
   "packages/control-plane/migrations/metrics": "0001_metrics.sql",
   "packages/control-plane/migrations/tenant": "0088_chunk_lists_in_object_storage.sql",
 };

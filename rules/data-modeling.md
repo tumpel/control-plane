@@ -1,6 +1,6 @@
 # Data modeling
 
-Storage is SQLite: one central D1 database (`packages/control-plane/migrations`) and one Durable Object database per tenant, host and metrics store (`migrations/tenant`, `migrations/host`, `migrations/metrics`).
+Storage is SQLite: one central D1 database (`packages/control-plane/migrations`) and one Durable Object database per tenant and metrics store (`migrations/tenant`, `migrations/metrics`).
 
 1. Each tenant has its own database. The central database holds only what sign-in and routing need to find the tenant.
 2. A schema change is a new numbered migration file. Never edit a migration that has shipped.

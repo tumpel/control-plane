@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ChannelProtocol, ReleaseManifestSchema, SupervisorReleaseSchema } from "@tumpel/schemas";
-import { CHANNEL_PROTOCOL_NEWEST } from "../packages/control-plane/src/channel/protocol.ts";
+import { CHANNEL_PROTOCOL_NEWEST } from "../packages/control-plane/src/host-protocol.ts";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 export const PINS_PATH = join(ROOT, "release-pins.json");
