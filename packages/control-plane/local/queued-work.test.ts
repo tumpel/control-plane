@@ -155,7 +155,7 @@ test("a person's call fails while the queue refuses its work, and a read hands t
       now: Date.now(),
     }),
   );
-  await turnOf("lead");
+  await call("transcriptCursor", { sessionId: "lead", after: 0, turnId: null });
   assert.deepEqual(await tenant().takeQueued(), []);
   await turnOf("lead");
   assert.deepEqual(

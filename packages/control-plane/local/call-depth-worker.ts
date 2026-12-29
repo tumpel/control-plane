@@ -100,9 +100,8 @@ export class Tenant extends LiveTenant {
       },
     });
     const queue = new Proxy(env.WORK, {
-      get: (_, name) => async (given: { body: WorkMessage }[] | WorkMessage) => {
+      get: () => async (messages: { body: WorkMessage }[]) => {
         if (this.fails("Queue")) throw new Error("the queue is full");
-        const messages = name === "send" ? [{ body: given as WorkMessage }] : (given as { body: WorkMessage }[]);
         this.queued.push(...messages.map(({ body }) => body));
         const judged = messages.filter(({ body }) => body.work.type === "JudgeTurn");
         if (judged.length > 0) await env.CALLS.sendBatch(judged);

@@ -136,7 +136,7 @@ import type { TurnRecord } from "./tenant-records.ts";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext } from "./tenant-sessions";
 import { TenantSmartSubscriptions } from "./tenant-smart-subscriptions.ts";
 import type { ConfigTexts, Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
-import { ClockUnsent, SEND_TIMEOUT_MS, WorkUnsent, workUnsent } from "./tenant-work.ts";
+import { SEND_TIMEOUT_MS, servingCall, WorkUnsent, workUnsent } from "./tenant-work.ts";
 import { groupTurnMemory, listTurnMemory, recordTurnMemory } from "./turn-memory.ts";
 import { splitTurnMemory } from "./turn-memory-metrics.ts";
 import { dueResend, takeResend } from "./turn-resend.ts";
@@ -245,7 +245,6 @@ const toPersona = (
 type SecretSetRow = typeof tenantSchema.secretSets.$inferSelect;
 
 const RESET_INTERVAL_MS = 5_000;
-const ONLY_READS = /^(get|list|read)/;
 
 export class Tenant extends TenantSmartSubscriptions implements TenantWork, TenantHosts {
   private readonly tenantDb: DurableDb<typeof tenantSchema>;
@@ -536,7 +535,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     const held = this.heldRefusal();
     if (held !== null) throw held;
     return reportingRows(this.env, this.tenantName(), { operation: request.operation }, () =>
-      this.runOperation(request),
+      servingCall((leavesWork) => this.runOperation(request, leavesWork)),
     );
   }
 
@@ -574,7 +573,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     this.ctx.abort("Tenant API reset onto the deployed code");
   }
 
-  private async runOperation(request: TenantRequest): Promise<TenantResponse> {
+  private async runOperation(request: TenantRequest, leavesWork: () => boolean): Promise<TenantResponse> {
     this.expireSubscriptions(Date.now());
     const response = await serveTenantRequest(request, this.operations, () => this.resetOntoDeployedCode());
     try {
@@ -582,11 +581,10 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     } catch (error: unknown) {
       if (!(error instanceof WorkUnsent)) throw error;
       if (request.operation === "hostMessage") return { result: { unprocessed: error.message } };
-      if (!ONLY_READS.test(request.operation)) {
-        if (!(error instanceof ClockUnsent)) throw error;
-        await this.clock.passOn(this.env.WORK, this.tenantName());
-      }
-      console.error(`WorkUnsent: tenant ${this.tenantName()} answers ${request.operation}: ${error.message}`);
+      if (leavesWork()) throw error;
+      console.error(
+        `WorkUnsent: tenant ${this.tenantName()} still keeps the work of an earlier call: ${error.message}`,
+      );
     }
     if ("result" in response) await readPrompts(this.env.STORE, request.operation, response.result);
     return response;

@@ -10,6 +10,7 @@ type TenantEnv = ConstructorParameters<typeof LiveTenant>[1];
 
 export class Tenant extends LiveTenant {
   private readonly deleted = new Map<string, () => void>();
+  private readonly ownArchive = this.env.SESSION_ARCHIVE;
 
   nextDeletion(storageKey: string): Promise<void> {
     return new Promise((resolve) => this.deleted.set(storageKey, resolve));
@@ -47,16 +48,13 @@ export class Tenant extends LiveTenant {
     this.env = { ...env, STORE: refusing };
   }
 
-  refuseNextQueued(): Promise<void> {
-    const { env } = this;
-    return new Promise((resolve) => {
-      const sendBatch = async (): Promise<never> => {
-        this.env = env;
-        resolve();
-        throw new Error("the queue refused the batch");
-      };
-      this.env = { ...env, SESSION_ARCHIVE: Object.assign(Object.create(env.SESSION_ARCHIVE), { sendBatch }) };
-    });
+  refuseDeletions(refuse: boolean): void {
+    const queue = this.ownArchive;
+    const sendBatch = async (): Promise<never> => {
+      throw new Error("the queue refused the batch");
+    };
+    const SESSION_ARCHIVE = refuse ? Object.assign(Object.create(queue), { sendBatch }) : queue;
+    this.env = { ...this.env, SESSION_ARCHIVE };
   }
 }
 

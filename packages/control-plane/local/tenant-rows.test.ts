@@ -22,7 +22,7 @@ type TenantAnswer = { result: Record<string, unknown> };
 type TenantStub = {
   handle(request: object): Promise<TenantAnswer>;
   refuseNextDelete(): Promise<void>;
-  refuseNextQueued(): Promise<void>;
+  refuseDeletions(refuse: boolean): Promise<void>;
   due(work: DueWork, dueAt: string, lastTry: boolean): Promise<void>;
   nextDeletion(storageKey: string): Promise<void>;
   deleteTriggerInNextStart(triggerId: string): Promise<void>;
@@ -1174,7 +1174,7 @@ test("a refused delete of a replaced snapshot still ends the turn, and gives the
   assert.deepEqual(await store("SELECT * FROM snapshot_deletions WHERE storage_key LIKE 'tenant/refused-%'"), []);
 });
 
-test("a deletion the queue refuses fails the call, and is sent again without another call of a person", async () => {
+test("a deletion the queue refuses fails the call and stays stored, and the next call sends it", async () => {
   await storeSessions("unsent", 1, "Idle", "Completed");
   const storageKey = "tenant/unsent-1/work/1";
   const snapshot = { snapshotId: "unsent", boxId: "box-unsent-1", turnId: "turn-unsent-1", snapshotSeq: 1, storageKey };
@@ -1186,10 +1186,13 @@ test("a deletion the queue refuses fails the call, and is sent again without ano
   const queued = (): Promise<unknown[]> =>
     store(`SELECT * FROM snapshot_deletions WHERE storage_key = '${storageKey}'`);
 
-  const refused = tenant.refuseNextQueued();
+  await tenant.refuseDeletions(true);
   const deleted = tenant.nextDeletion(storageKey);
   await assert.rejects(call("archiveSession", { sessionId: "unsent-1", now: Date.now() }));
-  await refused;
+  assert.equal((await queued()).length, 1);
+
+  await tenant.refuseDeletions(false);
+  await call("getSession", { sessionId: "unsent-1" });
   await deleted;
   assert.deepEqual(await queued(), []);
 });

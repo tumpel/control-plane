@@ -67,6 +67,7 @@ import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { TenantPushSubscriptions } from "./tenant-push-subscriptions.ts";
 import { type PrebuildDetails, PrebuildDetailsSchema, type SessionRecord } from "./tenant-records.ts";
 import type { SetupBuild } from "./tenant-sessions.ts";
+import { leaveWork } from "./tenant-work.ts";
 
 type PrebuildConfiguration = z.infer<typeof PrebuildConfigurationSchema>;
 type Prebuild = z.infer<typeof PrebuildSchema>;
@@ -606,6 +607,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         .values({ storageKey, attempts: 0, retryAt })
         .onConflictDoUpdate({ target: snapshotDeletions.storageKey, set: { attempts: 0, retryAt } })
         .run();
+      leaveWork();
     }
   }
 
