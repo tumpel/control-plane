@@ -25,7 +25,7 @@ type LocalEnv = {
   TENANT: {
     getByName(name: string): TenantWork & {
       handle(request: object): Promise<object>;
-      failNext(failure: "Depth" | "Read" | "Write" | "Lookup" | "Queue", failures?: number): Promise<void>;
+      failNext(failure: "Depth" | "Read" | "Lookup" | "Queue" | "Judge", failures?: number): Promise<void>;
       takeQueued(): Promise<WorkMessage[]>;
       takeListed(): Promise<string[]>;
       resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
@@ -103,6 +103,8 @@ await new Promise<void>((resolve) => arbiterServer.listen(0, "127.0.0.1", resolv
 arbiterServer.unref();
 arbiterServer.on("connection", (socket) => socket.unref());
 const arbiterOrigin = `http://127.0.0.1:${(arbiterServer.address() as AddressInfo).port}`;
+const SYSTEM_ONE_BASE = { TypeSafe: arbiterOrigin, OpenRouter: arbiterOrigin };
+const ARBITER_CALL_SECONDS = 2;
 
 const SUPERVISOR_API_HOST = "localhost";
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -124,8 +126,8 @@ export const harness = createTestHarness({
         ...vapidVars,
         API_ORIGIN: "http://api.localhost",
         DASHBOARD_ORIGIN: "http://dashboard.localhost",
-        SYSTEM_ONE_BASE: { TypeSafe: arbiterOrigin, OpenRouter: arbiterOrigin },
-        TUMPEL_SETTINGS: { ...(config.vars.TUMPEL_SETTINGS as object), arbiterCallSeconds: 2 },
+        SYSTEM_ONE_BASE,
+        TUMPEL_SETTINGS: { ...(config.vars.TUMPEL_SETTINGS as object), arbiterCallSeconds: ARBITER_CALL_SECONDS },
       },
       secrets: {
         R2_ACCOUNT_ID: "account",
@@ -142,7 +144,7 @@ export const harness = createTestHarness({
       config: {
         ...work,
         triggers: { crons: [] },
-        vars: { TRIES: QUEUE_TRIES },
+        vars: { TRIES: QUEUE_TRIES, SYSTEM_ONE_BASE, ARBITER_CALL_SECONDS },
         queues: { consumers: consumers.map((consumer) => ({ ...consumer, max_retries: QUEUE_TRIES - 1 })) },
       },
     },

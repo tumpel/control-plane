@@ -1,6 +1,8 @@
 import type { D1Database, R2Bucket } from "@cloudflare/workers-types/index.ts";
+import type { LineBatchSchema } from "@tumpel/internal";
 import { and, asc, desc, eq, gt, lte } from "drizzle-orm";
 import { z } from "zod";
+import { errorOf } from "./backoff.ts";
 import {
   addCost,
   type CompactPart,
@@ -30,6 +32,11 @@ export type TurnTranscript = Omit<typeof turnTranscripts.$inferSelect, "harness"
   outcome: TurnOutcome;
 };
 
+export type LineBatch = z.infer<typeof LineBatchSchema>;
+export interface EventLines {
+  lines(batch: LineBatch): Promise<void>;
+}
+
 export type ReadLine = { line: TranscriptLine; parts: CompactPart[] };
 
 const CALL_MS = 10_000;
@@ -55,6 +62,26 @@ export const transcriptOf = async (db: D1Database, turnId: string): Promise<Turn
     centralDb(db).select().from(turnTranscripts).where(eq(turnTranscripts.turnId, turnId)).get(),
   );
   return row && toTranscript(row);
+};
+
+export const openTranscript = async (
+  db: D1Database,
+  {
+    hostId,
+    lastLineSeq,
+    ...turn
+  }: Pick<TurnTranscript, "turnId" | "tenantId" | "hostId" | "sessionId" | "harness" | "lastLineSeq">,
+  now: number,
+): Promise<void> => {
+  const start = { hostId, isOpen: 1, firstLineSeq: lastLineSeq + 1, lastLineSeq, updatedAt: now };
+  const outcome = JSON.stringify({ cost: "None" } satisfies TurnOutcome);
+  await rowsOf(
+    centralDb(db)
+      .insert(turnTranscripts)
+      .values({ ...turn, ...start, fileCount: 0, outcome })
+      .onConflictDoUpdate({ target: turnTranscripts.turnId, set: start, setWhere: eq(turnTranscripts.fileCount, 0) })
+      .run(),
+  );
 };
 
 export const closeTranscript = async (
@@ -254,4 +281,21 @@ export const storeLines = async (
   if (counted === undefined)
     throw new Error(`the transcript of turn ${turnId} changed while its lines from ${firstLineSeq} were stored`);
   return { kind: "Stored", read };
+};
+
+export const tellFollowers = async (
+  channel: EventLines,
+  harness: Harness,
+  read: readonly ReadLine[],
+): Promise<void> => {
+  const [first] = read;
+  if (first === undefined) return;
+  const { sessionId, turnId, lineSeq: firstLineSeq, createdAt } = first.line;
+  const lines = read.map(({ line }) => line.text);
+  const batch = { sessionId, turnId, harness, firstLineSeq, lines, storedAt: new Date(createdAt).toISOString() };
+  await within(CALL_MS, "the event channel", channel.lines(batch)).catch((error: unknown) => {
+    console.error(
+      `LiveLinesLost: turn ${turnId} has its lines from ${firstLineSeq} stored, and followers read them in a page: ${errorOf(error).message}`,
+    );
+  });
 };

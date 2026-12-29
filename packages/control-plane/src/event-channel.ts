@@ -2,14 +2,17 @@ import { DurableObject } from "cloudflare:workers";
 import {
   acceptEventSocket,
   eventCursorExpired,
+  followTranscripts,
   pendingEvents,
   readEventSubscription,
   type Subscription,
+  sendLines,
   sendReady,
 } from "./event-sockets.ts";
 import type { Env } from "./index.ts";
 import { tenantApi } from "./tenant-api.ts";
 import type { ListEventsInput, Listed } from "./tenant-events.ts";
+import type { EventLines, LineBatch } from "./turn-transcripts.ts";
 
 export const channelUrl = (subscription: Subscription): string => {
   const url = new URL("https://event-channel/");
@@ -17,7 +20,7 @@ export const channelUrl = (subscription: Subscription): string => {
   return url.toString();
 };
 
-export class EventChannel extends DurableObject<Env> {
+export class EventChannel extends DurableObject<Env> implements EventLines {
   private delivering: Promise<void> = Promise.resolve();
 
   override async fetch(request: Request): Promise<Response> {
@@ -33,8 +36,12 @@ export class EventChannel extends DurableObject<Env> {
     await this.deliver();
   }
 
-  override webSocketMessage(socket: WebSocket): void {
-    socket.close(1003, "the event channel sends events and takes no messages");
+  async lines(batch: LineBatch): Promise<void> {
+    sendLines(this.ctx.getWebSockets(), batch);
+  }
+
+  override webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): void {
+    followTranscripts(socket, message);
   }
 
   override webSocketClose(socket: WebSocket, code: number, reason: string): void {

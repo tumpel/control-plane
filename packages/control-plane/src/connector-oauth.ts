@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { base64Url, type Fetch, fromBase64Url, parseJson } from "./github.ts";
-import { problem, readStreamWithin, withTimeout } from "./http.ts";
+import { problem, withTimeout } from "./http.ts";
+import { readStreamWithin } from "./read-stream.ts";
 
 export const CALLBACK_PATH = "/connectors/oauth/callback";
 export const STATE_PURPOSE = "tumpel-connector-state-v1";

@@ -1,6 +1,7 @@
 import { OAuthErrorSchema, type ProblemResponseSchema, ProblemSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import { MAX_BODY_BYTES } from "./limits.ts";
+import { readStreamWithin } from "./read-stream.ts";
 
 export { MAX_BODY_BYTES, MAX_CONFIG_BODY_BYTES } from "./limits.ts";
 
@@ -142,16 +143,6 @@ export const parseBody = async <T>(
   };
 };
 
-const joined = (chunks: Uint8Array[], total: number): Uint8Array<ArrayBuffer> => {
-  const bytes = new Uint8Array(total);
-  let at = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, at);
-    at += chunk.byteLength;
-  }
-  return bytes;
-};
-
 export const withTimeout = <T>(ms: number, call: (signal: AbortSignal) => Promise<T>): Promise<T> => {
   const timeout = new AbortController();
   const timer = setTimeout(
@@ -159,25 +150,6 @@ export const withTimeout = <T>(ms: number, call: (signal: AbortSignal) => Promis
     ms,
   );
   return call(timeout.signal).finally(() => clearTimeout(timer));
-};
-
-export const readStreamWithin = async (
-  stream: ReadableStream<Uint8Array>,
-  bound: number,
-): Promise<Uint8Array<ArrayBuffer> | null> => {
-  const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) return joined(chunks, total);
-    total += value.byteLength;
-    if (total > bound) {
-      await reader.cancel();
-      return null;
-    }
-    chunks.push(value);
-  }
 };
 
 export const withinBodyBound = async (request: Request, bound: number): Promise<Request | Response> => {

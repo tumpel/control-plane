@@ -83,7 +83,7 @@ import {
   UNNAMED_MODEL_CHANNEL_PROTOCOL,
 } from "./channel/protocol.ts";
 import { SIZED_SETUP_BOX } from "./claude-setup.ts";
-import { compactorOf, harnessResultOf, type ReportedCost } from "./compact.ts";
+import { harnessResultOf, type ReportedCost } from "./compact.ts";
 import { TURN_TOKEN_PURPOSE, turnToken } from "./connector-oauth.ts";
 import {
   connectorUses,
@@ -99,7 +99,6 @@ import * as tenantSchema from "./db/tenant-schema.ts";
 import { inJsonList, rowId, singleRow } from "./db/values.ts";
 import { deployDraining, type RunningTurns } from "./deploy-drain";
 import { generateDataKey, seal, unseal } from "./envelope.ts";
-import { EventAttachmentSchema, sendEvent } from "./event-sockets.ts";
 import { type FoldCandidate, foldPrompts } from "./fold-prompt.ts";
 import {
   AGENT_SCOPE,
@@ -307,7 +306,6 @@ import {
   deletePrefix,
   resultMetadata,
   type TranscriptCursor,
-  transcriptBatchFrame,
   transcriptPrefix,
 } from "./transcript";
 import { cloneFailureOf, layerFault, advancesStreak as reasonAdvancesStreak, setupTurnFault } from "./turn-failures.ts";
@@ -320,6 +318,7 @@ import {
   encodeLines,
   fitted,
   forgetTranscripts,
+  openTranscript,
   readLines,
   type SentLines,
   type StoredLines,
@@ -327,6 +326,7 @@ import {
   storeLines,
   type TurnOutcome,
   type TurnTranscript,
+  tellFollowers,
   transcriptOf,
 } from "./turn-transcripts.ts";
 
@@ -5210,7 +5210,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const prepared = await this.prepareOffer(tenantId, turnId, hostId, boxId, Date.now());
     if (prepared.kind === "Withdrawn") return false;
     const offered = this.presentTurnRow(turnId);
-    if (offered.state === "Offered")
+    if (offered.state === "Offered" && (await this.opensTranscript(tenantId, offered)))
       this.startsRunning(offered, false, keptBoxId !== undefined && this.keptDisk(sessionId)?.boxId === keptBoxId);
     const go = { ...offer, joinedTurnIds: [turnId, ...offered.details.foldedTurnIds] };
     await this.host(hostId).send(go, preparedOffer(go, prepared));
@@ -7304,7 +7304,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     if (message.type === "TurnRepositoryCloneFailed") return this.cloneFailed(tenantId, hostId, message);
     if (message.type === "TurnFailed") return this.turnFailed(tenantId, hostId, message);
-    if (message.type === "TurnClaim") return this.turnClaim(hostId, message);
+    if (message.type === "TurnClaim") return this.turnClaim(tenantId, hostId, message);
     if (message.type === "SnapshotDone" || message.type === "SnapshotFailed") {
       return this.snapshotAnswer(tenantId, hostId, message);
     }
@@ -7439,7 +7439,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return null;
     }
     const handedOver =
-      message.reason === "HostUpdating" && turn.state === "Running" && (await this.lineCount(tenantId, turn)) === 0;
+      message.reason === "HostUpdating" &&
+      turn.state === "Running" &&
+      linesIn(await this.closedTail(tenantId, turn)) === 0;
     if (handedOver || (message.reason === "NotClaimed" && IN_FLIGHT.includes(turn.state))) {
       this.records.updateTurn(turn.turn_id, {
         state: "Offered",
@@ -7478,7 +7480,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { type: "Offered", turn, session };
   }
 
-  private async turnClaim(hostId: string, message: TurnClaim): Promise<HostReply> {
+  private async turnClaim(tenantId: string, hostId: string, message: TurnClaim): Promise<HostReply> {
     const turn = this.turnRow(message.turnId);
     if (turn === null) {
       return refused(`host ${hostId} sent ${message.type} for turn ${message.turnId}, which is not offered to it`);
@@ -7492,10 +7494,27 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }
       return { type: "TurnWithdrawn", turnId: turn.turn_id };
     }
+    if (!(await this.opensTranscript(tenantId, turn))) return this.turnClaim(tenantId, hostId, message);
     const takesSteers = message.takesSteers === true;
     this.startsRunning(turn, takesSteers, message.retainedDisk === true);
     if (takesSteers) await this.pushSteers(hostId, [turn.turn_id]);
     return { type: "TurnClaimed", turnId: turn.turn_id };
+  }
+
+  private async opensTranscript(tenantId: string, turn: TurnRow): Promise<boolean> {
+    const { turn_id: turnId, session_id: sessionId, host_id: hostId } = turn;
+    const { harness, lastLineSeq } = this.records.presentSession(sessionId);
+    const row = { turnId, tenantId, hostId, sessionId, harness: HarnessSchema.parse(harness), lastLineSeq };
+    await openTranscript(this.env.DB, row, Date.now());
+    this.runningTails.delete(turnId);
+    const now = this.turnRow(turnId);
+    if (now === null || !IN_FLIGHT.includes(now.state)) await closeTranscript(this.env.DB, turnId, Date.now());
+    return (
+      now?.state === "Offered" &&
+      now.offer_sent === turn.offer_sent &&
+      now.host_id === hostId &&
+      now.box_id === turn.box_id
+    );
   }
 
   private startsRunning(turn: TurnRow, takesSteers: boolean, retainedDisk: boolean): void {
@@ -7688,38 +7707,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         true,
       );
     }
-    const { read } = stored;
-    const compacts = compactorOf(HarnessSchema.parse(session.harness)) !== null;
-
-    const sockets = this.ctx.getWebSockets();
-    if (sockets.length === 0) return;
-    const raw = new Set<WebSocket>();
-    const compact = new Set<WebSocket>();
-    for (const socket of sockets) {
-      if (socket.readyState !== WebSocket.READY_STATE_OPEN) continue;
-      const { transcripts, follows } = EventAttachmentSchema.parse(socket.deserializeAttachment());
-      if (!transcripts) continue;
-      for (const follow of follows) {
-        if (follow.sessionId === session.session_id) (follow.compact ? compact : raw).add(socket);
-      }
-    }
-    if (raw.size === 0 && compact.size === 0) return;
-    const batch = {
-      sessionId: session.session_id,
-      turnId: turn.turn_id,
-      after: last,
-      sessionState: SessionStateSchema.parse(session.state),
-      lastLineSeq: last + read.length,
-    };
-    for (const [isCompact, followers] of [
-      [false, raw],
-      [true, compact],
-    ] as const) {
-      if (followers.size === 0 || (isCompact && !compacts)) continue;
-      const frame = transcriptBatchFrame(read, isCompact, batch);
-      const data = JSON.stringify(frame);
-      for (const socket of followers) sendEvent(socket, data);
-    }
+    await tellFollowers(this.env.EVENTS.getByName(tenantId), HarnessSchema.parse(session.harness), stored.read);
   }
 
   private async storeListed(

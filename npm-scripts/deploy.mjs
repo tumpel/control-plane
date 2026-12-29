@@ -11,6 +11,7 @@ const CONTROL_PLANE = join(ROOT, "packages", "control-plane");
 const CLOCK = join(ROOT, "packages", "clock");
 const DASHBOARD = join(ROOT, "packages", "dashboard-site");
 const SUPERVISOR_API = join(ROOT, "packages", "supervisor-api");
+const WORK = join(ROOT, "packages", "work");
 const STAGE = process.env.TUMPEL_STAGE ?? "dev";
 const BUILDER_BUCKET = "tumpel-builder-secrets";
 const HANDOFF_OBJECT = `infra-outputs-${STAGE}.json`;
@@ -143,8 +144,7 @@ try {
 } finally {
   unlinkSync(config);
 }
-wrangler(join(ROOT, "packages", "work"), ["deploy"]);
-for (const worker of [SUPERVISOR_API, CLOCK]) {
+for (const worker of [WORK, SUPERVISOR_API, CLOCK]) {
   const workerConfig = writeDeployConfig(worker);
   try {
     wrangler(worker, ["deploy", "--config", workerConfig]);

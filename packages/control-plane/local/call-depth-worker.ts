@@ -32,7 +32,7 @@ export default {
   fetch: (request, env) => live.fetch(request, { ...env, STORE: listing(env.STORE) }),
 } satisfies ExportedHandler<Env>;
 
-type Failure = "Depth" | "Read" | "Write" | "Lookup" | "Queue";
+type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Judge";
 type Step = "Lookup" | "Fleet" | "Wake" | "Revoked";
 type Reset = { messageType: string; when: "Before" | "After" };
 
@@ -140,7 +140,6 @@ export class Tenant extends LiveTenant {
     const STORE = new Proxy(listing(env.STORE), {
       get: (store, name) => {
         if (name === "get" && this.fails("Read")) return () => Promise.reject(new Error(READ_DEPTH_REACHED));
-        if (name === "put" && this.fails("Write")) return () => Promise.reject(new Error("the store is away"));
         return Reflect.get(store, name).bind(store);
       },
     });
@@ -151,6 +150,8 @@ export class Tenant extends LiveTenant {
       get: () => async (messages: { body: WorkMessage }[]) => {
         if (this.fails("Queue")) throw new Error("the queue is full");
         this.queued.push(...messages.map(({ body }) => body));
+        const judged = messages.filter(({ body }) => body.work.type === "JudgeTurn");
+        if (judged.length > 0) await env.CALLS.sendBatch(judged);
       },
     });
     this.env = { ...env, DB, STORE, HOST, WORK: queue, CALLS: queue };
@@ -237,6 +238,16 @@ export class Tenant extends LiveTenant {
   async release(): Promise<void> {
     this.departure.resolve();
     await Promise.allSettled(this.handling);
+  }
+
+  override async judgement(...input: Parameters<LiveTenant["judgement"]>): ReturnType<LiveTenant["judgement"]> {
+    if (this.fails("Judge")) throw new Error("the tenant is away");
+    return super.judgement(...input);
+  }
+
+  override async judgingFailed(...input: Parameters<LiveTenant["judgingFailed"]>): Promise<void> {
+    if (this.fails("Judge")) throw new Error("the tenant is away");
+    return super.judgingFailed(...input);
   }
 
   pass(ms: number): number {
