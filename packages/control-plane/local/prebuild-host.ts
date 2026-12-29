@@ -20,6 +20,7 @@ import {
 import { type Bucket, listenBlockStore } from "./block-store.ts";
 import { listenGitHubStub } from "./github-stub.ts";
 import { localBaseManifest, localRelease } from "./release.ts";
+import { supervisorApiAt } from "./supervisor-api.ts";
 
 type LocalEnv = {
   DB: D1Database;
@@ -69,6 +70,7 @@ export const harness = createTestHarness({
         },
       },
     },
+    supervisorApiAt(),
   ],
 });
 

@@ -15,6 +15,7 @@ import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { dropRoutes } from "../src/trigger-routes.ts";
 import { localRelease } from "./release.ts";
+import { supervisorApiAt } from "./supervisor-api.ts";
 
 type TenantAnswer = { result: Record<string, unknown> };
 type TenantStub = {
@@ -99,6 +100,7 @@ const harness = createTestHarness({
         vars: { RECORDER_ORIGIN: origin },
       },
     },
+    supervisorApiAt(),
   ],
 });
 const worker = harness.getWorker();

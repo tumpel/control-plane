@@ -1,3 +1,4 @@
+import { DrizzleQueryError } from "drizzle-orm";
 import { storageFailed } from "../storage.ts";
 import { TenantSkew } from "../tenant-api.ts";
 import type { HostMessage } from "./protocol.ts";
@@ -9,6 +10,9 @@ const HANDLED_TWICE_SAFELY: ReadonlySet<HostMessage["type"]> = new Set([
   "BoxGone",
   "BoxSuspended",
 ]);
+
+export const causeOf = (failure: unknown): unknown =>
+  failure instanceof DrizzleQueryError ? (failure.cause ?? failure) : failure;
 
 export const durableObjectReset = (error: unknown): boolean =>
   typeof error === "object" && error !== null && "durableObjectReset" in error && error.durableObjectReset === true;

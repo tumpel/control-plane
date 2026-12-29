@@ -118,7 +118,10 @@ const fail = (event: unknown): never => {
   process.exit(1);
 };
 
-const start = async (name: string, bindings: StartWorkerInput["bindings"] = {}): Promise<StartedWorker> => {
+const start = async (
+  name: string,
+  { bindings = {}, entrypoint }: Partial<Pick<StartWorkerInput, "bindings" | "entrypoint">> = {},
+): Promise<StartedWorker> => {
   const devEnv = new unstable_DevEnv();
   devEnv.on("error", fail);
   devEnv.on("buildFailed", fail);
@@ -126,6 +129,7 @@ const start = async (name: string, bindings: StartWorkerInput["bindings"] = {}):
   const started = await devEnv.startWorker({
     config: fileURLToPath(new URL(`../../${name}/wrangler.jsonc`, import.meta.url)),
     bindings,
+    entrypoint,
     dev: { ...dev, persist: join(stateDir, name) },
   });
   await reloaded;
@@ -157,12 +161,17 @@ const migrate = async (started: StartedWorker): Promise<void> => {
 
 const work = await start("work");
 const controlPlane = await start("control-plane", {
-  ...Object.fromEntries(Object.entries(vars).map(([name, value]) => [name, { type: "plain_text", value }])),
-  SECRETS_KEK: { type: "secret_text", value: kek },
-  VAPID_PRIVATE_KEY: { type: "secret_text", value: vapidSecrets.VAPID_PRIVATE_KEY },
+  entrypoint: fileURLToPath(new URL("./serve-worker.ts", import.meta.url)),
+  bindings: {
+    ...Object.fromEntries(Object.entries(vars).map(([name, value]) => [name, { type: "plain_text", value }])),
+    SECRETS_KEK: { type: "secret_text", value: kek },
+    VAPID_PRIVATE_KEY: { type: "secret_text", value: vapidSecrets.VAPID_PRIVATE_KEY },
+  },
 });
 await migrate(controlPlane);
-const supervisor = await start("supervisor-api");
+const supervisor = await start("supervisor-api", {
+  bindings: { DB: { type: "service", service: controlPlane.config.name, entrypoint: "CentralDatabase" } },
+});
 const clock = await start("clock");
 await migrate(clock);
 await (await databaseOf(clock)).prepare(ADD_TENANT_OF_SCHEDULE).run();

@@ -8,6 +8,7 @@ const CALL_DEPTH_LIMIT = 16;
 const HOST_LOOKUP_MS = 20;
 const HOST_LOOKUP = '"hosts"."host_id" = ?';
 const FLEET_LOOKUP = 'where "hosts"."tenant_id" = ?';
+const HOST_UPDATE = 'update "hosts" set';
 const DEPTH_REACHED = "Subrequest depth limit exceeded.";
 const READ_DEPTH_REACHED = "get: The request exceeded the maximum Workers subrequest depth. (10034)";
 
@@ -17,7 +18,7 @@ Date.now = () => wallClock() + passed;
 
 type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Clock";
 type Told = { name: string; dueAt?: string; cron?: string; work?: WorkMessage["work"] };
-type Step = "Lookup" | "Fleet" | "Wake";
+type Step = "Lookup" | "Fleet" | "Wake" | "Revoked";
 type Reset = { messageType: string; when: "Before" | "After" };
 
 type Request = { callDepth: number };
@@ -167,6 +168,7 @@ export class Tenant extends LiveTenant {
   }
 
   private slowed(query: string, statement: D1PreparedStatement): D1PreparedStatement {
+    if (query.startsWith(HOST_UPDATE)) return this.heldAfter(statement);
     const step = query.includes(HOST_LOOKUP) ? "Lookup" : query.includes(FLEET_LOOKUP) ? "Fleet" : null;
     if (step === null) return statement;
     return new Proxy(statement, {
@@ -179,6 +181,20 @@ export class Tenant extends LiveTenant {
               await (step === "Fleet" ? this.reach(step) : this.lookUp());
               return Reflect.apply(read, target, input);
             };
+      },
+    });
+  }
+
+  private heldAfter(statement: D1PreparedStatement): D1PreparedStatement {
+    return new Proxy(statement, {
+      get: (target, name) => {
+        if (name === "bind") return (...values: unknown[]) => this.heldAfter(target.bind(...values));
+        if (name !== "run") return Reflect.get(target, name);
+        return async () => {
+          const updated = await target.run();
+          await this.reach("Revoked");
+          return updated;
+        };
       },
     });
   }

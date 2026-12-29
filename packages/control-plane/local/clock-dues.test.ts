@@ -109,6 +109,13 @@ test("a host that moves hands its times to the clock, and one that moves back se
   assert.equal((await told()).size, 0);
 });
 
+test("a host that starts to sign its requests hands its times to the clock", async (t) => {
+  const { told, reconnect, foreman, subscriptionId } = await openClocked(t, "signs", {});
+  await reconnect([foreman], { ...MOVED, signed: true });
+  const handed = await told();
+  for (const name of [`session-step/${foreman}`, `subscription/${subscriptionId}`]) assert.ok(handed.get(name)?.work);
+});
+
 test("a trigger tells the clock each change of its times, and at the old address its ring does nothing", async (t) => {
   const { tenant, call, told, ring, reconnect, schedule, wakeAt, turnsOf, foreman } = await openClocked(t, "triggers");
   await told();

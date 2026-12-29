@@ -18,6 +18,7 @@
   "durable_objects": {
     "bindings": [
       { "name": "HOST", "class_name": "HostChannel", "script_name": "tumpel-control-plane" },
+      { "name": "TENANT", "class_name": "Tenant", "script_name": "tumpel-control-plane" },
       { "name": "HOST_ORDERS", "class_name": "HostOrders" }
     ]
   },
@@ -38,6 +39,7 @@
       "durable_objects": {
         "bindings": [
           { "name": "HOST", "class_name": "HostChannel", "script_name": "tumpel-control-plane-dev" },
+          { "name": "TENANT", "class_name": "Tenant", "script_name": "tumpel-control-plane-dev" },
           { "name": "HOST_ORDERS", "class_name": "HostOrders" }
         ]
       },

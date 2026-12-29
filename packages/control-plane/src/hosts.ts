@@ -5,11 +5,12 @@ import {
   type HostLabelsPatchSchema,
   MintedEnrolmentTokenSchema,
 } from "@tumpel/schemas";
-import { and, eq, gt, inArray, ne, type SQL, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, ne, or, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
 import {
   ANTIGRAVITY_GUEST_PROTOCOL,
   decodeBase64,
+  type Hello,
   PREBUILD_GUEST_PROTOCOL,
   UNNAMED_MODEL_GUEST_PROTOCOL,
 } from "./channel/protocol.ts";
@@ -263,6 +264,53 @@ export const supportsAntigravityGuest = speaksGuest(ANTIGRAVITY_GUEST_PROTOCOL);
 export const takesPrebuildGuest = speaksGuest(PREBUILD_GUEST_PROTOCOL);
 export const takesUnnamedModelGuest = speaksGuest(UNNAMED_MODEL_GUEST_PROTOCOL);
 
+export type HostVersions = Pick<
+  Hello,
+  "supervisorVersion" | "protocolVersion" | "channelProtocolOldest" | "guestProtocol"
+>;
+
+export const storeHostVersions = async (
+  database: D1Database,
+  hostId: string,
+  versions: HostVersions,
+  now: number,
+): Promise<void> => {
+  const db = centralDb(database);
+  const { channelProtocolOldest, protocolVersion: channelProtocolVersion, guestProtocol, supervisorVersion } = versions;
+  await db.batch([
+    db
+      .update(hostsTable)
+      .set({ supervisorVersion, updatedAt: sql`max(${now}, ${hostsTable.updatedAt} + 1)` })
+      .where(and(eq(hostsTable.hostId, hostId), ne(hostsTable.supervisorVersion, supervisorVersion))),
+    channelProtocolOldest === undefined
+      ? db.delete(hostChannelProtocols).where(eq(hostChannelProtocols.hostId, hostId))
+      : db
+          .insert(hostChannelProtocols)
+          .values({ hostId, channelProtocolOldest, channelProtocolVersion })
+          .onConflictDoUpdate({
+            target: hostChannelProtocols.hostId,
+            set: { channelProtocolOldest, channelProtocolVersion },
+            setWhere: or(
+              ne(hostChannelProtocols.channelProtocolOldest, channelProtocolOldest),
+              ne(hostChannelProtocols.channelProtocolVersion, channelProtocolVersion),
+            ),
+          }),
+    guestProtocol === undefined
+      ? db.delete(hostGuestProtocols).where(eq(hostGuestProtocols.hostId, hostId))
+      : db
+          .insert(hostGuestProtocols)
+          .values({ hostId, ...guestProtocol })
+          .onConflictDoUpdate({
+            target: hostGuestProtocols.hostId,
+            set: guestProtocol,
+            setWhere: or(
+              ne(hostGuestProtocols.guestProtocolOldest, guestProtocol.guestProtocolOldest),
+              ne(hostGuestProtocols.guestProtocolVersion, guestProtocol.guestProtocolVersion),
+            ),
+          }),
+  ]);
+};
+
 export const listHosts = async (env: Pick<Env, "DB">, tenantId: string) => {
   const rows = await centralDb(env.DB)
     .select({ host: hostsTable, guest: hostGuestProtocols })
@@ -383,6 +431,18 @@ const laterThan = (now: number) => sql<number>`MAX(${now}, ${hostsTable.updatedA
 
 export const HOST_DRAIN_MS = 4 * 60 * 60 * 1000;
 
+export const markHostRevoked = async (
+  database: D1Database,
+  tenantId: string,
+  hostId: string,
+  now: number,
+): Promise<void> => {
+  await centralDb(database)
+    .update(hostsTable)
+    .set({ state: "Revoked", updatedAt: laterThan(now) })
+    .where(and(eq(hostsTable.hostId, hostId), eq(hostsTable.tenantId, tenantId)));
+};
+
 export const revokeHost = async (
   env: Env,
   tenantId: string,
@@ -394,20 +454,16 @@ export const revokeHost = async (
   if (entry === null) return hostNotFound(hostId);
   const [host] = await hostRecords(env, tenantId, [entry]);
   if (host === undefined) throw new Error(`host ${hostId} was read and then lost its record`);
-  const revoked = await centralDb(env.DB)
-    .update(hostsTable)
-    .set({ state: "Revoked", updatedAt: laterThan(now) })
-    .where(and(eq(hostsTable.hostId, hostId), eq(hostsTable.tenantId, tenantId)))
-    .returning({ updatedAt: hostsTable.updatedAt, name: hostsTable.name })
-    .get();
-  if (revoked === undefined) return hostNotFound(hostId);
   await tenantApi(env.TENANT, tenantId).call("revokeHost", {
     tenantId,
     hostId,
-    hostName: revoked.name,
+    hostName: entry.name,
     drainUntil: now + drainMs,
     alreadyRevoked: entry.state === "Revoked",
   });
+  const revoked = await hostOf(env.DB, tenantId, hostId);
+  if (revoked === null) return hostNotFound(hostId);
+  if (revoked.state !== "Revoked") throw new Error(`the tenant did not mark host ${hostId} Revoked`);
   return {
     ok: true,
     value: {

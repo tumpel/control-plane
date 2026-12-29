@@ -1,6 +1,8 @@
 import {
   BoxDiskLimit,
   BoxMemoryLimit,
+  HostMessageSchema,
+  HostReportSchema,
   type PersonaPatchChangeSchema,
   type RecordSendRefusalResultSchema,
   type RecordStartRefusalResultSchema,
@@ -32,7 +34,8 @@ import {
 import { z } from "zod";
 import { backoff, errorOf } from "./backoff.ts";
 import { turnFailureDetail } from "./bounded-detail.ts";
-import type { TurnReady } from "./channel/protocol.ts";
+import { causeOf, refusal, resendable } from "./channel/failure.ts";
+import { diskFreeOf, SIGNED_CHANNEL_PROTOCOL, type TurnReady } from "./channel/protocol.ts";
 import {
   idOf,
   type LimitClient,
@@ -61,7 +64,8 @@ import {
 } from "./event-sockets.ts";
 import { type GitHubUser, parseJson, REPOSITORY_TOKEN } from "./github.ts";
 import type { HarnessCatalogEntry } from "./harness-catalog.ts";
-import type { Outcome } from "./hosts.ts";
+import { HostTelemetry } from "./host-telemetry.ts";
+import { type Outcome, storeHostVersions } from "./hosts.ts";
 import { problem } from "./http.ts";
 import { newId } from "./id.ts";
 import type { Env } from "./index";
@@ -153,9 +157,11 @@ import {
   type TenantRequest,
   type TenantResponse,
   type TenantResult,
+  tenantApi,
 } from "./tenant-api.ts";
 import { type Ring, tryAgainLater } from "./tenant-due.ts";
 import { eventCursor, type ListEventsInput, type Listed, latestSignals, listEvents } from "./tenant-events.ts";
+import { openOrdersOf, serveHost, storeHostMessage } from "./tenant-hosts.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import {
   memberRows,
@@ -169,6 +175,7 @@ import { TenantSmartSubscriptions } from "./tenant-smart-subscriptions.ts";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
 import { SEND_TIMEOUT_MS, WorkUnsent, workUnsent } from "./tenant-work.ts";
 import { groupTurnMemory, listTurnMemory, recordTurnMemory } from "./turn-memory.ts";
+import { splitTurnMemory } from "./turn-memory-metrics.ts";
 import { type DueResend, dueResends, pendingResend, retryResend, takeResend } from "./turn-resend.ts";
 import { uniquely } from "./unique-write.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
@@ -177,10 +184,13 @@ import { within } from "./within.ts";
 import type {
   DueWork,
   HostDoor,
+  HostMessageResult,
+  HostReportResult,
   NothingToDo,
   OutsideCall,
   OutsideCallEnd,
   OutsideWork,
+  TenantHosts,
   TenantWork,
   WakeSubscription,
 } from "./work.ts";
@@ -287,7 +297,7 @@ const FromHostSchema = z.object({ hostId: z.string() });
 type ClientRate = { kind: RateLimitKind; client: LimitClient; use: RateUse };
 type RatedCall = Pick<TenantInput<"admit">, "call" | "kind" | "budgets" | "now">;
 
-export class Tenant extends TenantSmartSubscriptions implements TenantWork {
+export class Tenant extends TenantSmartSubscriptions implements TenantWork, TenantHosts {
   private readonly cursors: { readonly rowsRead: number; readonly rowsWritten: number }[];
   private readonly tenantDb: DurableDb<typeof tenantSchema>;
   private savedUsage: SavedCounter[] = [];
@@ -296,6 +306,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
   private staleRead: Promise<void> | null = null;
   private readonly clientRates = new Map<string, ClientRate>();
   private readonly startedAt = Date.now();
+  private readonly greetings = new Map<string, string>();
+  private readonly telemetry = new HostTelemetry(this.env, this.ctx.storage, { getByName: () => this });
   private readonly opened: Promise<void>;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -889,12 +901,16 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
 
   async hostDoor(hostId: string, door?: HostDoor): Promise<void> {
     await this.serveWork("hostDoor", async () => {
-      const wasBehind = this.work.takesFrom(hostId);
-      this.work.setDoor(hostId, door);
-      if (door !== undefined && !wasBehind) this.handOverHost(hostId);
+      this.enterBy(hostId, door);
       await this.tellClock(this.tenantName());
       await this.armAlarm();
     });
+  }
+
+  private enterBy(hostId: string, door?: HostDoor): void {
+    const wasBehind = this.work.takesFrom(hostId);
+    this.work.setDoor(hostId, door);
+    if (door !== undefined && !wasBehind) this.handOverHost(hostId);
   }
 
   private handOverHost(hostId: string): void {
@@ -946,6 +962,97 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
       await this.turnReadyOn(this.tenantName(), hostId, ready);
       await this.finish();
     });
+  }
+
+  async hostFinishes(hostId: string): Promise<boolean> {
+    await this.opened;
+    await this.revoking.get(hostId);
+    return this.finishesUntil(hostId) > Date.now();
+  }
+
+  async hostReported(hostId: string, sent: unknown): Promise<HostReportResult> {
+    const read = HostReportSchema.safeParse(sent);
+    if (!read.success) return { kind: "Refused", detail: z.prettifyError(read.error) };
+    const report = read.data;
+    const { boxCapacity, usage, heldTurnIds, heldSessionIds, heldClaudeSetupIds } = report;
+    const tenantId = this.tenantName();
+    const now = Date.now();
+    const heard = {
+      tenantId,
+      hostId,
+      boxCapacity,
+      usage,
+      heldTurnIds,
+      now,
+      diskFree: diskFreeOf(report),
+      channelProtocol: SIGNED_CHANNEL_PROTOCOL,
+    };
+    await this.opened;
+    const itself = tenantApi({ getByName: () => this }, tenantId);
+    const { next } = await serveHost(hostId, report.sentAt, async () => {
+      this.enterBy(hostId, "SupervisorApi");
+      const { supervisorVersion, protocolVersion, channelProtocolOldest, guestProtocol } = report;
+      const versions = { supervisorVersion, protocolVersion, channelProtocolOldest, guestProtocol };
+      const greeting = JSON.stringify([boxCapacity, versions]);
+      const greeted = this.signsRequests(hostId) && this.hostPresent(hostId);
+      if (!greeted || this.greetings.get(hostId) !== greeting) {
+        await storeHostVersions(this.env.DB, hostId, versions, now);
+        await itself.call("hostHello", heard);
+        this.greetings.set(hostId, greeting);
+      }
+      await itself.call("hostHeartbeat", {
+        ...heard,
+        heldSessionIds,
+        heldClaudeSetupIds,
+        reportedHealth: report.health ?? "Healthy",
+        reportedHealthDetail: report.healthDetail,
+      });
+    });
+    const { stored, memory } = splitTurnMemory(report.telemetry);
+    if (memory.length > 0) recordTurnMemory(this.tenantDb, hostId, memory);
+    this.ctx.waitUntil(this.telemetry.record(tenantId, hostId, stored));
+    const { holds, orders } = await this.standingOf(hostId);
+    const { memoryOversubscriptionPercent } = await this.hostEntry(tenantId, hostId);
+    const openOrders = openOrdersOf([...next, ...orders, ...(await this.openSetupOrders(tenantId, hostId, now))]);
+    return { kind: "Taken", standing: { holds, openOrders, memoryOversubscriptionPercent } };
+  }
+
+  async hostSent(hostId: string, signedAt: string, sent: unknown): Promise<HostMessageResult> {
+    const read = HostMessageSchema.safeParse(sent);
+    if (!read.success) return { kind: "Refused", detail: z.prettifyError(read.error) };
+    const message = read.data;
+    await this.opened;
+    if (message.type === "TurnReady") {
+      const { ofOthers, elsewhere } = await this.misaskedTurns(hostId, message);
+      if (ofOthers.length > 0)
+        return { kind: "Refused", detail: `turns ${ofOthers} are not of session ${message.sessionId}` };
+      if (elsewhere.length > 0) return { kind: "TakenWithReply", reply: { type: "TurnNotWanted", turnIds: elsewhere } };
+    }
+    const { answer, next } = await serveHost(hostId, signedAt, async () => {
+      const stored = await storeHostMessage({ getByName: () => this }, this.tenantName(), hostId, message).catch(
+        (failure: unknown) => {
+          const error = causeOf(failure);
+          if (message.type === "TurnReady" || resendable(error, message.type)) throw error;
+          return { reply: refusal(message.type, error) };
+        },
+      );
+      const freed = this.freedReady(hostId);
+      if (freed !== undefined) await this.turnReady(hostId, freed);
+      return stored;
+    });
+    if ("unprocessed" in answer) throw new Error(answer.unprocessed);
+    const { reply } = answer;
+    if (reply?.type === "Refused") {
+      console.error(`MessageRefused: host ${hostId} (${message.type}): ${reply.reason}`);
+      return { kind: "Refused", detail: reply.reason };
+    }
+    const go = next.findIndex(({ type }) => type === "TurnGo" || type === "TurnNotWanted");
+    const at = go === -1 && message.type !== "TurnReady" ? 0 : go;
+    const [follows] = at === -1 ? [] : next.splice(at, 1);
+    for (const order of openOrdersOf(next)) this.ctx.waitUntil(this.line.order(hostId, order, Date.now()));
+    const ends = message.type === "TurnComplete" || message.type === "TurnFailed";
+    const does = reply ?? follows ?? (ends ? await this.snapshotAskedOf(message.turnId) : undefined);
+    return does === undefined ? { kind: "Taken" } : { kind: "TakenWithReply", reply: does };
   }
 
   async wakeSubscription({ subscriptionId }: WakeSubscription): Promise<void> {
@@ -1034,12 +1141,6 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork {
     return within(SEND_TIMEOUT_MS, "the deletion queue", queued).catch(
       workUnsent("the queue did not take the snapshot deletions of this change"),
     );
-  }
-
-  private tenantName(): string {
-    const tenantId = this.ctx.id.name;
-    if (tenantId === undefined) throw new Error("the tenant Durable Object has no name");
-    return tenantId;
   }
 
   private wakeEvents(): void {
