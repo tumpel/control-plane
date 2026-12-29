@@ -1,6 +1,4 @@
 import {
-  AdmitInputSchema,
-  AdmitResultSchema,
   ApplyConfigInputSchema,
   ApplyConfigResultSchema,
   ArbiterCreateSchema,
@@ -195,8 +193,6 @@ import {
   ReadSubscriptionSettingsResultSchema,
   RecordSendRefusalInputSchema,
   RecordSendRefusalResultSchema,
-  RecordSoftLimitPassInputSchema,
-  RecordSoftLimitPassResultSchema,
   RecordStartRefusalInputSchema,
   RecordStartRefusalResultSchema,
   RecordTurnMemoryInputSchema,
@@ -824,8 +820,8 @@ export const TENANT_OPERATIONS = {
   runningTurnsByHost: { input: RunningTurnsByHostInputSchema, result: RunningTurnsByHostResultSchema },
   listHostUsage: { input: ListHostUsageInputSchema, result: ListHostUsageResultSchema },
   readHostUsage: { input: ReadHostUsageInputSchema, result: ReadHostUsageResultSchema },
-  admit: { input: AdmitInputSchema, result: AdmitResultSchema },
-  recordSoftLimitPass: { input: RecordSoftLimitPassInputSchema, result: RecordSoftLimitPassResultSchema },
+  admit: { input: z.unknown(), result: z.object({ kind: z.literal("Admitted") }) },
+  recordSoftLimitPass: { input: z.unknown(), result: z.object({}) },
   readSessionLifecycle: { input: ReadSessionLifecycleInputSchema, result: ReadSessionLifecycleResultSchema },
   setSessionLifecycle: { input: SetSessionLifecycleInputSchema, result: SetSessionLifecycleResultSchema },
   prepareOffer: { input: PrepareOfferInputSchema, result: PrepareOfferResultSchema },
@@ -913,15 +909,13 @@ export type TenantStub = { handle(request: TenantRequest): Promise<TenantRespons
 export type TenantNamespace = { getByName(name: string): TenantStub };
 
 const refused = (tenantId: string, operation: string, refusal: TenantRefusal): Error => {
-  if (refusal.refusal === "TenantLimitReached")
-    return new TenantSkew(`tenant ${tenantId} runs older code that refused ${operation} over a limit`);
   if (refusal.refusal === "TenantRequestInvalid")
     return new TenantSkew(`tenant ${tenantId} refused ${operation} as invalid: ${refusal.issues.join("; ")}`);
-  if (refusal.refusal === "TenantOperationUnknown")
-    return new TenantSkew(`tenant ${tenantId} runs older code that does not know ${operation}`);
-  return new TenantSkew(
-    `tenant ${tenantId} serves Tenant API ${refusal.oldestTenantApiVersion} to ${refusal.tenantApiVersion} and this Worker sends ${protocolOf(operation).Version}`,
-  );
+  if (refusal.refusal === "TenantApiVersionUnsupported")
+    return new TenantSkew(
+      `tenant ${tenantId} serves Tenant API ${refusal.oldestTenantApiVersion} to ${refusal.tenantApiVersion} and this Worker sends ${protocolOf(operation).Version}`,
+    );
+  return new TenantSkew(`tenant ${tenantId} runs older code that does not take ${operation}`);
 };
 
 export const tenantApi = (namespace: TenantNamespace, tenantId: string) => ({
