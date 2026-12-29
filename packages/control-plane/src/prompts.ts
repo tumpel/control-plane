@@ -5,7 +5,8 @@ import { within } from "./within.ts";
 const PromptTextSchema = z.object({ prompt: z.string(), goal: z.string().optional() });
 
 export type PromptText = z.infer<typeof PromptTextSchema>;
-export type Texts = ReadonlyMap<string, PromptText>;
+export type StoredPrompt = PromptText & { promptId: string };
+export type Texts = ReadonlyMap<string, PromptText & { lastEventId?: number }>;
 
 const CALL_MS = 10_000;
 
@@ -22,4 +23,13 @@ export const promptText = async (store: R2Bucket, storageKey: string, column: Pr
   const text = await within(CALL_MS, "the prompt store", read);
   if (text === undefined) throw new Error(`prompt file ${storageKey} is missing from the store`);
   return PromptTextSchema.parse(JSON.parse(text));
+};
+
+export const putPrompt = async (
+  store: R2Bucket,
+  storageKey: string,
+  { prompt, goal }: PromptText,
+): Promise<Partial<PromptText>> => {
+  await within(CALL_MS, "the prompt store", store.put(storageKey, JSON.stringify({ prompt, goal })));
+  return { prompt: "", goal: undefined };
 };

@@ -24,7 +24,7 @@ import type { HostRecord } from "./hosts";
 import { newId } from "./id.ts";
 import { keyset, orderedBy, PAGE_LIMIT, pageOf, searched, TIMESTAMP_ORDER } from "./paging.ts";
 import { carries, placeOn, pressureOn } from "./placement.ts";
-import { type PromptText, promptKey, promptText, type Texts } from "./prompts.ts";
+import { type PromptText, promptKey, promptText, type StoredPrompt, type Texts } from "./prompts.ts";
 import { subscriptionSettingsOf } from "./subscription-settings.ts";
 import { epochMillis } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
@@ -271,6 +271,21 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }
 
   protected async createSubscription(tenantId: string, create: SubscriptionCreate, now: number): Promise<Created> {
+    const subscriptionId = newId();
+    const plan = await this.writePrompt(subscriptionId, create);
+    const refused = this.addSubscription(subscriptionId, create, plan, now);
+    if (refused === null)
+      return { kind: "Created", subscription: await this.presentSubscription(tenantId, subscriptionId) };
+    this.dropPrompts([this.planKey({ subscriptionId, promptId: plan.promptId })]);
+    return refused;
+  }
+
+  private addSubscription(
+    subscriptionId: string,
+    create: SubscriptionCreate,
+    { prompt, goal = "", promptId }: StoredPrompt,
+    now: number,
+  ): Exclude<Created, { kind: "Created" }> | null {
     const session = this.sessionOrStart(create.sessionId);
     if (session === null) return { kind: "NotFound" };
     if (session.state === "Archived") return { kind: "Archived" };
@@ -290,7 +305,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
         return { kind: "PersonaLacksTumpelMcp", personaId: persona.personaId, personaName: persona.name };
       }
     }
-    const subscriptionId = newId();
     this.records.insertSubscription({
       subscriptionId,
       sessionId: create.sessionId,
@@ -301,9 +315,9 @@ export abstract class TenantSubscriptions extends TenantSessions {
       expiresAt: create.expiresAt,
       createdAt: now,
       updatedAt: now,
-      prompt: create.prompt,
-      goal: create.goal,
-      promptId: "",
+      prompt,
+      goal,
+      promptId,
       details: {
         events: [
           ...new Set(create.events ?? subscriptionSettingsOf(durableDb(this.ctx.storage, tenantSchema)).events),
@@ -317,7 +331,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     });
     this.noteExpiry(this.subscriptionRow(subscriptionId));
     this.subscriptionAlarmDirty = true;
-    return { kind: "Created", subscription: await this.presentSubscription(tenantId, subscriptionId) };
+    return null;
   }
 
   protected async pauseSubscription({
@@ -784,7 +798,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (delivery === undefined) return super.offeredPrompt(harness, turn, texts);
     if (delivery.composed) return { kind: "Composed", prompt: prompt || turn.prompt };
     const row = this.subscriptionRow(delivery.subscriptionId);
-    const batch = this.batch(row, texts);
+    const batch = this.batch(row, texts, turn.turn_id);
     if (batch.kind === "Malformed") {
       if (row.state === "Active") this.pause(row, { kind: "DeliveryFailed", turnId: turn.turn_id }, Date.now());
       return { kind: "Uncomposable", cause: batch.cause };
@@ -801,6 +815,13 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return this.deliveryFragment(delivery.subscriptionId, turn.turn_id, texts);
   }
 
+  protected override waitingText(connectorIds: string[], lined: Lined, texts: Texts) {
+    const { sender, turnId } = lined;
+    if (sender.kind !== "Subscription") return super.waitingText(connectorIds, lined, texts);
+    const batch = this.batch(this.subscriptionRow(sender.subscriptionId), texts, turnId);
+    return batch.kind === "Malformed" ? { prompt: lined.prompt } : batch;
+  }
+
   protected override lineFragment(lined: Lined, texts: Texts): FragmentPrompt & { source: string } {
     const { sender, turnId } = lined;
     if (sender.kind !== "Subscription") return super.lineFragment(lined, texts);
@@ -810,12 +831,19 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   private deliveryFragment(subscriptionId: string, turnId: string, texts: Texts): FragmentPrompt {
     const row = this.subscriptionRow(subscriptionId);
-    const batch = this.batch(row, texts);
+    const batch = this.batch(row, texts, turnId);
     if (batch.kind === "Malformed") return { kind: "Uncomposable" };
     return { kind: "Composed", prompt: batch.prompt, commit: () => this.commitBatch(turnId, row, batch) };
   }
 
-  private batch(row: SubscriptionRecord, texts: Texts): SavedBatch | { kind: "Malformed"; cause: string } {
+  private batch(
+    row: SubscriptionRecord,
+    texts: Texts,
+    turnId: string,
+  ): SavedBatch | { kind: "Malformed"; cause: string } {
+    const written = texts.get(turnId);
+    if (written?.lastEventId !== undefined)
+      return { kind: "Saved", prompt: written.prompt, lastEventId: written.lastEventId };
     const tenantId = this.ctx.id.name;
     if (tenantId === undefined) throw new Error("the tenant Durable Object composes a delivery turn but has no name");
     const { failedDeliveryTurnId } = row.details;
@@ -847,8 +875,9 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const { failedDeliveryTurnId, idleSignalEventId } = details;
     const idleWake = idleSignalEventId === undefined ? undefined : subscriptionId;
     const failed = failedDeliveryTurnId === undefined ? null : this.records.presentTurn(failedDeliveryTurnId);
+    const inFile = this.records.presentTurn(turnId).prompt === "";
     this.records.updateTurn(turnId, {
-      prompt: batch.prompt,
+      prompt: inFile ? "" : batch.prompt,
       details: {
         subscription: { subscriptionId, composed: true, lastEventId: batch.lastEventId },
         idleWakeSubscriptionId:

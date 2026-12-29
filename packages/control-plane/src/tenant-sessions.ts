@@ -206,7 +206,16 @@ import {
   SETUP_MODEL,
 } from "./prebuild-rules.ts";
 import { signerOf } from "./presign";
-import { PROMPT_IN_FILE, type PromptText, promptKey, promptText, type Texts, turnPromptKey } from "./prompts.ts";
+import {
+  PROMPT_IN_FILE,
+  type PromptText,
+  promptKey,
+  promptText,
+  putPrompt,
+  type StoredPrompt,
+  type Texts,
+  turnPromptKey,
+} from "./prompts.ts";
 import {
   keepRefusedWake,
   noticeCompleted,
@@ -1030,7 +1039,11 @@ const LINED_START = {
   failureDetail: "this session waits in the line of its host, and starts there once the control plane reads that line",
 } as const;
 
-export type Lined = LineTurn & { prompt: string; goal?: string | undefined };
+export type Lined = LineTurn & { prompt: string; goal?: string | undefined; column?: Partial<PromptText> };
+type WrittenPrompt = { text: PromptText & { lastEventId?: number }; column: Partial<PromptText> };
+
+const noticed = (prompt: string, notice: string | null): string =>
+  notice === null ? prompt : `${prompt}\n\n${notice}`;
 
 const calledModelOf = (model: string): RunModel => ({ model, model_source: "Call" });
 
@@ -1475,7 +1488,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private leaveLine(lined: Lined, hostId: string, boxId: string): TurnRow {
-    const { turnId, sessionId, sender, createdAt, prompt, goal, model } = lined;
+    const { turnId, sessionId, sender, createdAt, model } = lined;
+    const { prompt, goal } = { ...lined, ...lined.column };
     this.line.take([turnId]);
     const send = { prompt, ...(goal === undefined ? {} : { goal }), ...(model === "" ? {} : { model }) };
     return this.newTurn(this.records.presentSession(sessionId), hostId, boxId, send, createdAt, sender, turnId);
@@ -2984,7 +2998,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): TurnRow {
     const { sessionId } = session;
     const notice = downConnectorNotice(connectorUses(this.ctx.storage, session.details.connectorIds));
-    const prompt = notice === null ? send.prompt : `${send.prompt}\n\n${notice}`;
+    const prompt = send.prompt === "" ? "" : noticed(send.prompt, notice);
     if (send.model !== undefined)
       this.records.updateSession(sessionId, { model: send.model, details: { modelSource: "Call" } });
     this.records.updateSession(sessionId, { details: { resend: undefined, stoppedByPerson: false } });
@@ -5150,7 +5164,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     if (given.stored !== null) return given.stored;
     const waiting = this.queuedTurn(tenantId, turn.turnId) ?? this.presentTurn(tenantId, turn.turnId);
-    return { kind: "Sent", turn: { ...waiting, prompt: send.prompt } };
+    return { kind: "Sent", turn: { ...waiting, prompt: send.prompt, goal: send.goal } };
   }
 
   protected async turnReadyOn(tenantId: string, hostId: string, ready: TurnReady): Promise<void> {
@@ -5158,7 +5172,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     this.unansweredReadies.delete(sessionId);
     const turnIds = waiting.map(({ turnId }) => turnId);
     await this.line.stored(turnIds);
-    this.storePrompts(waiting);
+    await this.storePrompts(waiting);
     const [turnId] = turnIds;
     if (turnId === undefined) throw new Error(`host ${hostId} asked for no turn of session ${sessionId}`);
     if (this.line.turn(turnId)?.hostId === hostId && !(await this.takeFromLine(tenantId, hostId, turnId, ready))) {
@@ -5200,14 +5214,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const host = await this.hostName(tenantId, hostId);
     const from =
       found.host_id === "" ? host : ((await hostOf(this.env.DB, tenantId, found.host_id))?.name ?? "removed");
-    const texts = await this.textsOf(sessionId);
+    const read = await this.textsOf(sessionId);
+    const written = await this.writeWaiting(found, waiting, read);
+    const texts = new Map([...read, ...[...written].map(([each, { text }]) => [each, text] as const)]);
     const now = Date.now();
     const left = this.records.transaction((): Placed | false | null => {
-      const lined = waiting.flatMap(({ turnId: each, prompt, goal }): Lined[] => {
-        const turn = this.line.turn(each);
-        return turn === null ? [] : [{ ...turn, prompt, goal }];
-      });
-      const [head, ...rest] = lined;
+      const [head, ...rest] = this.linedOf(waiting, written);
       const start = this.queuedStartRow("session_id", sessionId);
       const session = this.sessionOrStart(sessionId);
       if (session === null || head?.turnId !== turnId) return null;
@@ -5241,7 +5253,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         durableDb(this.ctx.storage, tenantSchema).delete(queuedStarts).where(eq(queuedStarts.turnId, turnId)).run();
         this.line.take([turnId]);
         const { input } = start.start;
-        const prompted = { ...start.start, input: { ...input, start: { ...input.start, prompt: head.prompt } } };
+        const { prompt } = { ...head, ...head.column };
+        const prompted = { ...start.start, input: { ...input, start: { ...input.start, prompt } } };
         this.insertStart({ ...moved, ...runs }, turnId, prompted);
         this.fold(session.harness, this.markOffered(turnId), true, texts, rest);
         const started = this.records.presentSession(sessionId);
@@ -5256,6 +5269,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }
       return warm || isCold(session.state) ? null : session;
     });
+    this.dropUnowned(waiting);
     if (left === false) return false;
     if (this.records.session(sessionId) !== null) await this.discardLeftDisk(sessionId, hostId);
     if (left !== null) await this.discardBox(sessionId, left.host_id, left.box_id);
@@ -5326,14 +5340,64 @@ export abstract class TenantSessions extends DurableObject<Env> {
     this.appendTurnFailed(sessionId, turnId, reason, detail, now, false);
   }
 
-  private storePrompts(waiting: TurnReady["waiting"]): void {
+  protected waitingText(connectorIds: string[], { prompt, goal }: Lined, _texts: Texts): WrittenPrompt["text"] {
+    return { prompt: noticed(prompt, downConnectorNotice(connectorUses(this.ctx.storage, connectorIds))), goal };
+  }
+
+  private linedOf(waiting: TurnReady["waiting"], written?: ReadonlyMap<string, WrittenPrompt>): Lined[] {
+    return waiting.flatMap(({ turnId, prompt, goal }) => {
+      const turn = this.line.turn(turnId);
+      return turn === null ? [] : [{ ...turn, prompt, goal, column: written?.get(turnId)?.column }];
+    });
+  }
+
+  private async writeWaiting(
+    { session_id: sessionId, persona_id: personaId }: SessionRow,
+    waiting: TurnReady["waiting"],
+    texts: Texts,
+  ): Promise<Map<string, WrittenPrompt>> {
+    const session = this.records.session(sessionId);
+    const connectorIds = session?.details.connectorIds ?? personaConnectorIds(this.ctx.storage, personaId);
+    const written = this.linedOf(waiting).map(async (lined) => {
+      const text = this.waitingText(connectorIds, lined, texts);
+      return [lined.turnId, { text, column: await this.putTurn(lined.turnId, text) }] as const;
+    });
+    return new Map(await Promise.all(written));
+  }
+
+  private putTurn(turnId: string, text: PromptText): Promise<Partial<PromptText>> {
+    return putPrompt(this.env.STORE, turnPromptKey(this.tenantName(), turnId), text);
+  }
+
+  protected async writePrompt(ownerId: string, text: PromptText): Promise<StoredPrompt> {
+    const promptId = newId();
+    const column = await putPrompt(this.env.STORE, promptKey(this.tenantName(), ownerId, promptId), text);
+    return { ...text, ...column, promptId };
+  }
+
+  private dropUnowned(waiting: TurnReady["waiting"]): void {
+    const unowned = waiting.filter(
+      ({ turnId }) => this.records.turn(turnId) === null && this.queuedOwner(turnId) === null,
+    );
+    this.dropPrompts(unowned.map(({ turnId }) => turnPromptKey(this.tenantName(), turnId)));
+  }
+
+  private promptOwed(turnId: string): boolean {
+    if (this.line.turn(turnId) !== null) return false;
+    return this.records.turn(turnId)?.prompt.startsWith(PROMPT_ON_HOST) ?? this.queuedOwner(turnId) !== null;
+  }
+
+  private async storePrompts(waiting: TurnReady["waiting"]): Promise<void> {
     const { queuedStarts, queuedStartSends } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
+    const ended = waiting.filter(({ turnId }) => this.promptOwed(turnId));
+    const written = await Promise.all(
+      ended.map(async (each) => ({ ...each, ...(await this.putTurn(each.turnId, each)) })),
+    );
+    this.dropUnowned(ended);
     this.records.transaction(() => {
-      for (const { turnId, prompt, goal } of waiting) {
-        if (this.line.turn(turnId) !== null) continue;
-        if (this.records.turn(turnId)?.prompt.startsWith(PROMPT_ON_HOST))
-          this.records.updateTurn(turnId, { prompt, details: { goal } });
+      for (const { turnId, prompt, goal } of written) {
+        if (this.records.turn(turnId) !== null) this.records.updateTurn(turnId, { prompt, details: { goal } });
         db.update(queuedStarts)
           .set({ input: query`json_set(${queuedStarts.input}, '$.input.start.prompt', ${prompt})` })
           .where(eq(queuedStarts.turnId, turnId))
@@ -5534,10 +5598,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const steerId = newId();
     if (this.keepsLine(running.host_id)) {
       const order = { type: "TurnSteer" as const, turnId, steerId, prompt };
-      const given = await this.line.give(steerId, running.host_id, order, now, () =>
-        this.storeSteer(turnId, steerId, prompt, now),
+      const storageKey = promptKey(tenantId, turnId, steerId);
+      const column = { prompt, ...(await putPrompt(this.env.STORE, storageKey, { prompt })) };
+      const given = await this.line.give(steerId, running.host_id, order, Date.now(), () =>
+        this.storeSteer(turnId, steerId, column.prompt, now),
       );
-      if (given.kind === "Taken") return { kind: "Sent", steer: given.stored };
+      if (given.kind === "Taken") return { kind: "Sent", steer: { ...given.stored, prompt } };
+      this.dropPrompts([storageKey]);
       if (given.answer.type === "OrderRefused" && given.answer.reason === "NotRunning")
         return { kind: "NotRunning", state: "Running" };
       if (given.answer.type === "OrderRefused") return { kind: "Unsupported", detail: given.answer.detail };
