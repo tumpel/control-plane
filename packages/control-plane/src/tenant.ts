@@ -32,7 +32,7 @@ import {
 import { z } from "zod";
 import { backoff, errorOf } from "./backoff.ts";
 import { turnFailureDetail } from "./bounded-detail.ts";
-import { causeOf, refusal, resendable } from "./channel/failure.ts";
+import { causeOf } from "./channel/failure.ts";
 import { diskFreeOf, SIGNED_CHANNEL_PROTOCOL, type TurnReady } from "./channel/protocol.ts";
 import {
   idOf,
@@ -1030,9 +1030,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     const { answer, next } = await serveHost(hostId, signedAt, async () => {
       const stored = await storeHostMessage({ getByName: () => this }, this.tenantName(), hostId, message).catch(
         (failure: unknown) => {
-          const error = causeOf(failure);
-          if (message.type === "TurnReady" || resendable(error, message.type)) throw error;
-          return { reply: refusal(message.type, error) };
+          throw causeOf(failure);
         },
       );
       const freed = this.freedReady(hostId);
