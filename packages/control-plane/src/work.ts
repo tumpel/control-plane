@@ -3,11 +3,15 @@ import type {
   HostDoorSchema,
   HostMessageResultSchema,
   HostReportResultSchema,
+  JudgementSchema,
+  JudgeTurnSchema,
+  JudgingFailedSchema,
   NothingToDoSchema,
   OrderUnansweredSchema,
   OutsideCallEndSchema,
   OutsideCallSchema,
   OutsideWorkSchema,
+  VerdictsSchema,
   WakeSubscriptionSchema,
   WorkMessageSchema,
 } from "@tumpel/internal";
@@ -25,6 +29,10 @@ export type SendPush = Extract<OutsideWork, { type: "SendPush" }>;
 export type OutsideCall = z.infer<typeof OutsideCallSchema>;
 export type OutsideCallEnd = z.infer<typeof OutsideCallEndSchema>;
 export type CallEnd = OutsideCallEnd["end"];
+export type JudgeTurn = z.infer<typeof JudgeTurnSchema>;
+export type Judgement = z.infer<typeof JudgementSchema>;
+export type Verdicts = z.infer<typeof VerdictsSchema>;
+export type JudgingFailed = z.infer<typeof JudgingFailedSchema>;
 export type NothingToDo = z.infer<typeof NothingToDoSchema>;
 export type HostDoor = z.infer<typeof HostDoorSchema>;
 export type HostReportResult = z.infer<typeof HostReportResultSchema>;
@@ -47,6 +55,9 @@ export interface TenantWork {
   wakeSubscription(work: WakeSubscription): Promise<void>;
   outsideCall(work: OutsideWork): Promise<OutsideCall | NothingToDo>;
   outsideCallEnded(ended: OutsideCallEnd): Promise<void>;
+  judgement(work: JudgeTurn): Promise<Judgement | NothingToDo>;
+  judged(judged: Verdicts): Promise<void>;
+  judgingFailed(failed: JudgingFailed): Promise<void>;
   due(work: DueWork, dueAt: string, lastTry: boolean): Promise<void>;
 }
 

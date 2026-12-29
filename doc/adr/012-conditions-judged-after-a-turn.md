@@ -19,7 +19,7 @@ An arbiter sends the job's prompt, its goal and the end of its transcript to a m
 ## A judge never holds back the news of a stop
 
 - The end of a turn and the mark that its verdicts are due are stored in one transaction. The verdicts and the removal of that mark are one transaction too, so a turn gets one set of verdicts.
-- A judge has one attempt. Every failure becomes the verdict unsure with its cause, and the foreman looks for itself. There is no second attempt, also not after a restart of the tenant: the alarm it already has then stores unsure. Asking again would bill the arbiter again, and a judge that itself brings the tenant down would hold back the stop for ever.
+- A judge runs from the queue, outside the tenant, so a judge that breaks down never takes the tenant with it. When a condition cannot be judged, for example because its arbiter gives no answer, its verdict is unsure at once, with the cause, and the foreman looks for itself. When the judging itself breaks off, for example in a restart, the queue asks again, ten times at most. After the last time every verdict is unsure. The first verdicts that arrive count, and later ones change nothing. An arbiter can therefore bill one turn more than once, and that is the price of never leaving a foreman without a verdict.
 - A job whose turn is being judged counts as going on. When the verdicts are stored, the tenant checks whether the job is at rest, so the foreman hears the verdicts and the stop in one turn.
 - When the conditions go, for example because the job is archived, the pending verdict goes with them, and the tenant checks at once whether the job is at rest.
 - A failed turn is never judged. It wakes the foreman by itself.

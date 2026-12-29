@@ -58,6 +58,7 @@ const followInEventChannel = async (env: Env, caller: Caller, query: EventQuery)
 };
 
 const followEvents = (env: Env, caller: Caller, query: EventQuery): Promise<Response> => {
+  if (query.transcripts) return followInEventChannel(env, caller, query);
   const { tenantId } = caller;
   const afterEventId = query.afterEventId ?? null;
   return tenantApi(env.TENANT, tenantId)
@@ -67,17 +68,14 @@ const followEvents = (env: Env, caller: Caller, query: EventQuery): Promise<Resp
       events: query.event ?? [],
       sessionId: query.sessionId ?? null,
       triggerId: query.triggerId ?? null,
-      transcripts: query.transcripts ?? false,
+      transcripts: false,
     })
     .then(
       (followed) => {
-        if (followed.kind === "CursorExpired" && !query.transcripts) {
+        if (followed.kind === "CursorExpired") {
           return eventCursorExpired(afterEventId ?? 0, followed.oldestEventId);
         }
-        const cursor = followed.kind === "Followed" ? followed.lastEventId : afterEventId;
-        if (cursor === null)
-          throw new Error("the tenant reported an expired event cursor for a follow without a cursor");
-        return env.TENANT.getByName(tenantId).fetch(channelUrl(subscriptionOf(caller, query, cursor)), {
+        return env.TENANT.getByName(tenantId).fetch(channelUrl(subscriptionOf(caller, query, followed.lastEventId)), {
           headers: { upgrade: "websocket" },
         });
       },

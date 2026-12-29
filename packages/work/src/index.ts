@@ -1,10 +1,19 @@
-import { WorkMessageSchema } from "@tumpel/internal";
+import { JudgingFailedSchema, WorkMessageSchema } from "@tumpel/internal";
 import { backoff, errorOf } from "../../control-plane/src/backoff.ts";
+import { boundedTo } from "../../control-plane/src/bounded-detail.ts";
 import { within } from "../../control-plane/src/within.ts";
-import { type CallEnd, type OutsideCall, type TenantWork, taken, type Work } from "../../control-plane/src/work.ts";
+import {
+  type CallEnd,
+  type JudgeTurn,
+  type OutsideCall,
+  type TenantWork,
+  taken,
+  type Work,
+} from "../../control-plane/src/work.ts";
+import { type JudgeEnv, verdictsOf } from "./judge.ts";
 
-interface Env {
-  TENANT: { getByName(tenantId: string): TenantWork };
+interface Env extends JudgeEnv {
+  TENANT: { getByName(tenantId: string): TenantWork & ReturnType<JudgeEnv["TENANT"]["getByName"]> };
   TRIES: number;
 }
 
@@ -22,7 +31,24 @@ const post = async ({ url, headers, body }: OutsideCall): Promise<CallEnd> => {
   return { kind: "Answered", status: response.status };
 };
 
-const perform = async (tenant: TenantWork, workId: string, work: Work, lastTry: boolean): Promise<void> => {
+const judgeTurn = async (env: Env, tenantId: string, work: JudgeTurn, lastTry: boolean): Promise<void> => {
+  const { turnId } = work;
+  const tenant = env.TENANT.getByName(tenantId);
+  try {
+    const judgement = await within(TENANT_TIMEOUT_MS, "the tenant", tenant.judgement(work));
+    if (judgement.kind === "NothingToDo") return;
+    const verdicts = await verdictsOf(env, tenantId, turnId, judgement);
+    await within(TENANT_TIMEOUT_MS, "the tenant", tenant.judged({ turnId, verdicts }));
+  } catch (error: unknown) {
+    if (!lastTry) throw error;
+    const detail = boundedTo(JudgingFailedSchema.shape.detail.maxLength, errorOf(error).message);
+    await within(TENANT_TIMEOUT_MS, "the tenant", tenant.judgingFailed({ turnId, detail }));
+  }
+};
+
+const perform = async (env: Env, tenantId: string, workId: string, work: Work, lastTry: boolean): Promise<void> => {
+  if (work.type === "JudgeTurn") return judgeTurn(env, tenantId, work, lastTry);
+  const tenant = env.TENANT.getByName(tenantId);
   if (work.type === "WakeSubscription") return within(TENANT_TIMEOUT_MS, "the tenant", tenant.wakeSubscription(work));
   if (work.type !== "CallWebhook" && work.type !== "SendPush")
     return within(
@@ -42,7 +68,7 @@ export default {
     for (const message of messages) {
       const { workId, tenantId, work } = WorkMessageSchema.parse(message.body);
       try {
-        await perform(env.TENANT.getByName(tenantId), workId, work, message.attempts >= env.TRIES);
+        await perform(env, tenantId, workId, work, message.attempts >= env.TRIES);
         message.ack();
       } catch (error: unknown) {
         console.error(
