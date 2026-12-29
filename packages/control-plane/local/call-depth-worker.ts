@@ -31,12 +31,57 @@ const listing = (store: R2Bucket): R2Bucket =>
     },
   });
 
+type CopyStep = "Free" | "Hold" | "Held" | "Fail" | "RefuseSecondFile";
+let copyStep: CopyStep = "Free";
+let refusedDeletes = 0;
+
+const holding = (store: R2Bucket): R2Bucket =>
+  new Proxy(store, {
+    get: (target, name) => {
+      if (name === "delete")
+        return async (keys: string | string[]) => {
+          if (refusedDeletes === 0) return target.delete(keys);
+          refusedDeletes -= 1;
+          throw new Error("the store refuses");
+        };
+      if (name !== "put") return Reflect.get(target, name);
+      return async (key: string, value: Uint8Array, options?: R2PutOptions) => {
+        if (copyStep === "Hold") copyStep = "Held";
+        while (copyStep === "Held") await scheduler.wait(20);
+        if (copyStep === "RefuseSecondFile" && key.endsWith("/2.jsonl")) throw new Error("the store refuses");
+        const stored = await target.put(key, value, options);
+        if (copyStep !== "Fail") return stored;
+        copyStep = "Free";
+        throw new Error("the consumer stopped");
+      };
+    },
+  });
+
+const retriedAtOnce = (batch: MessageBatch): MessageBatch => {
+  const messages = batch.messages.map((message) => ({
+    id: message.id,
+    timestamp: message.timestamp,
+    body: message.body,
+    attempts: message.attempts,
+    ack: () => message.ack(),
+    retry: () => message.retry(),
+  }));
+  return {
+    queue: batch.queue,
+    metadata: batch.metadata,
+    messages,
+    ackAll: () => batch.ackAll(),
+    retryAll: () => batch.retryAll(),
+  };
+};
+
 export default {
   ...live,
   fetch: (request, env) => live.fetch(request, { ...env, STORE: listing(env.STORE) }),
+  queue: (batch, env) => live.queue(retriedAtOnce(batch), { ...env, STORE: holding(listing(env.STORE)) }),
 } satisfies ExportedHandler<Env>;
 
-type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Clock" | "Table" | "Judge";
+type Failure = "Depth" | "Read" | "Lookup" | "Queue" | "Archive" | "Clock" | "Table" | "Judge";
 type Told = { name: string; dueAt?: string; cron?: string; work?: WorkMessage["work"] };
 type Step = "Lookup" | "Fleet" | "Wake" | "Revoked" | "Row";
 type Reset = { messageType: string; when: "Before" | "After" };
@@ -135,6 +180,7 @@ export class Tenant extends LiveTenant {
   private failures = 0;
   private resets: Reset | null = null;
   private held: Step | null = null;
+  private copies = 0;
   private readonly arrival = Promise.withResolvers<void>();
   private readonly departure = Promise.withResolvers<void>();
 
@@ -174,6 +220,7 @@ export class Tenant extends LiveTenant {
       get:
         (queue, name) =>
         async (messages: { delaySeconds?: number }[]): Promise<unknown> => {
+          if (this.fails("Archive")) throw new Error("the queue is full");
           this.deletionDelays.push(...messages.map(({ delaySeconds }) => delaySeconds));
           return Reflect.get(queue, name).call(queue, messages);
         },
@@ -303,6 +350,27 @@ export class Tenant extends LiveTenant {
   async release(): Promise<void> {
     this.departure.resolve();
     await Promise.allSettled(this.handling);
+  }
+
+  override async oldTurnCopied(...input: Parameters<LiveTenant["oldTurnCopied"]>): Promise<void> {
+    await super.oldTurnCopied(...input);
+    if (input[0].turn !== null) this.copies += 1;
+  }
+
+  copiesEnded(): number {
+    return this.copies;
+  }
+
+  setCopyStep(step: CopyStep): void {
+    copyStep = step;
+  }
+
+  refuseDeletes(times: number): void {
+    refusedDeletes = times;
+  }
+
+  copyIsHeld(): boolean {
+    return copyStep === "Held";
   }
 
   override async judgement(...input: Parameters<LiveTenant["judgement"]>): ReturnType<LiveTenant["judgement"]> {
