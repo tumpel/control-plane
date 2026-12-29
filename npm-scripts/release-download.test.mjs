@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CHANNEL_PROTOCOL_NEWEST } from "../packages/control-plane/src/host-protocol.ts";
+import { SIGNED_CHANNEL_PROTOCOL } from "../packages/control-plane/src/host-protocol.ts";
 import { CHANNEL_WINDOW, checkedPins, supervisorRefusal } from "./release-download.mjs";
 
 const CHANNEL = { Oldest: 18, Version: 19 };
@@ -48,16 +48,13 @@ test("a pinned supervisor whose window misses this commit's channel or guest pro
   );
 });
 
-test("a pinned supervisor whose channel minimum is above the newest version the control plane negotiates is refused", () => {
-  const above = CHANNEL_PROTOCOL_NEWEST + 1;
-  assert.match(
-    supervisorRefusal(
-      { ...RELEASE, channelProtocolOldest: above, channelProtocolVersion: above },
-      CHANNEL_WINDOW,
-      GUEST,
-    ),
-    new RegExp(`speaks channel protocol ${above} to ${above}, and this commit accepts`),
-  );
+test("a pinned supervisor that does not speak the signed channel protocol is refused", () => {
+  const signed = SIGNED_CHANNEL_PROTOCOL;
+  const speaks = (channelProtocolOldest, channelProtocolVersion) =>
+    supervisorRefusal({ ...RELEASE, channelProtocolOldest, channelProtocolVersion }, CHANNEL_WINDOW, GUEST);
+  assert.equal(speaks(39, signed), undefined);
+  assert.match(speaks(39, signed - 1), new RegExp(`speaks channel protocol 39 to ${signed - 1}, and this commit`));
+  assert.match(speaks(signed + 1, signed + 1), new RegExp(`speaks channel protocol ${signed + 1} to ${signed + 1}`));
 });
 
 test("stage dev runs a supervisor or CLI release candidate, and every stage runs a stable supervisor and CLI", () => {

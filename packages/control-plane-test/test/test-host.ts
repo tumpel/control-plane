@@ -1,6 +1,8 @@
 import { generateKeyPairSync } from "node:crypto";
 import { must } from "@tumpel/control-plane-seed/client";
 import type { Run } from "@tumpel/control-plane-seed/run";
+import type { paths } from "@tumpel/supervisor-api/paths";
+import createClient from "openapi-fetch";
 import { type Channel, type Dialled, type HostLine, newLine } from "./channel.ts";
 import { dialSigned } from "./signed-host.ts";
 
@@ -22,8 +24,7 @@ export const enrolTestHost = async (run: Run, placement: "Open" | "Paused", name
   const origin = / --endpoint (\S+) /.exec(installCommand)?.[1];
   if (origin === undefined) throw new Error(`the install command names no address: ${installCommand}`);
   const { hostId } = must(
-    await run.api.POST("/v1/hosts/enrol", {
-      baseUrl: origin,
+    await createClient<paths>({ baseUrl: origin }).POST("/v1/hosts/enrol", {
       body: {
         name: `${run.prefix}${name}`,
         architecture: "Amd64",

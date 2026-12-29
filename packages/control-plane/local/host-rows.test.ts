@@ -114,7 +114,8 @@ test("a turn cost takes its basis from the credential its own host was handed, a
     samples: [{ metric: "host.load", at, value: 1, dimensions: {} }],
     turns: [],
   };
-  await Promise.all([beat(IDLE, undefined, costs), beat(IDLE, undefined, load)]);
+  await beat(IDLE, undefined, costs);
+  await beat(IDLE, undefined, load);
   assert.deepEqual(await env.TENANT_METRICS.getByName("tenant").recorded(2), [
     {
       ...costs,

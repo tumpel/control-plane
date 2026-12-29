@@ -64,7 +64,8 @@ import { absentKey, keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import { causeOf } from "./problems.ts";
 import { readPrompts } from "./prompt-answers.ts";
-import type { PromptText } from "./prompts.ts";
+import { textsInRows } from "./prompt-moves.ts";
+import { type MovePrompts, type PromptText, storePrompt } from "./prompts.ts";
 import {
   type Boot,
   closeRun,
@@ -245,6 +246,7 @@ const toPersona = (
 type SecretSetRow = typeof tenantSchema.secretSets.$inferSelect;
 
 const RESET_INTERVAL_MS = 5_000;
+const FIRST_MOVE_SECONDS = 60;
 
 export class Tenant extends TenantSmartSubscriptions implements TenantWork, TenantHosts {
   private readonly tenantDb: DurableDb<typeof tenantSchema>;
@@ -579,9 +581,9 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     try {
       await this.finish();
     } catch (error: unknown) {
-      if (!(error instanceof WorkUnsent)) throw error;
-      if (request.operation === "hostMessage") return { result: { unprocessed: error.message } };
-      console.error(`WorkUnsent: tenant ${this.tenantName()} hands it over at its next call: ${error.message}`);
+      if (error instanceof WorkUnsent && request.operation === "hostMessage")
+        return { result: { unprocessed: error.message } };
+      this.unsent(error);
     }
     if ("result" in response) await readPrompts(this.env.STORE, request.operation, response.result);
     return response;
@@ -594,6 +596,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     this.noteSchedules(this.tenantName());
     this.noteKeyReads();
     this.judgeAllDue();
+    this.work.movePrompts("", FIRST_MOVE_SECONDS);
     this.clock.handOverBy(this.env.CF_VERSION_METADATA.id);
   }
 
@@ -794,6 +797,22 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     await this.deleteSnapshotObjects(storageKey);
   }
 
+  async movePrompts({ afterTurnId }: MovePrompts): Promise<void> {
+    await this.serveWork("movePrompts", async () => {
+      const tenantId = this.tenantName();
+      const texts = textsInRows(this.tenantDb, tenantId, afterTurnId);
+      await Promise.all(texts.map(({ storageKey, text }) => storePrompt(this.env.STORE, storageKey, text)));
+      for (const { empty } of texts) empty();
+      if (texts.length > 0) this.work.movePrompts(texts.at(-1)?.turnId ?? afterTurnId);
+      else if (afterTurnId !== "") this.work.movePrompts("");
+      else
+        console.log(
+          `PromptsMoved: tenant ${tenantId} keeps every prompt of an ended turn, steer, trigger and subscription in a file`,
+        );
+      await this.work.sendMoves(this.env, tenantId);
+    });
+  }
+
   private async finish(): Promise<void> {
     const tenantId = this.tenantName();
     const sender = requestHost();
@@ -802,10 +821,16 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
     await told;
     await (sender === undefined ? this.offerDue(tenantId) : this.releaseRooms(tenantId));
     this.wakeEvents();
+    const archived = Promise.all([this.work.sendMoves(this.env, tenantId), this.sendDeletions(tenantId)]);
     await Promise.all([
       this.clock.tell(this.env.CLOCK, tenantId).finally(() => this.work.send(this.env, tenantId)),
-      this.sendDeletions(tenantId),
+      archived.catch((error: unknown) => this.unsent(error)),
     ]);
+  }
+
+  private unsent(error: unknown): void {
+    if (!(error instanceof WorkUnsent)) throw error;
+    console.error(`WorkUnsent: tenant ${this.tenantName()} hands it over at its next call: ${error.message}`);
   }
 
   private sendDeletions(tenantId: string): Promise<void> {

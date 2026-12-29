@@ -5592,7 +5592,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected async deleteTexts(tenantId: string, sessionId: string): Promise<void> {
     const { DB } = this.env;
     const owner = { tenantId, sessionId };
-    await this.deleteObjects([...(await sessionFiles(DB, owner)), ...this.promptFiles(tenantId, sessionId)]);
+    await this.deleteObjects(await sessionFiles(DB, owner));
     await forgetTranscripts(DB, owner);
   }
 
@@ -5610,6 +5610,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .where(eq(wakeTriggers.sessionId, sessionId))
         .all();
       for (const turnId of this.records.session(sessionId)?.details.openTurnIds ?? []) this.forgetFailedTries(turnId);
+      this.queueDeletions(this.promptFiles(tenantId, sessionId), now);
       this.records.deleteSession(sessionId);
       return triggered;
     });
@@ -7029,7 +7030,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     if (message.type === "TurnRepositoryCloneFailed") return this.cloneFailed(tenantId, hostId, message);
     if (message.type === "TurnFailed") return this.turnFailed(tenantId, hostId, message);
-    if (message.type === "TurnClaim" || message.type === "TurnLines")
+    if (message.type === "TurnLines")
       return refused(`host ${hostId} sent ${message.type} for turn ${message.turnId}, which the tenant does not take`);
     if (message.type === "SnapshotDone" || message.type === "SnapshotFailed") {
       return this.snapshotAnswer(tenantId, hostId, message);

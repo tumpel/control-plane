@@ -128,7 +128,6 @@ const ALLOWLIST = {
   DeviceFlow_start: DEVICE_WIRE,
   DeviceFlow_token: DEVICE_WIRE,
   health: "liveness probe of the control plane, no principal",
-  Hosts_enrol: "host channel: the supervisor trades its one-time enrolment token for the host's identity",
   Releases_cli: RELEASE_DOWNLOAD,
   Releases_supervisor: RELEASE_DOWNLOAD,
   Releases_install: "install script a person pipes to sh before the CLI exists",

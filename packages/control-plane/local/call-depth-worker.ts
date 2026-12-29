@@ -1,4 +1,5 @@
 import live, { type Env, EventChannel as LiveEventChannel, Tenant as LiveTenant } from "../src/index.ts";
+import type { ArchiveMessage } from "../src/session-archive.ts";
 import type { Clock, WorkMessage } from "../src/work.ts";
 import { heldClock } from "./held-clock.ts";
 
@@ -8,6 +9,7 @@ const FLEET_LOOKUP = 'where "hosts"."tenant_id" = ?';
 const HOST_UPDATE = 'update "hosts" set';
 const TRANSCRIPTS = "turn_transcripts";
 const ROW_INSERT = 'insert into "turn_transcripts"';
+const ROWS_DELETE = 'delete from "turn_transcripts"';
 const OVERLOADED = "D1_ERROR: D1 DB is overloaded. Requests queued for too long.";
 const READ_DEPTH_REACHED = "get: The request exceeded the maximum Workers subrequest depth. (10034)";
 
@@ -15,6 +17,7 @@ const wallClock = Date.now;
 let passed = 0;
 let releaseId = "first";
 const wakingTenants = new Set<string>();
+const movingTenants = new Set<string>();
 Date.now = () => wallClock() + passed;
 
 const listed: string[] = [];
@@ -35,9 +38,9 @@ export default {
   queue: (batch, env) => live.queue(batch, { ...env, STORE: listing(env.STORE) }),
 } satisfies ExportedHandler<Env>;
 
-type Failure = "Read" | "Queue" | "Clock" | "Table" | "Judge";
+type Failure = "Read" | "Forget" | "Archive" | "Queue" | "Clock" | "Table" | "Judge";
 type Told = { name: string; dueAt?: string; cron?: string; work?: WorkMessage["work"] };
-type Step = "Fleet" | "Revoking" | "Revoked" | "Row";
+type Step = "Fleet" | "Revoking" | "Revoked" | "Row" | "File";
 type Delivery = { metrics: unknown; stored: boolean };
 type Reset = { messageType: string; when: "Before" | "After" };
 
@@ -84,6 +87,7 @@ export class Tenant extends LiveTenant {
         if (name !== "prepare") return Reflect.get(db, name).bind(db);
         return (query: string) => {
           if (query.includes(TRANSCRIPTS) && this.fails("Table")) throw new Error(OVERLOADED);
+          if (query.startsWith(ROWS_DELETE) && this.fails("Forget")) throw new Error(OVERLOADED);
           return this.slowed(query, db.prepare(query));
         };
       },
@@ -95,6 +99,7 @@ export class Tenant extends LiveTenant {
         if (name !== "get" && name !== "put") return call;
         return async (key: string, ...input: unknown[]) => {
           if (this.refusedFiles !== null && key.includes(this.refusedFiles)) throw new Error("the store refuses");
+          if (name === "put") await this.reach("File");
           return call(key, ...input);
         };
       },
@@ -120,7 +125,13 @@ export class Tenant extends LiveTenant {
     const SESSION_ARCHIVE = new Proxy(env.SESSION_ARCHIVE, {
       get:
         (queue, name) =>
-        async (messages: { delaySeconds?: number }[]): Promise<unknown> => {
+        async (messages: { body: object; delaySeconds?: number }[]): Promise<unknown> => {
+          if (this.fails("Archive")) throw new Error("the queue is full");
+          if (messages.some(({ body }) => "work" in body)) {
+            if (movingTenants.has(String(ctx.id.name)))
+              await env.SESSION_ARCHIVE.sendBatch(messages.map(({ body }) => ({ body: body as ArchiveMessage })));
+            return;
+          }
           this.deletionDelays.push(...messages.map(({ delaySeconds }) => delaySeconds));
           const sent = this.deletesAtOnce ? messages.map((each) => ({ ...each, delaySeconds: 0 })) : messages;
           return Reflect.get(queue, name).call(queue, sent);
@@ -247,6 +258,10 @@ export class Tenant extends LiveTenant {
 
   wakeForReal(): void {
     wakingTenants.add(String(this.ctx.id.name));
+  }
+
+  moveForReal(): void {
+    movingTenants.add(String(this.ctx.id.name));
   }
 
   ringDue(): Promise<void> {

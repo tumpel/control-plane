@@ -105,6 +105,23 @@ test("a queue that took its work does not get it again when the other queue refu
   assert.deepEqual(await kindsTaken(), new Set(["WakeSubscription"]));
 });
 
+test("a host's message is taken while the archive queue refuses, and the next call hands over what waited", async (t) => {
+  const { tenant, store, channel, turnOf } = await openListeners(t, "moving");
+  const end = await completed(channel);
+  await assert.rejects(tenant().reset("later"));
+  await store(
+    "INSERT INTO snapshot_deletions (storage_key, attempts, retry_at) VALUES ('moving/prompts/gone.json', 0, 1)",
+  );
+  await tenant().failNext("Archive", Number.POSITIVE_INFINITY);
+  await channel.send(end);
+  const kinds = new Set((await tenant().takeQueued()).map(({ work }) => work.type));
+  assert.deepEqual(kinds, new Set(["CallWebhook", "SendPush", "WakeSubscription"]));
+  assert.equal((await store("SELECT storage_key FROM snapshot_deletions")).length, 1);
+  await tenant().failNext("Archive", 0);
+  await turnOf("lead");
+  assert.deepEqual(await store("SELECT storage_key FROM snapshot_deletions"), []);
+});
+
 test("the Worker wakes the session, and gives up a call that keeps failing after its last try", async (t) => {
   const { tenant, call, channel, webhookEndpointId, pushSubscriptionId } = await openListeners(t, "worker");
   const [webhook, push] = ["/webhook/worker", "/push/worker"];

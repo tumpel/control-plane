@@ -17,7 +17,6 @@ import { z } from "zod";
 
 export const CHANNEL_PATH = /^\/v1\/hosts\/(?<hostId>[^/]+)\/channel$/d;
 
-export const CHANNEL_PROTOCOL_NEWEST = 64;
 export const SIGNED_CHANNEL_PROTOCOL = 65;
 export const ANTIGRAVITY_GUEST_PROTOCOL = 17;
 export const PREBUILD_GUEST_PROTOCOL = 22;
@@ -70,7 +69,7 @@ export type ClaudeSetupBoxCode = Extract<ControlMessage, { type: "ClaudeSetupBox
 export type StoredClaudeSetupOffer = Pick<ClaudeSetupBoxOffer, "type" | "claudeSetupId" | "boxId">;
 export type StoredClaudeSetupCode = Pick<ClaudeSetupBoxCode, "type" | "claudeSetupId" | "boxId">;
 export type SentMessage =
-  | Exclude<ControlMessage, { type: "TurnOffer" | "TurnWithdrawn" | "ClaudeSetupBoxOffer" | "ClaudeSetupBoxCode" }>
+  | Exclude<ControlMessage, { type: "TurnOffer" | "ClaudeSetupBoxOffer" | "ClaudeSetupBoxCode" }>
   | StoredClaudeSetupOffer
   | StoredClaudeSetupCode;
 export type PreparedOffer =

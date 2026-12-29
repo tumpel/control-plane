@@ -4,6 +4,7 @@ import { backoff, errorOf } from "./backoff.ts";
 import { durableDb } from "./db/client.ts";
 import { snapshotDeletions } from "./db/tenant-schema.ts";
 import type { Env } from "./index";
+import { PromptMoveSchema } from "./prompts.ts";
 
 const QUEUE_BATCH_LIMIT = 100;
 
@@ -13,9 +14,12 @@ export const SnapshotDeletionMessageSchema = z.object({
 });
 export type SnapshotDeletionMessage = z.infer<typeof SnapshotDeletionMessageSchema>;
 
+const ArchiveMessageSchema = z.union([SnapshotDeletionMessageSchema, PromptMoveSchema]);
+export type ArchiveMessage = z.infer<typeof ArchiveMessageSchema>;
+
 export const queueSnapshotDeletions = async (
   storage: DurableObjectStorage,
-  queue: Queue<SnapshotDeletionMessage>,
+  queue: Queue<ArchiveMessage>,
   tenantId: string,
   now: number,
   dueBy = now,
@@ -41,19 +45,20 @@ export const queueSnapshotDeletions = async (
   }
 };
 
-export const deleteSnapshots = async (batch: MessageBatch, env: Env): Promise<void> => {
+export const takeArchiveWork = async (batch: MessageBatch, env: Env): Promise<void> => {
   for (const message of batch.messages) {
-    const deletion = SnapshotDeletionMessageSchema.parse(message.body);
-    await env.TENANT.getByName(deletion.tenantId)
-      .deleteSnapshot(deletion)
-      .then(
-        () => message.ack(),
-        (error: unknown) => {
-          console.error(
-            `deleting snapshot ${deletion.storageKey} failed on attempt ${message.attempts}, retrying: ${errorOf(error).message}`,
-          );
-          message.retry({ delaySeconds: backoff(60, message.attempts - 1) });
-        },
-      );
+    const asked = ArchiveMessageSchema.parse(message.body);
+    const tenant = env.TENANT.getByName(asked.tenantId);
+    const [does, done] =
+      "work" in asked
+        ? [`moving the prompts of tenant ${asked.tenantId}`, tenant.movePrompts(asked.work)]
+        : [`deleting snapshot ${asked.storageKey}`, tenant.deleteSnapshot(asked)];
+    await done.then(
+      () => message.ack(),
+      (error: unknown) => {
+        console.error(`${does} failed on attempt ${message.attempts}, retrying: ${errorOf(error).message}`);
+        message.retry({ delaySeconds: backoff(60, message.attempts - 1) });
+      },
+    );
   }
 };

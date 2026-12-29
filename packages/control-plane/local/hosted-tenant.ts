@@ -32,7 +32,10 @@ type LocalEnv = {
     getByName(name: string): TenantWork &
       Pick<TenantHosts, "hostListens"> & {
         handle(request: object): Promise<object>;
-        failNext(failure: "Read" | "Queue" | "Clock" | "Table" | "Judge", failures?: number): Promise<void>;
+        failNext(
+          failure: "Read" | "Forget" | "Archive" | "Queue" | "Clock" | "Table" | "Judge",
+          failures?: number,
+        ): Promise<void>;
         takeQueued(): Promise<WorkMessage[]>;
         takeListed(): Promise<string[]>;
         refuseFiles(part: string): Promise<void>;
@@ -42,10 +45,12 @@ type LocalEnv = {
         takeTold(): Promise<Told[]>;
         ringForReal(): Promise<void>;
         wakeForReal(): Promise<void>;
+        moveForReal(): Promise<void>;
+        movePrompts(work: { afterTurnId: string }): Promise<void>;
         ringDue(): Promise<void>;
         takeDeletionDelays(): Promise<(number | undefined)[]>;
         resetOn(reset: { messageType: HostMessage["type"]; when: "Before" | "After" }): Promise<void>;
-        hold(step: "Fleet" | "Revoking" | "Revoked" | "Row"): Promise<void>;
+        hold(step: "Fleet" | "Revoking" | "Revoked" | "Row" | "File"): Promise<void>;
         reached(): Promise<void>;
         release(): Promise<void>;
         reset(release?: string): Promise<void>;
@@ -58,6 +63,7 @@ type LocalEnv = {
   RELEASES: { put(key: string, value: Uint8Array): Promise<unknown>; delete(key: string): Promise<unknown> };
   STORE: {
     put(key: string, value: string): Promise<unknown>;
+    get(key: string): Promise<{ text(): Promise<string> } | null>;
     delete(key: string): Promise<void>;
     list(options: { prefix: string }): Promise<{ objects: { key: string }[] }>;
   };

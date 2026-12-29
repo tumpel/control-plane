@@ -5,10 +5,8 @@ import type { components as hostApi } from "@tumpel/supervisor-api/paths";
 export type Schemas = components["schemas"];
 export type ControlMessage = Schemas["Channel.ControlMessage"];
 export type HostMessage = Schemas["Channel.HostMessage"];
-type ControlEnvelope = Schemas["Channel.ControlEnvelope"];
-type HostEnvelope = Schemas["Channel.HostEnvelope"];
-export type Order = Extract<ControlEnvelope, { type: "Order" }>;
-type OrderAnswer = Extract<HostEnvelope, { orderId: string }>;
+export type Order = Schemas["Channel.Order"];
+type OrderAnswer = Schemas["Channel.HostEnvelope"];
 export type Pushed = ControlMessage | Order["order"];
 export type Standing = hostApi["schemas"]["Tumpel.Channel.HostStanding"];
 
@@ -24,12 +22,13 @@ export const DISK = { diskAvailableMib: 200_000, diskFloorMib: 16_384 };
 
 export type Held = { sessionIds: string[]; turnIds: string[]; claudeSetupIds?: string[] };
 
-export type Health = Pick<Extract<HostEnvelope, { type: "Heartbeat" }>, "health" | "healthDetail">;
+export type Health = Pick<hostApi["schemas"]["Tumpel.Channel.HostReport"], "health" | "healthDetail">;
 
 type WaitingTurn = Extract<HostMessage, { type: "TurnReady" }>["waiting"][number];
 
 export type HostLine = {
   answers: boolean;
+  reads: number;
   refusal?: string;
   refusesStops?: boolean;
   beforeRead?: (() => Promise<void>) | undefined;
@@ -37,10 +36,12 @@ export type HostLine = {
   boxes: Map<string, string>;
 };
 
-export const newLine = (): HostLine => ({ answers: true, turns: new Map(), boxes: new Map() });
+export const newLine = (): HostLine => ({ answers: true, reads: 0, turns: new Map(), boxes: new Map() });
 
-export const answerTo = ({ orderId, order }: Order, { turns, refusal, refusesStops }: HostLine): OrderAnswer => {
+export const answerTo = ({ orderId, order }: Order, line: HostLine): OrderAnswer => {
+  const { turns, refusal, refusesStops } = line;
   if (order.type === "LineRead") {
+    line.reads += 1;
     const waiting = order.turnIds.flatMap((turnId) => turns.get(turnId) ?? []);
     return { type: "LineTurns", orderId, waiting: waiting.map(({ sessionId: _, ...turn }) => turn) };
   }
