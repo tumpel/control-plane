@@ -6,7 +6,16 @@ import type {
   TranscriptPageSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
-import { type Compactor, type CompactPart, compactText, parsedJson, partsOf } from "./compact.ts";
+import {
+  type Compact,
+  type Compactor,
+  type CompactPart,
+  compactOf,
+  compactText,
+  isShort,
+  parsedJson,
+  type ToolOutcome,
+} from "./compact.ts";
 import {
   encodeLines,
   fromStore,
@@ -28,14 +37,23 @@ export const DEFAULT_PAGE_BYTES = 32768;
 
 type PageLine = TranscriptLine & { parts?: CompactPart[] };
 
+type PageOutcome = ToolOutcome & Pick<TranscriptLine, "turnId" | "createdAt">;
+
 export interface Page {
   lines: PageLine[];
+  outcomes: PageOutcome[];
   cursor: number;
   bytes: number;
   full: boolean;
 }
 
-export const emptyPage = (after: number): Page => ({ lines: [], cursor: after, bytes: 0, full: false });
+export const emptyPage = (after: number): Page => ({
+  lines: [],
+  outcomes: [],
+  cursor: after,
+  bytes: 0,
+  full: false,
+});
 
 type StoredFile = { lines: TranscriptLine[]; size: number };
 
@@ -106,7 +124,7 @@ export const endOf = (lines: readonly TranscriptLine[], compact: Compactor | nul
   }
   const read = lines.flatMap(({ turnId, text }) => {
     const parsed = parsedJson(text);
-    const parts = parsed.ok ? compact(parsed.value) : [];
+    const parts = parsed.ok ? compact(parsed.value).parts : [];
     return parts.length === 0 ? [] : [{ turnId, parts }];
   });
   return {
@@ -162,11 +180,18 @@ export const readEnd = async (
 };
 
 const PARTS_PER_LINE = 1000;
+const OUTCOMES_PER_PAGE = 1000;
 
-const compactLine = (line: TranscriptLine, parts: CompactPart[], withParts: boolean): PageLine | null => {
-  if (parts.length === 0) return null;
+type Kept = Pick<Page, "lines" | "outcomes">;
+
+const compactLine = (line: TranscriptLine, { parts, outcomes }: Compact, withParts: boolean): Kept => {
+  const { turnId, lineSeq, createdAt } = line;
   const kept = { ...line, text: compactText(parts) };
-  return withParts && parts.length <= PARTS_PER_LINE ? { ...kept, parts } : kept;
+  const shown = withParts ? outcomes.filter(({ callId }) => isShort(callId)) : [];
+  return {
+    lines: parts.length === 0 ? [] : [withParts && parts.length <= PARTS_PER_LINE ? { ...kept, parts } : kept],
+    outcomes: shown.map((outcome) => ({ ...outcome, lineSeq, turnId, createdAt })),
+  };
 };
 
 export const pageOf = (
@@ -178,22 +203,26 @@ export const pageOf = (
   withParts = true,
 ): Page => {
   const encoder = new TextEncoder();
-  const bytesOf = (line: PageLine): number => {
-    if (compact === null) return encodeLines([line]).byteLength;
-    return encoder.encode(line.text).byteLength;
+  const bytesOf = (kept: Kept): number => {
+    if (compact === null) return encodeLines(kept.lines).byteLength;
+    const texts = [...kept.lines.map(({ text }) => text), ...kept.outcomes.map((outcome) => JSON.stringify(outcome))];
+    return encoder.encode(texts.join("")).byteLength;
   };
   const lines = [...page.lines];
+  const outcomes = [...page.outcomes];
   let { bytes, cursor } = page;
-  const done = (full: boolean): Page => ({ lines, cursor, bytes, full });
+  const done = (full: boolean): Page => ({ lines, outcomes, cursor, bytes, full });
   for (const line of read) {
     const kept =
-      compact === null ? line : compactLine(line, partsOf(compact, line.text, parsedJson(line.text)), withParts);
-    if (kept !== null) {
-      const size = bytesOf(kept);
-      if (lines.length > 0 && bytes + size > maxBytes) return done(true);
-      bytes += size;
-      lines.push(kept);
-    }
+      compact === null
+        ? { lines: [line], outcomes: [] }
+        : compactLine(line, compactOf(compact, line.text, parsedJson(line.text)), withParts);
+    const size = bytesOf(kept);
+    const over = bytes + size > maxBytes || outcomes.length + kept.outcomes.length > OUTCOMES_PER_PAGE;
+    if (over && size > 0 && lines.length + outcomes.length > 0) return done(true);
+    bytes += size;
+    lines.push(...kept.lines);
+    outcomes.push(...kept.outcomes);
     cursor = line.lineSeq;
     if (limit !== null && lines.length >= limit) return done(true);
   }
@@ -211,26 +240,35 @@ interface CompactTranscriptLine {
 interface CompactTranscriptTurn {
   turnId: string;
   lines: CompactTranscriptLine[];
+  outcomes?: ToolOutcome[];
   startedAt: number;
   endedAt: number;
 }
 
-const byTurn = (lines: readonly PageLine[]): CompactTranscriptTurn[] => {
-  const turns: CompactTranscriptTurn[] = [];
+const firstLineOf = ({ lines, outcomes = [] }: CompactTranscriptTurn): number =>
+  Math.min(...[...lines.slice(0, 1), ...outcomes.slice(0, 1)].map(({ lineSeq }) => lineSeq));
+
+const byTurn = ({ lines, outcomes }: Kept): CompactTranscriptTurn[] => {
+  const turns = new Map<string, CompactTranscriptTurn>();
+  const turnOf = ({ turnId, createdAt }: Pick<TranscriptLine, "turnId" | "createdAt">): CompactTranscriptTurn => {
+    const turn = turns.get(turnId) ?? { turnId, lines: [], startedAt: createdAt, endedAt: createdAt };
+    turns.set(turnId, turn);
+    return turn;
+  };
   let previousAt: number | null = null;
   for (const { turnId, lineSeq, text, parts, createdAt } of lines) {
-    const last = turns.at(-1);
+    const turn = turnOf({ turnId, createdAt });
     const durationMs = previousAt === null ? 0 : createdAt - previousAt;
-    const line: CompactTranscriptLine = { lineSeq, text, parts, createdAt, durationMs };
-    if (last !== undefined && last.turnId === turnId) {
-      last.lines.push(line);
-      last.endedAt = createdAt;
-    } else {
-      turns.push({ turnId, lines: [line], startedAt: createdAt, endedAt: createdAt });
-    }
+    turn.lines.push({ lineSeq, text, parts, createdAt, durationMs });
+    turn.endedAt = createdAt;
     previousAt = createdAt;
   }
-  return turns;
+  for (const { turnId, createdAt, ...outcome } of outcomes) {
+    const turn = turnOf({ turnId, createdAt });
+    turn.outcomes ??= [];
+    turn.outcomes.push(outcome);
+  }
+  return [...turns.values()].sort((one, other) => firstLineOf(one) - firstLineOf(other));
 };
 
 export const transcriptPage = (
@@ -245,7 +283,7 @@ export const transcriptPage = (
       form: "Compact",
       sessionId,
       sessionState: cursor.sessionState,
-      turns: byTurn(page.lines),
+      turns: byTurn(page),
       cursor: page.cursor,
       finished,
     };
@@ -275,9 +313,10 @@ export const transcriptBatchFrame = (
   },
 ): z.infer<typeof TranscriptAppendedSchema> => {
   const page = emptyPage(lastLineSeq);
-  for (const { line, parts } of lines) {
-    const kept = compact ? compactLine(line, parts, true) : line;
-    if (kept !== null) page.lines.push(kept);
+  for (const { line, compacted } of lines) {
+    const kept = compact ? compactLine(line, compacted, true) : { lines: [line], outcomes: [] };
+    page.lines.push(...kept.lines);
+    page.outcomes.push(...kept.outcomes);
   }
   return {
     event: "TranscriptAppended",

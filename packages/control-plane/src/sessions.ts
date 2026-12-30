@@ -36,7 +36,7 @@ import {
 import { validate as isUuid } from "uuid";
 import { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
-import { compactorOf } from "./compact.ts";
+import { type Compactor, compactorOf } from "./compact.ts";
 import { DISCONNECTED_FIX, disconnectedDetail } from "./connector-rows.ts";
 import { credentialProblem } from "./credentials.ts";
 import { deployInProgress } from "./deploy-drain.ts";
@@ -1278,6 +1278,15 @@ export const readTranscript = async (
   withParts: boolean,
 ): Promise<Outcome<TranscriptPage>> => {
   const compact = query.compact ?? false;
+  const full = query.full ?? false;
+  if (full && !compact) {
+    return refuse(422, {
+      code: "InvalidRequest",
+      title: "A full line needs compact",
+      detail: "full reads one line of the compact form, and the request left compact out",
+      fix: "Send compact true with full, or leave full out to read the lines as the harness wrote them",
+    });
+  }
   const maxBytes = query.maxBytes ?? DEFAULT_PAGE_BYTES;
   const chunkLines = settingsOf(env).transcriptChunkLines;
   const limit = query.limit ?? (compact ? null : chunkLines);
@@ -1286,8 +1295,8 @@ export const readTranscript = async (
   const asked = { tenantId, sessionId, after: query.after ?? 0, turnId };
   const { cursor } = await tenantOf(env, caller).call("transcriptCursor", asked);
   if (cursor === null) return sessionNotFound(sessionId);
-  const compactor = compact ? compactorOf(cursor.harness) : null;
-  if (compact && compactor === null) {
+  const harnessCompactor = compact ? compactorOf(cursor.harness) : null;
+  if (compact && harnessCompactor === null) {
     return refuse(422, {
       code: "InvalidRequest",
       title: "No compact form for the harness",
@@ -1295,11 +1304,13 @@ export const readTranscript = async (
       fix: "Read the transcript without compact",
     });
   }
-  const { start, lastLineSeq } = cursor;
+  const { start } = cursor;
+  const compactor: Compactor | null = harnessCompactor && ((line) => harnessCompactor(line, full));
+  const lastLineSeq = full ? Math.min(start + 1, cursor.lastLineSeq) : cursor.lastLineSeq;
   let page = emptyPage(start);
   let left = compact ? maxBytes * COMPACT_READ_RAW_BYTES_PER_PAGE_BYTE : Number.POSITIVE_INFINITY;
   for await (const { lines, size } of filesAfter(env, { tenantId, sessionId }, turnId, start, lastLineSeq)) {
-    page = pageOf(page, lines, compactor, limit, maxBytes, withParts);
+    page = pageOf(page, lines, compactor, limit, maxBytes, withParts || full);
     left -= size;
     if (page.full || left <= 0) break;
   }
@@ -1473,7 +1484,7 @@ const sessionRoute = async (
     return query.ok ? answer(await listStopFailures(env, caller, sessionId, query.value)) : query.response;
   }
   if (action === "/transcript") {
-    const query = TranscriptQuerySchema.safeParse(queryOf(url, ["after", "limit", "maxBytes"], ["compact"]));
+    const query = TranscriptQuerySchema.safeParse(queryOf(url, ["after", "limit", "maxBytes"], ["compact", "full"]));
     if (!query.success) return invalidQuery("sessions.readTranscript", query.error);
     return answer(await readTranscript(env, caller, sessionId, query.data, withParts));
   }

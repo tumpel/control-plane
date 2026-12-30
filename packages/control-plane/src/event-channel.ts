@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import {
   acceptEventSocket,
+  answerPings,
   eventCursorExpired,
   followTranscripts,
   pendingEvents,
@@ -22,6 +23,11 @@ export const channelUrl = (subscription: Subscription): string => {
 
 export class EventChannel extends DurableObject<Env> implements EventLines {
   private delivering: Promise<void> = Promise.resolve();
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    answerPings(ctx);
+  }
 
   override async fetch(request: Request): Promise<Response> {
     const subscription = readEventSubscription(request);

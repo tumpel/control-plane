@@ -41,6 +41,7 @@ import { migrateDurableObject } from "./durable-migrate";
 import { seal, unseal } from "./envelope.ts";
 import {
   acceptEventSocket,
+  answerPings,
   deliverEvents,
   eventCursorExpired,
   readEventPages,
@@ -258,6 +259,7 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ctx = meteredState(this.ctx);
+    answerPings(this.ctx);
     this.tenantDb = durableDb(this.ctx.storage, tenantSchema);
     this.opened = this.ctx.blockConcurrencyWhile(async () => {
       const boot = await this.recoveryOpens();

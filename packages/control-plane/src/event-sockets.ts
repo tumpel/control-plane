@@ -40,6 +40,9 @@ export const eventCursorExpired = (afterEventId: number, oldestEventId: number):
     410,
   );
 
+export const answerPings = (ctx: Pick<DurableObjectState, "setWebSocketAutoResponse">): void =>
+  ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+
 export const readEventSubscription = (request: Request): Subscription => {
   if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
     throw new Error("the event channel answers WebSocket upgrades only, which the Worker sends");
