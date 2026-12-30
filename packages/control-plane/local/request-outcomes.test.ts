@@ -102,6 +102,8 @@ test("the request log names every operation the Worker serves by its published p
   }
   assert.deepEqual(wrong, [
     "POST /v1/connector-webhooks/{tenantId}/{connectorId}: Unrouted 404",
+    "PUT /v1/sessions/{sessionId}/title: Unrouted 404",
+    "PUT /v1/subscriptions/{subscriptionId}/report: Unrouted 404",
     "POST /v1/tools: Unrouted 404",
     "GET /v1/tools: Unrouted 404",
     "GET /v1/tools/{toolId}: Unrouted 404",
