@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Compactor, compactorOf, compactText, parsedJson, partsOf } from "./compact.ts";
-import { emptyPage, endOf, pageOf, type TranscriptLine, transcriptBatchFrame } from "./transcript.ts";
+import { type Compactor, compactOf, compactorOf, compactText, parsedJson } from "./compact.ts";
+import { emptyPage, endOf, pageOf, type TranscriptLine, transcriptBatchFrame, transcriptPage } from "./transcript.ts";
 
 const line = (lineSeq: number, text: string): TranscriptLine => ({
   sessionId: "ses_1",
@@ -37,7 +37,7 @@ const SAMPLE = [
 
 test("compact keeps assistant text, shortens a tool call to its name and first argument, and drops tool results", () => {
   assert.deepEqual(
-    SAMPLE.map((text) => compactText(claudeCode()(JSON.parse(text)))),
+    SAMPLE.map((text) => compactText(claudeCode()(JSON.parse(text)).parts)),
     [
       "",
       "Reading the config.",
@@ -63,7 +63,13 @@ test("a compact page drops lines without ending early, and its cursor passes the
   );
   assert.deepEqual(page.lines[2]?.parts, [
     { kind: "Text", text: "Now the build." },
-    { kind: "ToolCall", tool: "Bash", argument: `npm run build ${"x".repeat(400 - "npm run build ".length)}…` },
+    {
+      kind: "ToolCall",
+      callId: "t2",
+      tool: "Bash",
+      argument: `npm run build ${"x".repeat(400 - "npm run build ".length)}…`,
+      argumentName: "command",
+    },
   ]);
   assert.equal(page.cursor, 6);
 });
@@ -88,7 +94,9 @@ test("a compact cut leaves the dropped lines before the cut line behind the curs
 });
 
 test("a page carries parts only when asked, and a line over 1,000 parts returns its text alone", () => {
-  const lines = [1, 2].map((lineSeq) => line(lineSeq, assistant({ type: "tool_use", name: "Read", input: {} })));
+  const lines = [1, 2].map((lineSeq) =>
+    line(lineSeq, assistant({ type: "tool_use", id: "t1", name: "Read", input: {} })),
+  );
   assert.deepEqual(
     pageOf(emptyPage(0), lines, claudeCode(), null, 100, false).lines.map(({ text, parts }) => ({ text, parts })),
     [
@@ -123,7 +131,7 @@ test("a line that is not JSON is a short report in a compact page and in a live 
   assert.equal(page.cursor, 4);
 
   const frame = transcriptBatchFrame(
-    lines.map((sent) => ({ line: sent, parts: partsOf(claudeCode(), sent.text, parsedJson(sent.text)) })),
+    lines.map((sent) => ({ line: sent, compacted: compactOf(claudeCode(), sent.text, parsedJson(sent.text)) })),
     true,
     { sessionId: "ses_1", turnId: "trn_1", after: 0, lastLineSeq: 4 },
   );
@@ -135,6 +143,38 @@ test("a line that is not JSON is a short report in a compact page and in a live 
   assert.equal(frame.page.cursor, 4);
 });
 
+const result = (tool_use_id: string, content: string, is_error = false): string =>
+  JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id, content, is_error }] } });
+
+test("a compact page gives each turn its outcomes, also a turn without a line, and MCP reads none", () => {
+  const lines = [
+    { ...line(4, result("t1", "ok")), turnId: "trn_1" },
+    { ...line(5, assistant({ type: "text", text: "Next" })), turnId: "trn_2" },
+    { ...line(6, result("t2", "exit 1", true)), turnId: "trn_2" },
+    { ...line(7, result("x".repeat(257), "ok")), turnId: "trn_2" },
+  ];
+  const turns = (withParts: boolean) => {
+    const page = pageOf(emptyPage(3), lines, claudeCode(), null, 32768, withParts);
+    assert.equal(page.cursor, 7);
+    const compact = transcriptPage(page, true, { sessionState: "Idle", lastLineSeq: 7, inFlight: false }, "ses_1");
+    assert.ok(compact.form === "Compact");
+    return compact.turns.map((turn) => [turn.turnId, turn.lines.map(({ text }) => text), turn.outcomes]);
+  };
+  assert.deepEqual(turns(true), [
+    ["trn_1", [], [{ callId: "t1", failed: false, isCut: true, lineSeq: 4 }]],
+    ["trn_2", ["Next"], [{ callId: "t2", failed: true, text: "exit 1", isCut: false, lineSeq: 6 }]],
+  ]);
+  assert.deepEqual(turns(false), [["trn_2", ["Next"], undefined]]);
+});
+
+test("a compact page ends at the byte cap or at 1,000 outcomes, and the next one starts with the outcome left over", () => {
+  const lines = Array.from({ length: 1001 }, (_, at) => line(at + 1, result("t1", "ok")));
+  const small = pageOf(emptyPage(0), lines, claudeCode(), null, 200);
+  assert.deepEqual([small.outcomes.length, small.cursor, small.full], [3, 3, true]);
+  const large = pageOf(emptyPage(0), lines, claudeCode(), null, 1048576);
+  assert.deepEqual([large.outcomes.length, large.cursor, large.full], [1000, 1000, true]);
+});
+
 test("a compact page without a limit keeps every line up to the byte cap", () => {
   const lines = Array.from({ length: 1500 }, (_, index) => line(index + 1, assistant({ type: "text", text: "x" })));
   const page = pageOf(emptyPage(0), lines, claudeCode(), null, 1048576);
@@ -144,7 +184,7 @@ test("a compact page without a limit keeps every line up to the byte cap", () =>
 
 test("the end of a transcript holds the text after the last tool call of the turn as its last answer", () => {
   const said = (turnId: string, lineSeq: number, text: string) => ({ ...line(lineSeq, text), turnId });
-  const call = assistant({ type: "tool_use", name: "Bash", input: { command: "npm test" } });
+  const call = assistant({ type: "tool_use", id: "t1", name: "Bash", input: { command: "npm test" } });
   const lines = [
     said("trn_1", 1, assistant({ type: "text", text: "PR #1 is open" })),
     said("trn_2", 2, assistant({ type: "text", text: "Running the tests" })),

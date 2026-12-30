@@ -37,7 +37,7 @@ export const DEFAULT_PAGE_BYTES = 32768;
 
 type PageLine = TranscriptLine & { parts?: CompactPart[] };
 
-type PageOutcome = ToolOutcome & Pick<TranscriptLine, "turnId" | "createdAt">;
+type PageOutcome = Pick<TranscriptLine, "turnId" | "createdAt"> & { outcome: ToolOutcome };
 
 export interface Page {
   lines: PageLine[];
@@ -190,7 +190,7 @@ const compactLine = (line: TranscriptLine, { parts, outcomes }: Compact, withPar
   const shown = withParts ? outcomes.filter(({ callId }) => isShort(callId)) : [];
   return {
     lines: parts.length === 0 ? [] : [withParts && parts.length <= PARTS_PER_LINE ? { ...kept, parts } : kept],
-    outcomes: shown.map((outcome) => ({ ...outcome, lineSeq, turnId, createdAt })),
+    outcomes: shown.map((outcome) => ({ turnId, createdAt, outcome: { ...outcome, lineSeq } })),
   };
 };
 
@@ -205,7 +205,10 @@ export const pageOf = (
   const encoder = new TextEncoder();
   const bytesOf = (kept: Kept): number => {
     if (compact === null) return encodeLines(kept.lines).byteLength;
-    const texts = [...kept.lines.map(({ text }) => text), ...kept.outcomes.map((outcome) => JSON.stringify(outcome))];
+    const texts = [
+      ...kept.lines.map(({ text }) => text),
+      ...kept.outcomes.map(({ outcome }) => JSON.stringify(outcome)),
+    ];
     return encoder.encode(texts.join("")).byteLength;
   };
   const lines = [...page.lines];
@@ -263,7 +266,7 @@ const byTurn = ({ lines, outcomes }: Kept): CompactTranscriptTurn[] => {
     turn.endedAt = createdAt;
     previousAt = createdAt;
   }
-  for (const { turnId, createdAt, ...outcome } of outcomes) {
+  for (const { turnId, createdAt, outcome } of outcomes) {
     const turn = turnOf({ turnId, createdAt });
     turn.outcomes ??= [];
     turn.outcomes.push(outcome);

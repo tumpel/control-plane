@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
+import { DialSocket } from "../../control-plane-test/test/channel.ts";
 import { goTurn } from "../../control-plane-test/test/turns.ts";
-import { env, harness, personToken, RESULT, requestsWith } from "./hosted-tenant.ts";
+import { apiOrigin, env, harness, personToken, RESULT, requestsWith } from "./hosted-tenant.ts";
 import { type Appended, follow, openSigned, storeSnapshot } from "./signed-tenant.ts";
 
 after(() => harness.close());
@@ -122,4 +123,25 @@ test("lines of a turn that is not the host's, that has ended or that miss a batc
   await assert.rejects(host.send(next), /messages got 422.*which is not offered to it/);
   const [, files] = await storedOf(turnId);
   assert.deepEqual([files, followed.appended.length], [before[1], 1]);
+});
+
+test("a live connection answers a ping with a pong and goes on, with or without transcripts", async (t) => {
+  await openSigned("pinged");
+  const headers = { authorization: `Bearer ${await personToken("pinged")}` };
+  for (const query of ["", "?transcripts=true"]) {
+    const socket = new DialSocket(new URL(`/v1/events${query}`, apiOrigin.replace(/^http/, "ws")), { headers });
+    t.after(() => socket.close());
+    const heard: string[] = [];
+    const twice = Promise.withResolvers<void>();
+    socket.addEventListener("close", ({ reason }) => twice.reject(new Error(`closed: ${reason}`)));
+    socket.addEventListener("message", ({ data }) => {
+      if (String(data) !== "pong") return;
+      heard.push(String(data));
+      if (heard.length === 1) socket.send("ping");
+      if (heard.length === 2) twice.resolve();
+    });
+    await new Promise((resolve) => socket.addEventListener("open", resolve));
+    socket.send("ping");
+    await twice.promise;
+  }
 });

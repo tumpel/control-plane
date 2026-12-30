@@ -108,6 +108,7 @@ const DISCOVERY = "OAuth and OpenID discovery document a client reads before it 
 const DEVICE_WIRE = "device-code wire the CLI signs in with before it holds a token";
 const RELEASE_DOWNLOAD = "release download the installer and the supervisor fetch without sign-in";
 const DELIVERY_CHANNEL = "delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19";
+const NEXT_TASK = "titles and work reports of tumpel/dashboard#235: served from task 27";
 const TOOLS_LATER = "tool management of #236: served from task 4, CLI in task 7";
 
 const ALLOWLIST = {
@@ -153,6 +154,8 @@ const ALLOWLIST = {
   Tools_list: TOOLS_LATER,
   Tools_listVersions: TOOLS_LATER,
   Tools_patch: TOOLS_LATER,
+  Sessions_setTitle: NEXT_TASK,
+  Subscriptions_report: NEXT_TASK,
 };
 
 const CLI_ONLY = {

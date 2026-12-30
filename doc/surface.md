@@ -231,3 +231,5 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `Tools_list`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_listVersions`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_patch`: tool management of #236: served from task 4, CLI in task 7.
+- `Sessions_setTitle`: titles and work reports of tumpel/dashboard#235: served from task 27.
+- `Subscriptions_report`: titles and work reports of tumpel/dashboard#235: served from task 27.
