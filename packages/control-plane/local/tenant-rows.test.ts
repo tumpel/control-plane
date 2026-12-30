@@ -336,15 +336,17 @@ test("a list without its total reads the open sessions and its page, and answers
   assert.ok(read <= 200 && all > ARCHIVED, `a list without its total read ${read} rows, with it ${all}`);
 });
 
-test("a list without its total reads no archived session for another state, and one page of them by creation time or name", async () => {
+test("a list without its total reads no archived session for another state or without the archived ones, and one page of them by creation time or name", async () => {
   for (const filter of [
     { state: "Idle" },
+    { archived: false },
+    { archived: false, withTotal: true },
     { order: "CreatedAscending" },
     { order: "CreatedDescending" },
     { order: "NameAscending" },
     { order: "NameDescending" },
   ]) {
-    await call("listSessions", { filter: { ...filter, limit: 20, withTotal: false } });
+    await call("listSessions", { filter: { limit: 20, withTotal: false, ...filter } });
     const { read } = await rowsOf("listSessions");
     assert.ok(read > 0 && read <= 250, `a list by ${JSON.stringify(filter)} read ${read} rows`);
   }

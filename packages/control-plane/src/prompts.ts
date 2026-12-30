@@ -1,12 +1,16 @@
 import type { R2Bucket } from "@cloudflare/workers-types/index.ts";
 import { z } from "zod";
+import type { DeliveredEvent } from "./tenant-records.ts";
 import { within } from "./within.ts";
 
 const PromptTextSchema = z.object({ prompt: z.string(), goal: z.string().optional() });
 
 export type PromptText = z.infer<typeof PromptTextSchema>;
 export type StoredPrompt = PromptText & { promptId: string };
-export type Texts = ReadonlyMap<string, PromptText & { lastEventId?: number }>;
+type NoDelivery = { lastEventId?: undefined };
+type WrittenDelivery = { lastEventId: number; events: DeliveredEvent[] };
+export type WrittenText = PromptText & (NoDelivery | WrittenDelivery);
+export type Texts = ReadonlyMap<string, WrittenText>;
 export type Shown = PromptText & { promptFile?: string };
 
 export const PromptMoveSchema = z.object({

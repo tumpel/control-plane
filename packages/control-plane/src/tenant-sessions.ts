@@ -206,6 +206,7 @@ import {
   shownText,
   type Texts,
   turnPromptKey,
+  type WrittenText,
 } from "./prompts.ts";
 import {
   keepRefusedWake,
@@ -276,6 +277,8 @@ import { type HostLink, online, requestSignedAt, SignedHost } from "./tenant-hos
 import { type Given, HostLine, type LineTurn, PROMPT_ON_HOST, type Question } from "./tenant-line.ts";
 import {
   bootOf,
+  type DeliveredEvent,
+  deliveredEventsOf,
   emptySessionDetails,
   emptyTurnDetails,
   type FailedSnapshot,
@@ -572,6 +575,7 @@ export type TurnRow = {
   cost_basis: string;
   cost_micro_usd: number;
   reserved_mib: number | undefined;
+  delivered_events: DeliveredEvent[];
   details: TurnDetails;
 };
 
@@ -665,6 +669,7 @@ const toTurnRow = (turn: TurnRecord, offering = false): TurnRow => ({
   cost_basis: turn.costBasis,
   cost_micro_usd: turn.costMicroUsd,
   reserved_mib: reservedMibOf(turn),
+  delivered_events: deliveredEventsOf(turn),
   details: turn.details,
 });
 
@@ -863,6 +868,9 @@ const senderOf = (
   return startedByOf(session);
 };
 
+const withEvents = (sender: TurnSender | undefined, events: DeliveredEvent[]): TurnSender | undefined =>
+  sender?.kind === "Subscription" && events.length > 0 ? { ...sender, events } : sender;
+
 const toTurn = (
   tenantId: string,
   row: TurnRow,
@@ -876,7 +884,7 @@ const toTurn = (
     tenantId,
     sessionId: row.session_id,
     boxId: row.box_id,
-    sender: senderOf(row.details, session),
+    sender: withEvents(senderOf(row.details, session), row.delivered_events),
     ...text,
     ...(row.goal === null ? {} : { goal: row.goal }),
     ...turnState(row, stale),
@@ -987,7 +995,7 @@ const LINED_START = {
 } as const;
 
 export type Lined = LineTurn & { prompt: string; goal?: string | undefined; column?: Partial<PromptText> };
-type WrittenPrompt = { text: PromptText & { lastEventId?: number }; column: Partial<PromptText> };
+type WrittenPrompt = { text: WrittenText; column: Partial<PromptText> };
 
 const noticed = (prompt: string, notice: string | null): string =>
   notice === null ? prompt : `${prompt}\n\n${notice}`;
@@ -6016,7 +6024,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         : seek(query`(${queuedColumn}, ${queuedStarts.sessionId})`, query`(${cursorKey}, ${cursor[2]})`);
 
     const db = durableDb(this.ctx.storage, tenantSchema);
-    const state = filter.state;
+    const { state, archived } = filter;
     const host = filter.hostId;
     const lastTurn = filter.lastTurnBefore;
     const trigger = filter.triggerId;
@@ -6042,6 +6050,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         [details.name, details.issue?.title].some((held) => held?.toLowerCase().includes(text));
       return (
         (state === undefined || shown === state) &&
+        (archived === undefined || (session.state === "Archived") === archived) &&
         (host === undefined || session.hostId === host) &&
         (lastTurn === undefined || this.presentTurnRow(session.lastTurnId).updated_at <= lastTurn) &&
         (filter.tags ?? []).every((tag) => details.tags.includes(tag)) &&
@@ -6069,7 +6078,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
     const closedWhere = and(
       query`${sessionRecords.isOpen} = 0`,
-      state === undefined || state === "Archived" ? undefined : none,
+      archived !== false && (state === undefined || state === "Archived") ? undefined : none,
       host === undefined ? undefined : eq(sessionRecords.hostId, host),
       lastTurn === undefined ? undefined : lte(sessionRecords.lastTurnAt, lastTurn),
       ...tagged,
@@ -6082,7 +6091,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       harness === undefined ? undefined : eq(sessionRecords.harness, harness),
       search === undefined ? undefined : titledIn(search),
     );
-    const includeQueued = host === undefined && (state === undefined || state === "Queued");
+    const includeQueued = host === undefined && archived !== true && (state === undefined || state === "Queued");
     const queuedTags = db
       .select({ value: query<string>`value` })
       .from(query`json_each(${queuedStarts.input}, '$.tags')`);

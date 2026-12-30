@@ -34,6 +34,8 @@ import { changedDues } from "./tenant-due.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";
 import type { LineTurn } from "./tenant-line.ts";
 import {
+  type DeliveredEvent,
+  deliveredEventsOf,
   everySubscription,
   inFlight,
   type SessionRecord,
@@ -42,6 +44,7 @@ import {
   type SubscriptionRecord,
   type TurnDetails,
   type TurnRecord,
+  toDeliveredEvents,
   toSubscriptionRecord,
 } from "./tenant-records.ts";
 import {
@@ -71,7 +74,7 @@ type Resumed = z.infer<typeof ResumeSubscriptionResultSchema>["resumed"];
 type Completed = z.infer<typeof CompleteSubscriptionResultSchema>["completed"];
 
 type Delivery = NonNullable<TurnDetails["subscription"]>;
-type SavedBatch = { kind: "Saved"; prompt: string; lastEventId: number };
+type SavedBatch = { kind: "Saved"; prompt: string; lastEventId: number; events: DeliveredEvent[] };
 
 const eventsOf = (subscriptionId: string): string => `the events of subscription ${subscriptionId}`;
 
@@ -832,7 +835,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
   ): SavedBatch | { kind: "Malformed"; cause: string } {
     const written = texts.get(turnId);
     if (written?.lastEventId !== undefined)
-      return { kind: "Saved", prompt: written.prompt, lastEventId: written.lastEventId };
+      return { kind: "Saved", prompt: written.prompt, lastEventId: written.lastEventId, events: written.events };
     const tenantId = this.ctx.id.name;
     if (tenantId === undefined) throw new Error("the tenant Durable Object composes a delivery turn but has no name");
     const { failedDeliveryTurnId } = row.details;
@@ -840,9 +843,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (prompt === undefined)
       throw new Error(`subscription ${row.subscriptionId} composes a delivery before its texts were read`);
     if (failedDeliveryTurnId !== undefined) {
-      const { details } = this.records.presentTurn(failedDeliveryTurnId);
-      if (details.subscription === undefined) throw new Error(`turn ${failedDeliveryTurnId} holds no events to resend`);
-      return { kind: "Saved", prompt, lastEventId: details.subscription.lastEventId };
+      const failed = this.records.presentTurn(failedDeliveryTurnId);
+      const { subscription } = failed.details;
+      if (subscription === undefined) throw new Error(`turn ${failedDeliveryTurnId} holds no events to resend`);
+      return { kind: "Saved", prompt, lastEventId: subscription.lastEventId, events: deliveredEventsOf(failed) };
     }
     const active = this.activeSubscriptions();
     const events: StoredEvent[] = [];
@@ -857,6 +861,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       kind: "Saved",
       prompt: batch?.prompt ?? plan,
       lastEventId: batch?.lastEventId ?? row.cursorEventId,
+      events: batch?.events ?? [],
     };
   }
 
@@ -867,6 +872,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const inFile = this.records.presentTurn(turnId).prompt === "";
     this.records.updateTurn(turnId, {
       prompt: inFile ? "" : batch.prompt,
+      deliveredEvents: toDeliveredEvents(batch.events),
       details: {
         subscription: { subscriptionId, composed: true, lastEventId: batch.lastEventId },
         idleWakeSubscriptionId:

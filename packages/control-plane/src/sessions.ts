@@ -804,6 +804,7 @@ export const listSessions = async (
 ): Promise<Outcome<SessionPage>> => {
   const filter: SessionFilter = { limit: query.limit };
   if (query.state !== undefined) filter.state = query.state;
+  if (query.archived !== undefined) filter.archived = query.archived;
   if (query.hostId !== undefined) filter.hostId = query.hostId;
   if (query.lastTurnBefore !== undefined) filter.lastTurnBefore = Date.parse(query.lastTurnBefore);
   if (query.tag !== undefined) filter.tags = query.tag;
@@ -1525,7 +1526,7 @@ export const handleSessions = async (
   if (pathname === "/v1/sessions") {
     const tag = url.searchParams.getAll("tag");
     const query = SessionListQueryWithLegacyFilters.safeParse({
-      ...queryOf(url, ["limit"], ["withTotal"]),
+      ...queryOf(url, ["limit"], ["withTotal", "archived"]),
       ...(tag.length > 0 ? { tag } : {}),
     });
     if (!query.success) return invalidQuery("sessions.list", query.error);

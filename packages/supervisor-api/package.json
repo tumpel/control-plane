@@ -13,8 +13,8 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261001.0",
-    "@tumpel/internal": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.113/tumpel-internal-2.0.0-rc.113.tgz",
-    "@tumpel/supervisor-api": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.113/tumpel-supervisor-api-2.0.0-rc.113.tgz",
+    "@tumpel/internal": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.114/tumpel-internal-2.0.0-rc.114.tgz",
+    "@tumpel/supervisor-api": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.114/tumpel-supervisor-api-2.0.0-rc.114.tgz",
     "@types/node": "^22.20.5",
     "typescript": "^5.9.0",
     "wrangler": "^4.150.0",

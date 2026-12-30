@@ -1,5 +1,6 @@
 import {
   BoxRetentionSchema,
+  DeliveredEventSchema,
   HostArchitectureSchema,
   RepositoryCredentialSourceSchema,
   RequestCallerSchema,
@@ -183,6 +184,7 @@ const BootSchema = z.strictObject({
 
 const NextBoxSchema = z.strictObject({ memoryMib: z.number().optional() });
 const BoxMemorySchema = z.strictObject({ reservedMib: z.number().optional() });
+const DeliveredEventsSchema = z.array(DeliveredEventSchema);
 
 export const SubscriptionDetailsSchema = z.strictObject({
   events: z.array(z.string()),
@@ -233,6 +235,7 @@ export type TurnDetails = z.infer<typeof TurnDetailsSchema>;
 export type PrebuildDetails = z.infer<typeof PrebuildDetailsSchema>;
 export type SubscriptionDetails = z.infer<typeof SubscriptionDetailsSchema>;
 export type TriggerFiring = z.infer<typeof TriggerFiringSchema>;
+export type DeliveredEvent = z.infer<typeof DeliveredEventSchema>;
 export type StoredSnapshot = z.infer<typeof StoredSnapshotSchema>;
 export type FailedSnapshot = z.infer<typeof FailedSnapshotSchema>;
 export type SnapshotRequest = z.infer<typeof SnapshotRequestSchema> & { sessionId: string; turnId: string };
@@ -378,6 +381,11 @@ export const toBoxMemory = (boxMemory: z.infer<typeof BoxMemorySchema>): string 
 
 export const reservedMibOf = ({ boxMemory }: TurnRecord): number | undefined =>
   BoxMemorySchema.parse(JSON.parse(boxMemory)).reservedMib;
+
+export const toDeliveredEvents = (events: DeliveredEvent[]): string => JSON.stringify(events);
+
+export const deliveredEventsOf = ({ deliveredEvents }: TurnRecord): DeliveredEvent[] =>
+  DeliveredEventsSchema.parse(JSON.parse(deliveredEvents));
 
 const bootedBy = (turn: TurnRecord): SessionPatch => {
   const { disk, checkoutDigest } = bootOf(turn);
@@ -1135,6 +1143,7 @@ export class TenantRecords {
         boot: toBoot({}),
         takesSteers: 0,
         boxMemory: toBoxMemory({}),
+        deliveredEvents: toDeliveredEvents([]),
         updatedAt: turn.createdAt,
       };
       this.held().turns.set(turn.turnId, { stored: null, current });

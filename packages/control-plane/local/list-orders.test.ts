@@ -102,6 +102,56 @@ test("personas order by the newest turn of an open or an archived session, unuse
   );
 });
 
+test("a crew's sessions list without the archived ones, or only those, over pages that repeat none and count their matches", async () => {
+  const { store, runTurn, start } = await openTenant("crew", ["crew-host"]);
+  const token = randomBytes(32).toString("base64url");
+  for (const statement of [
+    "INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES ('crew-owner', 'c@localhost', 1, 1)",
+    "INSERT INTO memberships (tenant_id, principal_id, role, created_at) VALUES ('crew', 'crew-owner', 'Owner', 1)",
+    `INSERT INTO devices (device_id, token_sha256, tenant_id, principal_id, name, created_at, last_used_at)
+     VALUES ('crew-device', '${await sha256Hex(token)}', 'crew', 'crew-owner', 'laptop', 1, 1)`,
+  ])
+    await env.DB.prepare(statement).run();
+  const ids = ["live-1", "live-2", "closed-1", "closed-2", "ending", "stranger"];
+  for (const id of ids) await runTurn(id, "crew-host", 1024);
+  await store(`UPDATE session_records SET details = json_set(details, '$.tags', json_array('crew:x'), '$.name', 'calm ' || substr(session_id, 1, 4))
+    WHERE session_id != 'stranger'`);
+  await store(
+    "INSERT INTO session_record_tags SELECT 'crew:x', session_id FROM session_records WHERE session_id != 'stranger'",
+  );
+  await store("UPDATE session_records SET is_open = 0, state = 'Archived' WHERE session_id LIKE 'closed-%'");
+  await store("UPDATE session_records SET state = 'Archived' WHERE session_id = 'ending'");
+  const { sessionId: queued } = await start({ tags: ["crew:x"] });
+
+  const listed = async (filter: Record<string, string>): Promise<string[]> => {
+    const found = await everyId(async (after) => {
+      const query = new URLSearchParams({
+        tag: "crew:x",
+        limit: "2",
+        ...filter,
+        ...(after === undefined ? {} : { after }),
+      });
+      const response = await harness.fetch(`/v1/sessions?${query}`, { headers: { authorization: `Bearer ${token}` } });
+      const page = (await response.json()) as {
+        items: { sessionId: string }[];
+        nextCursor: string | null;
+        total: number;
+      };
+      assert.equal(response.status, 200, JSON.stringify(page));
+      return [page.items.map(({ sessionId }) => sessionId), page.nextCursor, page.total];
+    });
+    return found.sort();
+  };
+  const open = ["live-1", "live-2", queued].sort();
+  const archived = ["closed-1", "closed-2", "ending"];
+  assert.deepEqual(await listed({ archived: "false" }), open);
+  assert.deepEqual(await listed({ archived: "true" }), archived);
+  assert.deepEqual(await listed({}), [...archived, ...open].sort());
+  assert.deepEqual(await listed({ archived: "false", state: "Archived" }), []);
+  assert.deepEqual(await listed({ archived: "true", state: "Archived" }), archived);
+  assert.deepEqual(await listed({ archived: "false", search: "calm" }), ["live-1", "live-2"]);
+});
+
 test("secret sets order by their soonest expiry as a time, sets without one last", async () => {
   const { call, store } = await openTenant("secret-sets", []);
   await store("UPDATE secret_sets SET name = 'none-1'");
