@@ -1,199 +1,181 @@
-| Field     | Value                                                                                                                              |
-| --------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| Status    | Draft                                                                                                                              |
-| Author    | Matthijs van Henten                                                                                                                |
-| Date      | 2026-12-21                                                                                                                         |
-| Reviewers | Matthijs van Henten                                                                                                                |
-| Related   | [Tenets](../adr/000-tenets.md), [ADR 010](../adr/010-bulk-data-out-of-the-database.md), [ADR 011](../adr/011-session-lifecycle.md) |
+| Field     | Value                                                                                                                  |
+| --------- | ---------------------------------------------------------------------------------------------------------------------- |
+| Status    | Draft                                                                                                                  |
+| Author    | Matthijs van Henten                                                                                                    |
+| Date      | 2026-12-21                                                                                                             |
+| Reviewers | Matthijs van Henten                                                                                                    |
+| Related   | [Tenets](../adr/000-tenets.md), [RFC System Design](RFC-System-Design.md), [RFC Supervisor API](RFC-Supervisor-API.md) |
 
 ## Status
 
-Draft, for review by Matthijs van Henten.
+Draft, for review.
 
 ## Context
 
-The control plane is a Cloudflare Worker in front of one Durable Object per tenant. Every request passes rate checks before it touches tenant data. At the edge, Workers Rate Limiting bindings count requests and writes per tenant. Webhook deliveries have their own edge limit per webhook source. Behind the edge, the Tenant Durable Object keeps one write count per tenant in a one minute window. It also checks the tenant's usage budgets of requests, rows read and rows written. Each host connection has its own frame limit. The deployment config, `TUMPEL_LIMITS`, holds the defaults and a ceiling. Tenant owners set their own limits within that ceiling.
+Rate limits find a client that misbehaves and stop it before it hurts others. Two rules hold:
+
+1. Each client has its own budget at each endpoint, as large as such a client needs there.
+2. A client that passes its budget never blocks another.
+
+Tumpel counts at four endpoints. People and agents use the control plane API and the MCP server. GitHub and connectors send deliveries to the webhook URLs. Hosts have an API of their own, for the reasons in [RFC Supervisor API](RFC-Supervisor-API.md).
 
 ## Problem statement
 
-One busy client stops every person and agent of a tenant from writing for up to a minute. The refusal comes back each minute for as long as the burst lasts. Every write limit counts the whole tenant, so the busy client shares one budget with everyone else.
-
-On 2026-12-06 from 21:41 UTC, sessions archived one by one at about four a second. They used up the tenant's budget of 120 writes a minute. The dashboard host page and MCP persona edits were then refused with 429 RateLimited.
-
-On 2026-12-21, a batch of writes on the dev tenant got this answer: "tenant 13648761-0cbe-413a-9edf-989c480ef4dd sent more than 120 writing requests in a minute; nothing of this request was written. Retry after 60 seconds, and send fewer requests a minute".
-
-That answer always says 60 seconds, even when the minute is nearly over. The edge write limit is 120 in the binding config, whatever the tenant sets. The webhook delivery rate is a constant in code.
+One client that floods takes the room of everybody who shares its budget. On one deployment, all clients of a tenant shared 120 writes a minute. That budget refused 1,914 requests in two days. Clicks in one dashboard caused 1,013 of them, and loops on the command line caused 537. Running agents lost 362 calls for a token.
 
 ## Business requirements
 
-- **BR-1 Work through a burst.** As a person or an agent at work in a tenant, I want to keep writing while another client sends a burst, so someone else's traffic never stops my work.
-- **BR-2 Own limits.** As a tenant's owner, I want to set the rates my clients run under, so they fit how my people and agents work.
-- **BR-3 Defaults in config.** As the operator of a deployment, I want every limit to start from a default in deployment config, so I change a limit without a code change.
-- **BR-4 Retry at the right time.** As a client that gets refused, I want to know which client hit the limit and when it can write again, so I retry once, at the right moment.
-- **BR-5 Bounded cost.** As a tenant owner, I want the tenant's total use capped per hour and per day, so all my clients together stay inside my budget.
+- **BR-1 Others don't stop me.** As a person, I want to keep working while another client misbehaves, so somebody else's mistake costs me no time.
+- **BR-2 Room for normal work.** As an agent, I want a budget that fits my busiest minute, so I finish my work without a refusal.
+- **BR-3 Hear of a fault.** As an operator, I want a mail when requests are refused and a log that says which client sent them, so I can fix the cause without watching a screen.
+- **BR-4 All output arrives.** As the person behind an agent, I want its full output, also after its host had to wait, so I can count on the work.
+- **BR-5 Tenants apart.** As the operator of a shared deployment, I want a limit for each tenant, so one tenant leaves room for the others.
 
 ## Proposal
 
-A rate belongs to the client that sends the requests. A quota belongs to the tenant.
+The platform in front of Tumpel counts the requests of each client at each endpoint, and refuses a client that is past its budget. On Cloudflare, the rate limiting of Workers does this. On a self-hosted setup, the Caddy proxy does it.
 
-The client of a request is the credential it signs in with: the session of an agent turn, a CLI device, an MCP sign-in grant, or a dashboard sign-in. A person in the dashboard and an agent acting for that person through MCP are two clients. Each of them gets its own rate.
+| Endpoint          | One client is                            | Why it has its own budget                         | Requests a minute |
+| ----------------- | ---------------------------------------- | ------------------------------------------------- | ----------------- |
+| Control plane API | a dashboard sign-in                      | A person sets the pace, page by page.             | 150               |
+| Control plane API | a CLI device                             | Scripts use it, and a script can loop.            | 350               |
+| Control plane API | an agent session                         | It works on its own and tests pages in a browser. | 750               |
+| Control plane API | a turn, when a call carries only that    | Its box fetches tokens and messages by itself.    | 100               |
+| MCP server        | an MCP sign-in or an agent session       | A model decides when to call.                     | 450               |
+| Webhook URLs      | a GitHub App installation or a connector | Another service sets the pace.                    | 800               |
+| Supervisor API    | a host                                   | It reports for all its sessions.                  | 500               |
+| All endpoints     | an IP, when a request names no client    | A whole office can share one.                     | 300               |
 
-Every client gets the same write rate, and the tenant picks that number. The tenant's own storage keeps the counts. One guard at the edge counts every request per tenant and client, at a ceiling the operator sets. It stops a flood before the flood reaches the tenant.
+Each tenant also has a limit of 2,000 requests a minute. It counts what its people and agents send, over both of their endpoints.
 
-Usage budgets stay tenant-wide. They cap what the tenant costs, whatever its number of clients.
-
-A refusal tells the client when its own minute ends.
-
-Every limit starts as a default in the deployment config. Tenants change their values within the ceiling.
-
-The control plane owns this work. It touches the edge guard, the Tenant Durable Object, the limits types in the protocol and the 429 answer.
-
-The cost: a tenant whose clients all write at once writes more in total each minute. Only the RowsWritten budget caps that total. In return, a burst stops only its sender.
+The count is rough, and a number changes with a deploy. In return, Tumpel stores no counts.
 
 ## Functional requirements
 
-- FR-1. When one client of a tenant is refused for its write rate, every other client of that tenant still writes in the same minute.
-- FR-2. Each client makes up to the tenant's writes per minute in each minute.
-- FR-3. A request counts as one write against its client, whatever its number of records. The rows it reads and writes count against the tenant's usage budgets.
-- FR-4. A tenant owner reads and sets writes per minute through the API and MCP. The value reads back on both. A value above the deployment ceiling is refused.
-- FR-5. A refused request gets 429 RateLimited. Its Retry-After is the number of seconds left in its client's minute. Its detail names the client and the tenant. Nothing of the request is written.
-- FR-6. A refused agent turn gets a wake at the end of its client's minute.
-- FR-7. A webhook source is its own client. Its deliveries never count against the write rate of a person or a session.
-- FR-8. Usage budgets apply per tenant, in Hour and Day windows. The built-in presets carry no Minute budget.
-- FR-9. Every request counts against a per-client request ceiling that the operator sets. A request over that ceiling is refused before it reaches tenant data.
+- FR-1. An agent session has a budget at the MCP server, besides the one at the control plane API.
+- FR-2. When a client is refused, every other client works on.
+- FR-3. When a tenant reaches its limit, every other tenant works on. So do its own hosts and webhooks.
+- FR-4. Requests that are refused for a client's budget leave the tenant limit untouched.
+- FR-5. Each refusal is a 429. It says which budget was passed and asks the client to try again after a minute.
+- FR-6. A refused host keeps its messages and sends them again.
+- FR-7. Each refused request leaves one log line with the endpoint, the tenant and the client. It never holds a token.
+- FR-8. The operator gets a mail while clients are refused.
+- FR-9. Every request counts, also a sign-up or one with a wrong credential.
 
 ## Non-functional requirements
 
-- NFR-1. Every rate limit comes from the deployment config or the tenant's limits profile. Code holds no rate as a number.
-- NFR-2. A write count lives in the Tenant Durable Object's SQLite storage. It survives an eviction of the object.
-- NFR-3. The count and the write it admits commit in the same Durable Object call.
-- NFR-4. Rate counting keeps rows of the current minute only (tenet 11).
-- NFR-5. A read writes no row to tenant storage (tenets 9 and 10).
-- NFR-6. The limits types come from the TypeSpec in the protocol, through `@tumpel/schemas` (tenet 5).
+- NFR-1. A refused request never reaches the tenant object.
+- NFR-2. Normal work gets through a full working day without a refusal.
 
 ## Operational requirements
 
-- OR-1. The operator sets the defaults and the ceiling in deployment config, and changes them with a deploy (BR-3).
-- OR-2. Tenant owners change their own rates without the operator (BR-2).
-- OR-3. The refused client is the only party told about a refusal, through its 429 answer (BR-4).
+- OR-1. The operator sets all budgets in the deploy config (BR-2).
+- OR-2. The operator finds the cause of each refusal. A budget goes up when the work turns out to be normal (BR-3).
 
 ## Out of scope
 
-- The bulk editing endpoint. This RFC states only how a bulk write counts.
-- Body size bounds. They cap the size of one request to protect Worker memory, and they are no rate.
+An exact count of what a tenant uses. The size of a request. The number of wake-up triggers, a constant in the code that counts what exists.
 
 ## Design
 
-Rates count per client. Quotas count per tenant.
+Each request first passes the budget of its client. Only then does a request of a person or an agent count for the tenant limit. (FR-4)
 
 ```mermaid
-flowchart LR
-  R[Request from a client] --> E{Edge guard<br/>per tenant and client}
-  E -- over the ceiling --> X[429 RateLimited]
-  E -- read --> Q{Tenant usage budgets<br/>Hour and Day}
-  E -- write --> D{Client's writes<br/>this minute}
-  D -- over the limit --> X
-  D --> Q
-  Q -- over budget --> U[429 UsageLimitReached]
-  Q --> S[Served]
+flowchart TB
+  R[Request] --> C{Budget of the client<br/>at this endpoint}
+  C -- used up --> X[429 RateLimited]
+  C -- person or agent --> M{Limit of<br/>the tenant}
+  C -- host or webhook --> T[Tumpel does the work]
+  M -- used up --> X
+  M -- room --> T
 ```
 
-### Client identity
+### Who the client is
 
-The control plane builds a Caller from the credential of every request. The Caller carries a client id: the session id of an agent turn, the device id of a CLI device, the grant id of an MCP grant, or the dashboard sign-in. A webhook delivery takes its webhook source as its client. This meets FR-1 and FR-7.
+The credential tells which client sends a request: a sign-in, a device, a session or a host. A GitHub delivery counts for its App installation. For a connector, the webhook URL counts. Without a valid credential, a request counts for its IP. (FR-1, FR-9)
 
-### Writes per client
+An agent sends a signed token that holds its tenant and its session. Tumpel counts from that token, before it reads the tenant object. The box of an agent also fetches connector tokens, GitHub tokens and new messages. Those calls carry only the turn, so they count for that turn. (NFR-1)
 
-The Tenant Durable Object counts writes in the `client_write_windows` table in its SQLite storage. Each write adds one to its client's row for the current minute, in the same call that serves it. When a new minute starts, its first write deletes the rows of earlier minutes. The limit for each client is `writesPerMinute` in the tenant's limits profile. The Durable Object is the one place that checks a write. This meets FR-2, FR-3 and NFR-2 to NFR-4.
+### How the tenant limit fits the second rule
 
-### Edge guard
+The budgets keep the clients of one tenant apart. The tenant limit bounds them together. An agent that floods both endpoints, with its turn, gets 1,300 requests a minute. That leaves 700 for the others. It takes more than one client that floods to reach the limit. The people and agents of that tenant then wait for the next minute. (FR-2, FR-3)
 
-The `TENANT_READ_RATE` binding counts every request, keyed by tenant and client. Its limit is `readsPerMinute` in `TUMPEL_LIMITS`, set by the operator. Reads are counted only here, because a count in the Durable Object costs a row write per read. This meets FR-9 and NFR-5.
+Hosts and webhooks stay outside the tenant limit. A host reports work that already runs, and a refused delivery is lost until somebody sends it again.
 
-### Quotas
+### How the operator hears of it
 
-The per-client rate controls bursts. So the built-in presets hold Hour and Day budgets only. The RowsWritten budget bounds what all clients of a tenant write together. This meets FR-8 and BR-5.
+The control plane and the supervisor API write a `RequestRefused` line for each refused request, with `endpoint`, `tenantId`, `clientKind` and `clientId`. (FR-7)
 
-### Webhooks and hosts
+A Cloudflare Monitor counts the new lines every 15 minutes and mails the operator when it finds one. Every budget lies above the busiest normal minute, so one refusal is reason enough. The mail gives the number of refusals, and the log line gives the client. While refusals go on, the mail comes back once a day. A flood that stops and returns can bring one sooner. A request without a client has `NoClient` as its `endpoint` and stays out of the mail, because scanners on the internet cause those. (FR-8)
 
-The `WEBHOOK_RATE` binding counts deliveries per webhook source and tenant. Its limit is the webhook delivery rate in `TUMPEL_LIMITS`. Host frames stay limited per host connection, kept in the WebSocket attachment. This meets FR-7 and NFR-1.
+### How Caddy counts the requests
 
-### Refusal
+Caddy's own download page includes the rate limit module, which the official Docker image lacks. Caddy sees a credential and not its kind, so the dashboard, the CLI and agents share one number for the whole API: 750, the highest of the three.
 
-The Durable Object takes Retry-After from the end of the client's window. A detail reads, for example: "the MCP grant `<id>` of tenant `<id>` sent more than 120 writes in a minute". A refused turn stores its wake for that same moment, as every refused turn does. This meets FR-5 and FR-6.
+Caddy sees no tenant either, so one limit of 2,000 covers all people and agents together. It goes in a second `rate_limit` handler, after the one for the client. In a single handler, refused requests still use up the shared limit.
+
+A webhook counts by its URL. A host counts by the id in its path, because each of its requests has a new signature. Everybody else counts by the credential itself, which must stay out of Caddy's log and its metrics. The setting `log_key` stays off, and so do the metrics of the module.
 
 ## Costs
 
-Each write adds one row write to `client_write_windows`. The table holds one row for each client that wrote this minute. A read adds no storage. The edge guard counts in Cloudflare's rate limiter.
+- Cloudflare counts in each of its locations separately, so a client that works from two of them gets its budget twice.
+- A new number takes 8 to 10 minutes from merge to the development deployment.
+- Nothing caps the number of database rows that a client causes.
+- A refusal can't give the exact moment to try again, so it asks for a full minute.
+- Monitors are in beta. When Cloudflare ends them, the limits and the log lines stay and the mail stops.
+- Caddy logs only the endpoint and the IP of a refused request. The operator sets up the mail in a tool of their own.
+- Caddy can't tell a made-up credential from a real one. A flood of made-up ones meets only the shared limit, and then everybody waits.
 
 ## FAQ
 
-Why no write limit for the whole tenant on top?
-: A tenant-wide rate is one budget that a single client drains. The RowsWritten budget caps the tenant's total cost.
+I got a 429. What do I do?
+: Wait a minute and send the request again. When it comes back, search your script or agent for a loop.
 
-Can one person write more by using more clients?
-: Yes. Each client has its own rate. The usage budgets bound the tenant's total.
+Can one person send more by using more clients?
+: Yes, up to the limit of the tenant.
 
-Why not count reads per client in the Durable Object?
-: Every read then costs a stored row (tenets 9 and 10). The edge guard bounds reads per client at no storage cost.
+Why is a rough count enough?
+: A loop sends far more than normal work. A rough count shows it too.
 
-Why not keep the count in memory?
-: Cloudflare evicts a Durable Object at any time, and its memory goes with it. SQLite storage keeps the count through an eviction.
+Why do reads and writes share one budget?
+: A flood shows in the number of requests, whatever they do.
 
-Does a bulk request cost one write?
-: Yes, one write against its client's rate. Its rows land in the tenant's usage budgets.
+## Appendix: How the budgets are sized
 
-Why can a tenant not set the edge guard?
-: A Workers Rate Limiting binding takes its limit from the deployment config. That guard protects the platform. The tenant's own policy is `writesPerMinute`.
+Each budget lies two thirds above the busiest minute of normal work, rounded up to the next fifty. The numbers were measured on one deployment.
 
-Why does the 429 name the client?
-: The reader learns which credential is busy. Every other client of the tenant keeps writing.
+| Client                          | Busiest minute | What it did                                 | Budget |
+| ------------------------------- | -------------- | ------------------------------------------- | ------ |
+| Dashboard sign-in               | 84             | A person opened pages.                      | 150    |
+| CLI device                      | 194            | A script tested a release.                  | 350    |
+| Agent session at the API        | 423            | It tested the dashboard in a browser.       | 750    |
+| Turn                            | 53             | Its box asked for new messages.             | 100    |
+| Agent session at the MCP server | 251            | It asked a judge for rulings.               | 450    |
+| All GitHub App installations    | 476            | GitHub sent the events of all repositories. | 800    |
+| Host                            | 291            | It sent what its agents printed.            | 500    |
 
-## Appendix: Data model draft
+One script listed the sessions 402 times in 60 seconds, which is a loop. By the clock, that was 250 in one minute and 198 in the next. A loop that short can pass the budget of 350 without a refusal.
 
-The Tenant Durable Object holds this table:
+The tenant limit holds the 1,300 of one agent that floods and the 461 of the tenant's own busiest minute, rounded up to 2,000. The 300 for an IP is a choice, because a shared IP was not measured.
 
-```sql
-CREATE TABLE client_write_windows (
-  client_id TEXT PRIMARY KEY,
-  window_start INTEGER NOT NULL,
-  writes INTEGER NOT NULL
-);
-```
+## Appendix: Alternatives considered
 
-The protocol changes the doc comment of one field and adds one field. Its name is a draft.
-
-```typespec
-model TenantLimitsProfile {
-  @doc("Requests a minute each client of the tenant may send that change its state.")
-  @minValue(1)
-  writesPerMinute: int32;
-}
-
-model ControlPlaneLimits {
-  @doc("Signed webhook deliveries a minute one webhook source may send for one tenant: binding WEBHOOK_RATE.")
-  @minValue(1)
-  webhookDeliveriesPerMinute: int32;
-}
-```
-
-The Caller in the control plane has a `clientId` field.
-
-## Appendix: Rollout
-
-1. The protocol change ships first, in a release of `@tumpel/schemas`.
-2. Next, the control plane bumps `@tumpel/schemas`, adds the table and counts writes per client. This change keys the edge guard by tenant and client, reads the webhook rate from `TUMPEL_LIMITS` and sets Retry-After per client. It drops the Minute budget from the built-in presets. The control plane then stops reading `TENANT_WRITE_RATE` and the in-memory write window.
-3. A later deploy removes the `TENANT_WRITE_RATE` binding from the deployment config.
+| Alternative                     | Why not                                                            |
+| ------------------------------- | ------------------------------------------------------------------ |
+| Cloudflare WAF rules            | They count by IP, except on the top Enterprise plan.               |
+| Cloudflare's worldwide counting | Cloudflare has it in early access, and plans it for Workers later. |
+| Cloudflare KV                   | It takes one write a second for each key.                          |
+| A Durable Object or Redis       | They count exactly, and Tumpel then has to own and run them.       |
 
 ## Appendix: Terms used
 
-| Term                  | Meaning                                                                                             |
-| --------------------- | --------------------------------------------------------------------------------------------------- |
-| Client                | The credential a request signs in with: a turn's session, a device, a grant or a dashboard sign-in. |
-| Caller                | Who sent a request, as the control plane records it.                                                |
-| Rate                  | A cap on the writes of one client in one minute.                                                    |
-| Quota                 | A usage budget of the whole tenant, per Hour or Day.                                                |
-| Ceiling               | The highest value a tenant can set, chosen by the operator.                                         |
-| Edge guard            | The Workers Rate Limiting binding that checks every request before the Durable Object.              |
-| Tenant Durable Object | The Cloudflare Durable Object that holds one tenant's data.                                         |
-| `TUMPEL_LIMITS`       | The deployment config that holds the default limits and the ceiling.                                |
+| Term           | Meaning                                                         |
+| -------------- | --------------------------------------------------------------- |
+| Endpoint       | One part of Tumpel that takes requests, such as the MCP server. |
+| Client         | One sign-in, device, session, turn, webhook source or host.     |
+| Budget         | The requests a minute that one client can send to one endpoint. |
+| Webhook source | A GitHub App installation or a connector.                       |
+| Turn           | One prompt and the agent's work on it.                          |
+| Box            | The virtual machine in which one session runs.                  |
+| Host           | A machine of a tenant that runs agent sessions.                 |
+| Tenant object  | The place that holds one tenant's data and decides about it.    |
