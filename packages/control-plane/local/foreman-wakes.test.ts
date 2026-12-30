@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { DAY, MINUTE, openCrew, PERSON } from "./foreman-crew.ts";
-import { harness } from "./hosted-tenant.ts";
+import { harness, personRequests, turnRequests } from "./hosted-tenant.ts";
 
 after(() => harness.close());
 
@@ -157,4 +157,45 @@ test("a subscription without a list keeps the default list of the moment it was 
   const builtIn = await create();
   assert.ok(builtIn.includes("QuestionAsked") && !builtIn.includes("TurnCompleted"));
   assert.deepEqual(await create(), ["TurnCompleted"]);
+});
+
+test("a foreman replaces the report of its work, a list shows how far it is, and nobody else reports", async (t) => {
+  const { tenant, call, foreman, subscriptionId, claimOffer, complete, startJob } = await openCrew(t, "reports");
+  await complete(await startJob());
+  const wake = await claimOffer();
+  assert.match(wake.prompt, /Call tumpel_subscription_report with the title of your work item and its tasks/);
+  const now = await tenant().pass(0);
+  const byForeman = await turnRequests("reports", foreman, now, wake.turnId);
+  const plan = { title: "Repair sign-in", tasks: [{ title: "Find the cause", state: "Open" }] };
+  const later = {
+    title: "Repair sign-in",
+    tasks: [
+      { title: "Find the cause", state: "Done", url: "https://github.com/a/b/pull/1" },
+      { title: "Ship it", state: "Blocked", note: "waits for a review" },
+      { title: "Tell people", state: "Open" },
+    ],
+  };
+  const path = `/v1/subscriptions/${subscriptionId}`;
+  const send = (request: typeof byForeman, report: object): Promise<Response> =>
+    request(`${path}/report`, { method: "PUT", body: JSON.stringify(report) });
+  assert.equal((await send(byForeman, plan)).status, 200);
+  const answer = await send(byForeman, later);
+  const { report } = (await answer.json()) as { report: { reportedAt: string } };
+  assert.deepEqual([answer.status, report], [200, { ...later, reportedAt: report.reportedAt }]);
+
+  const { subscriptions } = (await call("listSubscriptions", { filter: { sessionId: foreman } })) as {
+    subscriptions: object[];
+  };
+  const progress = { title: "Repair sign-in", reportedAt: report.reportedAt, total: 3, done: 1, blocked: 1 };
+  assert.deepEqual(
+    subscriptions.map((each) => ["report" in each, "progress" in each && each.progress]),
+    [[false, progress]],
+  );
+
+  const job = await startJob();
+  for (const other of [await personRequests("reports"), await turnRequests("reports", job.sessionId, now, job.turnId)])
+    assert.equal((await send(other, plan)).status, 403);
+  await call("completeSubscription", { subscriptionId, now });
+  const refused = await send(byForeman, plan);
+  assert.deepEqual([refused.status, ((await refused.json()) as { code: string }).code], [409, "SubscriptionEnded"]);
 });

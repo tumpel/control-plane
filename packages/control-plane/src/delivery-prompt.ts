@@ -46,7 +46,7 @@ export const WIDEST_REFERENCE = TurnFailureReasonSchema.options
 const eventLine = (event: TenantEvent): string => JSON.stringify(routedEvent(event));
 
 export const subscriptionPrompt = (plan: string, goal: string): string =>
-  `${plan}\n\nSubscription goal: ${goal}\nCall tumpel_subscription_complete when the goal holds. End this event turn after dispatching or handling the event; crew work continues in later event turns.`;
+  `${plan}\n\nSubscription goal: ${goal}\nCall tumpel_subscription_report with the title of your work item and its tasks when you plan them, and again when one changes. Call tumpel_subscription_complete when the goal holds. End this event turn after dispatching or handling the event; crew work continues in later event turns.`;
 
 export const deliveryPrompt = (plan: string, tenantId: string, events: StoredEvent[]): DeliveryBatch | null => {
   const parsed: TenantEvent[] = [];

@@ -180,7 +180,7 @@ const storeSessions = async (
       '1', 'model', '${hostId}', 'box-' || session_id, 4096, 20480, 0, 0, 'turn-' || session_id, '${last}', i, i, i,
       json_set('${DETAILS}', '$.newestTurnId', 'turn-' || session_id,
         '$.openTurnIds', ${isOpen === 1 ? "json_array('turn-' || session_id)" : "json_array()"},
-        '$.tags', json_array('${prefix}-crew-' || (i / 8))), '{}', '{}', '{}'
+        '$.tags', json_array('${prefix}-crew-' || (i / 8))), '{}', '{}', '{}', ''
     FROM named`);
   await store(`
     INSERT INTO session_record_tags (tag, session_id)
@@ -350,6 +350,41 @@ test("a list without its total reads no archived session for another state or wi
     const { read } = await rowsOf("listSessions");
     assert.ok(read > 0 && read <= 250, `a list by ${JSON.stringify(filter)} read ${read} rows`);
   }
+});
+
+test("a list of the failed sessions reads at most one row more for each of them than a search", async () => {
+  const failedOnes = "session_id IN (SELECT 'archived-' || value FROM json_each('[11, 12, 13, 14, 15]'))";
+  await store(`UPDATE session_records SET last_turn_state = 'Failed', title = 'broken' WHERE ${failedOnes}`);
+  await store(`UPDATE turn_records SET state = 'Failed', details = json_set(details, '$.failure',
+    json_object('reason', 'HarnessExited', 'detail', 'ended', 'failedAt', '2026-12-30T00:00:00Z', 'createdAt', 1, 'offered', json('true'))) WHERE ${failedOnes}`);
+  const list = async (filter: object): Promise<{ total: unknown; read: number }> => {
+    const { total } = await call("listSessions", { filter: { limit: 20, ...filter } });
+    return { total, read: (await rowsOf("listSessions")).read };
+  };
+  for (const withTotal of [true, false]) {
+    const searched = await list({ search: "broken", withTotal });
+    const failed = await list({ failed: true, withTotal });
+    assert.deepEqual([searched.total, failed.total], withTotal ? [5, 5] : [null, null]);
+    assert.ok(failed.read <= searched.read + 5, `failed read ${failed.read} rows, a search ${searched.read}`);
+  }
+  await store(`UPDATE session_records SET last_turn_state = 'Completed', title = '' WHERE ${failedOnes}`);
+  await store(
+    `UPDATE turn_records SET state = 'Completed', details = json_remove(details, '$.failure') WHERE ${failedOnes}`,
+  );
+});
+
+test("a report writes one row, also when it replaces one", async () => {
+  points.length = 0;
+  const subscriptionId = await subscribe("running-5", "TurnFailed", []);
+  const tasks = Array.from({ length: 50 }, (_, at) => ({ title: `Task ${at}`, state: "Open" }));
+  const written: number[] = [];
+  for (const title of ["First", "Second"]) {
+    await call("reportSubscription", { subscriptionId, report: { title, tasks }, now: Date.now() });
+    written.push((await rowsOf("reportSubscription")).written);
+  }
+  assert.deepEqual(written, [1, 1]);
+  await call("deleteSubscription", { subscriptionId, now: Date.now() });
+  points.length = 0;
 });
 
 test("a read of one session and a list read the running turn of each once", async () => {
@@ -979,7 +1014,7 @@ test("the view of a session with 1,004 turns reads the newest and equals the fir
     INSERT INTO wake_schedules
     SELECT 'schedule-' || i, iif(i > 2, 'archived-' || i, 'viewed-1'), 'schedule-' || i, 'Armed', '2030-01-01T00:00:00Z', i, i, json_object(
       'prompt', 'prompt', 'principalId', 'principal', 'personaId', 'persona', 'wakes', iif(i = 2, 'Handover', 'Session'),
-      'when', json_object('kind', 'Cron', 'expression', '0 0 1 1 *', 'timeZone', 'UTC'))
+      'when', json_object('kind', 'Cron', 'expression', '0 0 1 1 *', 'timeZone', 'UTC')), ''
     FROM n`);
   const viewed = async (sessionId: string) => {
     points.length = 0;

@@ -555,7 +555,7 @@ test("invalid schedule triggers stop the config plan", () => {
   assert.deepEqual(
     planOf(desired(config({ triggers: [schedule({ prompt: "Review {{sha}}" })] })), steady()),
     problems(
-      'trigger "bad-schedule": a Schedule has no event payload, so its prompt cannot fill sha; Write the prompt as it must be sent, without {{field}} placeholders',
+      'trigger "bad-schedule": a Schedule has no event payload, so its prompt and title cannot fill sha; Write the prompt and the title as they must be, without {{field}} placeholders',
     ),
   );
   assert.deepEqual(

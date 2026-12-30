@@ -1040,16 +1040,14 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
         this.sendRefused(caller, hosts, now),
       ),
     }),
-    stopSession: async ({ tenantId, sessionId, cancelledBy, now }) => ({
-      stopped: await this.stopSession(tenantId, sessionId, cancelledBy, now),
+    stopSession: async ({ tenantId, sessionId, cancelledBy, now, caller }) => ({
+      stopped: await this.stopSession(tenantId, sessionId, cancelledBy, now, caller),
     }),
     steerTurn: async ({ tenantId, turnId, steer, now }) => ({
       sent: await this.steerTurn(tenantId, turnId, steer.prompt, now),
     }),
     listSteers: (input) => this.listSteers(input),
-    cancelTurn: async ({ tenantId, turnId, cancelledBy, now }) => ({
-      cancelled: await this.cancelTurn(tenantId, turnId, cancelledBy, now),
-    }),
+    cancelTurn: async (input) => ({ cancelled: await this.cancelTurn(input) }),
     archiveSession: async ({ tenantId, sessionId, now }) => ({
       archived: await this.archiveSession(tenantId, sessionId, now),
     }),
@@ -1115,6 +1113,8 @@ export class Tenant extends TenantSmartSubscriptions implements TenantWork, Tena
       return { settings: subscriptionSettingsOf(this.tenantDb) };
     },
     setBulkSessionTags: (input) => this.setBulkSessionTags(input),
+    reportSubscription: (input) => ({ reported: this.reportSubscription(input) }),
+    setSessionTitle: (input) => ({ titled: this.setSessionTitle(input) }),
     patchSession: async (input) => ({ patched: await this.patchSession(input) }),
     patchSessionTags: ({ tenantId, sessionId, patch, now }) => ({
       tagged: this.patchSessionTags(tenantId, sessionId, patch, now),

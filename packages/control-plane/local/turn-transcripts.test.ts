@@ -129,6 +129,9 @@ test("a result of 1 MB adds less than 1 kB to a compact page, reads back in full
   t.after(channel.close);
   await start({}, Date.now());
   const turn = await claimTurn(channel);
+  const workOf = async (turnId: string) =>
+    (await (await request(`/v1/turns/${turnId}`, {})).json()) as { work?: { startedAt: string; endedAt: string } };
+  assert.equal((await workOf(turn.turnId)).work, undefined);
   const megabyte = "x".repeat(1_040_000);
   await sendLines(turn, 1, [...said(1, 1), called("t1", "cat log"), called("t2", "npm test")]);
   await sendLines(turn, 4, [answered("t1", megabyte, false)]);
@@ -156,6 +159,9 @@ test("a result of 1 MB adds less than 1 kB to a compact page, reads back in full
 
   const row = await transcriptOf(stores.DB, turn.turnId);
   assert.deepEqual(row?.outcome.work, { toolCalls: 2, failedToolCalls: 1, answerLineSeq: 6 });
+  const { work } = await workOf(turn.turnId);
+  assert.ok(work !== undefined && Date.parse(work.startedAt) <= Date.parse(work.endedAt));
+  assert.deepEqual(work, { ...work, toolCalls: 2, failedToolCalls: 1, answerLineSeq: 6 });
 });
 
 test("a session of several turns reads in one piece from any line, and by turn", async (t) => {

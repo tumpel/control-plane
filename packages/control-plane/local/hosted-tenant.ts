@@ -249,7 +249,7 @@ export const openTenant = async (tenantId: string, hostIds: string[]) => {
   };
 
   const start = async (
-    own: { boxMemoryMib?: number; tags?: string[]; prompt?: string } = {},
+    own: { boxMemoryMib?: number; tags?: string[]; prompt?: string; title?: string } = {},
     now?: number,
     startedBy: object = { kind: "Person", principalId: "principal" },
   ): Promise<Session> => {
@@ -378,8 +378,8 @@ export const openRepositories = async (tenantId: string): Promise<void> => {
 const joinTenant = async (tenantId: string): Promise<string> => {
   const principalId = `person-${tenantId}`;
   for (const statement of [
-    `INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES ('${principalId}', '${tenantId}@localhost', 1, 1)`,
-    `INSERT INTO memberships (tenant_id, principal_id, role, created_at) VALUES ('${tenantId}', '${principalId}', 'Member', 1)`,
+    `INSERT OR IGNORE INTO principals (principal_id, email, created_at, updated_at) VALUES ('${principalId}', '${tenantId}@localhost', 1, 1)`,
+    `INSERT OR IGNORE INTO memberships (tenant_id, principal_id, role, created_at) VALUES ('${tenantId}', '${principalId}', 'Member', 1)`,
   ])
     await env.DB.prepare(statement).run();
   return principalId;

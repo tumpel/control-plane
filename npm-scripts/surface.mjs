@@ -108,7 +108,6 @@ const DISCOVERY = "OAuth and OpenID discovery document a client reads before it 
 const DEVICE_WIRE = "device-code wire the CLI signs in with before it holds a token";
 const RELEASE_DOWNLOAD = "release download the installer and the supervisor fetch without sign-in";
 const DELIVERY_CHANNEL = "delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19";
-const NEXT_TASK = "titles and work reports of tumpel/dashboard#235: served from task 27";
 const TOOLS_LATER = "tool management of #236: served from task 4, CLI in task 7";
 
 const ALLOWLIST = {
@@ -154,8 +153,6 @@ const ALLOWLIST = {
   Tools_list: TOOLS_LATER,
   Tools_listVersions: TOOLS_LATER,
   Tools_patch: TOOLS_LATER,
-  Sessions_setTitle: NEXT_TASK,
-  Subscriptions_report: NEXT_TASK,
 };
 
 const CLI_ONLY = {
@@ -168,6 +165,14 @@ const MCP_ONLY = {
   Personas_listMetadata: {
     tool: "tumpel_persona_list",
     reason: "MCP lists persona and file metadata through GET /v2/personas; the pinned CLI keeps the full v1 list",
+  },
+  Sessions_setTitle: {
+    tool: "tumpel_session_set_title",
+    reason: "the pinned CLI has no tumpel session set-title yet; it leaves this list when the CLI ships the command",
+  },
+  Subscriptions_report: {
+    tool: "tumpel_subscription_report",
+    reason: "the pinned CLI has no tumpel subscription report yet; it leaves this list when the CLI ships the command",
   },
   PrebuildConfigurationSecretSets_attach: {
     tool: "tumpel_prebuild_secret_set_attach",

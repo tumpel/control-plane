@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, type TestContext, test } from "node:test";
 import { claimTurn, goTurn } from "../../control-plane-test/test/turns.ts";
 import { env, harness, planFor } from "./hosted-tenant.ts";
-import { failure, openLine } from "./open-line.ts";
+import { failure, openLine, PERSON } from "./open-line.ts";
 
 after(() => harness.close());
 
@@ -29,7 +29,8 @@ test("prompts for a busy session wait on its host and run as one", async (t) => 
   assert.match(both.prompt, /one[\s\S]*two/);
   assert.equal(both.boxId, first.boxId);
   assert.equal((await turnOf(both.turnId)).state, "Running");
-  assert.equal((await turnOf(two.turnId)).reason, "Cancelled");
+  const folded = await turnOf(two.turnId);
+  assert.deepEqual([folded.reason, folded.foldedInto, folded.cancelledBy], ["Cancelled", both.turnId, undefined]);
   assert.deepEqual(await store("SELECT count(*) AS lined FROM line_turns"), [{ lined: 0 }]);
 });
 
@@ -55,6 +56,35 @@ test("a waiting turn that is stopped leaves the line of its host with its prompt
   await channel().next("TurnStop");
   assert.equal(line.turns.size, 0);
   assert.equal((await turnOf(turn.turnId)).prompt, "later");
+});
+
+test("a turn that a person or another session's turn cancelled says who did, whether it ran, waited or was the start", async (t) => {
+  const { call, channel, startNow, send, cancel, turnOf, ended } = await openLine(t, "callers");
+  const { sessionId } = await startNow();
+  const running = await goTurn(channel(), sessionId);
+  const byTurn = { kind: "Turn", sessionId: "foreman", turnId: "wake" };
+  const { turn: dropped } = await send(sessionId, "dropped");
+  const { turn: waiting } = await send(sessionId, "waiting");
+  await cancel(dropped.turnId, byTurn);
+  const stop = { sessionId, cancelledBy: "a person", caller: PERSON, now: Date.now() };
+  await Promise.all([call("stopSession", stop), channel().next("TurnStop")]);
+  await ended(running.turnId);
+  const callers = await Promise.all([dropped, waiting, running].map(async ({ turnId }) => turnOf(turnId)));
+  assert.deepEqual(
+    callers.map(({ reason, cancelledBy }) => [reason, cancelledBy]),
+    [
+      ["Cancelled", byTurn],
+      ["Cancelled", PERSON],
+      ["Cancelled", PERSON],
+    ],
+  );
+
+  const start = await startNow();
+  const { turns } = (await call("listTurns", { sessionId: start.sessionId, limit: 1 })) as {
+    turns: { turnId: string }[];
+  };
+  const { cancelled } = await cancel(turns[0]?.turnId ?? "", byTurn);
+  assert.deepEqual((cancelled as { turn?: { cancelledBy: object } }).turn?.cancelledBy, byTurn);
 });
 
 test("cancelling the first turn of a session that waits ends the start", async (t) => {

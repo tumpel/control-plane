@@ -195,6 +195,7 @@ import tenant0188 from "../migrations/tenant/0188_turn_ready.sql";
 import tenant0189 from "../migrations/tenant/0189_prompt_files.sql";
 import tenant0190 from "../migrations/tenant/0190_asked_turns.sql";
 import tenant0191 from "../migrations/tenant/0191_delivered_events.sql";
+import tenant0192 from "../migrations/tenant/0192_titles_work_reports.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -395,4 +396,5 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0189_prompt_files", sql: tenant0189 },
   { name: "0190_asked_turns", sql: tenant0190 },
   { name: "0191_delivered_events", sql: tenant0191 },
+  { name: "0192_titles_work_reports", sql: tenant0192 },
 ];

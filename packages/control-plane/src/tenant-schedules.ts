@@ -14,7 +14,7 @@ export const nextScheduleDue = (when: ScheduleWhen, now: number): string => {
 
 export const scheduleIssue = (
   source: { when: ScheduleWhen; repository?: string },
-  prompt: string,
+  { prompt, sessionTitle = "" }: { prompt: string; sessionTitle?: string | undefined },
   sessionId: string | undefined,
   now: number,
 ): ScheduleIssue | null => {
@@ -32,12 +32,12 @@ export const scheduleIssue = (
       fix: "Drop source.repository, or drop sessionId to start a fresh session",
     };
   }
-  const { missingFields } = fillPrompt(prompt, {});
+  const { missingFields } = fillPrompt(`${sessionTitle}\n${prompt}`, {});
   if (missingFields.length > 0) {
     return {
       title: "Schedule prompt has placeholders",
-      detail: `a Schedule has no event payload, so its prompt cannot fill ${missingFields.join(", ")}`,
-      fix: "Write the prompt as it must be sent, without {{field}} placeholders",
+      detail: `a Schedule has no event payload, so its prompt and title cannot fill ${missingFields.join(", ")}`,
+      fix: "Write the prompt and the title as they must be, without {{field}} placeholders",
     };
   }
   const { when } = source;
