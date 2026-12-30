@@ -6224,7 +6224,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
           })
       : [];
     const countAll = (): number => {
-      const closedCount = db.select({ total: count() }).from(sessionRecords).where(closedWhere);
+      const isWhole = cursor === null && closed.length <= filter.limit;
+      const closedCount = isWhole
+        ? closed.length
+        : db.select({ total: count() }).from(sessionRecords).where(closedWhere);
       const queuedCount = db.select({ total: count() }).from(queuedStarts).where(queuedWhere);
       const counted = db
         .select({ total: query<number>`${closedCount} + ${includeQueued ? queuedCount : 0}` })

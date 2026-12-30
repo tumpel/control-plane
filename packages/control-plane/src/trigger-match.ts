@@ -1,3 +1,5 @@
+import { titleFrom } from "./bounded-detail.ts";
+
 export type TriggerCondition = { field: string; values: string[] };
 
 export type ConditionVerdict = TriggerCondition & { actual: string[]; holds: boolean };
@@ -44,6 +46,11 @@ export const fillPrompt = (template: string, payload: unknown): Filled => {
     return values.length === 0 ? placeholder : values.join(", ");
   });
   return { prompt, missingFields: [...missing] };
+};
+
+export const fillTitle = (template: string, payload: unknown): string | undefined => {
+  const { prompt, missingFields } = fillPrompt(template, payload);
+  return missingFields.length > 0 ? undefined : titleFrom(prompt);
 };
 
 export const conditionRows = (conditions: readonly TriggerCondition[]): ConditionRow[] =>

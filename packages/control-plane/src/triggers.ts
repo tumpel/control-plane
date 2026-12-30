@@ -12,7 +12,6 @@ import {
 } from "@tumpel/schemas";
 import { v5 } from "uuid";
 import type { z } from "zod";
-import { titleFrom } from "./bounded-detail.ts";
 import { issues, json, noContent, parseBody, problem, type Refused, refuse } from "./http.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
@@ -23,7 +22,7 @@ import { referencedSession, startable, startTarget } from "./sessions.ts";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
 import { scheduleIssue } from "./tenant-schedules.ts";
 import type { Trigger } from "./tenant-triggers.ts";
-import { fillPrompt, matches, verdicts } from "./trigger-match.ts";
+import { fillPrompt, fillTitle, matches, verdicts } from "./trigger-match.ts";
 import { dropRoute, dropRoutes, matchedTriggers, projectRoute, projectRoutes } from "./trigger-routes.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
@@ -601,8 +600,7 @@ const matchedOf = (trigger: Trigger, source: GitHubSource, payload: unknown, rep
   }
   const target = startTarget(repository);
   if (!target.ok) return refusal(target);
-  const title = fillPrompt(trigger.sessionTitle ?? "", payload);
-  const sessionTitle = title.missingFields.length > 0 ? undefined : titleFrom(title.prompt);
+  const sessionTitle = fillTitle(trigger.sessionTitle ?? "", payload);
   return { kind: "Matched", repository: target.value, prompt, sessionTitle };
 };
 
