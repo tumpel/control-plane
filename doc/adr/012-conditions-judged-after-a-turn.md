@@ -46,6 +46,6 @@ A judge gets a condition and plain text: the prompts, the end of the transcript 
 
 A new kind of judge is one variant in the contract and one function.
 
-A regular expression uses the RE2 syntax. An ordinary JavaScript expression can take a time that grows exponentially with the text, and it would hold the tenant's only thread for that long. The price is that a pattern has no lookahead, lookbehind or backreferences.
+A regular expression uses the RE2 syntax. An ordinary JavaScript expression can take a time that grows exponentially with the text, and it would hold the worker that judges for that long. The price is that a pattern has no lookahead, lookbehind or backreferences.
 
-RE2 takes a time that grows with the text times the size of the compiled pattern, and a short pattern with large repeat counts compiles to a large one. So the patterns of one job have a largest size together, and a pattern reads at most the last 20,000 characters of the answer. The size is as large as measurements allow: the slowest list then takes about half of the processor time a tenant gets for one piece of work.
+RE2 takes a time that grows with the text times the size of the compiled pattern, and a short pattern with large repeat counts compiles to a large one. So the patterns of one job have a largest size together, and a pattern reads at most the last 20,000 characters of the answer. At the largest size, the slowest list takes about half of the processor time that one piece of work gets.

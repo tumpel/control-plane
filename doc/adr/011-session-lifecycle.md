@@ -1,4 +1,4 @@
-# 011. A session lives on one path, and its own alarm moves it on
+# 011. A session lives on one path, and its own timer moves it on
 
 Status: accepted
 
@@ -12,18 +12,18 @@ Each state is defined by what it holds. Running and Idle keep the box live on th
 stateDiagram-v2
   [*] --> Running: turn sent
   Running --> Idle: turn ends
-  Idle --> Suspended: grace event, then idle timer or eviction
-  Suspended --> Stopped: grace event, then suspended timer
-  Stopped --> Archived: grace event, then stopped timer
+  Idle --> Suspended: idle timer or eviction
+  Suspended --> Stopped: suspended timer or eviction
+  Stopped --> Archived: stopped timer
   Idle --> Running: turn sent
   Suspended --> Running: turn sent
   Stopped --> Running: turn sent
   Archived --> Running: turn sent
 ```
 
-Each step after Idle runs on its own timer, and the tenant sets each one: Idle to Suspended, Suspended to Stopped and Stopped to Archived. The implementation spec picks the defaults. Each session's own alarm fires its next step, so nothing sweeps. Before each step, Tumpel emits an event to the session's crew that names the step and when it happens. That event gives a foreman grace time to step in.
+Each step after Idle runs on its own timer, and the tenant sets each one: Idle to Suspended, Suspended to Stopped and Stopped to Archived. The implementation spec picks the defaults. Each session has its own schedule at the clock ([RFC System Design](../RFC/RFC-System-Design.md)), and that schedule starts its next step. Each step gives an event once it has happened. A turn brings the session back from any state, so a step needs no warning.
 
-A host that needs the room can evict an Idle session before its idle timer runs out. Eviction moves the session on down the same path, and every step sends its grace event first.
+A host that needs room can move a session on before its timer runs out. This is an eviction, and it follows the same path: an Idle session goes to Suspended, and a Suspended one goes to Stopped when the disk is short.
 
 A turn sent to a session wakes it from any point on the path. No timer counts while a turn runs. When the turn ends, the session goes Idle and every timer restarts from zero. A turn is the only way to keep a session alive.
 

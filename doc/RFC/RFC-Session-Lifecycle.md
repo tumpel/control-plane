@@ -47,7 +47,7 @@ The cost: a session that waits past its timeouts wakes slower, and an Archived s
 - FR-7. A tenant owner reads and sets the tenant timeouts and the persona timeouts through the config file, the API, MCP and the dashboard. Every value reads back on every surface.
 - FR-8. Under memory pressure, a host evicts Idle sessions before Running sessions. Eviction takes an Idle session to Suspended.
 - FR-9. When a host evicts a Running session, its turn fails with a reason that names the eviction. The session keeps its transcript for the next turn.
-- FR-10. A host that still lacks room after every eviction it can make refuses a new turn.
+- FR-10. A new turn makes room with sessions that do no work: Idle ones, and Suspended ones when the disk is short. Otherwise it waits on its host.
 
 ## Non-functional requirements
 
@@ -55,13 +55,12 @@ The cost: a session that waits past its timeouts wakes slower, and an Archived s
 - NFR-2. Each step writes a fixed, small number of rows per session (tenet 10).
 - NFR-3. Only the control plane deletes session files (ADR 011).
 - NFR-4. Every timeout comes from the built-in defaults, the tenant or the persona. No timeout lives as a constant in code.
-- NFR-5. The control plane owns every lifecycle decision, the eviction order included. The supervisor carries out the step it receives (tenet 2).
+- NFR-5. The control plane owns every lifecycle decision, also the order of evictions under memory pressure. The supervisor carries out the step it receives (tenet 2). Only to make room for a waiting turn does a host move sessions on itself, the oldest first: Idle ones to Suspended, and Suspended ones to Stopped when its disk is short.
 
 ## Out of scope
 
 - A warning before a lifecycle step, and lifecycle events to foremen.
 - Moving the turn of an evicted Running session to another box.
-- How placement responds when a host refuses a turn.
 
 ## Design
 
@@ -70,7 +69,7 @@ stateDiagram-v2
   [*] --> Running: turn sent
   Running --> Idle: turn ends
   Idle --> Suspended: idle timeout or eviction
-  Suspended --> Stopped: suspended timeout
+  Suspended --> Stopped: suspended timeout or eviction
   Stopped --> Archived: stopped timeout
   Idle --> Running: turn sent
   Suspended --> Running: turn sent
@@ -84,7 +83,8 @@ A host under memory pressure evicts in this order:
 
 1. Idle sessions, the oldest first.
 2. Running sessions, the youngest first, because they have the least context to lose. Tumpel least wants to evict a Running session, so this is the last resort.
-3. When it still lacks room, the host refuses the new turn.
+
+Only a host that runs short of memory evicts a Running session. A waiting turn makes room with Idle and Suspended sessions only, and otherwise waits in the host's line ([RFC System Design](RFC-System-Design.md)).
 
 ## FAQ
 
@@ -140,7 +140,7 @@ The tenant config and the persona both take an optional `sessionLifecycle` of ty
 | Hot disk   | The box's disk, kept on the host after the box leaves memory.      |
 | Snapshot   | A remote copy of the box's disk, taken after every turn (ADR 008). |
 | Transcript | The session's conversation record in remote storage.               |
-| Eviction   | A host freeing a session's memory before its timeout runs out.     |
+| Eviction   | A host freeing a session's memory or disk before its timeout ends. |
 | Persona    | A named setup that fixes a session's harness and model.            |
 | Foreman    | An agent that directs a crew's sessions.                           |
 
