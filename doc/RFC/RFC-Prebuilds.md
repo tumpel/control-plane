@@ -58,7 +58,7 @@ The work touches the dashboard, session start, the merge and release triggers, a
 - **FR-9. Eligible repositories.** Only an onboarded repository whose build branch has a working devcontainer config with a cache key gets prebuilds.
 - **FR-10. Build sources.** Prebuilds come only from builds that onboarding, a merge, an Owner's activate or a new base image starts.
 - **FR-11. Automatic builds.** With automatic builds on, a merge into the build branch that changes the key files starts a build.
-- **FR-12. Failed key.** A merge whose key files match the last failed build starts nothing.
+- **FR-12. Failed key.** A merge that matches the failed key starts nothing.
 - **FR-13. Automatic builds off.** With automatic builds off, merges start no builds.
 - **FR-14. Base image rebuilds.** With base image rebuilds on, each new base image starts a build.
 
@@ -77,8 +77,8 @@ The work touches the dashboard, session start, the merge and release triggers, a
 ### Status and control
 
 - **FR-24. Five statuses.** Anyone in the tenant sees one of five statuses for a configuration: Pending, Active, Inactive, Failing or Failed.
-- **FR-25. Failing.** A failed build, or a session that finds its base image gone, moves the status to Failing with the reason.
-- **FR-26. Failure run.** Every failed build counts towards a run of failures, including builds an Owner started.
+- **FR-25. Failing.** A build failing by itself, or a session that finds its base image gone, moves the status to Failing with the reason.
+- **FR-26. Failure run.** Every build that fails by itself counts towards the failure run, including an Owner's.
 - **FR-27. Failed.** The failure that brings the run to the tenant's failure limit moves the status to Failed. A Failed configuration starts no automatic builds.
 - **FR-28. Reset.** A successful build or an Owner's activate resets the run.
 - **FR-29. Owner sets status.** Only an Owner sets the status, and only to Active or Inactive.
@@ -94,6 +94,10 @@ The work touches the dashboard, session start, the merge and release triggers, a
 ### Tenant limits
 
 - **FR-35. Tenant limits.** An Owner can change the tenant's prebuild limits: the failures in a row that make a configuration Failed, the base images Tumpel keeps, and the secret sets one configuration can attach. Each limit has a built-in default, which applies until an Owner changes it.
+
+### Host faults
+
+- **FR-36. Host fault.** A host fault fails the build, and changes neither the status nor the failure run. The failure says that an Owner sets the configuration Active to build again.
 
 ## Non-functional requirements
 
@@ -118,12 +122,13 @@ A repository's configuration owns its prebuilds. A repository has one configurat
 ```mermaid
 stateDiagram-v2
   [*] --> Pending: onboard, first build starts
+  Pending --> Pending: host fault
   Pending --> Active: build succeeds, Owner activates
-  Pending --> Failing: build fails, config breaks
-  Active --> Active: build succeeds, Owner activates
-  Active --> Failing: build fails, config breaks, base image gone
+  Pending --> Failing: build fails by itself, config breaks
+  Active --> Active: build succeeds, host fault, Owner activates
+  Active --> Failing: build fails by itself, config breaks, base image gone
   Failing --> Active: build succeeds
-  Failing --> Failing: build fails, run below the failure limit
+  Failing --> Failing: host fault, build fails by itself below the failure limit
   Failing --> Failed: run reaches the failure limit
   Failing --> Active: Owner activates
   Failed --> Active: Owner activates
@@ -143,11 +148,11 @@ stateDiagram-v2
 
 The status tells everyone what a session gets. (FR-24 to FR-28)
 
-- Pending: the first build is running. Sessions boot the base image.
+- Pending: the repository waits for its first prebuild. Sessions boot the base image.
 - Active: Tumpel builds, and sessions boot the newest prebuild.
 - Inactive: Tumpel neither builds nor boots a prebuild. It keeps the newest one.
-- Failing: a build failed, the config broke or was removed, the cache key went missing, or a boot found the base image gone. Tumpel stores the reason and any failed key.
-- Failed: the builds that failed in a row reached the tenant's failure limit. Automatic builds stop.
+- Failing: a build failed by itself, the config broke or was removed, the cache key went missing, or a boot found the base image gone. Tumpel stores the reason and any failed key.
+- Failed: the run of failures reached the tenant's failure limit. Automatic builds stop.
 
 ### Onboarding
 
@@ -167,7 +172,7 @@ A developer gets the fastest start the prebuild allows. The agent starts without
 
 ### Builds
 
-Builds run only when they can produce something new. Tumpel ignores merges while a configuration is Inactive or Failed. A merge that finds the config missing, the cache key missing or the config refused sets Failing with that reason. It boots no box. With automatic builds off, a Failing configuration waits for an Owner. A new base image rebuilds every Active, Pending or Failing configuration that has the rebuild setting on. Setting Active attempts one build of the branch head. When that config cannot build, the activate sets Failing without booting a box. The stored failed key stops a broken config from rebuilding on every merge. The failure limit stops a flaky build from running forever. (FR-10 to FR-14, FR-26 to FR-28, FR-30)
+Builds run only when they can produce something new. Tumpel ignores merges while a configuration is Inactive or Failed. A merge that finds the config missing, the cache key missing or the config refused sets Failing with that reason. A new base image rebuilds every Active, Pending or Failing configuration that has the rebuild setting on. Setting Active attempts one build of the branch head. When that config cannot build, the activate sets Failing without booting a box. Since a host fault says nothing about the repository, the status stays and sessions keep the older prebuild. A build on an offline host stays open until the host returns or a person revokes it. (FR-10 to FR-14, FR-26 to FR-28, FR-30, FR-36)
 
 ### Tenant limits
 
@@ -206,6 +211,8 @@ With base image rebuilds off, a repository boots an older base image until a mer
 
 Every kept base image costs storage for an image that only older prebuilds use. The default keeps three.
 
+After a host fault, sessions pay for installs a fresh prebuild saves. Only the failed build shows the fault.
+
 ## FAQ
 
 ### Can a broken prebuild stop me from fixing it?
@@ -215,6 +222,10 @@ No. Start the session with the no-prebuild flag. It always starts, on the bare b
 ### Why refuse a session instead of booting without the prebuild?
 
 Tenet 1 says a failure fails once, loudly, with a reason. A broken prebuild stops work until someone fixes it or opts out through the no-prebuild flag.
+
+### What happens if my build loses its host?
+
+The build fails, and sessions start as before. An Owner sets Active to build again. The next merge builds too, when automatic builds are on and the key files differ from the newest prebuild's.
 
 ### What happens when my pull request changes the lockfile?
 
@@ -326,7 +337,7 @@ model PrebuildKey {
 model PrebuildConfigurationPending {
   state: PrebuildConfigurationState.Pending;
 
-  @doc("The first build, still running.")
+  @doc("The newest build: running, or ended by a host fault.")
   prebuildId: EntityId;
 }
 
@@ -357,10 +368,10 @@ model PrebuildConfigurationFailing {
   reason: PrebuildFailingReason;
   detail: Detail;
 
-  @doc("The key of the failed build, when a key is available.")
+  @doc("The key of the last build that failed by itself, when a key is available.")
   failedKey: PrebuildKey | null;
 
-  @doc("Failed builds in a row, below the tenant's failure limit.")
+  @doc("Builds in a row that failed by themselves, below the tenant's failure limit.")
   @minValue(0) failedBuilds: int32;
 }
 
@@ -369,7 +380,7 @@ model PrebuildConfigurationFailed {
   detail: Detail;
   failedKey: PrebuildKey;
 
-  @doc("Failed builds in a row: the tenant's failure limit when the run reached it.")
+  @doc("Builds in a row that failed by themselves: the tenant's failure limit when the run reached it.")
   failedBuilds: int32;
 }
 
@@ -393,7 +404,7 @@ model PrebuildConfigurationStatusSet {
 
 @doc("A tenant's prebuild limits. Each one reads its built-in default until an Owner changes it.")
 model PrebuildSettings {
-  @doc("Failed builds in a row that move a configuration to Failed.")
+  @doc("Builds in a row that fail by themselves before a configuration is Failed.")
   @minValue(1) failureLimit: int32 = 10;
 
   @doc("Newest base images Tumpel keeps for the tenant's prebuilds.")
@@ -570,7 +581,7 @@ sequenceDiagram
   T->>T: set Active
 ```
 
-Onboarding refuses before it stores anything when the config fails the check.
+Onboarding refuses before it stores anything when the config fails the check. A host fault keeps the configuration Pending.
 
 #### Session start
 
@@ -629,10 +640,12 @@ sequenceDiagram
       alt build succeeds
         H-->>T: layer stored
         T->>T: set Active, delete older layers
-      else failure below the failure limit
+      else host fault
+        T->>T: fail the build, keep the status
+      else build fails by itself, run below the failure limit
         H-->>T: failure
         T->>T: store failed key, set Failing
-      else failure reaches the failure limit
+      else build fails by itself, run reaches the failure limit
         H-->>T: failure
         T->>T: store failed key, set Failed
       end
@@ -656,7 +669,9 @@ sequenceDiagram
   alt build succeeds
     H-->>T: layer stored
     T->>T: stay Active, delete older layers
-  else build fails
+  else host fault
+    T->>T: fail the build, stay Active
+  else build fails by itself
     H-->>T: failure
     T->>T: store failed key, set Failing
   end
@@ -724,5 +739,6 @@ The merged contract changes in these places. Tumpel drops every prebuild reposit
 - Secret set: a named group of secrets that the install can use.
 - Owner: the tenant role that onboards repositories and sets their prebuild status.
 - No-prebuild flag: a session start choice that skips the prebuild.
-- Failed key: the cache key of the last failed build.
-- Failure limit: the run of failed builds at which a configuration becomes Failed.
+- Host fault: a build failure that the host, its storage or its network causes.
+- Failed key: the cache key of the build that last failed by itself.
+- Failure limit: the run of builds failing by themselves at which a configuration becomes Failed.
