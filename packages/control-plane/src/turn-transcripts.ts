@@ -5,14 +5,14 @@ import { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import {
   addCost,
-  type CompactPart,
+  type Compact,
+  compactOf,
   compactorOf,
   type Harness,
   type HarnessResult,
   HarnessResultSchema,
   harnessResultOf,
   parsedJson,
-  partsOf,
   ReportedCostSchema,
   reportedCost,
 } from "./compact.ts";
@@ -24,7 +24,18 @@ import { within } from "./within.ts";
 export type TranscriptStores = { DB: D1Database; STORE: R2Bucket };
 export type TranscriptOwner = { tenantId: string; sessionId: string };
 
-const OutcomeSchema = z.object({ result: HarnessResultSchema.optional(), cost: ReportedCostSchema });
+const WorkSchema = z.object({
+  toolCalls: z.int(),
+  failedToolCalls: z.int(),
+  answerLineSeq: z.int().optional(),
+});
+type Work = z.infer<typeof WorkSchema>;
+
+const OutcomeSchema = z.object({
+  result: HarnessResultSchema.optional(),
+  cost: ReportedCostSchema,
+  work: WorkSchema.optional(),
+});
 export type TurnOutcome = z.infer<typeof OutcomeSchema>;
 
 export type TurnTranscript = Omit<typeof turnTranscripts.$inferSelect, "harness" | "outcome"> & {
@@ -37,7 +48,7 @@ export interface EventLines {
   lines(batch: LineBatch): Promise<void>;
 }
 
-export type ReadLine = { line: TranscriptLine; parts: CompactPart[] };
+export type ReadLine = { line: TranscriptLine; compacted: Compact };
 
 const CALL_MS = 10_000;
 const ROWS = 100;
@@ -74,7 +85,8 @@ export const openTranscript = async (
   now: number,
 ): Promise<void> => {
   const start = { hostId, isOpen: 1, firstLineSeq: lastLineSeq + 1, lastLineSeq, updatedAt: now };
-  const outcome = JSON.stringify({ cost: "None" } satisfies TurnOutcome);
+  const work = compactorOf(turn.harness) === null ? undefined : workOf([]);
+  const outcome = JSON.stringify({ cost: "None", work } satisfies TurnOutcome);
   await rowsOf(
     centralDb(db)
       .insert(turnTranscripts)
@@ -198,6 +210,26 @@ const lastResult = (harness: Harness, values: readonly unknown[]): HarnessResult
   return undefined;
 };
 
+const workOf = (read: readonly ReadLine[]): Work => {
+  const work: Work = { toolCalls: 0, failedToolCalls: 0 };
+  for (const { line, compacted } of read) {
+    work.failedToolCalls += compacted.outcomes.filter(({ failed }) => failed).length;
+    for (const { kind } of compacted.parts) {
+      if (kind === "Text") work.answerLineSeq ??= line.lineSeq;
+      if (kind !== "ToolCall") continue;
+      work.toolCalls += 1;
+      work.answerLineSeq = undefined;
+    }
+  }
+  return work;
+};
+
+const addWork = (sum: Work, work: Work): Work => ({
+  toolCalls: sum.toolCalls + work.toolCalls,
+  failedToolCalls: sum.failedToolCalls + work.failedToolCalls,
+  answerLineSeq: work.toolCalls > 0 ? work.answerLineSeq : (sum.answerLineSeq ?? work.answerLineSeq),
+});
+
 export const readLines = (
   harness: Harness,
   lines: readonly TranscriptLine[],
@@ -206,16 +238,17 @@ export const readLines = (
   const printed = lines.map((line) => ({ line, json: parsedJson(line.text) }));
   const read = printed.map(({ line, json }) => ({
     line,
-    parts: compactor === null ? [] : partsOf(compactor, line.text, json),
+    compacted: compactor === null ? { parts: [], outcomes: [] } : compactOf(compactor, line.text, json),
   }));
   const values = printed.flatMap(({ json }) => (json.ok ? [json.value] : []));
-  const cost = reportedCost(read.flatMap(({ parts }) => parts));
-  return { read, outcome: { result: lastResult(harness, values), cost } };
+  const cost = reportedCost(read.flatMap(({ compacted }) => compacted.parts));
+  return { read, outcome: { result: lastResult(harness, values), cost, work: workOf(read) } };
 };
 
-export const addOutcome = (sum: TurnOutcome, { result, cost }: TurnOutcome): TurnOutcome => ({
+export const addOutcome = (sum: TurnOutcome, { result, cost, work }: TurnOutcome): TurnOutcome => ({
   result: result ?? sum.result,
   cost: addCost(sum.cost, cost),
+  work: sum.work && work && addWork(sum.work, work),
 });
 
 export type SentLines = { firstLineSeq: number; texts: readonly string[]; now: number };

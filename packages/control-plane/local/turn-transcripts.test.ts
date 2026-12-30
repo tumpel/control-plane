@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { claimTurn } from "../../control-plane-test/test/turns.ts";
 import { filesAfter, readEnd } from "../src/transcript.ts";
-import { storeLines, type TranscriptStores, type TurnTranscript, transcriptOf } from "../src/turn-transcripts.ts";
+import {
+  openTranscript as openRowOf,
+  storeLines,
+  type TranscriptStores,
+  type TurnTranscript,
+  transcriptOf,
+} from "../src/turn-transcripts.ts";
 import { openJudged } from "./foreman-crew.ts";
 import { arbiter, env, harness, openTenant, personRequests, RESULT } from "./hosted-tenant.ts";
 
@@ -99,6 +105,57 @@ test("a turn with a row keeps its lines in numbered files, reads back from any l
   assert.equal(deleted.kind, "Deleted");
   assert.deepEqual(await tenant().takeListed(), []);
   assert.deepEqual([await filesOf(`${id}/lines/`), await rowOf(turn.turnId)], [[], undefined]);
+});
+
+type CompactPage = {
+  turns: {
+    lines: { lineSeq: number; parts: { kind: string; callId?: string; input?: string }[] }[];
+    outcomes?: { callId: string; lineSeq: number; failed: boolean; text?: string; isCut: boolean }[];
+  }[];
+  cursor: number;
+};
+
+const called = (id: string, command: string): string =>
+  JSON.stringify({
+    type: "assistant",
+    message: { content: [{ type: "tool_use", id, name: "Bash", input: { command } }] },
+  });
+const answered = (tool_use_id: string, content: string, is_error: boolean): string =>
+  JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id, content, is_error }] } });
+
+test("a result of 1 MB adds less than 1 kB to a compact page, reads back in full from its own file, and the turn counts its calls", async (t) => {
+  const id = "outcomes";
+  const { channel, start, sendLines, complete, snapshot, request } = await openTranscript(id);
+  t.after(channel.close);
+  await start({}, Date.now());
+  const turn = await claimTurn(channel);
+  const megabyte = "x".repeat(1_040_000);
+  await sendLines(turn, 1, [...said(1, 1), called("t1", "cat log"), called("t2", "npm test")]);
+  await sendLines(turn, 4, [answered("t1", megabyte, false)]);
+  await sendLines(turn, 5, [answered("t2", "1 failing", true), ...said(6, 2), RESULT]);
+  await complete(turn, 8);
+  await snapshot();
+
+  const read = async (query: string): Promise<string> =>
+    (await request(`/v1/sessions/${turn.sessionId}/transcript?compact=true&maxBytes=1048576${query}`, {})).text();
+  const [before, whole] = [await read("&after=4"), await read("&after=3")];
+  assert.ok(whole.length - before.length < 1000, `the result added ${whole.length - before.length} bytes`);
+  assert.deepEqual((JSON.parse(whole) as CompactPage).turns[0]?.outcomes, [
+    { callId: "t1", lineSeq: 4, failed: false, isCut: true },
+    { callId: "t2", lineSeq: 5, failed: true, text: "1 failing", isCut: false },
+  ]);
+
+  for (const file of [1, 3]) await env.STORE.put(`${id}/lines/${turn.turnId}/${file}.jsonl`, "never read");
+  const full = JSON.parse(await read("&after=3&full=true&limit=5")) as CompactPage;
+  assert.deepEqual(
+    [full.turns.map(({ lines, outcomes }) => [lines, outcomes]), full.cursor],
+    [[[[], [{ callId: "t1", lineSeq: 4, failed: false, text: "x".repeat(32_768), isCut: true }]]], 4],
+  );
+  const refused = await request(`/v1/sessions/${turn.sessionId}/transcript?full=true`, {});
+  assert.deepEqual([refused.status, ((await refused.json()) as { code: string }).code], [422, "InvalidRequest"]);
+
+  const row = await transcriptOf(stores.DB, turn.turnId);
+  assert.deepEqual(row?.outcome.work, { toolCalls: 2, failedToolCalls: 1, answerLineSeq: 6 });
 });
 
 test("a session of several turns reads in one piece from any line, and by turn", async (t) => {
@@ -206,6 +263,37 @@ test("a batch that is stored again after its row was lost is there once", async 
   await storeTurn(turn, 1, said(1, 3), said(4, 2));
   const owner = { tenantId: "once", sessionId: "once" };
   assert.deepEqual(await textsOf(filesAfter(stores, owner, null, 0, 5)), said(1, 5));
+});
+
+test("a turn counts its calls over its batches, and keeps no count when the previous release opened its row", async () => {
+  const turn = { sessionId: "counts", turnId: "counts" };
+  const workAfter = async (...batches: string[][]) => {
+    await env.DB.prepare("DELETE FROM turn_transcripts WHERE turn_id = 'counts'").run();
+    await openRowOf(
+      stores.DB,
+      { ...turn, tenantId: "counts", hostId: "counts", harness: "ClaudeCode", lastLineSeq: 0 },
+      1,
+    );
+    for (const batch of batches) {
+      const row = (await transcriptOf(stores.DB, turn.turnId)) ?? assert.fail("no row");
+      await storeLines(stores, row, { firstLineSeq: row.lastLineSeq + 1, texts: batch, now: 1 });
+    }
+    for (let file = 1; file <= batches.length; file += 1) await env.STORE.delete(`counts/lines/counts/${file}.jsonl`);
+    return (await transcriptOf(stores.DB, turn.turnId))?.outcome.work;
+  };
+  assert.deepEqual(await workAfter(), { toolCalls: 0, failedToolCalls: 0 });
+  assert.deepEqual(await workAfter(said(1, 1), said(2, 1)), { toolCalls: 0, failedToolCalls: 0, answerLineSeq: 1 });
+  assert.deepEqual(await workAfter(said(1, 1), [called("t1", "ls")], [answered("t1", "gone", true)]), {
+    toolCalls: 1,
+    failedToolCalls: 1,
+  });
+  assert.deepEqual(await workAfter([called("t1", "ls")], [answered("t1", "ok", false), ...said(3, 1)], said(4, 1)), {
+    toolCalls: 1,
+    failedToolCalls: 0,
+    answerLineSeq: 3,
+  });
+  await storeTurn({ sessionId: "older", turnId: "older" }, 1, [called("t1", "ls")]);
+  assert.equal((await transcriptOf(stores.DB, "older"))?.outcome.work, undefined);
 });
 
 test("a page ends at its last line while the turn goes on", async () => {
