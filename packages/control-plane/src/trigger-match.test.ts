@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { conditionRows, conditionsOf, fillPrompt, matches, verdicts } from "./trigger-match.ts";
+import { conditionRows, conditionsOf, fillPrompt, fillTitle, matches, verdicts } from "./trigger-match.ts";
 
 const merged = {
   action: "closed",
@@ -92,6 +92,12 @@ test("a prompt fills each placeholder, an array as a list, and keeps and names e
     prompt: "Work on {{issue.html_url}} at {{sha}} for {{issue.html_url}}",
     missingFields: ["issue.html_url", "sha"],
   });
+});
+
+test("a title fills its placeholders on one line of at most 120 characters, and is left out when the payload lacks a field", () => {
+  assert.equal(fillTitle("Check {{pull_request.html_url}}", merged), "Check https://github.com/acme/billing/pull/88");
+  assert.equal(fillTitle("Close {{issue.html_url}}", merged), undefined);
+  assert.equal(fillTitle("{{title}}", { title: `\n  ${"a".repeat(200)}\nmore` }), "a".repeat(120));
 });
 
 test("conditions survive the row round trip in order, two on one field stay two", () => {
