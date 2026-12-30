@@ -336,6 +336,8 @@ test("a turn in many small files reads back from every line, six files at a time
       said(after + 1, 30 - after),
     );
   assert.equal(most, 6);
+  const { transcript } = await readEnd(stores, owner, null, { turnId: "small-b", lastLineSeq: 30 });
+  assert.equal(transcript, said(1, 30).join("\n"));
 });
 
 test("a missing file fails the read that reaches it, and no read that ends before it", async () => {

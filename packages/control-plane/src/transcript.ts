@@ -97,7 +97,10 @@ async function* keysBetween(
   }
 }
 
-async function* readAhead(store: R2Bucket, storageKeys: AsyncIterable<string>): AsyncGenerator<StoredFile> {
+async function* readAhead(
+  store: R2Bucket,
+  storageKeys: Iterable<string> | AsyncIterable<string>,
+): AsyncGenerator<StoredFile> {
   const ahead: Promise<StoredFile>[] = [];
   for await (const storageKey of storageKeys) {
     ahead.push(readFile(store, storageKey));
@@ -171,15 +174,6 @@ async function* newestFiles(
   }
 }
 
-const readFiles = async (store: R2Bucket, storageKeys: readonly string[]): Promise<StoredFile[]> => {
-  const files: StoredFile[] = [];
-  for (let at = 0; at < storageKeys.length; at += FILES_AT_ONCE) {
-    const batch = storageKeys.slice(at, at + FILES_AT_ONCE);
-    files.push(...(await Promise.all(batch.map((storageKey) => readFile(store, storageKey)))));
-  }
-  return files;
-};
-
 export const readEnd = async (
   stores: TranscriptStores,
   owner: TranscriptOwner,
@@ -195,7 +189,8 @@ export const readEnd = async (
     newestFirst.push(storageKey);
     if (firstLineSeq <= oldest + 1) break;
   }
-  const files = await readFiles(stores.STORE, newestFirst.toReversed());
+  const files: StoredFile[] = [];
+  for await (const file of readAhead(stores.STORE, newestFirst.toReversed())) files.push(file);
   return endOf(
     files.flatMap(({ lines }) => lines),
     compact,
