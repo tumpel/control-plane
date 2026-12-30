@@ -1,7 +1,12 @@
-import { type StartRefusalCodeSchema, TenantEventSchema, TurnFailureReasonSchema } from "@tumpel/schemas";
+import {
+  DeliveredEventSchema,
+  type StartRefusalCodeSchema,
+  TenantEventSchema,
+  TurnFailureReasonSchema,
+} from "@tumpel/schemas";
 import { z } from "zod";
 import { storedEvent } from "./bounded-detail.ts";
-import type { StoredEvent } from "./tenant-records.ts";
+import type { DeliveredEvent, StoredEvent } from "./tenant-records.ts";
 import { FAILURE_ROUTES, type FailureRoute, routedEvent, type TurnFailureReason } from "./turn-failures.ts";
 
 export const DELIVERY_BATCH = 100;
@@ -15,7 +20,7 @@ type FailureReference = { sessionId: string; reason: TurnFailureReason } & Failu
 type EventReference = FailureReference | { sessionId: string } | { code: StartRefusalCode } | Record<string, never>;
 
 export type DeliveryBatch =
-  | { kind: "Batch"; prompt: string; lastEventId: number }
+  | { kind: "Batch"; prompt: string; lastEventId: number; events: DeliveredEvent[] }
   | { kind: "Malformed"; cause: string };
 
 const eventReference = (eventId: number, event: string, context: EventReference): string =>
@@ -55,7 +60,7 @@ export const deliveryPrompt = (plan: string, tenantId: string, events: StoredEve
     }
     parsed.push(event.data);
   }
-  const prefix = new Map<number | string, string>();
+  const prefix = new Map<number | string, { line: string; delivered: DeliveredEvent }>();
   let batch: DeliveryBatch | null = null;
   for (const event of parsed) {
     const key =
@@ -65,16 +70,19 @@ export const deliveryPrompt = (plan: string, tenantId: string, events: StoredEve
           ? event.event
           : event.eventId;
     prefix.delete(key);
-    prefix.set(key, eventLine(event));
-    const prompt = `${plan}\n\n${[...prefix.values()].join("\n")}`;
-    if (prompt.length <= DELIVERY_PROMPT_LIMIT) batch = { kind: "Batch", prompt, lastEventId: event.eventId };
+    prefix.set(key, { line: eventLine(event), delivered: DeliveredEventSchema.parse(event) });
+    const kept = [...prefix.values()];
+    const prompt = `${plan}\n\n${kept.map(({ line }) => line).join("\n")}`;
+    if (prompt.length <= DELIVERY_PROMPT_LIMIT)
+      batch = { kind: "Batch", prompt, lastEventId: event.eventId, events: kept.map(({ delivered }) => delivered) };
   }
   if (batch !== null) return batch;
   const [first] = parsed;
   if (first === undefined) return null;
+  const delivers = { lastEventId: first.eventId, events: [DeliveredEventSchema.parse(first)] };
   if (first.event === "TurnFailed") {
     const routed = `${plan}\n\n${eventReference(first.eventId, first.event, failureReference(first.sessionId, first.reason))}`;
-    if (routed.length <= DELIVERY_PROMPT_LIMIT) return { kind: "Batch", prompt: routed, lastEventId: first.eventId };
+    if (routed.length <= DELIVERY_PROMPT_LIMIT) return { kind: "Batch", prompt: routed, ...delivers };
   }
   const context: EventReference =
     first.event === "StartRefused"
@@ -86,5 +94,5 @@ export const deliveryPrompt = (plan: string, tenantId: string, events: StoredEve
   if (prompt.length > DELIVERY_PROMPT_LIMIT) {
     throw new Error(`event ${first.eventId} does not fit even by reference after a plan the create check admitted`);
   }
-  return { kind: "Batch", prompt, lastEventId: first.eventId };
+  return { kind: "Batch", prompt, ...delivers };
 };

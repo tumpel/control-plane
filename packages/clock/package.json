@@ -9,7 +9,7 @@
     "test": "node --test --test-timeout=60000 test/*.test.ts"
   },
   "dependencies": {
-    "@tumpel/internal": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.113/tumpel-internal-2.0.0-rc.113.tgz",
+    "@tumpel/internal": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.114/tumpel-internal-2.0.0-rc.114.tgz",
     "drizzle-orm": "^0.45.4",
     "zod": "^4.6.7"
   },

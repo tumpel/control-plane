@@ -33,6 +33,34 @@ for (const between of ["nothing", "a send"] as const) {
   });
 }
 
+test("a turn of a subscription says which events it delivers, also when it is sent again, and an older turn says none", async (t) => {
+  const { call, store, foreman, subscriptionId, claimOffer, complete, fail, startJob } = await openCrew(t, "delivered");
+  const job = await startJob();
+  await fail(job);
+  const wake = await claimOffer();
+  const { eventId } = JSON.parse(wake.prompt.split("\n").at(-1) ?? "") as { eventId: number };
+  const events = [{ eventId, event: "TurnFailed", sessionId: job.sessionId, turnId: job.turnId }];
+  const senders = async (turnId: string): Promise<unknown[]> => {
+    const { turn } = (await call("getTurn", { turnId })) as { turn: { sender: unknown } };
+    const { view } = (await call("readSessionView", { sessionId: foreman })) as {
+      view: { turns: { items: { turnId: string; sender: unknown }[] } };
+    };
+    return [turn.sender, view.turns.items.find((each) => each.turnId === turnId)?.sender];
+  };
+  const delivery = { kind: "Subscription", subscriptionId, events };
+  assert.deepEqual(await senders(wake.turnId), [delivery, delivery]);
+
+  await fail(wake);
+  const again = await claimOffer();
+  assert.notEqual(again.turnId, wake.turnId);
+  assert.deepEqual(await senders(again.turnId), [delivery, delivery]);
+  await complete(again);
+
+  await store(`UPDATE turn_records SET delivered_events = '[]' WHERE turn_id = '${wake.turnId}'`);
+  const older = { kind: "Subscription", subscriptionId };
+  assert.deepEqual(await senders(wake.turnId), [older, older]);
+});
+
 test("a wake that a person cancelled waits for the next event, also when that person sends a turn", async (t) => {
   const { tenant, call, foreman, claimOffer, complete, fail, startJob, turnsOf } = await openCrew(t, "cancelled");
   await complete(await startJob());
