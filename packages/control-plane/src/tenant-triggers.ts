@@ -172,6 +172,7 @@ const selectTriggerRows = (db: DurableDb<typeof tenantSchema>, triggerId: string
       personaId: triggers.personaId,
       model: triggers.model,
       modelNamed: triggers.modelNamed,
+      sessionTitle: triggers.sessionTitle,
       prompt: triggers.prompt,
       promptId: triggers.promptId,
       principalId: triggers.principalId,
@@ -262,7 +263,10 @@ const eventSource = (row: TriggerRow, conditionRows: readonly ConditionRow[]) =>
 };
 
 const toTrigger = (tenantId: string, row: TriggerRow, conditionRows: readonly ConditionRow[]): StoredTrigger => {
-  const text = shownText(row.prompt, promptKey(tenantId, row.triggerId, row.promptId));
+  const text = {
+    ...shownText(row.prompt, promptKey(tenantId, row.triggerId, row.promptId)),
+    sessionTitle: row.sessionTitle || undefined,
+  };
   if (row.source === "Schedule") {
     return StoredTriggerSchema.parse({
       triggerId: row.triggerId,
@@ -653,7 +657,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
   private insertWake(
     triggerId: string,
     sessionId: string,
-    { name, source, prompt, promptId, personaId, model, handover }: TriggerCreate & StoredPrompt,
+    { name, source, prompt, promptId, personaId, model, handover, sessionTitle = "" }: TriggerCreate & StoredPrompt,
     by: { principalId: string; armedBySessionId: string | undefined },
     now: number,
   ): void {
@@ -669,6 +673,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
         updatedAt: now,
         state: "Armed",
         dueAt,
+        sessionTitle,
         details: { ...shared, wakes: handover === undefined ? "Session" : "Handover", when, repository },
       });
       this.noteSchedule(triggerId, { when, dueAt });
@@ -1008,7 +1013,8 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (repeated !== null) return repeated;
     const origin = { kind: "Trigger" as const, triggerId: trigger.triggerId, deliveryId: input.deliveryId };
     if (input.fired.kind === "Refused") return this.refuseFire(trigger, origin, input.fired.refusal, input.now);
-    return this.dispatch(trigger, input.deliveryId, input.fired.prompt, input.fired.repository, input.now, check);
+    const { prompt, sessionTitle, repository } = input.fired;
+    return this.dispatch({ ...trigger, prompt, sessionTitle }, input.deliveryId, repository, input.now, check);
   }
 
   private async fireSchedule(
@@ -1026,7 +1032,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       throw new Error(`schedule trigger ${trigger.triggerId} starts a session without a repository`);
     }
     await readPrompt(this.env.STORE, trigger);
-    const fired = this.dispatch(trigger, deliveryId, trigger.prompt, source.repository, now, check, ring);
+    const fired = this.dispatch(trigger, deliveryId, source.repository, now, check, ring);
     return fired.catch((error: unknown) => {
       if (!(error instanceof SettingsUnreadError)) throw error;
       const origin = { kind: "Trigger" as const, triggerId: trigger.triggerId, deliveryId };
@@ -1052,7 +1058,6 @@ export abstract class TenantTriggers extends TenantWebhooks {
   private async dispatch(
     trigger: Trigger,
     deliveryId: string,
-    basePrompt: string,
     repository: string | undefined,
     now: number,
     check: (trigger: Trigger) => Outcome<HarnessCatalogEntry>,
@@ -1061,7 +1066,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const origin = { kind: "Trigger" as const, triggerId: trigger.triggerId, deliveryId };
     const tenantId = trigger.tenantId;
     if (trigger.sessionId !== undefined) {
-      return this.sendTargeted(tenantId, trigger, trigger.sessionId, origin, basePrompt, now, ring);
+      return this.sendTargeted(tenantId, trigger, trigger.sessionId, origin, trigger.prompt, now, ring);
     }
     const checked = check(trigger);
     if (!checked.ok) return this.refuseFire(trigger, origin, refusalOf(checked), now);
@@ -1073,8 +1078,8 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const tags = handover === undefined ? [] : (this.records.session(handover.sessionId)?.details.tags ?? []);
     const prompt =
       handover === undefined
-        ? basePrompt
-        : `${basePrompt}\n\nTake over from session ${handover.sessionId}. Read the old session's transcript with tumpel_transcript_read.`;
+        ? trigger.prompt
+        : `${trigger.prompt}\n\nTake over from session ${handover.sessionId}. Read the old session's transcript with tumpel_transcript_read.`;
     const session: NewSession = {
       principalId: trigger.principalId,
       startedBy: origin,
@@ -1087,6 +1092,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
         ...(trigger.model === undefined ? {} : { model: trigger.model }),
         prompt,
         tags,
+        title: trigger.sessionTitle,
       },
     };
     const claim = trigger.source.kind === "Schedule" ? this.scheduleClaim(trigger, deliveryId, now) : null;
@@ -1243,6 +1249,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
         personaId: trigger.personaId,
         model: trigger.model ?? UNNAMED_MODEL,
         modelNamed: Number(trigger.model !== undefined),
+        sessionTitle: trigger.sessionTitle ?? "",
         prompt: trigger.prompt,
         promptId: trigger.promptId,
         principalId,
@@ -1278,6 +1285,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
         personaId: trigger.personaId,
         model: trigger.model ?? UNNAMED_MODEL,
         modelNamed: Number(trigger.model !== undefined),
+        sessionTitle: trigger.sessionTitle ?? "",
         ...(text === null ? {} : { prompt: text.prompt, promptId: text.promptId }),
         principalId,
         updatedAt: sql`MAX(${now}, ${triggers.updatedAt} + 1)`,

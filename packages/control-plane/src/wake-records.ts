@@ -123,6 +123,7 @@ export const triggerOfSchedule = (tenantId: string, wake: WakeSchedule): StoredT
   return StoredTriggerSchema.parse({
     ...sharedFields(tenantId, wake),
     ...(wakes === "Session" ? { sessionId } : { handover: { sessionId } }),
+    sessionTitle: wake.sessionTitle || undefined,
     source: {
       kind: "Schedule",
       when,

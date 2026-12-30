@@ -6,6 +6,7 @@ import {
   SubscriptionPauseSchema,
   type SubscriptionPersonaLacksTumpelMcpSchema,
   SubscriptionSettingsSchema,
+  WorkReportSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import { DELIVERY_PROMPT_LIMIT, subscriptionPrompt, WIDEST_REFERENCE } from "./delivery-prompt.ts";
@@ -21,7 +22,7 @@ import type { Subscription } from "./tenant-subscriptions.ts";
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 
 const SETTINGS_PATH = "/v1/subscription-settings";
-const SUBSCRIPTION_PATH = /^\/v1\/subscriptions\/(?<subscriptionId>[^/]+)(\/pause|\/resume|\/complete)?$/d;
+const SUBSCRIPTION_PATH = /^\/v1\/subscriptions\/(?<subscriptionId>[^/]+)(\/pause|\/resume|\/complete|\/report)?$/d;
 
 const refused = (status: ProblemStatus, body: Problem): Response => problem(status, body);
 
@@ -71,6 +72,14 @@ const notOwnSession = (subscription: Subscription): Response =>
     title: "Not this session's subscription",
     detail: `subscription ${subscription.subscriptionId} belongs to session ${subscription.sessionId}, and a session changes only its own subscriptions`,
     fix: "Ask your person to change it",
+  });
+
+const foremanOnly = ({ subscriptionId, sessionId }: Subscription): Response =>
+  refused(403, {
+    code: "Forbidden",
+    title: "Only the subscribed session reports",
+    detail: `the report of subscription ${subscriptionId} comes only from inside session ${sessionId}`,
+    fix: "Let the subscribed session report its own work",
   });
 
 const invalid = (title: string, detail: string, fix: string): Response =>
@@ -165,6 +174,7 @@ const one = async (
   const { subscription } = await tenant.call("getSubscription", { tenantId, subscriptionId });
   if (subscription === null) return notFound(subscriptionId);
   if (request.method === "GET") return json(subscription);
+  if (action === "/report" && caller.origin.kind !== "Turn") return foremanOnly(subscription);
   if (caller.origin.kind === "Turn" && caller.origin.sessionId !== subscription.sessionId) {
     return notOwnSession(subscription);
   }
@@ -184,6 +194,12 @@ const one = async (
       caller: caller.origin,
     });
     return changed(paused, subscriptionId);
+  }
+  if (action === "/report") {
+    const body = await parseBody(request, WorkReportSchema, "subscriptions.report");
+    if (!body.ok) return body.response;
+    const { reported } = await tenant.call("reportSubscription", { tenantId, subscriptionId, report: body.value, now });
+    return changed(reported, subscriptionId);
   }
   if (action === "/complete") {
     const { completed } = await tenant.call("completeSubscription", { tenantId, subscriptionId, now });
@@ -241,7 +257,10 @@ export const handleSubscriptions = async (
   const routed =
     listing ||
     settings ||
-    (match !== null && (action === undefined ? method === "GET" || method === "DELETE" : method === "POST"));
+    (match !== null &&
+      (action === undefined
+        ? method === "GET" || method === "DELETE"
+        : method === (action === "/report" ? "PUT" : "POST")));
   if (!routed) return null;
   nameCall(env, request, match);
   const caller = await authenticate(request, env);

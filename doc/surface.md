@@ -138,6 +138,7 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Sessions_patch`                         | `tumpel_session_patch`                       | `tumpel session patch`                       |
 | `Sessions_patchTags`                     | `tumpel_session_patch_tags`                  | `tumpel session patch-tags`                  |
 | `Sessions_setTags`                       | `tumpel_session_set_tags`                    | `tumpel session set-tags`                    |
+| `Sessions_setTitle`                      | `tumpel_session_set_title`                   | `(none)`                                     |
 | `Sessions_start`                         | `tumpel_session_start`                       | `tumpel session start`                       |
 | `Sessions_startFromIssue`                | `tumpel_session_start_from_issue`            | `tumpel session start-from-issue`            |
 | `Sessions_stop`                          | `tumpel_session_stop`                        | `tumpel session stop`                        |
@@ -154,6 +155,7 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Subscriptions_get`                      | `tumpel_subscription_get`                    | `tumpel subscription get`                    |
 | `Subscriptions_list`                     | `tumpel_subscription_list`                   | `tumpel subscription list`                   |
 | `Subscriptions_pause`                    | `tumpel_subscription_pause`                  | `tumpel subscription pause`                  |
+| `Subscriptions_report`                   | `tumpel_subscription_report`                 | `(none)`                                     |
 | `Subscriptions_resume`                   | `tumpel_subscription_resume`                 | `tumpel subscription resume`                 |
 | `SubscriptionSettingsOperations_get`     | `tumpel_subscription_settings_get`           | `tumpel subscription-settings get`           |
 | `SubscriptionSettingsOperations_set`     | `tumpel_subscription_settings_set`           | `tumpel subscription-settings set`           |
@@ -185,6 +187,8 @@ CLI only: tenant operations with a CLI command and no MCP tool:
 MCP only: tenant operations with an MCP tool and no CLI command:
 
 - `Personas_listMetadata`: MCP lists persona and file metadata through GET /v2/personas; the pinned CLI keeps the full v1 list.
+- `Sessions_setTitle`: the pinned CLI has no tumpel session set-title yet; it leaves this list when the CLI ships the command.
+- `Subscriptions_report`: the pinned CLI has no tumpel subscription report yet; it leaves this list when the CLI ships the command.
 - `PrebuildConfigurationSecretSets_attach`: the pinned CLI has no tumpel prebuild-secret-set attach yet; it leaves this list when the CLI ships the command.
 - `PrebuildConfigurationSecretSets_detach`: the pinned CLI has no tumpel prebuild-secret-set detach yet; it leaves this list when the CLI ships the command.
 - `PrebuildTemplates_getPullRequest`: the pinned CLI has no tumpel prebuild-template get-pull-request yet; it leaves this list when the CLI ships the command.
@@ -231,5 +235,3 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `Tools_list`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_listVersions`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_patch`: tool management of #236: served from task 4, CLI in task 7.
-- `Sessions_setTitle`: titles and work reports of tumpel/dashboard#235: served from task 27.
-- `Subscriptions_report`: titles and work reports of tumpel/dashboard#235: served from task 27.

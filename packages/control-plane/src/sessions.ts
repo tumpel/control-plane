@@ -16,6 +16,7 @@ import {
   SessionStopQuerySchema,
   SessionTagsPatchSchema,
   SessionTagsSchema,
+  SessionTitleSetSchema,
   type SessionViewSchema,
   SnapshotListQuerySchema,
   SnapshotPageSchema,
@@ -805,6 +806,7 @@ export const listSessions = async (
   const filter: SessionFilter = { limit: query.limit };
   if (query.state !== undefined) filter.state = query.state;
   if (query.archived !== undefined) filter.archived = query.archived;
+  if (query.failed !== undefined) filter.failed = query.failed;
   if (query.hostId !== undefined) filter.hostId = query.hostId;
   if (query.lastTurnBefore !== undefined) filter.lastTurnBefore = Date.parse(query.lastTurnBefore);
   if (query.tag !== undefined) filter.tags = query.tag;
@@ -960,7 +962,13 @@ export const stopSession = async (
     if (offline !== null) return offline;
   }
   const cancelledBy = query.cancelTurn === true ? (await whoamiOf(env.DB, caller)).principal.email : null;
-  const { stopped } = await tenant.call("stopSession", { tenantId: caller.tenantId, sessionId, cancelledBy, now });
+  const { stopped } = await tenant.call("stopSession", {
+    tenantId: caller.tenantId,
+    sessionId,
+    cancelledBy,
+    now,
+    caller: caller.origin,
+  });
   if (stopped.kind === "Stopping") return ok(stopped.session);
   if (stopped.kind === "NotFound") return sessionNotFound(sessionId);
   if (stopped.kind === "Archived") return sessionArchived(sessionId, "stop");
@@ -1099,6 +1107,22 @@ export const patchSessionTags = async (
   });
 };
 
+const setSessionTitle = async (
+  env: Env,
+  caller: Caller,
+  sessionId: string,
+  title: string,
+  now: number,
+): Promise<Outcome<Session>> => {
+  const { titled } = await tenantOf(env, caller).call("setSessionTitle", {
+    tenantId: caller.tenantId,
+    sessionId,
+    title,
+    now,
+  });
+  return titled.kind === "Titled" ? ok(titled.session) : sessionNotFound(sessionId);
+};
+
 const patchSession = async (
   env: Env,
   caller: Caller,
@@ -1184,6 +1208,7 @@ export const cancelTurn = async (env: Env, caller: Caller, turnId: string, now: 
     turnId,
     cancelledBy,
     now,
+    caller: caller.origin,
   });
   if (cancelled.kind === "Cancelled") return ok(cancelled.turn);
   if (cancelled.kind === "NotFound") return turnNotFound(turnId);
@@ -1388,7 +1413,7 @@ const answer = <T>(outcome: Outcome<T>): Response =>
   outcome.ok ? json(outcome.value) : problem(outcome.status, outcome.problem);
 
 const SESSION_PATH =
-  /^\/v1\/sessions\/(?<sessionId>[^/]+)(\/view|\/turns|\/transcript|\/snapshots|\/credential-handovers|\/stop-failures|\/stop|\/archive|\/tags)?$/d;
+  /^\/v1\/sessions\/(?<sessionId>[^/]+)(\/view|\/turns|\/transcript|\/snapshots|\/credential-handovers|\/stop-failures|\/stop|\/archive|\/tags|\/title)?$/d;
 const SESSION_GETS = ["", "/view", "/turns", "/transcript", "/snapshots", "/credential-handovers", "/stop-failures"];
 const SESSION_POSTS = ["/turns", "/stop", "/archive"];
 const SESSION_TAG_METHODS = ["PUT", "PATCH"];
@@ -1447,6 +1472,11 @@ const sessionRoute = async (
     return answer(await stopSession(env, caller, sessionId, query.data, Date.now()));
   }
   if (action === "/archive") return answer(await archiveSession(env, caller, sessionId, Date.now()));
+  if (action === "/title") {
+    const body = await parseBody(request, SessionTitleSetSchema, "sessions.setTitle");
+    if (!body.ok) return body.response;
+    return answer(await setSessionTitle(env, caller, sessionId, body.value.title, Date.now()));
+  }
   if (action === "/tags" && request.method === "PUT") {
     const body = await parseBody(request, SessionTagsSchema, "sessions.setTags");
     if (!body.ok) return body.response;
@@ -1511,6 +1541,7 @@ export const handleSessions = async (
     (session !== null &&
       (posting ? SESSION_POSTS : request.method === "GET" ? SESSION_GETS : []).includes(session[2] ?? "")) ||
     (session?.[2] === "/tags" && SESSION_TAG_METHODS.includes(request.method)) ||
+    (session?.[2] === "/title" && request.method === "PUT") ||
     (session !== null && SESSION_METHODS.includes(request.method) && session[2] === undefined) ||
     (turn !== null &&
       (posting ? ["/cancel", "/steers"].includes(turn[2] ?? "") : request.method === "GET" && turn[2] !== "/cancel")) ||
@@ -1537,7 +1568,7 @@ export const handleSessions = async (
   if (pathname === "/v1/sessions") {
     const tag = url.searchParams.getAll("tag");
     const query = SessionListQueryWithLegacyFilters.safeParse({
-      ...queryOf(url, ["limit"], ["withTotal", "archived"]),
+      ...queryOf(url, ["limit"], ["withTotal", "archived", "failed"]),
       ...(tag.length > 0 ? { tag } : {}),
     });
     if (!query.success) return invalidQuery("sessions.list", query.error);
