@@ -66,41 +66,65 @@ const headOf = async (store: R2Bucket, row: TurnTranscript, file: number): Promi
   return { storageKey, firstLineSeq: Number(head.customMetadata?.firstLineSeq), size: head.size };
 };
 
+const FILES_AT_ONCE = 6;
+
 const fileHolding = async (store: R2Bucket, row: TurnTranscript, lineSeq: number): Promise<number> => {
-  if (lineSeq <= row.firstLineSeq) return 1;
-  const startsBy = async (file: number): Promise<boolean> => (await headOf(store, row, file)).firstLineSeq <= lineSeq;
-  let [holding, beyond] = (await startsBy(row.fileCount)) ? [row.fileCount, row.fileCount + 1] : [1, row.fileCount];
-  while (beyond - holding > 1) {
-    const middle = Math.floor((holding + beyond) / 2);
-    if (await startsBy(middle)) holding = middle;
-    else beyond = middle;
+  let holding = Math.max(1, row.fileCount - (row.lastLineSeq - lineSeq));
+  let last = Math.min(row.fileCount, 1 + lineSeq - row.firstLineSeq);
+  while (holding < last) {
+    const step = Math.ceil((last - holding) / FILES_AT_ONCE);
+    const probes = Array.from({ length: Math.floor((last - holding) / step) }, (_, at) => holding + (at + 1) * step);
+    const heads = await Promise.all(probes.map((file) => headOf(store, row, file)));
+    const started = heads.filter(({ firstLineSeq }) => firstLineSeq <= lineSeq).length;
+    if (started < probes.length) last = holding + (started + 1) * step - 1;
+    holding += started * step;
   }
   return holding;
 };
 
-export async function* filesAfter(
+async function* keysBetween(
   { DB, STORE }: TranscriptStores,
+  owner: TranscriptOwner,
+  turnId: string | null,
+  after: number,
+  last: number,
+): AsyncGenerator<string> {
+  for await (const row of transcriptsBetween(DB, owner, turnId, after, last)) {
+    const from = Math.max(after + 1, row.firstLineSeq);
+    const firstFile = await fileHolding(STORE, row, from);
+    const lastFile = Math.min(row.fileCount, firstFile + last - from);
+    for (let file = firstFile; file <= lastFile; file += 1) yield linesKey(row, file);
+  }
+}
+
+async function* readAhead(store: R2Bucket, storageKeys: AsyncIterable<string>): AsyncGenerator<StoredFile> {
+  const ahead: Promise<StoredFile>[] = [];
+  for await (const storageKey of storageKeys) {
+    ahead.push(readFile(store, storageKey));
+    void Promise.allSettled(ahead);
+    if (ahead.length === FILES_AT_ONCE) yield* ahead.splice(0, 1);
+  }
+  yield* ahead;
+}
+
+export async function* filesAfter(
+  stores: TranscriptStores,
   owner: TranscriptOwner,
   turnId: string | null,
   after: number,
   last: number,
 ): AsyncGenerator<StoredFile> {
   let at = after;
-  const unread = async (storageKey: string): Promise<StoredFile> => {
-    const { lines, size } = await readFile(STORE, storageKey);
+  for await (const { lines, size } of readAhead(stores.STORE, keysBetween(stores, owner, turnId, after, last))) {
     const own = lines.filter(({ lineSeq }) => lineSeq > at && lineSeq <= last);
     at = own.at(-1)?.lineSeq ?? at;
-    return { lines: own, size };
-  };
-  for await (const row of transcriptsBetween(DB, owner, turnId, after, last)) {
-    for (let file = await fileHolding(STORE, row, at + 1); file <= row.fileCount && at < last; file += 1)
-      yield unread(linesKey(row, file));
+    yield { lines: own, size };
+    if (at >= last) return;
   }
 }
 
 const END_BYTES = 800_000;
 const END_LINES = 4_000;
-const FILES_AT_ONCE = 6;
 const END_CHARS = 100_000;
 
 type TranscriptEnd = { transcript: string; lastAnswer: string };

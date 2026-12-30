@@ -309,6 +309,47 @@ test("a page ends at its last line while the turn goes on", async () => {
   assert.deepEqual(await textsOf(filesAfter(stores, owner, null, 1, 3)), said(2, 2));
 });
 
+test("a turn in many small files reads back from every line, six files at a time", async () => {
+  const id = "small-files";
+  const owner = { tenantId: id, sessionId: id };
+  const sizes = [1, 1, 3, 1, 2, 1, 1, 5, 1, 1, 2, 1, 1, 1, 4, 1];
+  const batches = sizes.map((size, at) => said(1 + sizes.slice(0, at).reduce((sum, each) => sum + each, 0), size));
+  await storeTurn({ sessionId: id, turnId: "small-a" }, 1, ...batches);
+  await storeTurn({ sessionId: id, turnId: "small-b" }, 28, said(28, 1), said(29, 2));
+  let reading = 0;
+  let most = 0;
+  const STORE = new Proxy(stores.STORE, {
+    get: (store, name) => {
+      if (name !== "get") return Reflect.get(store, name).bind(store);
+      return (key: string) => {
+        reading += 1;
+        most = Math.max(most, reading);
+        return store.get(key).finally(() => {
+          reading -= 1;
+        });
+      };
+    },
+  });
+  for (let after = 0; after < 30; after += 1)
+    assert.deepEqual(
+      await textsOf(filesAfter({ ...stores, STORE }, owner, null, after, 30)),
+      said(after + 1, 30 - after),
+    );
+  assert.equal(most, 6);
+});
+
+test("a missing file fails the read that reaches it, and no read that ends before it", async () => {
+  const id = "missing-file";
+  const owner = { tenantId: id, sessionId: id };
+  await storeTurn({ sessionId: id, turnId: id }, 1, said(1, 1), said(2, 1), said(3, 1), said(4, 1));
+  await env.STORE.delete(`${id}/lines/${id}/3.jsonl`);
+  for await (const { lines } of filesAfter(stores, owner, null, 0, 4)) {
+    assert.deepEqual(texts(lines), said(1, 1));
+    break;
+  }
+  await assert.rejects(textsOf(filesAfter(stores, owner, null, 0, 4)), /3\.jsonl is missing from the store/);
+});
+
 test("the end of a session reads through its turns, within its bytes", async () => {
   const id = "ends";
   const owner = { tenantId: id, sessionId: id };
