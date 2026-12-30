@@ -5458,6 +5458,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (answer.type === "OrderUnanswered")
         return { kind: "CancelUnspoken", turnId: runs.turnId, host: await this.hostName(tenantId, runs.hostId) };
       stopTaken = answer.type === "OrderTaken";
+      if (stopTaken) this.recordCaller(runs.turnId, caller);
     }
     const stopped = `${cancelledBy} stopped the session and cancelled the turn while it waited`;
     this.records.transaction(() => {
@@ -5522,19 +5523,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const waited = `${cancelledBy} stopped the session and cancelled the turn while it waited for turn ${running}`;
       cancelHeld(this.waitingTurns(sessionId), waited);
       const detail = `${cancelledBy} stopped the session and cancelled the turn while it was ${turn.state}`;
-      const settled = (): void => this.recordCaller(running, caller);
-      await this.failTurn(
-        tenantId,
-        running,
-        "Cancelled",
-        detail,
-        iso(now),
-        "Stopping",
-        undefined,
-        undefined,
-        false,
-        settled,
-      );
+      await this.failTurn(tenantId, running, "Cancelled", detail, iso(now), "Stopping");
+      this.recordCaller(running, caller);
       if (turn.state === "Running" && !stopTaken) {
         await this.host(session.host_id).send({ type: "TurnCancel", turnId: running });
       }
