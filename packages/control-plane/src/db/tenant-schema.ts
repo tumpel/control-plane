@@ -1037,6 +1037,7 @@ export const sessionRecords = sqliteTable(
     boot: text("boot").notNull().default(sql`'{}'`),
     nextBox: text("next_box").notNull().default(sql`'{}'`),
     refusedWakes: text("refused_wakes").notNull().default(sql`'{}'`),
+    title: text("title").notNull().default(sql`''`),
   },
   (table) => [
     index("session_records_closed_persona").on(table.personaId, table.lastTurnAt).where(sql`is_open = 0`),
@@ -1109,6 +1110,16 @@ export const subscriptionRecords = sqliteTable(
   },
   (table) => [index("subscription_records_open").on(table.sessionId).where(sql`state != 'Ended'`)],
 );
+
+export const subscriptionReports = sqliteTable("subscription_reports", {
+  subscriptionId: text("subscription_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => subscriptionRecords.subscriptionId, { onDelete: "cascade" }),
+  title: text("title").notNull(),
+  tasks: text("tasks").notNull(),
+  reportedAt: integer("reported_at").notNull(),
+});
 
 export const subscriptionSettings = sqliteTable("subscription_settings", {
   singleton: integer("singleton").primaryKey(),
@@ -1258,6 +1269,7 @@ export const triggers = sqliteTable(
     updatedAt: integer("updated_at").notNull(),
     modelNamed: integer("model_named").notNull().default(sql`1`),
     promptId: text("prompt_id").notNull().default(sql`''`),
+    sessionTitle: text("session_title").notNull().default(sql`''`),
   },
   (table) => [unique().on(table.name)],
 );
@@ -1301,6 +1313,8 @@ export const turnRecords = sqliteTable("turn_records", {
   boxMemory: text("box_memory").notNull().default(sql`'{}'`),
   readyAt: integer("ready_at").notNull().default(sql`0`),
   deliveredEvents: text("delivered_events").notNull().default(sql`'[]'`),
+  work: text("work").notNull().default(sql`'{}'`),
+  cancelledBy: text("cancelled_by").notNull().default(sql`'{}'`),
 });
 
 export const turnSteers = sqliteTable(
@@ -1330,6 +1344,7 @@ export const wakeSchedules = sqliteTable(
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
     details: text("details").notNull(),
+    sessionTitle: text("session_title").notNull().default(sql`''`),
   },
   (table) => [
     index("wake_schedules_session").on(table.sessionId, table.createdAt, table.triggerId),
