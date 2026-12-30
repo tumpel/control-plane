@@ -14,6 +14,8 @@ type Turn = {
   prompt: string;
   detail?: string;
   sender?: object;
+  cancelledBy?: object;
+  foldedInto?: string;
 };
 
 export const failure = (turnId: string, reason: "Cancelled" | "HarnessExited" | "StorageFailed"): HostMessage => ({
@@ -64,8 +66,8 @@ export const openLine = async (t: TestContext, id: string, line: HostLine = newL
       return items.map((status) => status.waitingTurns);
     },
     startNow: () => start({}, Date.now()),
-    cancel: async (turnId: string) =>
-      (await call("cancelTurn", { turnId, cancelledBy: "a person", now: Date.now() })) as {
+    cancel: async (turnId: string, caller?: object) =>
+      (await call("cancelTurn", { turnId, cancelledBy: "a person", now: Date.now(), caller })) as {
         cancelled: { kind: string };
       },
     disconnect: (): void => channel.close(),

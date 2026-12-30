@@ -131,6 +131,28 @@ test("a crew's sessions list without the archived ones, or only those, over page
   assert.deepEqual(await listed({ archived: "false", state: "Archived" }), []);
   assert.deepEqual(await listed({ archived: "true", state: "Archived" }), archived);
   assert.deepEqual(await listed({ archived: "false", search: "calm" }), ["live-1", "live-2"]);
+
+  const lastFailed = async (id: string, reason: string): Promise<void> => {
+    await store(`UPDATE session_records SET last_turn_state = 'Failed' WHERE session_id = '${id}'`);
+    await store(`UPDATE turn_records SET is_open = 0, state = 'Failed',
+      details = json_set(details, '$.failure', json_object('reason', '${reason}', 'detail', 'ended', 'failedAt', '2026-12-30T00:00:00Z', 'createdAt', 1, 'offered', json('true')))
+      WHERE turn_id = '${id}'`);
+  };
+  await lastFailed("live-1", "HarnessExited");
+  await lastFailed("live-2", "Cancelled");
+  await lastFailed("closed-1", "HarnessExited");
+  await lastFailed("closed-2", "Cancelled");
+  await store(`UPDATE session_records SET state = 'Failed',
+    details = json_set(details, '$.failure', json_object('reason', 'BoxLost', 'detail', 'ended')) WHERE session_id = 'live-2'`);
+  const failed = ["closed-1", "live-1", "live-2"];
+  assert.deepEqual(await listed({ failed: "true" }), failed);
+  assert.deepEqual(await listed({ failed: "true", archived: "false" }), ["live-1", "live-2"]);
+  assert.deepEqual(await listed({ failed: "false" }), ["closed-2", "ending", queued].sort());
+  await store(
+    `UPDATE queued_starts SET failure_reason = 'PoolExhausted', failure_detail = 'ended', failed_at = '2026-12-30T00:00:00Z'`,
+  );
+  assert.deepEqual(await listed({ failed: "true" }), [...failed, queued].sort());
+  assert.deepEqual(await listed({ failed: "false" }), ["closed-2", "ending"]);
 });
 
 test("secret sets order by their soonest expiry as a time, sets without one last", async () => {
