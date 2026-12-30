@@ -40,25 +40,23 @@ const tenantOrder =
       ];
     });
 
+const requestPages = (path: string, id: string, token: string, filter: Record<string, string>): Promise<string[]> =>
+  everyId(async (after) => {
+    const query = new URLSearchParams({ ...filter, ...(after === undefined ? {} : { after }) });
+    const response = await harness.fetch(`${path}?${query}`, { headers: { authorization: `Bearer ${token}` } });
+    const page = (await response.json()) as {
+      items: Record<string, string>[];
+      nextCursor: string | null;
+      total?: number;
+    };
+    assert.equal(response.status, 200, JSON.stringify(page));
+    return [page.items.map((item) => item[id] ?? ""), page.nextCursor, page.total];
+  });
+
 const requestOrder =
   (path: string, id: string) =>
   (order: string): Promise<string[]> =>
-    everyId(async (after) => {
-      const query = new URLSearchParams({
-        order,
-        limit: "1",
-        withTotal: "true",
-        ...(after === undefined ? {} : { after }),
-      });
-      const response = await harness.fetch(`${path}?${query}`, { headers: { authorization: `Bearer ${DEVICE}` } });
-      const page = (await response.json()) as {
-        items: Record<string, string>[];
-        nextCursor: string | null;
-        total?: number;
-      };
-      assert.equal(response.status, 200, JSON.stringify(page));
-      return [page.items.map((item) => item[id] ?? ""), page.nextCursor, page.total];
-    });
+    requestPages(path, id, DEVICE, { order, limit: "1", withTotal: "true" });
 
 const bothWays = async (
   ordered: (order: string) => Promise<string[]>,
@@ -123,25 +121,8 @@ test("a crew's sessions list without the archived ones, or only those, over page
   await store("UPDATE session_records SET state = 'Archived' WHERE session_id = 'ending'");
   const { sessionId: queued } = await start({ tags: ["crew:x"] });
 
-  const listed = async (filter: Record<string, string>): Promise<string[]> => {
-    const found = await everyId(async (after) => {
-      const query = new URLSearchParams({
-        tag: "crew:x",
-        limit: "2",
-        ...filter,
-        ...(after === undefined ? {} : { after }),
-      });
-      const response = await harness.fetch(`/v1/sessions?${query}`, { headers: { authorization: `Bearer ${token}` } });
-      const page = (await response.json()) as {
-        items: { sessionId: string }[];
-        nextCursor: string | null;
-        total: number;
-      };
-      assert.equal(response.status, 200, JSON.stringify(page));
-      return [page.items.map(({ sessionId }) => sessionId), page.nextCursor, page.total];
-    });
-    return found.sort();
-  };
+  const listed = async (filter: Record<string, string>): Promise<string[]> =>
+    (await requestPages("/v1/sessions", "sessionId", token, { tag: "crew:x", limit: "2", ...filter })).sort();
   const open = ["live-1", "live-2", queued].sort();
   const archived = ["closed-1", "closed-2", "ending"];
   assert.deepEqual(await listed({ archived: "false" }), open);

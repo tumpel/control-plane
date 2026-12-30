@@ -846,7 +846,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
       const failed = this.records.presentTurn(failedDeliveryTurnId);
       const { subscription } = failed.details;
       if (subscription === undefined) throw new Error(`turn ${failedDeliveryTurnId} holds no events to resend`);
-      return { kind: "Saved", prompt, lastEventId: subscription.lastEventId, events: deliveredEventsOf(failed) };
+      const events = deliveredEventsOf(failed.deliveredEvents);
+      return { kind: "Saved", prompt, lastEventId: subscription.lastEventId, events };
     }
     const active = this.activeSubscriptions();
     const events: StoredEvent[] = [];

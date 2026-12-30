@@ -384,7 +384,7 @@ export const reservedMibOf = ({ boxMemory }: TurnRecord): number | undefined =>
 
 export const toDeliveredEvents = (events: DeliveredEvent[]): string => JSON.stringify(events);
 
-export const deliveredEventsOf = ({ deliveredEvents }: TurnRecord): DeliveredEvent[] =>
+export const deliveredEventsOf = (deliveredEvents: string): DeliveredEvent[] =>
   DeliveredEventsSchema.parse(JSON.parse(deliveredEvents));
 
 const bootedBy = (turn: TurnRecord): SessionPatch => {

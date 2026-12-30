@@ -277,7 +277,6 @@ import { type HostLink, online, requestSignedAt, SignedHost } from "./tenant-hos
 import { type Given, HostLine, type LineTurn, PROMPT_ON_HOST, type Question } from "./tenant-line.ts";
 import {
   bootOf,
-  type DeliveredEvent,
   deliveredEventsOf,
   emptySessionDetails,
   emptyTurnDetails,
@@ -575,7 +574,7 @@ export type TurnRow = {
   cost_basis: string;
   cost_micro_usd: number;
   reserved_mib: number | undefined;
-  delivered_events: DeliveredEvent[];
+  delivered_events: string;
   details: TurnDetails;
 };
 
@@ -669,7 +668,7 @@ const toTurnRow = (turn: TurnRecord, offering = false): TurnRow => ({
   cost_basis: turn.costBasis,
   cost_micro_usd: turn.costMicroUsd,
   reserved_mib: reservedMibOf(turn),
-  delivered_events: deliveredEventsOf(turn),
+  delivered_events: turn.deliveredEvents,
   details: turn.details,
 });
 
@@ -861,15 +860,17 @@ const sentDetails = (sender: SentBy): Partial<TurnDetails> => {
 const senderOf = (
   { subscription, trigger, caller, previousTurnId }: TurnDetails,
   session: SessionRecord,
+  deliveredEvents = "[]",
 ): TurnSender | undefined => {
-  if (subscription !== undefined) return { kind: "Subscription", subscriptionId: subscription.subscriptionId };
+  if (subscription !== undefined) {
+    const { subscriptionId } = subscription;
+    const events = deliveredEventsOf(deliveredEvents);
+    return { kind: "Subscription", subscriptionId, ...(events.length === 0 ? {} : { events }) };
+  }
   if (trigger !== undefined) return { kind: "Trigger", ...trigger };
   if (caller !== undefined || previousTurnId !== undefined) return caller;
   return startedByOf(session);
 };
-
-const withEvents = (sender: TurnSender | undefined, events: DeliveredEvent[]): TurnSender | undefined =>
-  sender?.kind === "Subscription" && events.length > 0 ? { ...sender, events } : sender;
 
 const toTurn = (
   tenantId: string,
@@ -884,7 +885,7 @@ const toTurn = (
     tenantId,
     sessionId: row.session_id,
     boxId: row.box_id,
-    sender: withEvents(senderOf(row.details, session), row.delivered_events),
+    sender: senderOf(row.details, session, row.delivered_events),
     ...text,
     ...(row.goal === null ? {} : { goal: row.goal }),
     ...turnState(row, stale),
