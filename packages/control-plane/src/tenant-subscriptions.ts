@@ -5,13 +5,15 @@ import {
   type ResumeSubscriptionResultSchema,
   type SubscriptionFilterSchema,
   type SubscriptionPauseReasonSchema,
+  SubscriptionReportSchema,
   SubscriptionSchema,
   SubscriptionSummarySchema,
   TurnJudgedEventSchema,
+  type WorkTaskSchema,
 } from "@tumpel/schemas";
-import { and, eq, lte, ne, sql } from "drizzle-orm";
+import { and, eq, lte, ne, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
-import { durableDb } from "./db/client.ts";
+import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { epochMillis } from "./db/values.ts";
 import {
@@ -65,6 +67,8 @@ import { wakingSessions } from "./wake-records.ts";
 
 export type Subscription = z.infer<typeof SubscriptionSchema>;
 type SubscriptionCreate = z.infer<typeof CreateSubscriptionInputSchema>["subscription"];
+type SubscriptionSummary = z.infer<typeof SubscriptionSummarySchema>;
+type WorkTask = z.infer<typeof WorkTaskSchema>;
 type SubscriptionFilter = z.infer<typeof SubscriptionFilterSchema>;
 type PauseReason = z.infer<typeof SubscriptionPauseReasonSchema>;
 type EndReason = Extract<Subscription, { state: "Ended" }>["reason"];
@@ -84,7 +88,7 @@ const START_REFUSAL_LIMIT = 10;
 const EVENTS_LOST =
   "The session waited so long for a host that crew events may have left the event log unread. Delete this subscription and create a new one.";
 
-const { crews, subscriptionRecords } = tenantSchema;
+const { crews, subscriptionRecords, subscriptionReports } = tenantSchema;
 
 const RefusedForSchema = z.object({
   caller: z.object({ sessionId: z.string().optional() }),
@@ -185,7 +189,61 @@ export abstract class TenantSubscriptions extends TenantSessions {
   private offersDue: Set<string> | null = null;
   protected getSubscription(tenantId: string, subscriptionId: string): Subscription | null {
     const row = this.records.subscription(subscriptionId);
-    return row === null ? null : toSubscription(tenantId, row);
+    return row === null ? null : this.presentSubscription(tenantId, subscriptionId);
+  }
+
+  private reportOf(subscriptionId: string): Subscription["report"] {
+    const row = this.reportDb()
+      .select()
+      .from(subscriptionReports)
+      .where(eq(subscriptionReports.subscriptionId, subscriptionId))
+      .get();
+    return row === undefined
+      ? undefined
+      : SubscriptionReportSchema.parse({
+          title: row.title,
+          tasks: JSON.parse(row.tasks),
+          reportedAt: iso(row.reportedAt),
+        });
+  }
+
+  private progressOf(subscriptionId: string): SubscriptionSummary["progress"] {
+    const inState = (state: WorkTask["state"]): SQL<number> =>
+      sql<number>`(select count(*) from json_each(${subscriptionReports.tasks}) where json_extract(value, '$.state') = ${state})`;
+    const row = this.reportDb()
+      .select({
+        title: subscriptionReports.title,
+        reportedAt: subscriptionReports.reportedAt,
+        total: sql<number>`json_array_length(${subscriptionReports.tasks})`,
+        done: inState("Done"),
+        blocked: inState("Blocked"),
+      })
+      .from(subscriptionReports)
+      .where(eq(subscriptionReports.subscriptionId, subscriptionId))
+      .get();
+    return row === undefined ? undefined : { ...row, reportedAt: iso(row.reportedAt) };
+  }
+
+  private reportDb(): DurableDb<typeof tenantSchema> {
+    return durableDb(this.ctx.storage, tenantSchema);
+  }
+
+  protected reportSubscription({
+    tenantId,
+    subscriptionId,
+    report,
+    now,
+  }: TenantInput<"reportSubscription">): TenantResult<"reportSubscription">["reported"] {
+    const row = this.records.subscription(subscriptionId);
+    if (row === null) return { kind: "NotFound" };
+    if (row.state === "Ended") return { kind: "Ended", subscription: toSubscription(tenantId, row) };
+    const replaced = { title: report.title, tasks: JSON.stringify(report.tasks), reportedAt: now };
+    this.reportDb()
+      .insert(subscriptionReports)
+      .values({ subscriptionId, ...replaced })
+      .onConflictDoUpdate({ target: subscriptionReports.subscriptionId, set: replaced })
+      .run();
+    return { kind: "Changed", subscription: this.presentSubscription(tenantId, subscriptionId) };
   }
 
   private planOf({ subscriptionId, promptId, prompt, goal }: SubscriptionRecord): Promise<PromptText> {
@@ -252,7 +310,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
       async (row) => {
         const record = toSubscriptionRecord(row);
         const { goal } = await this.planOf(record);
-        return SubscriptionSummarySchema.parse({ ...toSubscription(tenantId, record), goal });
+        const progress = this.progressOf(record.subscriptionId);
+        return SubscriptionSummarySchema.parse({ ...toSubscription(tenantId, record), goal, progress });
       },
     );
     return { subscriptions: await Promise.all(items), nextCursor };
@@ -892,7 +951,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }
 
   private presentSubscription(tenantId: string, subscriptionId: string): Subscription {
-    return toSubscription(tenantId, this.subscriptionRow(subscriptionId));
+    return {
+      ...toSubscription(tenantId, this.subscriptionRow(subscriptionId)),
+      report: this.reportOf(subscriptionId),
+    };
   }
 
   protected override retireSession(sessionId: string, by: "Stop" | "Archive"): void {

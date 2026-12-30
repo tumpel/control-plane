@@ -535,7 +535,8 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
 
   private dropWaitingBuild(tenantId: string, build: BuildRow, droppedBy: string, now: number): void {
     this.dropBuild(build);
-    for (const turnId of this.waitingTurns(build.sessionId)) this.cancelTurn(tenantId, turnId, droppedBy, now);
+    for (const turnId of this.waitingTurns(build.sessionId))
+      this.cancelTurn({ tenantId, turnId, cancelledBy: droppedBy, now });
   }
 
   private async stopLeftBuilds(tenantId: string, prebuildConfigurationId: string, now: number): Promise<boolean> {

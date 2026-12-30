@@ -12,6 +12,7 @@ import {
 } from "@tumpel/schemas";
 import { v5 } from "uuid";
 import type { z } from "zod";
+import { titleFrom } from "./bounded-detail.ts";
 import { issues, json, noContent, parseBody, problem, type Refused, refuse } from "./http.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
@@ -83,7 +84,7 @@ export const turnRefused = (caller: Caller, operation: string): Response | null 
 const writeRefused = (caller: Caller, operation: string): Response | null =>
   turnRefused(caller, operation) ?? ownerRequired(caller, operation);
 
-type ScheduleDraft = Pick<TriggerCreate, "source" | "prompt" | "sessionId" | "handover">;
+type ScheduleDraft = Pick<TriggerCreate, "source" | "prompt" | "sessionTitle" | "sessionId" | "handover">;
 type TargetDraft = { sessionId?: string | undefined } & Partial<Pick<TriggerCreate, "source" | "handover">>;
 
 const triggerRefused = (caller: Caller, trigger: TargetDraft, operation: string): Response | null => {
@@ -277,7 +278,7 @@ const scheduleRefused = (trigger: ScheduleDraft, now: number): Response | null =
       "Drop sessionId for a handover, or drop handover for a wake-up",
     );
   }
-  const issue = scheduleIssue(source, trigger.prompt, sessionId, now);
+  const issue = scheduleIssue(source, trigger, sessionId, now);
   return issue === null ? null : invalid(issue.title, issue.detail, issue.fix);
 };
 
@@ -314,6 +315,13 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
   const now = Date.now();
   const targeted = triggerRefused(caller, trigger, "triggers.create");
   if (targeted !== null) return targeted;
+  if (trigger.sessionId !== undefined && trigger.sessionTitle !== undefined) {
+    return invalid(
+      "Targeted trigger takes no title",
+      `a trigger with sessionId wakes session ${trigger.sessionId}, which keeps its own title`,
+      "Drop sessionTitle, or drop sessionId to start a fresh session",
+    );
+  }
   const invalidSchedule = scheduleRefused(trigger, now);
   if (invalidSchedule !== null) return invalidSchedule;
   const refused = await connectorRefused(env, caller, trigger);
@@ -593,7 +601,9 @@ const matchedOf = (trigger: Trigger, source: GitHubSource, payload: unknown, rep
   }
   const target = startTarget(repository);
   if (!target.ok) return refusal(target);
-  return { kind: "Matched", repository: target.value, prompt };
+  const title = fillPrompt(trigger.sessionTitle ?? "", payload);
+  const sessionTitle = title.missingFields.length > 0 ? undefined : titleFrom(title.prompt);
+  return { kind: "Matched", repository: target.value, prompt, sessionTitle };
 };
 
 export interface Delivery {

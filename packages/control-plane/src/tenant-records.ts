@@ -184,6 +184,14 @@ const BootSchema = z.strictObject({
 
 const NextBoxSchema = z.strictObject({ memoryMib: z.number().optional() });
 const BoxMemorySchema = z.strictObject({ reservedMib: z.number().optional() });
+const WorkSchema = z.strictObject({
+  startedAt: z.number().optional(),
+  endedAt: z.number().optional(),
+  toolCalls: z.number().optional(),
+  failedToolCalls: z.number().optional(),
+  answerLineSeq: z.number().optional(),
+});
+const CancelledBySchema = z.strictObject({ caller: RequestCallerSchema.optional() });
 const DeliveredEventsSchema = z.array(DeliveredEventSchema);
 
 export const SubscriptionDetailsSchema = z.strictObject({
@@ -236,6 +244,7 @@ export type PrebuildDetails = z.infer<typeof PrebuildDetailsSchema>;
 export type SubscriptionDetails = z.infer<typeof SubscriptionDetailsSchema>;
 export type TriggerFiring = z.infer<typeof TriggerFiringSchema>;
 export type DeliveredEvent = z.infer<typeof DeliveredEventSchema>;
+export type RequestCaller = z.infer<typeof RequestCallerSchema>;
 export type StoredSnapshot = z.infer<typeof StoredSnapshotSchema>;
 export type FailedSnapshot = z.infer<typeof FailedSnapshotSchema>;
 export type SnapshotRequest = z.infer<typeof SnapshotRequestSchema> & { sessionId: string; turnId: string };
@@ -381,6 +390,15 @@ export const toBoxMemory = (boxMemory: z.infer<typeof BoxMemorySchema>): string 
 
 export const reservedMibOf = ({ boxMemory }: TurnRecord): number | undefined =>
   BoxMemorySchema.parse(JSON.parse(boxMemory)).reservedMib;
+
+export const toWork = (work: z.infer<typeof WorkSchema>): string => JSON.stringify(work);
+
+export const workOf = (work: string): z.infer<typeof WorkSchema> => WorkSchema.parse(JSON.parse(work));
+
+export const toCancelledBy = (caller: RequestCaller | undefined): string => JSON.stringify({ caller });
+
+export const cancelledByOf = (cancelledBy: string): RequestCaller | undefined =>
+  CancelledBySchema.parse(JSON.parse(cancelledBy)).caller;
 
 export const toDeliveredEvents = (events: DeliveredEvent[]): string => JSON.stringify(events);
 
@@ -1144,6 +1162,8 @@ export class TenantRecords {
         takesSteers: 0,
         boxMemory: toBoxMemory({}),
         deliveredEvents: toDeliveredEvents([]),
+        work: toWork({}),
+        cancelledBy: toCancelledBy(undefined),
         updatedAt: turn.createdAt,
       };
       this.held().turns.set(turn.turnId, { stored: null, current });

@@ -505,6 +505,7 @@ type ShapeTrigger = {
   personaName: string;
   model?: string | undefined;
   prompt: string;
+  sessionTitle?: string | undefined;
 };
 
 const triggerShape = (trigger: ShapeTrigger): string => {
@@ -515,6 +516,7 @@ const triggerShape = (trigger: ShapeTrigger): string => {
       trigger.personaName,
       trigger.model,
       trigger.prompt,
+      trigger.sessionTitle,
       conditionRows(trigger.source.conditions).sort(
         (left, right) => left.position - right.position || left.value.localeCompare(right.value),
       ),
@@ -529,6 +531,7 @@ const triggerShape = (trigger: ShapeTrigger): string => {
       trigger.personaName,
       trigger.model,
       trigger.prompt,
+      trigger.sessionTitle,
     ]);
   }
   return trigger.source.kind;
@@ -564,7 +567,7 @@ const planTriggers = (config: TenantConfig, live: Live, steps: Step[], problems:
       continue;
     }
     if (trigger.source.kind === "Schedule") {
-      const issue = scheduleIssue(trigger.source, trigger.prompt, undefined, now);
+      const issue = scheduleIssue(trigger.source, trigger, undefined, now);
       if (issue !== null) {
         problems.push(`trigger ${JSON.stringify(trigger.name)}: ${issue.detail}; ${issue.fix}`);
         continue;
